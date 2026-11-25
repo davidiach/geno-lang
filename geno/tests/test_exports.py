@@ -76,9 +76,19 @@ class TestExportParsing:
         assert defn.exported is True
         assert defn.is_async is True
 
-    def test_export_import_rejected(self):
-        source = "export import Foo\n"
-        with pytest.raises(Exception, match=r"export.*import"):
+    def test_export_import_parsed(self):
+        from geno.ast_nodes import ImportStatement
+
+        program = _parse("export import Foo\n")
+        defn = program.definitions[0]
+        assert isinstance(defn, ImportStatement)
+        assert defn.module_name == "Foo"
+        assert defn.exported is True
+        assert defn.items is None
+
+    def test_export_import_with_module_alias_rejected(self):
+        source = "export import Foo as F\n"
+        with pytest.raises(Exception, match=r"export import.*alias"):
             _parse(source)
 
     def test_export_test_rejected(self):

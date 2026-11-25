@@ -440,15 +440,23 @@ class ExpressionParserMixin(ParserBase):
                     self._current_type is TokenType.IDENTIFIER
                     and self._peek(1).type is TokenType.COLON
                 ):
-                    name = self._advance().value
+                    name_tok = self._advance()
+                    name = name_tok.value
                     self._expect(TokenType.COLON)
-                    value = self._parse_expression()
+                    if self._current_type in (TokenType.COMMA, TokenType.RPAREN):
+                        value: Expression = Identifier(
+                            location=name_tok.location, name=name
+                        )
+                    else:
+                        value = self._parse_expression()
                     args.append(CallArg(value=value, name=name))
                 else:
                     args.append(CallArg(value=self._parse_expression()))
                 if self._current_type is not TokenType.COMMA:
                     break
                 self._advance()
+                if self._current_type is TokenType.RPAREN:
+                    break
         self._expect(TokenType.RPAREN)
         call = FunctionCall(location=callee.location, function=callee, arguments=args)
         call._type_argument = type_argument
@@ -533,20 +541,25 @@ class ExpressionParserMixin(ParserBase):
         )
 
     def _parse_with_expr(self, target: Expression) -> WithExpr:
-        """Parse: expr with (field1: val1, field2: val2, ...)"""
+        """Parse: expr with (field1: val1, field2:, ...)"""
         self._expect(TokenType.WITH)
         self._expect(TokenType.LPAREN)
         updates: list[tuple[str, Expression]] = []
         if not self._check(TokenType.RPAREN):
-            field_name = self._expect(TokenType.IDENTIFIER).value
-            self._expect(TokenType.COLON)
-            value = self._parse_expression()
-            updates.append((field_name, value))
-            while self._match(TokenType.COMMA):
-                field_name = self._expect(TokenType.IDENTIFIER).value
+            while True:
+                field_tok = self._expect(TokenType.IDENTIFIER)
                 self._expect(TokenType.COLON)
-                value = self._parse_expression()
-                updates.append((field_name, value))
+                if self._current_type in (TokenType.COMMA, TokenType.RPAREN):
+                    value: Expression = Identifier(
+                        location=field_tok.location, name=field_tok.value
+                    )
+                else:
+                    value = self._parse_expression()
+                updates.append((field_tok.value, value))
+                if not self._match(TokenType.COMMA):
+                    break
+                if self._check(TokenType.RPAREN):
+                    break
         self._expect(TokenType.RPAREN)
         return WithExpr(location=target.location, target=target, updates=updates)
 
@@ -701,14 +714,28 @@ class ExpressionParserMixin(ParserBase):
                             self._current_type is TokenType.IDENTIFIER
                             and self._peek(1).type is TokenType.COLON
                         ):
-                            arg_names.append(self._advance().value)
+                            name_tok = self._advance()
+                            arg_names.append(name_tok.value)
                             self._expect(TokenType.COLON)
+                            if self._current_type in (
+                                TokenType.COMMA,
+                                TokenType.RPAREN,
+                            ):
+                                args.append(
+                                    Identifier(
+                                        location=name_tok.location, name=name_tok.value
+                                    )
+                                )
+                            else:
+                                args.append(self._parse_expression())
                         else:
                             arg_names.append(None)
-                        args.append(self._parse_expression())
+                            args.append(self._parse_expression())
                         if self._current_type is not TokenType.COMMA:
                             break
                         self._advance()
+                        if self._current_type is TokenType.RPAREN:
+                            break
                 self._expect(TokenType.RPAREN)
                 return ConstructorCall(
                     location=location,

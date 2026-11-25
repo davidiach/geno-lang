@@ -229,6 +229,9 @@ class TypeIdentifier(Expression):
     """Type or constructor reference: Int, Some, None"""
 
     name: str
+    _resolved_constructor: str | None = field(
+        default=None, init=False, compare=False, repr=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_type_identifier(self)
@@ -493,6 +496,9 @@ class ConstructorCall(Expression):
     _constructor_field_names: tuple[str, ...] = field(
         default=(), init=False, compare=False, repr=False
     )
+    _resolved_constructor: str | None = field(
+        default=None, init=False, compare=False, repr=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_constructor_call(self)
@@ -588,6 +594,9 @@ class ConstructorPattern(Pattern):
     subpatterns: list[Pattern]
     field_names: list[str] | None = field(default=None, compare=False)
     ignores_rest: bool = field(default=False, compare=False)
+    _resolved_constructor: str | None = field(
+        default=None, init=False, compare=False, repr=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_constructor_pattern(self)
@@ -673,6 +682,19 @@ class TupleDestructureStatement(Statement):
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_tuple_destructure(self)
+
+
+@dataclass
+class PatternDestructureStatement(Statement):
+    """Irrefutable constructor/record destructuring: let Config(host, port) = expr"""
+
+    pattern: ConstructorPattern
+    type_annotation: TypeAnnotation
+    value: Expression
+    mutable: bool = False
+
+    def accept(self, visitor: "ASTVisitor") -> Any:
+        return visitor.visit_pattern_destructure(self)
 
 
 @dataclass
@@ -947,6 +969,7 @@ class FunctionDef(Definition):
     closing_name: str | None = None  # For verification
     is_async: bool = False
     untested_reason: str | None = None  # @untested("reason") annotation
+    no_example: bool = False  # @no_example annotation
     exported: bool = False  # True when declared with `export func`
     effects: list[str] = field(default_factory=list)  # Effect annotations: with fs, io
     type_params: list[str] = field(default_factory=list)  # func name[T, U](...)
@@ -969,11 +992,32 @@ class FunctionDef(Definition):
 
 
 @dataclass
+class ImportItem:
+    """One item in a selective import: ``name`` or ``name as alias``."""
+
+    name: str
+    alias: str | None = None
+    location: SourceLocation | None = None
+
+    @property
+    def local_name(self) -> str:
+        """The name bound in the importing (or re-exporting) module."""
+        return self.alias if self.alias is not None else self.name
+
+
+@dataclass
 class ImportStatement(Definition):
-    """Import statement: import ModuleName [as Alias]"""
+    """Import statement:
+    - ``import ModuleName``
+    - ``import ModuleName as Alias``
+    - ``import ModuleName (a, b as c)``
+    - ``export import ModuleName`` / ``export import ModuleName (a, b as c)``
+    """
 
     module_name: str
     alias: str | None = None  # import Foo as Bar → alias="Bar"
+    items: list[ImportItem] | None = None  # import Foo (a, b as c)
+    exported: bool = False  # export import Foo ...
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_import_statement(self)
@@ -1310,6 +1354,9 @@ class ASTVisitor(ABC):
         pass
 
     def visit_tuple_destructure(self, node: "TupleDestructureStatement") -> None:
+        pass
+
+    def visit_pattern_destructure(self, node: "PatternDestructureStatement") -> None:
         pass
 
     def visit_assign_statement(self, node: AssignStatement) -> None:

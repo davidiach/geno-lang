@@ -179,6 +179,7 @@ class RunConfig:
     modules: dict[str, str] | None = None
     target: str | None = None
     check_examples: bool = True
+    example_policy: str = "all"
     monitoring_hook: Callable[[Any], None] | None = None
     allow_ffi: bool = False
     """Allow ``capabilities`` to grant ``ffi`` (proposal 0025).
@@ -864,13 +865,17 @@ def run(
     t_tc = time.perf_counter()
     try:
         target_profile = TargetProfile.load(cfg.target) if cfg.target else None
-        checker = TypeChecker(target_profile=target_profile)
+        checker = TypeChecker(
+            target_profile=target_profile, example_policy=cfg.example_policy
+        )
         # Check imported modules' bodies too (not just the entrypoint),
         # so type errors in them are caught before execution.
         if parsed_modules:
             for mod_name, mod_ast in parsed_modules.items():
                 other_mods = {k: v for k, v in parsed_modules.items() if k != mod_name}
-                mod_checker = TypeChecker(target_profile=target_profile)
+                mod_checker = TypeChecker(
+                    target_profile=target_profile, example_policy=cfg.example_policy
+                )
                 mod_checker.check_program(
                     mod_ast, modules=other_mods or None, is_entrypoint=False
                 )
@@ -1175,6 +1180,7 @@ def check(
     modules: dict[str, str] | None = None,
     target: str | None = None,
     *,
+    example_policy: str = "all",
     _module_name: str | None = None,
     _check_default_run: bool = False,
     _lint_modules: Collection[str] | None = None,
@@ -1263,12 +1269,16 @@ def check(
     t_tc = time.perf_counter()
     try:
         target_profile = TargetProfile.load(target) if target else None
-        checker = TypeChecker(target_profile=target_profile)
+        checker = TypeChecker(
+            target_profile=target_profile, example_policy=example_policy
+        )
         # Check imported modules' bodies too (not just the entrypoint)
         if parsed_modules:
             for mod_name, mod_ast in parsed_modules.items():
                 other_mods = {k: v for k, v in parsed_modules.items() if k != mod_name}
-                mod_checker = TypeChecker(target_profile=target_profile)
+                mod_checker = TypeChecker(
+                    target_profile=target_profile, example_policy=example_policy
+                )
                 mod_checker.check_program(
                     mod_ast, modules=other_mods or None, is_entrypoint=False
                 )

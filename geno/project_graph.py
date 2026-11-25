@@ -92,6 +92,7 @@ class ProjectGraph:
     entrypoint: str | None
     files: List[ResolvedFile]
     dependencies: Dict[str, Path]  # dep_name -> dep_dir
+    example_policy: str = "all"
 
     @property
     def file_paths(self) -> List[Path]:
@@ -342,6 +343,7 @@ class ProjectGraph:
             entrypoint=manifest.entrypoint,
             files=resolved_files,
             dependencies=resolved_deps,
+            example_policy=manifest.checks_examples,
         )
 
 

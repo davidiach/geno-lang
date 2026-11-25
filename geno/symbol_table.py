@@ -37,6 +37,7 @@ from .ast_nodes import (
     MatchStatement,
     ModuleConstant,
     Pattern,
+    PatternDestructureStatement,
     Program,
     RestPattern,
     ReturnStatement,
@@ -229,6 +230,33 @@ class SymbolTableBuilder:
                 self._module_export_scopes[mod_name] = export_scope
                 self.table.module_scopes[mod_name] = export_scope
 
+            # Propagate `export import` re-exports into module export scopes.
+            changed = True
+            while changed:
+                changed = False
+                for mod_name, mod_program in modules.items():
+                    export_scope = self._module_export_scopes[mod_name]
+                    for defn in mod_program.definitions:
+                        if not (isinstance(defn, ImportStatement) and defn.exported):
+                            continue
+                        src_scope = self._module_export_scopes.get(defn.module_name)
+                        if src_scope is None:
+                            continue
+                        if defn.items is None:
+                            for sym_name, sym_def in src_scope.bindings.items():
+                                if sym_name not in export_scope.bindings:
+                                    export_scope.bind(sym_name, sym_def)
+                                    changed = True
+                        else:
+                            for item in defn.items:
+                                found_sym = src_scope.bindings.get(item.name)
+                                if (
+                                    found_sym is not None
+                                    and item.local_name not in export_scope.bindings
+                                ):
+                                    export_scope.bind(item.local_name, found_sym)
+                                    changed = True
+
         # Second pass: build local module scopes with import visibility.
         if modules:
             for mod_name, mod_program in modules.items():
@@ -292,7 +320,7 @@ class SymbolTableBuilder:
     def _program_has_explicit_exports(program: Program) -> bool:
         """Return whether a module uses explicit export markers."""
         return any(
-            isinstance(defn, (FunctionDef, TypeDef, TypeAlias))
+            isinstance(defn, (FunctionDef, TypeDef, TypeAlias, ImportStatement))
             and bool(getattr(defn, "exported", False))
             for defn in program.definitions
         )
@@ -328,6 +356,14 @@ class SymbolTableBuilder:
     ) -> None:
         """Bind one import statement using the same visibility rules as typecheck."""
         module_name = import_stmt.module_name
+        if import_stmt.items is not None:
+            export_scope = self._module_export_scopes.get(module_name)
+            if export_scope is not None:
+                for item in import_stmt.items:
+                    sym = export_scope.bindings.get(item.name)
+                    if sym is not None:
+                        scope.bind(item.local_name, sym)
+            return
         if module_name in resolved:
             return
 
@@ -540,6 +576,11 @@ class SymbolTableBuilder:
                 sym = SymbolDef(name, stmt.location, "variable")
                 scope.bind(name, sym)
                 self.table.definitions.append(sym)
+
+        elif isinstance(stmt, PatternDestructureStatement):
+            self._resolve_type_annotation(stmt.type_annotation, scope)
+            self._resolve_expr(stmt.value, scope)
+            self._bind_pattern(stmt.pattern, scope)
 
         elif isinstance(stmt, AssignStatement):
             # The target is a reference to an existing variable

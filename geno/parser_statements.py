@@ -15,6 +15,7 @@ from .ast_nodes import (
     BinaryOp,
     BooleanLiteral,
     BreakStatement,
+    ConstructorPattern,
     ContinueStatement,
     Expression,
     ExpressionStatement,
@@ -32,6 +33,7 @@ from .ast_nodes import (
     MatchArm,
     MatchStatement,
     Pattern,
+    PatternDestructureStatement,
     ReturnStatement,
     Statement,
     StringLiteral,
@@ -125,11 +127,16 @@ class StatementParserMixin(ParserBase):
             return self._parse_expression_statement()
 
     def _parse_let_statement(self) -> Statement:
-        """Parse: let x: Type = value  or  let x = value  or  let (x, y): (Int, Int) = value"""
+        """Parse: let x: Type = value, let (x, y) = value, or let Record(a, b) = value"""
         location = self._current().location
         let_token = self._expect(TokenType.LET)
         if self._check(TokenType.LPAREN):
             return self._parse_tuple_destructure(location, mutable=False)
+        if (
+            self._check(TokenType.TYPE_IDENTIFIER)
+            and self._peek(1).type is TokenType.LPAREN
+        ):
+            return self._parse_pattern_destructure(location, mutable=False)
         self._reject_let_mut(let_token)
         name = self._expect(TokenType.IDENTIFIER).value
         type_annotation = None
@@ -142,11 +149,16 @@ class StatementParserMixin(ParserBase):
         )
 
     def _parse_var_statement(self) -> Statement:
-        """Parse: var x: Type = value  or  var x = value  or  var (x, y): (Int, Int) = value"""
+        """Parse: var x: Type = value, var (x, y) = value, or var Record(a, b) = value"""
         location = self._current().location
         self._expect(TokenType.VAR)
         if self._check(TokenType.LPAREN):
             return self._parse_tuple_destructure(location, mutable=True)
+        if (
+            self._check(TokenType.TYPE_IDENTIFIER)
+            and self._peek(1).type is TokenType.LPAREN
+        ):
+            return self._parse_pattern_destructure(location, mutable=True)
         name = self._expect(TokenType.IDENTIFIER).value
         type_annotation = None
         if self._match(TokenType.COLON):
@@ -155,6 +167,30 @@ class StatementParserMixin(ParserBase):
         value = self._parse_expression()
         return VarStatement(
             location=location, name=name, type_annotation=type_annotation, value=value
+        )
+
+    def _parse_pattern_destructure(
+        self, location: SourceLocation, mutable: bool
+    ) -> PatternDestructureStatement:
+        """Parse: Constructor(a, b) [: Type] = value"""
+        pattern = self._parse_pattern()
+        if not isinstance(pattern, ConstructorPattern):
+            raise ParseError(
+                "Expected a constructor pattern in record destructuring",
+                pattern.location,
+                ErrorCode.PARSE_INVALID_SYNTAX,
+            )
+        type_annotation: TypeAnnotation = InferredType(location=location)
+        if self._match(TokenType.COLON):
+            type_annotation = self._parse_type()
+        self._expect(TokenType.ASSIGN)
+        value = self._parse_expression()
+        return PatternDestructureStatement(
+            location=location,
+            pattern=pattern,
+            type_annotation=type_annotation,
+            value=value,
+            mutable=mutable,
         )
 
     def _parse_tuple_destructure(

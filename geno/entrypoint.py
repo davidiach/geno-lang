@@ -67,16 +67,40 @@ def visible_type_aliases(
     """Rebuild aliases visible to *program* using source import order."""
     module_programs = modules or {}
     exported_aliases: dict[str, dict[str, TypeAlias]] = {}
-    for module_name, module_program in module_programs.items():
+    resolved_exports: set[str] = set()
+
+    def collect_exported_aliases(module_name: str) -> dict[str, TypeAlias]:
+        if module_name in exported_aliases:
+            return exported_aliases[module_name]
+        if module_name in resolved_exports:
+            return {}
+        resolved_exports.add(module_name)
+        module_program = module_programs.get(module_name)
+        if module_program is None:
+            exported_aliases[module_name] = {}
+            return {}
         has_exports = any(
-            isinstance(defn, (FunctionDef, TypeAlias, TypeDef)) and defn.exported
+            isinstance(defn, (FunctionDef, TypeAlias, TypeDef, ImportStatement))
+            and defn.exported
             for defn in module_program.definitions
         )
-        exported_aliases[module_name] = {
-            defn.name: defn
-            for defn in module_program.definitions
-            if isinstance(defn, TypeAlias) and (not has_exports or defn.exported)
-        }
+        found: dict[str, TypeAlias] = {}
+        for defn in module_program.definitions:
+            if isinstance(defn, ImportStatement) and defn.exported:
+                src_aliases = collect_exported_aliases(defn.module_name)
+                if defn.items is None:
+                    found.update(src_aliases)
+                else:
+                    for item in defn.items:
+                        if item.name in src_aliases:
+                            found[item.local_name] = src_aliases[item.name]
+            elif isinstance(defn, TypeAlias) and (not has_exports or defn.exported):
+                found[defn.name] = defn
+        exported_aliases[module_name] = found
+        return found
+
+    for module_name in module_programs:
+        collect_exported_aliases(module_name)
 
     aliases: dict[str, TypeAlias] = {}
     resolved: set[str] = set()
@@ -90,7 +114,12 @@ def visible_type_aliases(
                 for defn in imported_program.definitions:
                     if isinstance(defn, ImportStatement):
                         resolve_import(defn)
-        if import_stmt.alias is None:
+        if import_stmt.items is not None:
+            src_aliases = exported_aliases.get(module_name, {})
+            for item in import_stmt.items:
+                if item.name in src_aliases:
+                    aliases[item.local_name] = src_aliases[item.name]
+        elif import_stmt.alias is None:
             aliases.update(exported_aliases.get(module_name, {}))
 
     for defn in program.definitions:
