@@ -1,0 +1,125 @@
+export type LogLevel = Debug | Info | Warn | Error
+
+export type LogRecord = LogRecord(level: LogLevel, message: String, fields: Map[String, String] = {}, timestamp: String = "")
+
+export func level_name(level: LogLevel) -> String
+    example Debug -> "DEBUG"
+    example Info -> "INFO"
+    example Warn -> "WARN"
+    example Error -> "ERROR"
+    return match level with
+        | Debug -> "DEBUG"
+        | Info -> "INFO"
+        | Warn -> "WARN"
+        | Error -> "ERROR"
+    end match
+end func
+
+export func level_rank(level: LogLevel) -> Int
+    example Debug -> 10
+    example Info -> 20
+    example Warn -> 30
+    example Error -> 40
+    return match level with
+        | Debug -> 10
+        | Info -> 20
+        | Warn -> 30
+        | Error -> 40
+    end match
+end func
+
+export func parse_level(text: String) -> Result[LogLevel, String]
+    example "debug" -> Ok(Debug)
+    example "INFO" -> Ok(Info)
+    example "warning" -> Ok(Warn)
+    example "Error" -> Ok(Error)
+    example "trace" -> Err("Unknown log level: trace")
+    let lower: String = string_to_lower(string_trim(text))
+    if lower == "debug" then
+        return Ok(Debug)
+    end if
+    if lower == "info" then
+        return Ok(Info)
+    end if
+    if lower == "warn" or lower == "warning" then
+        return Ok(Warn)
+    end if
+    if lower == "error" then
+        return Ok(Error)
+    end if
+    return Err("Unknown log level: " + text)
+end func
+
+export func should_log(record_level: LogLevel, min_level: LogLevel) -> Bool
+    example Warn, Info -> true
+    example Debug, Info -> false
+    example Error, Error -> true
+    return level_rank(record_level) >= level_rank(min_level)
+end func
+
+func needs_quoting(value: String) -> Bool
+    example "plain" -> false
+    example "hello world" -> true
+    example "" -> true
+    example "a=b" -> true
+    example "a\\b" -> true
+    if value == "" then
+        return true
+    end if
+    return string_contains(value, " ") or string_contains(value, "\t") or string_contains(value, "\n") or string_contains(value, "\r") or string_contains(value, "\"") or string_contains(value, "\\") or string_contains(value, "=")
+end func
+
+func format_field_value(value: String) -> String
+    example "200" -> "200"
+    example "hello world" -> "\"hello world\""
+    if needs_quoting(value) then
+        return json_stringify(JsonString(value))
+    end if
+    return value
+end func
+
+export func format_text(record: LogRecord) -> String
+    example LogRecord(Info, "started", {"port": "8080"}, "2026-01-01T00:00:00Z") -> "2026-01-01T00:00:00Z INFO started port=8080"
+    example LogRecord(Error, "failed", {"reason": "bad input"}, "") -> "ERROR failed reason=\"bad input\""
+    var parts: Vec[String] = vec_new()
+    if record.timestamp != "" then
+        vec_push(parts, record.timestamp)
+    end if
+    vec_push(parts, level_name(record.level))
+    vec_push(parts, record.message)
+    for (k, v) in map_entries(record.fields) do
+        vec_push(parts, k + "=" + format_field_value(v))
+    end for
+    return string_join(vec_to_list(parts), " ")
+end func
+
+export func format_json(record: LogRecord) -> String
+    example LogRecord(Info, "started", {"port": "8080"}, "") -> "{\"level\":\"INFO\",\"message\":\"started\",\"fields\":{\"port\":\"8080\"}}"
+    example LogRecord(Warn, "slow", {}, "2026-01-01T00:00:00Z") -> "{\"timestamp\":\"2026-01-01T00:00:00Z\",\"level\":\"WARN\",\"message\":\"slow\",\"fields\":{}}"
+    var top: Vec[Tuple[String, JsonValue]] = vec_new()
+    if record.timestamp != "" then
+        vec_push(top, ("timestamp", JsonString(record.timestamp)))
+    end if
+    vec_push(top, ("level", JsonString(level_name(record.level))))
+    vec_push(top, ("message", JsonString(record.message)))
+    var field_entries: Vec[Tuple[String, JsonValue]] = vec_new()
+    for (k, v) in map_entries(record.fields) do
+        vec_push(field_entries, (k, JsonString(v)))
+    end for
+    vec_push(top, ("fields", JsonObject(vec_to_list(field_entries))))
+    return json_stringify(JsonObject(vec_to_list(top)))
+end func
+
+export @untested("writes formatted log line to stdout")
+func log_event(record: LogRecord, min_level: LogLevel) -> Unit with io
+    if should_log(record.level, min_level) then
+        print(format_text(record))
+    end if
+end func
+
+export @untested("writes JSON log line to stdout")
+func log_json(record: LogRecord, min_level: LogLevel) -> Unit with io
+    if should_log(record.level, min_level) then
+        print(format_json(record))
+    end if
+end func

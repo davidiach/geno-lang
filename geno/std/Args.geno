@@ -1,0 +1,274 @@
+export type FlagSpec = FlagSpec(name: String, short: String = "", help: String = "")
+
+export type OptionSpec = OptionSpec(name: String, short: String = "", default_value: Option[String] = None, required: Bool = false, help: String = "")
+
+export type ArgSpec = ArgSpec(program: String, summary: String = "", flags: List[FlagSpec] = [], options: List[OptionSpec] = [], subcommands: List[String] = [])
+
+export type ParsedArgs = ParsedArgs(subcommand: Option[String], flags: Map[String, Bool], options: Map[String, String], positionals: List[String], help_requested: Bool)
+
+func find_flag_long(specs: List[FlagSpec], name: String) -> Option[String]
+    example [FlagSpec("verbose", "v", "")], "verbose" -> Some("verbose")
+    example [FlagSpec("verbose", "v", "")], "quiet" -> None
+    for f in specs do
+        if f.name == name then
+            return Some(f.name)
+        end if
+    end for
+    return None
+end func
+
+func find_flag_short(specs: List[FlagSpec], short_name: String) -> Option[String]
+    example [FlagSpec("verbose", "v", "")], "v" -> Some("verbose")
+    example [FlagSpec("verbose", "v", "")], "q" -> None
+    for f in specs do
+        if f.short != "" and f.short == short_name then
+            return Some(f.name)
+        end if
+    end for
+    return None
+end func
+
+func find_option_long(specs: List[OptionSpec], name: String) -> Option[String]
+    example [OptionSpec("port", "p", Some("8080"), false, "")], "port" -> Some("port")
+    example [OptionSpec("port", "p", Some("8080"), false, "")], "host" -> None
+    for o in specs do
+        if o.name == name then
+            return Some(o.name)
+        end if
+    end for
+    return None
+end func
+
+func find_option_short(specs: List[OptionSpec], short_name: String) -> Option[String]
+    example [OptionSpec("port", "p", Some("8080"), false, "")], "p" -> Some("port")
+    example [OptionSpec("port", "p", Some("8080"), false, "")], "x" -> None
+    for o in specs do
+        if o.short != "" and o.short == short_name then
+            return Some(o.name)
+        end if
+    end for
+    return None
+end func
+
+func list_has_string(items: List[String], target: String) -> Bool
+    example ["run", "build"], "build" -> true
+    example ["run", "build"], "test" -> false
+    for item in items do
+        if item == target then
+            return true
+        end if
+    end for
+    return false
+end func
+
+export func parse_args(spec: ArgSpec, argv: List[String]) -> Result[ParsedArgs, String]
+    example ArgSpec("app", "", [FlagSpec("verbose", "v", "")], [OptionSpec("port", "p", Some("8080"), false, "")], []), ["-v", "--port", "9000", "file.txt"] -> Ok(ParsedArgs(None, {"verbose": true}, {"port": "9000"}, ["file.txt"], false))
+    example ArgSpec("app", "", [], [OptionSpec("port", "p", Some("8080"), false, "")], []), ["--port=3000"] -> Ok(ParsedArgs(None, {}, {"port": "3000"}, [], false))
+    example ArgSpec("app", "", [], [], ["run", "build"]), ["build", "src"] -> Ok(ParsedArgs(Some("build"), {}, {}, ["src"], false))
+    example ArgSpec("app", "", [], [OptionSpec("token", "", None, true, "")], []), ["--help"] -> Ok(ParsedArgs(None, {}, {}, [], true))
+    example ArgSpec("app", "", [], [OptionSpec("token", "", None, true, "")], []), [] -> Err("Missing required option: --token")
+    var flags: Map[String, Bool] = {}
+    for f in spec.flags do
+        flags = map_insert(map: flags, key: f.name, value: false)
+    end for
+
+    var options: Map[String, String] = {}
+    for o in spec.options do
+        if let Some(dv) = o.default_value then
+            options = map_insert(map: options, key: o.name, value: dv)
+        end if
+    end for
+
+    var positionals: Vec[String] = vec_new()
+    var subcommand: Option[String] = None
+    var help_requested: Bool = false
+    var literal_only: Bool = false
+    var i: Int = 0
+    let n: Int = length(argv)
+
+    while i < n do
+        let tok: String = argv[i]
+        if literal_only then
+            vec_push(positionals, tok)
+            i += 1
+            continue
+        end if
+        if tok == "--" then
+            literal_only = true
+            i += 1
+            continue
+        end if
+        if tok == "-h" or tok == "--help" then
+            help_requested = true
+            i += 1
+            continue
+        end if
+        if string_starts_with(tok, "--") and length(tok) > 2 then
+            let rest: String = tok[2:]
+            match string_index_of(rest, "=") with
+                | Some(eq_idx) ->
+                    let opt_name: String = rest[:eq_idx]
+                    let opt_val: String = rest[eq_idx + 1:]
+                    match find_option_long(spec.options, opt_name) with
+                        | Some(canonical) ->
+                            options = map_insert(map: options, key: canonical, value: opt_val)
+                        | None ->
+                            return Err("Unknown option: --" + opt_name)
+                    end match
+                | None ->
+                    match find_flag_long(spec.flags, rest) with
+                        | Some(canonical) ->
+                            flags = map_insert(map: flags, key: canonical, value: true)
+                        | None ->
+                            match find_option_long(spec.options, rest) with
+                                | Some(canonical) ->
+                                    if i + 1 >= n then
+                                        return Err("Option --" + canonical + " requires a value")
+                                    end if
+                                    options = map_insert(map: options, key: canonical, value: argv[i + 1])
+                                    i += 1
+                                | None ->
+                                    return Err("Unknown option: --" + rest)
+                            end match
+                    end match
+            end match
+            i += 1
+            continue
+        end if
+        if string_starts_with(tok, "-") and length(tok) > 1 then
+            let short_key: String = tok[1:]
+            match find_flag_short(spec.flags, short_key) with
+                | Some(canonical) ->
+                    flags = map_insert(map: flags, key: canonical, value: true)
+                | None ->
+                    match find_option_short(spec.options, short_key) with
+                        | Some(canonical) ->
+                            if i + 1 >= n then
+                                return Err("Option -" + short_key + " requires a value")
+                            end if
+                            options = map_insert(map: options, key: canonical, value: argv[i + 1])
+                            i += 1
+                        | None ->
+                            return Err("Unknown option: " + tok)
+                    end match
+            end match
+            i += 1
+            continue
+        end if
+        if length(spec.subcommands) > 0 and option_is_none(subcommand) and vec_length(positionals) == 0 then
+            if list_has_string(spec.subcommands, tok) then
+                subcommand = Some(tok)
+                i += 1
+                continue
+            end if
+            return Err("Unknown subcommand: " + tok)
+        end if
+        vec_push(positionals, tok)
+        i += 1
+    end while
+
+    if not help_requested then
+        for o in spec.options do
+            if o.required and option_is_none(map_get(options, o.name)) then
+                return Err("Missing required option: --" + o.name)
+            end if
+        end for
+    end if
+
+    return Ok(ParsedArgs(subcommand: subcommand, flags: flags, options: options, positionals: vec_to_list(positionals), help_requested: help_requested))
+end func
+
+export func has_flag(parsed: ParsedArgs, name: String) -> Bool
+    example ParsedArgs(None, {"verbose": true}, {}, [], false), "verbose" -> true
+    example ParsedArgs(None, {"verbose": false}, {}, [], false), "verbose" -> false
+    example ParsedArgs(None, {}, {}, [], false), "missing" -> false
+    return match map_get(parsed.flags, name) with
+        | Some(v) -> v
+        | None -> false
+    end match
+end func
+
+export func get_option(parsed: ParsedArgs, name: String) -> Option[String]
+    example ParsedArgs(None, {}, {"port": "8080"}, [], false), "port" -> Some("8080")
+    example ParsedArgs(None, {}, {}, [], false), "port" -> None
+    return map_get(parsed.options, name)
+end func
+
+export func get_option_or(parsed: ParsedArgs, name: String, fallback: String) -> String
+    example ParsedArgs(None, {}, {"port": "8080"}, [], false), "port", "3000" -> "8080"
+    example ParsedArgs(None, {}, {}, [], false), "port", "3000" -> "3000"
+    return match map_get(parsed.options, name) with
+        | Some(v) -> v
+        | None -> fallback
+    end match
+end func
+
+export func get_int_option(parsed: ParsedArgs, name: String) -> Result[Option[Int], String]
+    example ParsedArgs(None, {}, {"port": "8080"}, [], false), "port" -> Ok(Some(8080))
+    example ParsedArgs(None, {}, {}, [], false), "port" -> Ok(None)
+    example ParsedArgs(None, {}, {"port": "abc"}, [], false), "port" -> Err("Invalid integer for option --port: abc")
+    match map_get(parsed.options, name) with
+        | None -> return Ok(None)
+        | Some(raw) ->
+            return match parse_int(raw) with
+                | Some(n) -> Ok(Some(n))
+                | None -> Err("Invalid integer for option --" + name + ": " + raw)
+            end match
+    end match
+end func
+
+export func format_help(spec: ArgSpec) -> String
+    example ArgSpec("demo", "Run demo", [FlagSpec("verbose", "v", "Verbose output")], [OptionSpec("port", "p", Some("8080"), false, "Port number")], []) -> "Usage: demo [OPTIONS]\n\nRun demo\n\nOptions:\n  -v, --verbose  Verbose output\n  -p, --port <VALUE>  Port number (default: 8080)\n  -h, --help  Show this help message"
+    var lines: Vec[String] = vec_new()
+    var usage: String = "Usage: " + spec.program
+    if length(spec.subcommands) > 0 then
+        usage = usage + " <COMMAND>"
+    end if
+    if length(spec.flags) > 0 or length(spec.options) > 0 then
+        usage = usage + " [OPTIONS]"
+    end if
+    vec_push(lines, usage)
+
+    if spec.summary != "" then
+        vec_push(lines, "")
+        vec_push(lines, spec.summary)
+    end if
+
+    if length(spec.subcommands) > 0 then
+        vec_push(lines, "")
+        vec_push(lines, "Commands:")
+        for cmd in spec.subcommands do
+            vec_push(lines, "  " + cmd)
+        end for
+    end if
+
+    vec_push(lines, "")
+    vec_push(lines, "Options:")
+    for f in spec.flags do
+        var label: String = "  --" + f.name
+        if f.short != "" then
+            label = "  -" + f.short + ", --" + f.name
+        end if
+        if f.help != "" then
+            label = label + "  " + f.help
+        end if
+        vec_push(lines, label)
+    end for
+    for o in spec.options do
+        var label: String = "  --" + o.name + " <VALUE>"
+        if o.short != "" then
+            label = "  -" + o.short + ", --" + o.name + " <VALUE>"
+        end if
+        if o.help != "" then
+            label = label + "  " + o.help
+        end if
+        if o.required then
+            label = label + " (required)"
+        else if let Some(dv) = o.default_value then
+            label = label + " (default: " + dv + ")"
+        end if
+        vec_push(lines, label)
+    end for
+    vec_push(lines, "  -h, --help  Show this help message")
+    return string_join(vec_to_list(lines), "\n")
+end func

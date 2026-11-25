@@ -737,9 +737,9 @@ class JSCompiler(BaseCompiler):
         self._tail_params: list[Parameter] = []
         self._tail_label = ""
         self._tail_carriers: list[str] = []
-        # Proposal 0018: the runtime trace table of a Node entry build (a
-        # program with a `main` compiled for a host with a process).
+        # Proposal 0018: the runtime trace table of a Node entry or test build.
         self._trace: TraceRecorder | None = None
+        self.trace_absolute_paths: bool = False
 
     _BUILTIN_NAME_MAP: dict[str, str] = js_backend_builtin_name_map()
 
@@ -1188,14 +1188,14 @@ class JSCompiler(BaseCompiler):
             ),
             None,
         )
-        # A Node entry build starts with the trace table's anchor (proposal
-        # 0018); browser builds and libraries carry no table.
+        # A Node entry or test-harness build starts with the trace table's
+        # anchor (proposal 0018); browser builds and libraries carry no table.
         testing = self.test_cases is not None
         self._registers_json_constructors = self._uses_typed_json([program])
         self._copy_elision_plan = CopyElisionPlan.analyze([program])
         anchor_at = (
-            self._begin_trace(main_def)
-            if node_host and main_def is not None and not is_app_mode and not testing
+            self._begin_trace(self._entry_trace_filename(program, main_def))
+            if node_host and (testing or (main_def is not None and not is_app_mode))
             else -1
         )
         self._test_module = None
@@ -1229,7 +1229,7 @@ class JSCompiler(BaseCompiler):
 
         if testing:
             # A test-harness build calls neither `main` nor the app loop.
-            pass
+            self._trace_end_of_body()
         elif is_app_mode:
             # App mode: emit requestAnimationFrame loop
             self._writeln()
@@ -1376,14 +1376,15 @@ class JSCompiler(BaseCompiler):
         is_app_mode = {"init", "update", "render"}.issubset(
             func_names
         ) and "main" not in func_names
-        # A Node entry build starts with the trace table's anchor (proposal
-        # 0018); browser builds and libraries carry no table.
+        # A Node entry or test-harness build starts with the trace table's
+        # anchor (proposal 0018); browser builds and libraries carry no table.
         anchor_at = (
-            self._begin_trace(main_def)
+            self._begin_trace(self._entry_trace_filename(ep_program, main_def))
             if node_host
-            and main_def is not None
-            and not is_app_mode
-            and self.test_cases is None
+            and (
+                self.test_cases is not None
+                or (main_def is not None and not is_app_mode)
+            )
             else -1
         )
         if self.test_cases is not None:
@@ -1557,7 +1558,7 @@ class JSCompiler(BaseCompiler):
 
         if self.test_cases is not None:
             # A test-harness build calls neither `main` nor the app loop.
-            pass
+            self._trace_end_of_body()
         elif is_app_mode:
             # App mode: emit requestAnimationFrame loop
             self._writeln()
@@ -1622,11 +1623,11 @@ class JSCompiler(BaseCompiler):
     # Runtime trace table (proposal 0018, section 9)
     # =========================================================================
 
-    def _begin_trace(self, main_def: FunctionDef | None) -> int:
-        """Start the trace table of an entry build; returns the anchor's offset."""
+    def _begin_trace(self, entry_filename: str | None) -> int:
+        """Start the trace table of an entry or test build; returns the anchor's offset."""
         self._trace = TraceRecorder(
-            getattr(getattr(main_def, "location", None), "filename", None),
-            absolute_paths=False,
+            entry_filename,
+            absolute_paths=self.trace_absolute_paths,
         )
         anchor_at = self.output.tell()
         self._write(_JS_TRACE_ANCHOR_LINES)
@@ -2065,6 +2066,8 @@ class JSCompiler(BaseCompiler):
             finally:
                 trace.stack = enclosing
                 self._write(trace.marker("D1", index))
+            if self._function_name_override is None:
+                self._register_examples(defn, self._mangle_name(defn.name))
         finally:
             self._in_pure_leaf_function = prev_pure_leaf
 

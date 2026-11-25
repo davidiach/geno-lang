@@ -152,6 +152,7 @@ class CompiledTestCase:
     function: str
     ordinal: int = 0
     line: int | None = None
+    location: SourceLocation | None = None
     expects_panic: bool = False
     panic_message: str | None = None
     # Filters also match an impl method as `Target.method` and `method`.
@@ -1553,6 +1554,7 @@ class BaseCompiler(ABC):
                     function=name,
                     ordinal=ordinal,
                     line=example.location.line if example.location else None,
+                    location=example.location,
                     expects_panic=example.expects_panic,
                     panic_message=example.panic_message,
                     aliases=aliases,
@@ -1588,6 +1590,7 @@ class BaseCompiler(ABC):
                 function=block.name,
                 ordinal=ordinal,
                 line=block.location.line if block.location else None,
+                location=block.location,
             )
         )
         self._emit_test_block_case(self._mangle_name(name))
@@ -1599,6 +1602,23 @@ class BaseCompiler(ABC):
 
     def _emit_test_block_case(self, function_ref: str) -> None:
         raise NotImplementedError
+
+    @staticmethod
+    def _entry_trace_filename(
+        program: Program | None, main_defn: FunctionDef | None
+    ) -> str | None:
+        """Choose the entry filename for a runtime trace table."""
+        if main_defn is not None and main_defn.location is not None:
+            return main_defn.location.filename
+        if program is None:
+            return None
+        if program.location is not None and program.location.filename:
+            return program.location.filename
+        for defn in program.definitions:
+            loc = getattr(defn, "location", None)
+            if loc is not None and loc.filename:
+                return str(loc.filename)
+        return None
 
     def _function_display_name(self, defn: FunctionDef) -> str:
         """The name runtime reports give *defn* (proposal 0018, section 2).
