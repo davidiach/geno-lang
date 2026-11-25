@@ -130,6 +130,7 @@ from .builtin_registry import (
     js_backend_builtin_name_map,
 )
 from .capabilities import ISOLATED_HOST_PRIVATE_NAMES
+from .copy_elision import CopyElisionPlan
 from .host_names import HOST_NAME_SUFFIX, geno_runtime_names
 from .js_runtime_prelude import JS_RUNTIME_PRELUDE
 from .manifest import validate_module_name
@@ -884,12 +885,14 @@ class JSCompiler(BaseCompiler):
 
     def _compile_assign_statement(self, stmt: AssignStatement) -> None:
         value = self._compile_expr(stmt.value)
-        if self._needs_deep_copy(stmt.value, None):
+        if self._needs_deep_copy(stmt.value, None, mutable_binding=True):
             value = f"_deepCopy({value})"
         self._writeln(f"{self._compiled_identifier_name(stmt.target)} = {value};")
 
-    def _snapshot_value(self, value: str) -> str:
-        return f"_deepCopy({value})"
+    def _snapshot_value(self, value: str, expr: Expression | None = None) -> str:
+        if self._needs_deep_copy(expr, None, mutable_binding=True):
+            return f"_deepCopy({value})"
+        return value
 
     def _emit_main_result(
         self,
@@ -1189,6 +1192,7 @@ class JSCompiler(BaseCompiler):
         # 0018); browser builds and libraries carry no table.
         testing = self.test_cases is not None
         self._registers_json_constructors = self._uses_typed_json([program])
+        self._copy_elision_plan = CopyElisionPlan.analyze([program])
         anchor_at = (
             self._begin_trace(main_def)
             if node_host and main_def is not None and not is_app_mode and not testing
@@ -1387,6 +1391,7 @@ class JSCompiler(BaseCompiler):
         self._registers_json_constructors = self._uses_typed_json(
             dep_graph.parsed.values()
         )
+        self._copy_elision_plan = CopyElisionPlan.analyze(dep_graph.parsed.values())
         self._emit_function_assignments = False
         self._spec_plan = plan_specializations(
             (
@@ -2036,25 +2041,32 @@ class JSCompiler(BaseCompiler):
         its host and display names (proposal 0018, section 9).
         """
         trace = self._trace
-        if trace is None:
-            self._compile_function_def_untraced(defn, None)
-            if self._function_name_override is None:
-                # A Float-dependent copy of a generic function is the same
-                # source function: its examples are registered once.
-                self._register_examples(defn, self._mangle_name(defn.name))
-            return
-        index = trace.function(
-            self._mangle_name(self._function_name_override or defn.name),
-            self._function_display_name(defn),
+        prev_pure_leaf = self._in_pure_leaf_function
+        self._in_pure_leaf_function = (
+            id(defn) in self._copy_elision_plan.pure_leaf_functions
         )
-        enclosing = trace.stack
-        trace.stack = []
         try:
-            with self._trace_function_scope(defn):
-                self._compile_function_def_untraced(defn, index)
+            if trace is None:
+                self._compile_function_def_untraced(defn, None)
+                if self._function_name_override is None:
+                    # A Float-dependent copy of a generic function is the same
+                    # source function: its examples are registered once.
+                    self._register_examples(defn, self._mangle_name(defn.name))
+                return
+            index = trace.function(
+                self._mangle_name(self._function_name_override or defn.name),
+                self._function_display_name(defn),
+            )
+            enclosing = trace.stack
+            trace.stack = []
+            try:
+                with self._trace_function_scope(defn):
+                    self._compile_function_def_untraced(defn, index)
+            finally:
+                trace.stack = enclosing
+                self._write(trace.marker("D1", index))
         finally:
-            trace.stack = enclosing
-            self._write(trace.marker("D1", index))
+            self._in_pure_leaf_function = prev_pure_leaf
 
     def _compile_function_def_untraced(
         self, defn: FunctionDef, trace_index: int | None
@@ -2823,57 +2835,6 @@ class JSCompiler(BaseCompiler):
         else:
             raise JSCompileError(f"Unsupported statement type: {type(stmt).__name__}")
 
-    # Types that are immutable in JS and never need deep copying
-    _IMMUTABLE_TYPES = frozenset(
-        {
-            "Int",
-            "Float",
-            "Bool",
-            "String",
-            "Bytes",
-            "Unit",
-        }
-    )
-
-    @classmethod
-    def _is_alias_free_expr(cls, expr: Expression) -> bool:
-        """Return True when *expr* cannot carry mutable aliases from existing
-        bindings into a freshly allocated container value."""
-        if isinstance(
-            expr,
-            (IntegerLiteral, FloatLiteral, StringLiteral, BooleanLiteral),
-        ):
-            return True
-
-        resolved_type = getattr(expr, "_resolved_type", None)
-        type_name = (
-            getattr(resolved_type, "name", None)
-            if isinstance(resolved_type, SimpleType)
-            else None
-        )
-        if type_name in cls._IMMUTABLE_TYPES or type_name == "Array":
-            return True
-
-        if isinstance(expr, ListLiteral):
-            return all(cls._is_alias_free_expr(element) for element in expr.elements)
-        if isinstance(expr, ListComprehension):
-            return cls._is_alias_free_expr(expr.element_expr)
-        if isinstance(expr, ConstructorCall):
-            return all(cls._is_alias_free_expr(arg) for arg in expr.arguments)
-        if isinstance(expr, TupleExpr):
-            return all(cls._is_alias_free_expr(element) for element in expr.elements)
-        return False
-
-    def _needs_deep_copy(self, stmt_value: Expression, type_annot: object) -> bool:
-        type_name = (
-            getattr(type_annot, "name", None)
-            if isinstance(type_annot, SimpleType)
-            else None
-        )
-        if type_name in self._IMMUTABLE_TYPES or type_name == "Array":
-            return False
-        return not self._is_alias_free_expr(stmt_value)
-
     def _js_string_literal(self, value: str) -> str:
         return f'"{self._escape_js_string(value)}"'
 
@@ -3631,7 +3592,9 @@ class JSCompiler(BaseCompiler):
         value = self._compile_expr(stmt.value)
         keyword = self._binding_keyword(stmt.name, "const")
         name = self._compiled_identifier_name(stmt.name)
-        if self._needs_deep_copy(stmt.value, stmt.type_annotation):
+        if self._needs_deep_copy(
+            stmt.value, stmt.type_annotation, mutable_binding=False
+        ):
             self._writeln(f"{keyword}{name} = _deepCopy({value});")
         else:
             self._writeln(f"{keyword}{name} = {value};")
@@ -3640,7 +3603,9 @@ class JSCompiler(BaseCompiler):
         value = self._compile_expr(stmt.value)
         keyword = self._binding_keyword(stmt.name, "let")
         name = self._compiled_identifier_name(stmt.name)
-        if self._needs_deep_copy(stmt.value, stmt.type_annotation):
+        if self._needs_deep_copy(
+            stmt.value, stmt.type_annotation, mutable_binding=True
+        ):
             self._writeln(f"{keyword}{name} = _deepCopy({value});")
         else:
             self._writeln(f"{keyword}{name} = {value};")
@@ -3651,21 +3616,48 @@ class JSCompiler(BaseCompiler):
         value = self._compile_expr(stmt.value)
         temporary = self._fresh_temp()
         self._writeln(f"const {temporary} = {value};")
+        base_needs_copy = self._needs_deep_copy(
+            stmt.value, stmt.type_annotation, mutable_binding=stmt.mutable
+        )
+        resolved = getattr(stmt.value, "_resolved_type", None)
+        elem_types = resolved.element_types if isinstance(resolved, TupleType) else ()
         for index, name in enumerate(stmt.names):
             keyword = self._binding_keyword(name, "let" if stmt.mutable else "const")
             target = self._compiled_identifier_name(name)
-            self._writeln(f"{keyword}{target} = _deepCopy({temporary}[{index}]);")
+            elem_needs_copy = base_needs_copy and (
+                index >= len(elem_types)
+                or self._copy_elision_plan.type_may_reach_mutation(elem_types[index])
+            )
+            rhs = (
+                f"_deepCopy({temporary}[{index}])"
+                if elem_needs_copy
+                else f"{temporary}[{index}]"
+            )
+            self._writeln(f"{keyword}{target} = {rhs};")
 
     def _compile_pattern_destructure(self, stmt: PatternDestructureStatement) -> None:
         value = self._compile_expr(stmt.value)
         temporary = self._fresh_temp()
         self._writeln(f"const {temporary} = {value};")
-        for name, access_expr in self._pattern_destructure_bindings(
-            stmt.pattern, temporary
+        base_needs_copy = self._needs_deep_copy(
+            stmt.value, stmt.type_annotation, mutable_binding=stmt.mutable
+        )
+        scrutinee_type = getattr(stmt.value, "_resolved_type", stmt.type_annotation)
+        for (
+            name,
+            access_expr,
+            type_hint,
+        ) in self._pattern_destructure_bindings_with_types(
+            stmt.pattern, temporary, scrutinee_type
         ):
             keyword = self._binding_keyword(name, "let" if stmt.mutable else "const")
             target = self._compiled_identifier_name(name)
-            self._writeln(f"{keyword}{target} = _deepCopy({access_expr});")
+            field_needs_copy = base_needs_copy and (
+                type_hint is None
+                or self._copy_elision_plan.annotation_may_reach_mutation(type_hint)
+            )
+            rhs = f"_deepCopy({access_expr})" if field_needs_copy else access_expr
+            self._writeln(f"{keyword}{target} = {rhs};")
 
     # ``_compile_{assign,index_assign}_statement`` live on ``BaseCompiler`` —
     # JS differs from Python only in the trailing ``;`` terminator, supplied
@@ -3690,7 +3682,7 @@ class JSCompiler(BaseCompiler):
             name = self._compile_expr(root)
             self._writeln(f"{name} = {name}.slice();")
         target = self._compile_write_target(stmt.target)
-        value = self._snapshot_value(self._compile_expr(stmt.value))
+        value = self._snapshot_value(self._compile_expr(stmt.value), stmt.value)
         self._writeln(f"{target}.{stmt.field_name} = {value};")
 
     def _compile_write_target(self, expr: Expression) -> str:

@@ -127,6 +127,7 @@ from .builtin_registry import (
     python_backend_builtin_name_map,
 )
 from .capabilities import ISOLATED_HOST_PRIVATE_NAMES
+from .copy_elision import CopyElisionPlan
 from .entrypoint import (
     EntrypointResultKind,
     _awaits_directly,
@@ -144,7 +145,7 @@ from .runtime_report import TRACE_AWAIT_KEY, TRACE_CALL_KEY, TRACE_TABLE_PLACEHO
 from .runtime_report import TraceRecorder as _TraceRecorder
 from .tail_calls import TailCallPlan, plan_tail_calls
 from .tokens import SourceLocation
-from .types import AsyncType, FloatType, ListType, TupleType, UserType
+from .types import AsyncType, FloatType, ListType, TupleType
 
 
 @dataclass
@@ -1047,6 +1048,7 @@ class Compiler(BaseCompiler, ASTVisitor):
         # Write runtime prelude
         self.output.write(RUNTIME_PRELUDE)
         self._registers_json_constructors = self._uses_typed_json([program])
+        self._copy_elision_plan = CopyElisionPlan.analyze([program])
         self._test_module = None
         if self.test_cases is not None:
             self.output.write(f"\n{TEST_REGISTRY_NAME} = []\n")
@@ -1201,6 +1203,7 @@ class Compiler(BaseCompiler, ASTVisitor):
         self._registers_json_constructors = self._uses_typed_json(
             dep_graph.parsed.values()
         )
+        self._copy_elision_plan = CopyElisionPlan.analyze(dep_graph.parsed.values())
         main_defn = None
         module_impl_exports: dict[str, list[str]] = {}
         module_own_exports: dict[str, list[str]] = {}
@@ -1415,7 +1418,11 @@ class Compiler(BaseCompiler, ASTVisitor):
             field_types = dict(variant.fields)
             for field_name, default_expr in variant.field_defaults.items():
                 helper = self._fresh_temp()
-                compiled_default = f"_geno_deepcopy({self._compile_expr(default_expr)})"
+                compiled_default = self._compile_expr(default_expr)
+                if self._needs_deep_copy(
+                    default_expr, field_types[field_name], mutable_binding=True
+                ):
+                    compiled_default = f"_geno_deepcopy({compiled_default})"
                 expected = getattr(
                     default_expr, "_expected_runtime_type", field_types[field_name]
                 )
@@ -1686,10 +1693,14 @@ class Compiler(BaseCompiler, ASTVisitor):
             self._tail_loop_calls,
             self._tail_trampoline_calls,
             self._tail_params,
+            self._in_pure_leaf_function,
         )
         self._tail_loop_calls = {}
         self._tail_trampoline_calls = set()
         self._tail_params = defn.params
+        self._in_pure_leaf_function = (
+            id(defn) in self._copy_elision_plan.pure_leaf_functions
+        )
         try:
             self._compile_function_interior(defn, tail_plan)
         finally:
@@ -1697,6 +1708,7 @@ class Compiler(BaseCompiler, ASTVisitor):
                 self._tail_loop_calls,
                 self._tail_trampoline_calls,
                 self._tail_params,
+                self._in_pure_leaf_function,
             ) = saved_tail
         self._dedent()
 
@@ -2342,11 +2354,13 @@ class Compiler(BaseCompiler, ASTVisitor):
             target = f"{trail}[-1][0]"
         else:
             target = self._compile_write_target(stmt.target)
-        value = self._snapshot_value(self._compile_expr(stmt.value))
+        value = self._snapshot_value(self._compile_expr(stmt.value), stmt.value)
         self._writeln(f"_object_setattr({target}, {stmt.field_name!r}, {value})")
 
-    def _snapshot_value(self, value: str) -> str:
-        return f"_geno_deepcopy({value})"
+    def _snapshot_value(self, value: str, expr: Expression | None = None) -> str:
+        if self._needs_deep_copy(expr, None, mutable_binding=True):
+            return f"_geno_deepcopy({value})"
+        return value
 
     def _compile_write_target(self, expr: Expression) -> str:
         """Compile the value a field write lands in, unsharing its path (#129)."""
@@ -2462,10 +2476,15 @@ class Compiler(BaseCompiler, ASTVisitor):
                 return
         value = self._compile_expr(stmt.value)
         name = self._declare_block_binding(stmt.name)
-        rhs = f"_geno_deepcopy({value})"
-        rhs = self._promote_expr_to_expected_float(
-            rhs, getattr(stmt, "_expected_runtime_type", type_annot), stmt.value
+        expected_runtime = getattr(stmt, "_expected_runtime_type", type_annot)
+        rhs = (
+            f"_geno_deepcopy({value})"
+            if self._needs_deep_copy(
+                stmt.value, expected_runtime, mutable_binding=False
+            )
+            else value
         )
+        rhs = self._promote_expr_to_expected_float(rhs, expected_runtime, stmt.value)
         if type_annot is not None and name not in self._nonlocal_param_names:
             ann = self._compile_type_annotation(type_annot)
             # Quote annotations to match function signatures and ADT fields,
@@ -2505,7 +2524,11 @@ class Compiler(BaseCompiler, ASTVisitor):
                 return
         value = self._compile_expr(stmt.value)
         name = self._declare_block_binding(stmt.name)
-        rhs = f"_geno_deepcopy({value})"
+        rhs = (
+            f"_geno_deepcopy({value})"
+            if self._needs_deep_copy(stmt.value, expected_type, mutable_binding=True)
+            else value
+        )
         rhs = self._promote_expr_to_expected_float(rhs, expected_type, stmt.value)
         if type_annot is not None and name not in self._nonlocal_param_names:
             ann = self._compile_type_annotation(type_annot)
@@ -2515,14 +2538,6 @@ class Compiler(BaseCompiler, ASTVisitor):
         else:
             self._writeln(f"{name} = {rhs}")
 
-    @staticmethod
-    def _needs_constructor_copy(value: Expression) -> bool:
-        """Return whether binding *value* must snapshot a user record."""
-        resolved_type = getattr(value, "_resolved_type", None)
-        return isinstance(resolved_type, UserType) and not isinstance(
-            value, (ConstructorCall, TypeIdentifier, WithExpr)
-        )
-
     def _compile_tuple_destructure(self, stmt: TupleDestructureStatement) -> None:
         value = self._promote_expr_to_expected_float(
             self._compile_expr(stmt.value),
@@ -2531,9 +2546,23 @@ class Compiler(BaseCompiler, ASTVisitor):
         )
         temporary = self._fresh_temp()
         self._writeln(f"{temporary} = {value}")
+        base_needs_copy = self._needs_deep_copy(
+            stmt.value, stmt.type_annotation, mutable_binding=stmt.mutable
+        )
+        resolved = getattr(stmt.value, "_resolved_type", None)
+        elem_types = resolved.element_types if isinstance(resolved, TupleType) else ()
         for index, name in enumerate(stmt.names):
             target = self._declare_block_binding(name)
-            self._writeln(f"{target} = _geno_deepcopy({temporary}[{index}])")
+            elem_needs_copy = base_needs_copy and (
+                index >= len(elem_types)
+                or self._copy_elision_plan.type_may_reach_mutation(elem_types[index])
+            )
+            rhs = (
+                f"_geno_deepcopy({temporary}[{index}])"
+                if elem_needs_copy
+                else f"{temporary}[{index}]"
+            )
+            self._writeln(f"{target} = {rhs}")
 
     def _compile_pattern_destructure(self, stmt: PatternDestructureStatement) -> None:
         value = self._promote_expr_to_expected_float(
@@ -2543,11 +2572,24 @@ class Compiler(BaseCompiler, ASTVisitor):
         )
         temporary = self._fresh_temp()
         self._writeln(f"{temporary} = {value}")
-        for name, access_expr in self._pattern_destructure_bindings(
-            stmt.pattern, temporary
+        base_needs_copy = self._needs_deep_copy(
+            stmt.value, stmt.type_annotation, mutable_binding=stmt.mutable
+        )
+        scrutinee_type = getattr(stmt.value, "_resolved_type", stmt.type_annotation)
+        for (
+            name,
+            access_expr,
+            type_hint,
+        ) in self._pattern_destructure_bindings_with_types(
+            stmt.pattern, temporary, scrutinee_type
         ):
             target = self._declare_block_binding(name)
-            self._writeln(f"{target} = _geno_deepcopy({access_expr})")
+            field_needs_copy = base_needs_copy and (
+                type_hint is None
+                or self._copy_elision_plan.annotation_may_reach_mutation(type_hint)
+            )
+            rhs = f"_geno_deepcopy({access_expr})" if field_needs_copy else access_expr
+            self._writeln(f"{target} = {rhs}")
 
     def _compile_return_statement(self, stmt: ReturnStatement) -> None:
         value = self._compile_expr(stmt.value)
@@ -2607,7 +2649,8 @@ class Compiler(BaseCompiler, ASTVisitor):
                     self._writeln_int_bits_check(name)
                 return
         value = self._compile_expr(stmt.value)
-        value = f"_geno_deepcopy({value})"
+        if self._needs_deep_copy(stmt.value, expected_type, mutable_binding=True):
+            value = f"_geno_deepcopy({value})"
         value = self._promote_expr_to_expected_float(value, expected_type, stmt.value)
         self._writeln(f"{self._compiled_identifier_name(stmt.target)} = {value}")
 

@@ -67,11 +67,12 @@ from .ast_nodes import (
     WithExpr,
 )
 from .builtin_registry import all_builtin_names, builtin_param_name_lists
+from .copy_elision import CopyElisionPlan
 from .host_names import HOST_NAME_SUFFIX, geno_runtime_names
 from .parser_patterns import pattern_bound_names
 from .stdlib_scope import binds_unqualified
 from .tokens import SourceLocation
-from .types import TupleType
+from .types import TupleType, UserType
 
 # Built-in type variants that must be registered for dynamic field lookup.
 # These mirror the type definitions in the typechecker but are expressed as
@@ -208,6 +209,8 @@ class BaseCompiler(ABC):
         self._trace_scope: FunctionDef | None = None
         self._trace_scope_names: frozenset[str] | None = None
         self._imported_func_param_names: dict[str, list[str]] = {}
+        self._copy_elision_plan: CopyElisionPlan = CopyElisionPlan.conservative()
+        self._in_pure_leaf_function: bool = False
         self._definition_index = DefinitionIndex(
             type_defs=self.type_defs,
             type_aliases=self.type_aliases,
@@ -268,6 +271,8 @@ class BaseCompiler(ABC):
         self.trait_dispatch.clear()
         self._module_param_names.clear()
         self._imported_func_param_names.clear()
+        self._copy_elision_plan = CopyElisionPlan.conservative()
+        self._in_pure_leaf_function = False
         self._constructor_to_variant.clear()
         self._reserved_temp_names.clear()
         self._shadowed_runtime_names = frozenset()
@@ -844,13 +849,90 @@ class BaseCompiler(ABC):
         self, pattern: Pattern, scrutinee: str
     ) -> list[tuple[str, str]]:
         """Extract ``(raw_var_name, access_expr)`` pairs from an irrefutable pattern."""
+        return [
+            (name, expr)
+            for name, expr, _annot in self._pattern_destructure_bindings_with_types(
+                pattern, scrutinee
+            )
+        ]
+
+    @staticmethod
+    def _annotation_mentions_names(annot: object, names: set[str]) -> bool:
+        """Return whether an AST type annotation references any name in *names*."""
+        if not isinstance(annot, SimpleType):
+            return False
+        if annot.name in names:
+            return True
+        return any(
+            BaseCompiler._annotation_mentions_names(param, names)
+            for param in annot.type_params
+        )
+
+    def _matching_type_defs_for_constructor(self, ctor: str) -> list[TypeDef]:
+        """Return all unique ``TypeDef``s defining a variant named *ctor*."""
+        seen: set[int] = set()
+        matches: list[TypeDef] = []
+        candidates: list[TypeDef] = list(self.type_defs.values())
+        for defns in self._copy_elision_plan.type_defs.values():
+            candidates.extend(defns)
+        for tdef in candidates:
+            if id(tdef) in seen:
+                continue
+            seen.add(id(tdef))
+            if any(v.name == ctor for v in tdef.variants):
+                matches.append(tdef)
+        return matches
+
+    def _resolve_variant_field_hint(
+        self, ctor: str, field_annot: object, scrutinee_type: object
+    ) -> object:
+        """Resolve a constructor field's type hint without leaking raw type params."""
+        if field_annot is None:
+            return None
+        matching_defs = self._matching_type_defs_for_constructor(ctor)
+        generic_params: set[str] = set()
+        for tdef in matching_defs:
+            generic_params.update(tdef.type_params)
+        if not generic_params or not self._annotation_mentions_names(
+            field_annot, generic_params
+        ):
+            return field_annot
+        if (
+            isinstance(field_annot, SimpleType)
+            and not field_annot.type_params
+            and isinstance(scrutinee_type, UserType)
+            and len(matching_defs) == 1
+            and len(matching_defs[0].type_params) == len(scrutinee_type.type_args)
+            and field_annot.name in matching_defs[0].type_params
+        ):
+            idx = matching_defs[0].type_params.index(field_annot.name)
+            return scrutinee_type.type_args[idx]
+        return None
+
+    def _pattern_destructure_bindings_with_types(
+        self,
+        pattern: Pattern,
+        scrutinee: str,
+        field_annot: object = None,
+    ) -> list[tuple[str, str, object]]:
+        """Extract ``(raw_var_name, access_expr, type_hint)`` from an irrefutable pattern."""
         if isinstance(pattern, WildcardPattern):
             return []
         if isinstance(pattern, VariablePattern):
-            return [(pattern.name, scrutinee)]
+            return [(pattern.name, scrutinee, field_annot)]
         if isinstance(pattern, ConstructorPattern):
             ctor = pattern._resolved_constructor or pattern.constructor
-            bindings: list[tuple[str, str]] = []
+            matching_defs = self._matching_type_defs_for_constructor(ctor)
+            matching_variants = [
+                v for tdef in matching_defs for v in tdef.variants if v.name == ctor
+            ]
+            if len(matching_variants) == 1:
+                variant_field_map = dict(matching_variants[0].fields)
+            elif not matching_variants and ctor in self._constructor_to_variant:
+                variant_field_map = dict(self._constructor_to_variant[ctor].fields)
+            else:
+                variant_field_map = {}
+            bindings: list[tuple[str, str, object]] = []
             for i, subpat in enumerate(pattern.subpatterns):
                 field_name = (
                     pattern.field_names[i]
@@ -861,17 +943,28 @@ class BaseCompiler(ABC):
                         else self._get_constructor_field_name(ctor, i)
                     )
                 )
+                sub_annot = self._resolve_variant_field_hint(
+                    ctor, variant_field_map.get(field_name), field_annot
+                )
                 bindings.extend(
-                    self._pattern_destructure_bindings(
-                        subpat, f"get_field({scrutinee}, {field_name!r})"
+                    self._pattern_destructure_bindings_with_types(
+                        subpat, f"get_field({scrutinee}, {field_name!r})", sub_annot
                     )
                 )
             return bindings
         if isinstance(pattern, TuplePattern):
+            elem_hints: tuple[object, ...] = ()
+            if isinstance(field_annot, TupleType):
+                elem_hints = tuple(field_annot.element_types)
+            elif isinstance(field_annot, SimpleType) and field_annot.name == "Tuple":
+                elem_hints = tuple(field_annot.type_params)
             bindings = []
             for i, elem_pat in enumerate(pattern.elements):
+                hint = elem_hints[i] if i < len(elem_hints) else None
                 bindings.extend(
-                    self._pattern_destructure_bindings(elem_pat, f"{scrutinee}[{i}]")
+                    self._pattern_destructure_bindings_with_types(
+                        elem_pat, f"{scrutinee}[{i}]", hint
+                    )
                 )
             return bindings
         return []
@@ -1170,6 +1263,21 @@ class BaseCompiler(ABC):
             f"{self._mangle_name(stmt.target)} = {value}{self._statement_terminator()}"
         )
 
+    def _needs_deep_copy(
+        self,
+        stmt_value: Expression | None,
+        type_annot: object = None,
+        *,
+        mutable_binding: bool = False,
+    ) -> bool:
+        """Return whether *stmt_value* requires a runtime value snapshot."""
+        return self._copy_elision_plan.needs_copy(
+            stmt_value,
+            type_annot,
+            in_pure_leaf=self._in_pure_leaf_function,
+            mutable_binding=mutable_binding,
+        )
+
     def _compile_index_assign_statement(self, stmt: IndexAssignStatement) -> None:
         """Compile ``target[index] = value`` via the shared runtime
         safety wrapper.  Both backends expose ``_safe_index_set`` with
@@ -1178,7 +1286,7 @@ class BaseCompiler(ABC):
         identical across targets except for the trailing terminator."""
         target = self._compile_expr(stmt.target)
         index = self._compile_expr(stmt.index)
-        value = self._snapshot_value(self._compile_expr(stmt.value))
+        value = self._snapshot_value(self._compile_expr(stmt.value), stmt.value)
         self._writeln(
             f"_safe_index_set({target}, {index}, {value}){self._statement_terminator()}"
         )
@@ -1186,12 +1294,12 @@ class BaseCompiler(ABC):
     def _compile_field_assign_statement(self, stmt: FieldAssignStatement) -> None:
         """Compile ``target.field = value``."""
         target = self._compile_expr(stmt.target)
-        value = self._snapshot_value(self._compile_expr(stmt.value))
+        value = self._snapshot_value(self._compile_expr(stmt.value), stmt.value)
         self._writeln(
             f"{target}.{stmt.field_name} = {value}{self._statement_terminator()}"
         )
 
-    def _snapshot_value(self, value: str) -> str:
+    def _snapshot_value(self, value: str, expr: Expression | None = None) -> str:
         """Apply the target's value-transfer helper; reference types stay shared."""
         raise NotImplementedError
 
