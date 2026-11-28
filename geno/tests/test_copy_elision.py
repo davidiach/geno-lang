@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import subprocess
 import sys
 from pathlib import Path
 
@@ -13,27 +12,18 @@ from geno.dependency_graph import DependencyGraph
 from geno.js_compiler import JSCompiler, compile_to_js
 from geno.parser import parse
 from geno.project_graph import ProjectGraph
+from geno.tests._script_runner import run_node_code, run_python_code
 from geno.typechecker import TypeChecker
 
 
 def _run_python(py_code: str) -> str:
-    result = subprocess.run(
-        [sys.executable, "-c", py_code],
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
+    result = run_python_code(py_code, python_executable=sys.executable)
     assert result.returncode == 0, f"Python failed:\n{result.stderr}\nCode:\n{py_code}"
     return result.stdout.strip()
 
 
 def _run_js(js_code: str) -> str:
-    result = subprocess.run(
-        ["node", "-e", js_code],
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
+    result = run_node_code(js_code)
     assert result.returncode == 0, f"JS failed:\n{result.stderr}\nCode:\n{js_code}"
     return result.stdout.strip()
 
