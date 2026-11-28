@@ -855,7 +855,11 @@ class BaseCompiler(ABC):
                 field_name = (
                     pattern.field_names[i]
                     if pattern.field_names is not None
-                    else self._get_constructor_field_name(ctor, i)
+                    else (
+                        pattern._constructor_field_names[i]
+                        if i < len(pattern._constructor_field_names)
+                        else self._get_constructor_field_name(ctor, i)
+                    )
                 )
                 bindings.extend(
                     self._pattern_destructure_bindings(

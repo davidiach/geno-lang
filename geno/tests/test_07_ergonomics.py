@@ -737,3 +737,73 @@ end func
         assert isinstance(
             parse("export import Foo (a, b as c)\n").definitions[0], ImportStatement
         )
+
+
+class TestSelectiveImportConstructorEdgeCases:
+    """Regressions for aliased constructor re-exports and same-named records."""
+
+    @pytest.mark.parametrize("runner", PROJECT_BACKENDS)
+    def test_selective_import_of_aliased_reexported_record_and_chained_alias(
+        self, runner
+    ):
+        modules = {
+            "Core": "export type Point = Point(x: Int)\n",
+            "Mid": "export import Core (Point as Pt)\n",
+            "Api": "export import Mid (Pt as P2)\n",
+        }
+        main_source = (
+            "import Mid (Pt)\n"
+            "import Api (P2)\n"
+            "func main() -> Unit with io\n"
+            "    let a: Pt = Pt(3)\n"
+            "    let b: P2 = P2(x: 4)\n"
+            "    let Pt(x1) = a\n"
+            "    let P2(x2) = b\n"
+            "    print(to_string(x1 + x2))\n"
+            "end func\n"
+        )
+        assert runner(main_source, modules) == "7\n"
+
+    @pytest.mark.parametrize("runner", PROJECT_BACKENDS)
+    def test_distinct_same_named_records_imported_under_separate_aliases(self, runner):
+        modules = {
+            "ModA": "export type Point = Point(x: Int)\n",
+            "ModB": "export type Point = Point(y: String)\n",
+        }
+        main_source = (
+            "import ModA (Point as AP)\n"
+            "import ModB (Point as BP)\n"
+            "func main() -> Unit with io\n"
+            "    let a: AP = AP(x: 42)\n"
+            '    let b: BP = BP(y: "hi")\n'
+            "    let AP(x) = a\n"
+            "    let BP(y) = b\n"
+            "    let matched = match b with\n"
+            "        | BP(s) -> s\n"
+            "    end match\n"
+            '    print(to_string(x) + ":" + y + ":" + matched)\n'
+            "end func\n"
+        )
+        assert runner(main_source, modules) == "42:hi:hi\n"
+
+    def test_cross_module_same_named_record_alias_mismatch_rejected(self, tmp_path):
+        _write_project(
+            tmp_path,
+            {
+                "ModA.geno": "export type Point = Point(x: Int)\n",
+                "ModB.geno": "export type Point = Point(y: String)\n",
+                "Main.geno": (
+                    "import ModA (Point as AP)\n"
+                    "import ModB (Point as BP)\n"
+                    "func main() -> String\n"
+                    '    let b: BP = BP(y: "hi")\n'
+                    "    let AP(x) = b\n"
+                    "    return to_string(x)\n"
+                    "end func\n"
+                ),
+            },
+            'entrypoint = "Main"\nfiles = ["ModA", "ModB", "Main"]\n',
+        )
+        dg = DependencyGraph.resolve(ProjectGraph.discover(tmp_path))
+        with pytest.raises(GenoTypeError):
+            TypeChecker().check_project_graph(dg)

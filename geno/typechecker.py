@@ -1107,7 +1107,7 @@ class TypeChecker(ExhaustivenessMixin):
         # Module-level constants: name -> type, rebuilt per check_program.
         self._module_constants: dict[str, Type] = {}
         self._constructor_to_type: dict[str, str] = {}
-        self._constructor_aliases: dict[str, tuple[str, str]] = {}
+        self._constructor_aliases: dict[str, tuple[TypeDefInfo, str]] = {}
         self._import_summaries: dict[str, _ModuleImportSummary] = {}
         self._loop_depth: int = 0
         self._is_app_mode: bool = False
@@ -2416,6 +2416,16 @@ class TypeChecker(ExhaustivenessMixin):
                                         )
                             elif orig in src.type_aliases:
                                 type_aliases[exp] = src.type_aliases[orig]
+                                if orig in src.reexported_constructors:
+                                    tname, orig_ctor, tinfo = (
+                                        src.reexported_constructors[orig]
+                                    )
+                                    module_symbols[exp] = src.module_symbols[orig]
+                                    reexported_constructors[exp] = (
+                                        tname,
+                                        orig_ctor,
+                                        tinfo,
+                                    )
                             elif orig in src.reexported_constructors:
                                 tname, orig_ctor, tinfo = src.reexported_constructors[
                                     orig
@@ -2535,7 +2545,7 @@ class TypeChecker(ExhaustivenessMixin):
                 )
             self._constructor_to_type[orig_ctor] = type_info.name
         else:
-            self._constructor_aliases[local_name] = (type_info.name, orig_ctor)
+            self._constructor_aliases[local_name] = (type_info, orig_ctor)
 
     def _apply_module_import_summary(
         self,
@@ -2663,6 +2673,9 @@ class TypeChecker(ExhaustivenessMixin):
         if orig in summary.type_aliases:
             alias_info = summary.type_aliases[orig]
             self.type_aliases[local] = (list(alias_info[0]), alias_info[1])
+            if orig in summary.reexported_constructors:
+                _tname, orig_ctor, type_info = summary.reexported_constructors[orig]
+                self._register_imported_constructor(local, orig_ctor, type_info, loc)
             return
 
         if orig in summary.reexported_constructors:
@@ -5059,7 +5072,17 @@ class TypeChecker(ExhaustivenessMixin):
                 return
             ctor_name = pattern.constructor
             alias_target = self._constructor_aliases.get(ctor_name)
-            if alias_target is not None and alias_target[0] == type_info.name:
+            if alias_target is not None and (
+                (
+                    alias_target[0].json_constructor_scope
+                    and alias_target[0].json_constructor_scope
+                    == type_info.json_constructor_scope
+                )
+                or (
+                    not alias_target[0].json_constructor_scope
+                    and alias_target[0].name == type_info.name
+                )
+            ):
                 ctor_name = alias_target[1]
             if ctor_name not in type_info.variants:
                 return
@@ -6077,12 +6100,15 @@ class TypeChecker(ExhaustivenessMixin):
         """Type check a type identifier (constructor with no args or module ref)."""
         # Check if it's a nullary constructor (O(1) lookup via reverse index)
         ctor_name = expr.name
+        type_info: TypeDefInfo | None = None
         type_name = self._constructor_to_type.get(ctor_name)
-        if type_name is None and ctor_name in self._constructor_aliases:
-            type_name, ctor_name = self._constructor_aliases[ctor_name]
-            expr._resolved_constructor = ctor_name
         if type_name is not None:
             type_info = self.type_defs[type_name]
+        elif ctor_name in self._constructor_aliases:
+            type_info, ctor_name = self._constructor_aliases[ctor_name]
+            type_name = type_info.name
+            expr._resolved_constructor = ctor_name
+        if type_info is not None and type_name is not None:
             fields = type_info.variants[ctor_name]
             if len(fields) == 0:
                 # Return the parent type (e.g., Option for None). For a
@@ -8075,12 +8101,15 @@ class TypeChecker(ExhaustivenessMixin):
     def _check_constructor_call(self, expr: ConstructorCall, env: TypeEnv) -> Type:
         """Type check a constructor call."""
         ctor_name = expr.constructor
+        type_info: TypeDefInfo | None = None
         type_name = self._constructor_to_type.get(ctor_name)
-        if type_name is None and ctor_name in self._constructor_aliases:
-            type_name, ctor_name = self._constructor_aliases[ctor_name]
-            expr._resolved_constructor = ctor_name
         if type_name is not None:
             type_info = self.type_defs[type_name]
+        elif ctor_name in self._constructor_aliases:
+            type_info, ctor_name = self._constructor_aliases[ctor_name]
+            type_name = type_info.name
+            expr._resolved_constructor = ctor_name
+        if type_info is not None and type_name is not None:
             fields = type_info.variants[ctor_name]
             expr._constructor_scope = type_info.json_constructor_scope
             expr._constructor_field_names = tuple(
@@ -8467,7 +8496,17 @@ class TypeChecker(ExhaustivenessMixin):
             ctor_name = pattern.constructor
             if ctor_name not in type_info.variants:
                 alias_target = self._constructor_aliases.get(ctor_name)
-                if alias_target is not None and alias_target[0] == type_info.name:
+                if alias_target is not None and (
+                    (
+                        alias_target[0].json_constructor_scope
+                        and alias_target[0].json_constructor_scope
+                        == type_info.json_constructor_scope
+                    )
+                    or (
+                        not alias_target[0].json_constructor_scope
+                        and alias_target[0].name == type_info.name
+                    )
+                ):
                     ctor_name = alias_target[1]
                     pattern._resolved_constructor = ctor_name
             if ctor_name not in type_info.variants:
@@ -8490,6 +8529,7 @@ class TypeChecker(ExhaustivenessMixin):
                     type_param_map[param] = arg
 
             fields = type_info.variants[ctor_name]
+            pattern._constructor_field_names = tuple(name for name, _type in fields)
             if pattern.field_names is not None and not self._order_named_fields(
                 pattern, [name for name, _type in fields]
             ):

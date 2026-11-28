@@ -597,6 +597,9 @@ class ConstructorPattern(Pattern):
     _resolved_constructor: str | None = field(
         default=None, init=False, compare=False, repr=False
     )
+    _constructor_field_names: tuple[str, ...] = field(
+        default=(), init=False, compare=False, repr=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_constructor_pattern(self)

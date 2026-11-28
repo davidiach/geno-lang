@@ -547,6 +547,7 @@ class Interpreter:
         """
         self.global_env = Environment()
         self.type_defs: dict[str, TypeDef] = {}
+        self._scoped_type_defs: dict[str, TypeDef] = {}
         self._field_default_entries: dict[
             tuple[str, str, str], tuple[Expression, Any, Environment]
         ] = {}
@@ -1749,6 +1750,7 @@ class Interpreter:
                             self._constructor_to_type.pop(v.name, None)
                     self.type_defs[defn.name] = defn
                     scope = defn._json_constructor_scope or f".{defn.name}"
+                    self._scoped_type_defs[scope] = defn
                     for variant in defn.variants:
                         self._constructor_to_type[variant.name] = defn.name
                         field_types_map = dict(variant.fields)
@@ -1892,6 +1894,7 @@ class Interpreter:
                         self._constructor_to_type.pop(v.name, None)
                 self.type_defs[defn.name] = defn
                 scope = defn._json_constructor_scope or f"{name}.{defn.name}"
+                self._scoped_type_defs[scope] = defn
                 for variant in defn.variants:
                     self._constructor_to_type[variant.name] = defn.name
                     field_types_map = dict(variant.fields)
@@ -2514,7 +2517,7 @@ class Interpreter:
         """Evaluate a type identifier (nullary constructor)."""
         ctor_name = expr._resolved_constructor or expr.name
         # Check if it's a nullary constructor
-        for type_def in self.type_defs.values():
+        for type_def in (*self._scoped_type_defs.values(), *self.type_defs.values()):
             for variant in type_def.variants:
                 if variant.name == ctor_name and not variant.fields:
                     return ConstructorValue(ctor_name, {})
@@ -3824,9 +3827,16 @@ class Interpreter:
         user-defined types.
         """
         ctor_name = expr._resolved_constructor or expr.constructor
-        parent_type = self._constructor_to_type.get(ctor_name)
-        if parent_type is not None:
-            type_def = self.type_defs[parent_type]
+        type_def: TypeDef | None = (
+            self._scoped_type_defs.get(expr._constructor_scope)
+            if expr._constructor_scope
+            else None
+        )
+        if type_def is None:
+            parent_type = self._constructor_to_type.get(ctor_name)
+            if parent_type is not None:
+                type_def = self.type_defs.get(parent_type)
+        if type_def is not None:
             for variant in type_def.variants:
                 if variant.name == ctor_name:
                     field_names = [field_name for field_name, _ in variant.fields]
