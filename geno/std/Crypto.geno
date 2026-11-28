@@ -1,0 +1,284 @@
+func rotr32(value: Int, bits: Int) -> Int
+    example 0x12345678, 4 -> 0x81234567
+    example 1, 1 -> 0x80000000
+    let masked: Int = value & 0xFFFFFFFF
+    let low_mask: Int = (1 << bits) - 1
+    return bit_or(masked >> bits, (masked & low_mask) << (32 - bits))
+end func
+
+func add32(a: Int, b: Int) -> Int
+    example 0xFFFFFFFF, 1 -> 0
+    example 10, 20 -> 30
+    return (a + b) & 0xFFFFFFFF
+end func
+
+func not32(x: Int) -> Int
+    example 0 -> 0xFFFFFFFF
+    example 0xFFFFFFFF -> 0
+    return (x & 0xFFFFFFFF) ^ 0xFFFFFFFF
+end func
+
+func is_prime(n: Int) -> Bool
+    example 2 -> true
+    example 9 -> false
+    example 311 -> true
+    if n < 2 then
+        return false
+    end if
+    var d: Int = 2
+    while d * d <= n do
+        if n % d == 0 then
+            return false
+        end if
+        d += 1
+    end while
+    return true
+end func
+
+func first_primes(count: Int) -> List[Int]
+    example 4 -> [2, 3, 5, 7]
+    var out: Vec[Int] = vec_new()
+    var candidate: Int = 2
+    while vec_length(out) < count do
+        if is_prime(candidate) then
+            vec_push(out, candidate)
+        end if
+        candidate += 1
+    end while
+    return vec_to_list(out)
+end func
+
+func frac_u32(val: Float) -> Int
+    example 1.5 -> 0x80000000
+    let frac: Float = val - int_to_float(floor(val))
+    return floor(frac * 4294967296.0) & 0xFFFFFFFF
+end func
+
+func cbrt_float(n: Float) -> Float
+    example 8.0 -> 2.0
+    example 27.0 -> 3.0
+    var x: Float = n / 3.0
+    if x < 1.0 then
+        x = 1.0
+    end if
+    var i: Int = 0
+    while i < 20 do
+        x = (2.0 * x + n / (x * x)) / 3.0
+        i += 1
+    end while
+    return x
+end func
+
+func sha256_init_state() -> List[Int]
+    example () -> [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+    let primes: List[Int] = first_primes(8)
+    var out: Vec[Int] = vec_new()
+    for p in primes do
+        vec_push(out, frac_u32(sqrt(int_to_float(p))))
+    end for
+    return vec_to_list(out)
+end func
+
+func sha256_round_constants() -> List[Int]
+    example () -> [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]
+    let primes: List[Int] = first_primes(64)
+    var out: Vec[Int] = vec_new()
+    for p in primes do
+        vec_push(out, frac_u32(cbrt_float(int_to_float(p))))
+    end for
+    return vec_to_list(out)
+end func
+
+export func sha256(data: Bytes) -> Bytes
+    example bytes_from_utf8("") -> result_unwrap(bytes_from_hex("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"))
+    example bytes_from_utf8("abc") -> result_unwrap(bytes_from_hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
+    let msg_len: Int = bytes_length(data)
+    let bit_len: Int = msg_len * 8
+    var padded: Vec[Int] = vec_new()
+    var idx: Int = 0
+    while idx < msg_len do
+        vec_push(padded, data[idx])
+        idx += 1
+    end while
+    vec_push(padded, 0x80)
+    while vec_length(padded) % 64 != 56 do
+        vec_push(padded, 0)
+    end while
+    let bit_hi: Int = (bit_len >> 32) & 0xFFFFFFFF
+    let bit_lo: Int = bit_len & 0xFFFFFFFF
+    vec_push(padded, (bit_hi >> 24) & 0xFF)
+    vec_push(padded, (bit_hi >> 16) & 0xFF)
+    vec_push(padded, (bit_hi >> 8) & 0xFF)
+    vec_push(padded, bit_hi & 0xFF)
+    vec_push(padded, (bit_lo >> 24) & 0xFF)
+    vec_push(padded, (bit_lo >> 16) & 0xFF)
+    vec_push(padded, (bit_lo >> 8) & 0xFF)
+    vec_push(padded, bit_lo & 0xFF)
+
+    let k: List[Int] = sha256_round_constants()
+    let init_h: List[Int] = sha256_init_state()
+    var h0: Int = init_h[0]
+    var h1: Int = init_h[1]
+    var h2: Int = init_h[2]
+    var h3: Int = init_h[3]
+    var h4: Int = init_h[4]
+    var h5: Int = init_h[5]
+    var h6: Int = init_h[6]
+    var h7: Int = init_h[7]
+
+    let total_bytes: Int = vec_length(padded)
+    var w: Array[Int] = array_new(64, 0)
+    var offset: Int = 0
+    while offset < total_bytes do
+        var i: Int = 0
+        while i < 16 do
+            let base: Int = offset + i * 4
+            let b0: Int = vec_get(padded, base)
+            let b1: Int = vec_get(padded, base + 1)
+            let b2: Int = vec_get(padded, base + 2)
+            let b3: Int = vec_get(padded, base + 3)
+            w[i] = bit_or(bit_or(b0 << 24, b1 << 16), bit_or(b2 << 8, b3))
+            i += 1
+        end while
+        while i < 64 do
+            let w15: Int = w[i - 15]
+            let s0: Int = rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >> 3)
+            let w2: Int = w[i - 2]
+            let s1: Int = rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >> 10)
+            w[i] = add32(add32(w[i - 16], s0), add32(w[i - 7], s1))
+            i += 1
+        end while
+
+        var a: Int = h0
+        var b: Int = h1
+        var c: Int = h2
+        var d: Int = h3
+        var e: Int = h4
+        var f: Int = h5
+        var g: Int = h6
+        var hh: Int = h7
+
+        var r: Int = 0
+        while r < 64 do
+            let big_s1: Int = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+            let ch: Int = (e & f) ^ (not32(e) & g)
+            let t1: Int = add32(add32(add32(hh, big_s1), ch), add32(k[r], w[r]))
+            let big_s0: Int = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+            let maj: Int = (a & b) ^ (a & c) ^ (b & c)
+            let t2: Int = add32(big_s0, maj)
+
+            hh = g
+            g = f
+            f = e
+            e = add32(d, t1)
+            d = c
+            c = b
+            b = a
+            a = add32(t1, t2)
+            r += 1
+        end while
+
+        h0 = add32(h0, a)
+        h1 = add32(h1, b)
+        h2 = add32(h2, c)
+        h3 = add32(h3, d)
+        h4 = add32(h4, e)
+        h5 = add32(h5, f)
+        h6 = add32(h6, g)
+        h7 = add32(h7, hh)
+        offset += 64
+    end while
+
+    let words: List[Int] = [h0, h1, h2, h3, h4, h5, h6, h7]
+    var digest: Vec[Int] = vec_new()
+    for word in words do
+        vec_push(digest, (word >> 24) & 0xFF)
+        vec_push(digest, (word >> 16) & 0xFF)
+        vec_push(digest, (word >> 8) & 0xFF)
+        vec_push(digest, word & 0xFF)
+    end for
+    return result_unwrap(bytes_from_list(vec_to_list(digest)))
+end func
+
+export func sha256_hex(data: Bytes) -> String
+    example bytes_from_utf8("") -> "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    example bytes_from_utf8("abc") -> "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    example bytes_from_utf8("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") -> "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    return bytes_to_hex(sha256(data))
+end func
+
+export func hmac_sha256(key: Bytes, message: Bytes) -> Bytes
+    example bytes_from_utf8("Jefe"), bytes_from_utf8("what do ya want for nothing?") -> result_unwrap(bytes_from_hex("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"))
+    var k_bytes: Bytes = key
+    if bytes_length(k_bytes) > 64 then
+        k_bytes = sha256(k_bytes)
+    end if
+    let k_len: Int = bytes_length(k_bytes)
+    var ipad: Vec[Int] = vec_new()
+    var opad: Vec[Int] = vec_new()
+    var i: Int = 0
+    while i < 64 do
+        let kb: Int = if i < k_len then k_bytes[i] else 0 end if
+        vec_push(ipad, kb ^ 0x36)
+        vec_push(opad, kb ^ 0x5C)
+        i += 1
+    end while
+    let inner_prefix: Bytes = result_unwrap(bytes_from_list(vec_to_list(ipad)))
+    let outer_prefix: Bytes = result_unwrap(bytes_from_list(vec_to_list(opad)))
+    let inner_hash: Bytes = sha256(bytes_concat(inner_prefix, message))
+    return sha256(bytes_concat(outer_prefix, inner_hash))
+end func
+
+export func hmac_sha256_hex(key: Bytes, message: Bytes) -> String
+    example bytes_from_utf8("Jefe"), bytes_from_utf8("what do ya want for nothing?") -> "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    return bytes_to_hex(hmac_sha256(key, message))
+end func
+
+export func constant_time_eq(left: Bytes, right: Bytes) -> Bool
+    example bytes_from_utf8("secret"), bytes_from_utf8("secret") -> true
+    example bytes_from_utf8("secret"), bytes_from_utf8("secreT") -> false
+    example bytes_from_utf8("short"), bytes_from_utf8("longer") -> false
+    let n_left: Int = bytes_length(left)
+    let n_right: Int = bytes_length(right)
+    var diff: Int = n_left ^ n_right
+    let shared: Int = if n_left < n_right then n_left else n_right end if
+    var i: Int = 0
+    while i < shared do
+        diff = bit_or(diff, left[i] ^ right[i])
+        i += 1
+    end while
+    return diff == 0
+end func
+
+export func format_uuid_v4_from_bytes(raw: Bytes) -> Result[String, String]
+    example result_unwrap(bytes_from_hex("00112233445566778899aabbccddeeff")) -> Ok("00112233-4455-4677-8899-aabbccddeeff")
+    example bytes_from_utf8("short") -> Err("UUID v4 requires exactly 16 bytes")
+    if bytes_length(raw) != 16 then
+        return Err("UUID v4 requires exactly 16 bytes")
+    end if
+    var out: Vec[Int] = vec_new()
+    var i: Int = 0
+    while i < 16 do
+        var b: Int = raw[i]
+        if i == 6 then
+            b = bit_or(b & 0x0F, 0x40)
+        else if i == 8 then
+            b = bit_or(b & 0x3F, 0x80)
+        end if
+        vec_push(out, b)
+        i += 1
+    end while
+    let hex: String = bytes_to_hex(result_unwrap(bytes_from_list(vec_to_list(out))))
+    return Ok(hex[:8] + "-" + hex[8:12] + "-" + hex[12:16] + "-" + hex[16:20] + "-" + hex[20:32])
+end func
+
+export @untested("uses random bytes")
+func uuid_v4() -> String with random
+    var raw: Vec[Int] = vec_new()
+    var i: Int = 0
+    while i < 16 do
+        vec_push(raw, random_int(0, 255))
+        i += 1
+    end while
+    return result_unwrap(format_uuid_v4_from_bytes(result_unwrap(bytes_from_list(vec_to_list(raw)))))
+end func

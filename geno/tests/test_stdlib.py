@@ -833,3 +833,162 @@ class TestStdListImport:
         dg = DependencyGraph.resolve(pg)
         checker = TypeChecker()
         checker.check_project_graph(dg)
+
+
+class TestStd07Batteries:
+    """Tests for 0.7 stdlib modules: Args, Url, Crypto, Log."""
+
+    def test_all_new_stdlib_modules_typecheck_and_pass_examples(self):
+        from pathlib import Path
+
+        from geno.lexer import Lexer
+        from geno.parser import Parser
+        from geno.test_runner import run_test_suite
+        from geno.typechecker import TypeChecker
+
+        std_dir = Path(__file__).parent.parent / "std"
+        for module_name in ("Args", "Url", "Crypto", "Log"):
+            path = std_dir / f"{module_name}.geno"
+            source = path.read_text(encoding="utf-8")
+            tokens = Lexer(source, str(path)).tokenize()
+            program = Parser(tokens).parse_program()
+            TypeChecker().check_program(program)
+
+            result = run_test_suite([path])
+            assert result.failed == 0, f"{module_name}.geno failed examples"
+            assert result.passed > 0, f"{module_name}.geno had no examples"
+
+    def test_crypto_matches_hashlib_and_hmac_across_backends(self, tmp_path):
+        import hashlib
+        import hmac
+        import re
+        import shutil
+
+        from geno.compiler import Compiler
+        from geno.dependency_graph import DependencyGraph
+        from geno.interpreter import Interpreter
+        from geno.js_compiler import JSCompiler
+        from geno.project_graph import ProjectGraph
+        from geno.typechecker import TypeChecker
+
+        long_key = "k" * 131
+        msg = "Test Using Larger Than Block-Size Key - Hash Key First"
+        expected_sha = hashlib.sha256(msg.encode("utf-8")).hexdigest()
+        expected_hmac = hmac.new(
+            long_key.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+
+        (tmp_path / "geno.toml").write_text(
+            'entrypoint = "Main"\nfiles = ["Main"]\n', encoding="utf-8"
+        )
+        (tmp_path / "Main.geno").write_text(
+            "import Crypto (sha256_hex, hmac_sha256_hex, constant_time_eq, uuid_v4)\n"
+            "func main() -> String with random\n"
+            f'    let key = bytes_from_utf8("{long_key}")\n'
+            f'    let msg = bytes_from_utf8("{msg}")\n'
+            "    let h = sha256_hex(msg)\n"
+            "    let mac = hmac_sha256_hex(key, msg)\n"
+            "    let eq = constant_time_eq(bytes_from_utf8(mac), bytes_from_utf8(mac))\n"
+            "    let id = uuid_v4()\n"
+            '    return h + "|" + mac + "|" + to_string(eq) + "|" + id\n'
+            "end func\n",
+            encoding="utf-8",
+        )
+
+        pg = ProjectGraph.discover(tmp_path)
+        dg = DependencyGraph.resolve(pg)
+        TypeChecker().check_project_graph(dg)
+
+        uuid_re = re.compile(
+            r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+        )
+
+        def _check(output: str) -> None:
+            parts = output.strip().split("|")
+            assert len(parts) == 4, output
+            assert parts[0] == expected_sha
+            assert parts[1] == expected_hmac
+            assert parts[2] == "true"
+            assert uuid_re.match(parts[3]), parts[3]
+
+        parsed_modules = {
+            name: dg.parsed[name] for name in dg.sorted_modules if name != "Main"
+        }
+        interp = Interpreter(check_examples=False, capabilities={"random"})
+        _check(interp.run(dg.parsed["Main"], modules=parsed_modules))
+
+        from geno.tests._script_runner import run_node_code, run_python_code
+
+        py_code = Compiler().compile_project(dg)
+        py_res = run_python_code(
+            "import sys\n_GENO_CAPS = {'random'}\n" + py_code,
+            python_executable=sys.executable,
+        )
+        assert py_res.returncode == 0, py_res.stderr
+        _check(py_res.stdout)
+
+        if shutil.which("node"):
+            js_code = JSCompiler().compile_project(dg)
+            js_res = run_node_code('globalThis.__GENO_CAPS = ["random"];\n' + js_code)
+            assert js_res.returncode == 0, js_res.stderr
+            _check(js_res.stdout)
+
+    def test_args_url_and_log_project_integration_across_backends(self, tmp_path):
+        import json
+        import shutil
+
+        from geno.compiler import Compiler
+        from geno.dependency_graph import DependencyGraph
+        from geno.interpreter import Interpreter
+        from geno.js_compiler import JSCompiler
+        from geno.project_graph import ProjectGraph
+        from geno.tests._script_runner import run_node_code, run_python_code
+        from geno.typechecker import TypeChecker
+
+        (tmp_path / "geno.toml").write_text(
+            'entrypoint = "Main"\nfiles = ["Main"]\n', encoding="utf-8"
+        )
+        (tmp_path / "Main.geno").write_text(
+            "import Args\n"
+            "import Url\n"
+            "import Log\n"
+            "func main() -> String\n"
+            '    let spec = ArgSpec(program: "fetch", summary: "Fetch URL", flags: [FlagSpec(name: "verbose", short: "v")], options: [OptionSpec(name: "url", short: "u", required: true)], subcommands: ["get"])\n'
+            '    let parsed = result_unwrap(Args.parse_args(spec, ["get", "-v", "--url=https://api.example.com:8443/v1?q=hello+world#s1", "--", "--raw"]))\n'
+            '    let raw_url = Args.get_option_or(parsed: parsed, name: "url", fallback: "")\n'
+            "    let u = result_unwrap(Url.parse_url(raw_url))\n"
+            "    let q = result_unwrap(Url.parse_query(u.query))\n"
+            '    let rec = LogRecord(level: Info, message: u.host, fields: {"q": q[0][1], "pos": parsed.positionals[0]})\n'
+            "    return Log.format_json(rec)\n"
+            "end func\n",
+            encoding="utf-8",
+        )
+
+        pg = ProjectGraph.discover(tmp_path)
+        dg = DependencyGraph.resolve(pg)
+        TypeChecker().check_project_graph(dg)
+
+        def _check(raw: str) -> None:
+            data = json.loads(raw.strip())
+            assert data == {
+                "level": "INFO",
+                "message": "api.example.com",
+                "fields": {"q": "hello world", "pos": "--raw"},
+            }
+
+        parsed_modules = {
+            name: dg.parsed[name] for name in dg.sorted_modules if name != "Main"
+        }
+        interp = Interpreter(check_examples=False)
+        _check(interp.run(dg.parsed["Main"], modules=parsed_modules))
+
+        py_code = Compiler().compile_project(dg)
+        py_res = run_python_code(py_code, python_executable=sys.executable)
+        assert py_res.returncode == 0, py_res.stderr
+        _check(py_res.stdout)
+
+        if shutil.which("node"):
+            js_code = JSCompiler().compile_project(dg)
+            js_res = run_node_code(js_code)
+            assert js_res.returncode == 0, js_res.stderr
+            _check(js_res.stdout)

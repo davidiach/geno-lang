@@ -1,0 +1,288 @@
+export type Url = Url(scheme: String, host: String, port: Option[Int] = None, path: String = "", query: String = "", fragment: String = "")
+
+func is_unreserved_byte(b: Int) -> Bool
+    example 65 -> true
+    example 122 -> true
+    example 48 -> true
+    example 45 -> true
+    example 32 -> false
+    return (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 45 or b == 46 or b == 95 or b == 126
+end func
+
+func hex_nibble_upper(n: Int) -> String
+    example 0 -> "0"
+    example 10 -> "A"
+    example 15 -> "F"
+    let digits: String = "0123456789ABCDEF"
+    return string_char_at(digits, n)
+end func
+
+func parse_hex_nibble(ch: String) -> Option[Int]
+    example "0" -> Some(0)
+    example "a" -> Some(10)
+    example "F" -> Some(15)
+    example "g" -> None
+    if length(ch) != 1 then
+        return None
+    end if
+    let c: Int = char_code(ch)
+    if c >= 48 and c <= 57 then
+        return Some(c - 48)
+    end if
+    if c >= 65 and c <= 70 then
+        return Some(c - 55)
+    end if
+    if c >= 97 and c <= 102 then
+        return Some(c - 87)
+    end if
+    return None
+end func
+
+func is_valid_scheme(scheme: String) -> Bool
+    example "https" -> true
+    example "custom+v1.0" -> true
+    example "1http" -> false
+    example "" -> false
+    let n: Int = length(scheme)
+    if n == 0 then
+        return false
+    end if
+    let first: Int = char_code(string_char_at(scheme, 0))
+    let first_alpha: Bool = (first >= 65 and first <= 90) or (first >= 97 and first <= 122)
+    if not first_alpha then
+        return false
+    end if
+    var i: Int = 1
+    while i < n do
+        let c: Int = char_code(string_char_at(scheme, i))
+        let ok: Bool = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 43 or c == 45 or c == 46
+        if not ok then
+            return false
+        end if
+        i += 1
+    end while
+    return true
+end func
+
+export func percent_encode(text: String) -> String
+    example "hello world" -> "hello%20world"
+    example "a+b=c&d/e" -> "a%2Bb%3Dc%26d%2Fe"
+    example "AZaz09-._~" -> "AZaz09-._~"
+    let raw: Bytes = bytes_from_utf8(text)
+    let n: Int = bytes_length(raw)
+    var parts: Vec[String] = vec_new()
+    var i: Int = 0
+    while i < n do
+        let b: Int = raw[i]
+        if is_unreserved_byte(b) then
+            vec_push(parts, from_char_code(b))
+        else
+            vec_push(parts, "%" + hex_nibble_upper(b >> 4) + hex_nibble_upper(b & 0x0F))
+        end if
+        i += 1
+    end while
+    return string_join(vec_to_list(parts), "")
+end func
+
+export func percent_decode(text: String) -> Result[String, String]
+    example "hello%20world" -> Ok("hello world")
+    example "caf%C3%A9" -> Ok("café")
+    example "bad%2" -> Err("Invalid percent-encoding: truncated escape")
+    example "bad%ZZ" -> Err("Invalid percent-encoding: non-hex escape")
+    let raw: Bytes = bytes_from_utf8(text)
+    let n: Int = bytes_length(raw)
+    var out: Vec[Int] = vec_new()
+    var i: Int = 0
+    while i < n do
+        let b: Int = raw[i]
+        if b == 37 then
+            if i + 2 >= n then
+                return Err("Invalid percent-encoding: truncated escape")
+            end if
+            let hi_opt: Option[Int] = parse_hex_nibble(from_char_code(raw[i + 1]))
+            let lo_opt: Option[Int] = parse_hex_nibble(from_char_code(raw[i + 2]))
+            match (hi_opt, lo_opt) with
+                | (Some(hi), Some(lo)) ->
+                    vec_push(out, (hi << 4) + lo)
+                    i += 3
+                | _ ->
+                    return Err("Invalid percent-encoding: non-hex escape")
+            end match
+        else
+            vec_push(out, b)
+            i += 1
+        end if
+    end while
+    let decoded_bytes: Bytes = bytes_from_list(vec_to_list(out))?
+    return bytes_to_utf8(decoded_bytes)
+end func
+
+func parse_port(port_str: String) -> Result[Int, String]
+    example "8080" -> Ok(8080)
+    example "0" -> Err("Invalid URL port: 0")
+    example "99999" -> Err("Invalid URL port: 99999")
+    example "+8080" -> Err("Invalid URL port: +8080")
+    example "abc" -> Err("Invalid URL port: abc")
+    let n: Int = length(port_str)
+    if n == 0 then
+        return Err("Invalid URL port: " + port_str)
+    end if
+    var i: Int = 0
+    while i < n do
+        let c: Int = char_code(string_char_at(port_str, i))
+        if c < 48 or c > 57 then
+            return Err("Invalid URL port: " + port_str)
+        end if
+        i += 1
+    end while
+    match parse_int(port_str) with
+        | None -> return Err("Invalid URL port: " + port_str)
+        | Some(port_num) ->
+            if port_num < 1 or port_num > 65535 then
+                return Err("Invalid URL port: " + port_str)
+            end if
+            return Ok(port_num)
+    end match
+end func
+
+func parse_authority(authority: String) -> Result[Tuple[String, Option[Int]], String]
+    example "example.com:8080" -> Ok(("example.com", Some(8080)))
+    example "example.com" -> Ok(("example.com", None))
+    example "[::1]:443" -> Ok(("[::1]", Some(443)))
+    example "example.com:99999" -> Err("Invalid URL port: 99999")
+    if authority == "" then
+        return Err("URL authority cannot be empty")
+    end if
+    if string_starts_with(authority, "[") then
+        match string_index_of(authority, "]") with
+            | None -> return Err("Unterminated IPv6 host in URL")
+            | Some(close_idx) ->
+                let host: String = authority[:close_idx + 1]
+                let tail: String = authority[close_idx + 1:]
+                if tail == "" then
+                    return Ok((host, None))
+                end if
+                if not string_starts_with(tail, ":") then
+                    return Err("Invalid characters after IPv6 host")
+                end if
+                let port_num: Int = parse_port(tail[1:])?
+                return Ok((host, Some(port_num)))
+        end match
+    end if
+    match string_last_index_of(authority, ":") with
+        | None -> return Ok((authority, None))
+        | Some(colon_idx) ->
+            let host: String = authority[:colon_idx]
+            let port_str: String = authority[colon_idx + 1:]
+            if host == "" then
+                return Err("URL host cannot be empty")
+            end if
+            let port_num: Int = parse_port(port_str)?
+            return Ok((host, Some(port_num)))
+    end match
+end func
+
+export func parse_url(raw: String) -> Result[Url, String]
+    example "https://example.com:8443/v1/items?limit=10#top" -> Ok(Url("https", "example.com", Some(8443), "/v1/items", "limit=10", "top"))
+    example "http://localhost/health" -> Ok(Url("http", "localhost", None, "/health", "", ""))
+    example "https://[::1]:8080" -> Ok(Url("https", "[::1]", Some(8080), "", "", ""))
+    example "not-a-url" -> Err("Invalid URL: missing scheme separator '://'")
+    var sep_idx: Int = -1
+    if let Some(idx) = string_index_of(raw, "://") then
+        sep_idx = idx
+    else
+        return Err("Invalid URL: missing scheme separator '://'")
+    end if
+    let scheme_raw: String = raw[:sep_idx]
+    if not is_valid_scheme(scheme_raw) then
+        return Err("Invalid URL scheme: " + scheme_raw)
+    end if
+    let scheme: String = string_to_lower(scheme_raw)
+    var rest: String = raw[sep_idx + 3:]
+
+    var fragment: String = ""
+    if let Some(hash_idx) = string_index_of(rest, "#") then
+        fragment = rest[hash_idx + 1:]
+        rest = rest[:hash_idx]
+    end if
+
+    var query: String = ""
+    if let Some(q_idx) = string_index_of(rest, "?") then
+        query = rest[q_idx + 1:]
+        rest = rest[:q_idx]
+    end if
+
+    var authority: String = rest
+    var path: String = ""
+    if let Some(slash_idx) = string_index_of(rest, "/") then
+        authority = rest[:slash_idx]
+        path = rest[slash_idx:]
+    end if
+
+    let (host, port) = parse_authority(authority)?
+    return Ok(Url(scheme: scheme, host: host, port: port, path: path, query: query, fragment: fragment))
+end func
+
+export func format_url(url: Url) -> String
+    example Url("https", "example.com", Some(8443), "/v1/items", "limit=10", "top") -> "https://example.com:8443/v1/items?limit=10#top"
+    example Url("http", "localhost", None, "/health", "", "") -> "http://localhost/health"
+    var out: String = url.scheme + "://" + url.host
+    if let Some(p) = url.port then
+        out = out + ":" + to_string(p)
+    end if
+    if url.path != "" then
+        if string_starts_with(url.path, "/") then
+            out = out + url.path
+        else
+            out = out + "/" + url.path
+        end if
+    end if
+    if url.query != "" then
+        out = out + "?" + url.query
+    end if
+    if url.fragment != "" then
+        out = out + "#" + url.fragment
+    end if
+    return out
+end func
+
+export func parse_query(query: String) -> Result[List[Tuple[String, String]], String]
+    example "a=1&b=hello+world" -> Ok([("a", "1"), ("b", "hello world")])
+    example "?k=v%201&flag" -> Ok([("k", "v 1"), ("flag", "")])
+    example "" -> Ok([])
+    var trimmed: String = query
+    if string_starts_with(trimmed, "?") then
+        trimmed = trimmed[1:]
+    end if
+    if trimmed == "" then
+        return Ok([])
+    end if
+    let segments: List[String] = string_split(trimmed, "&")
+    var out: Vec[Tuple[String, String]] = vec_new()
+    for seg in segments do
+        if seg == "" then
+            continue
+        end if
+        let plus_fixed: String = string_replace(text: seg, old: "+", new: " ")
+        match string_index_of(plus_fixed, "=") with
+            | Some(eq_idx) ->
+                let k: String = percent_decode(plus_fixed[:eq_idx])?
+                let v: String = percent_decode(plus_fixed[eq_idx + 1:])?
+                vec_push(out, (k, v))
+            | None ->
+                let k: String = percent_decode(plus_fixed)?
+                vec_push(out, (k, ""))
+        end match
+    end for
+    return Ok(vec_to_list(out))
+end func
+
+export func build_query(pairs: List[Tuple[String, String]]) -> String
+    example [("a", "1"), ("q", "hello world")] -> "a=1&q=hello%20world"
+    example [] -> ""
+    var parts: Vec[String] = vec_new()
+    for (k, v) in pairs do
+        vec_push(parts, percent_encode(k) + "=" + percent_encode(v))
+    end for
+    return string_join(vec_to_list(parts), "&")
+end func

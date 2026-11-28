@@ -1061,12 +1061,12 @@ class Compiler(BaseCompiler, ASTVisitor):
             ),
             None,
         )
-        # A program with a `main` starts its body with the trace table's
-        # anchor (proposal 0018), so a capability assignment spliced in
-        # before the body never shifts a host line the table records.
+        # A program with a `main` or a test-harness build starts its body with
+        # the trace table's anchor (proposal 0018), so a capability assignment
+        # spliced in before the body never shifts a host line the table records.
         anchor_at = (
-            self._begin_trace(getattr(main_defn.location, "filename", None))
-            if main_defn is not None and self.test_cases is None
+            self._begin_trace(self._entry_trace_filename(program, main_defn))
+            if main_defn is not None or self.test_cases is not None
             else -1
         )
 
@@ -1115,6 +1115,8 @@ class Compiler(BaseCompiler, ASTVisitor):
                     kind=classify_entrypoint_result(program),
                 )
             )
+        elif self.test_cases is not None:
+            self._trace_end_of_body()
 
         return self._finish_trace(str(self.output.getvalue()), anchor_at)
 
@@ -1193,13 +1195,15 @@ class Compiler(BaseCompiler, ASTVisitor):
             ),
             None,
         )
-        anchor_at = (
-            self._begin_trace(getattr(entry_main.location, "filename", None))
-            if entry_main is not None and self.test_cases is None
-            else -1
-        )
         if self.test_cases is not None:
             self.output.write(f"\n{TEST_REGISTRY_NAME} = []\n")
+        anchor_at = (
+            self._begin_trace(
+                self._entry_trace_filename(dep_graph.parsed.get(entrypoint), entry_main)
+            )
+            if entry_main is not None or self.test_cases is not None
+            else -1
+        )
         self._registers_json_constructors = self._uses_typed_json(
             dep_graph.parsed.values()
         )
@@ -1356,6 +1360,8 @@ class Compiler(BaseCompiler, ASTVisitor):
                     ),
                 )
             )
+        elif self.test_cases is not None:
+            self._trace_end_of_body()
 
         return self._finish_trace(str(self.output.getvalue()), anchor_at)
 
@@ -1656,6 +1662,7 @@ class Compiler(BaseCompiler, ASTVisitor):
         finally:
             trace.stack = enclosing
             self._write(trace.marker("D1", index))
+        self._register_examples(defn, self._mangle_name(defn.name))
 
     def _compile_function_def_untraced(self, defn: FunctionDef) -> None:
         self._writeln()

@@ -13,6 +13,27 @@ package version stays 0.6.0, and the Draft
 
 ### Added
 
+- Batteries-included standard library modules (`geno/std/`) tested across all
+  three backends (interpreter, compiled Python, and compiled JavaScript):
+  - `Args.geno`: typed CLI flag, option, subcommand, positional, `--`
+    separator, default/required validation, and `--help` formatter
+    (`FlagSpec`, `OptionSpec`, `ArgSpec`, `ParsedArgs`, `parse_args`,
+    `has_flag`, `get_option`, `get_option_or`, `get_int_option`,
+    `format_help`).
+  - `Url.geno`: RFC 3986 URL parser/formatter (including IPv6 bracketed hosts
+    and port validation), UTF-8 `percent_encode` / `percent_decode`, and
+    `parse_query` / `build_query`.
+  - `Crypto.geno`: pure-Geno FIPS 180-4 `sha256` / `sha256_hex`, RFC 2104
+    `hmac_sha256` / `hmac_sha256_hex`, `constant_time_eq`,
+    `format_uuid_v4_from_bytes`, and capability-gated `uuid_v4() -> String with random`.
+  - `Log.geno`: structured leveled logging (`LogLevel`, `LogRecord`,
+    `parse_level`, `should_log`, `format_text`, `format_json`, `log_event`,
+    `log_json`).
+- Compiled test trace tables (`geno test --backend python|js`): test-harness
+  builds now embed proposal 0018 trace tables so runtime failures in examples
+  and `test` blocks report exact Geno `file:line:col` locations and bounded
+  call stacks (including `<example>` / `<test>` origins and cross-module
+  frames) in both text and `--json` output, matching the interpreter.
 - Conservative static copy elision (`geno/copy_elision.py`) in both the Python
   and JavaScript compilers:
   - Elides all defensive `_geno_deepcopy` / `_deepCopy` calls across whole

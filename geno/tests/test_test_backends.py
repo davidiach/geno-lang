@@ -1009,3 +1009,211 @@ time.sleep(30.0)
     monkeypatch.setattr(compiled_tests, "_PYTHON_LAUNCHER", stalling_launcher)
     with pytest.raises(compiled_tests._LoadFailure, match="stalled between tests"):
         compiled_tests._run_cases("python", "", [0], timeout=5.0)
+
+
+TRACE_SOURCE = """func inner(x: Int) -> Int
+    example 1 -> 1
+    if x < 0 then
+        panic("negative")
+    end if
+    return x
+end func
+
+func outer(x: Int) -> Int
+    example -1 -> 0
+    return inner(x)
+end func
+
+func recurse(n: Int) -> Int
+    example 25 -> 0
+    if n == 0 then
+        panic("bottom")
+    end if
+    return 1 + recurse(n - 1)
+end func
+
+test "direct assert"
+    assert 1 == 2
+end test
+
+test "nested panic"
+    let y = outer(-5)
+    assert y == 0
+end test
+"""
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_compiled_backends_report_exact_locations_and_stacks(
+    tmp_path: Path, backend: str
+) -> None:
+    """Compiled Python and JS test runs match the interpreter's file:line:col
+    locations and Geno call stacks (including bounded omission)."""
+    path = _write(tmp_path, TRACE_SOURCE, "trace_sample.geno")
+    harness = _suite(path, backend).file_results[0].harness_result
+    assert harness is not None
+    by_fn = {(v.kind, v.function): v for v in harness.violations}
+
+    # Example panic through outer -> inner
+    v_outer = by_fn[("example", "outer")]
+    assert v_outer.location is not None
+    assert (
+        Path(v_outer.location.filename).name,
+        v_outer.location.line,
+        v_outer.location.column,
+    ) == (
+        "trace_sample.geno",
+        4,
+        9,
+    )
+    assert v_outer.stack is not None
+    assert v_outer.stack.omitted == 0
+    assert [
+        (
+            f.function,
+            Path(f.location.filename).name if f.location else None,
+            f.location.line if f.location else None,
+            f.location.column if f.location else None,
+        )
+        for f in v_outer.stack.frames
+    ] == [
+        ("<example>", "trace_sample.geno", 10, 5),
+        ("outer", "trace_sample.geno", 11, 12),
+        ("inner", "trace_sample.geno", 4, 9),
+    ]
+
+    # Deep recursive panic bounds the stack to 10 head + 10 tail frames with omitted count
+    v_rec = by_fn[("example", "recurse")]
+    assert v_rec.location is not None
+    assert (
+        Path(v_rec.location.filename).name,
+        v_rec.location.line,
+        v_rec.location.column,
+    ) == (
+        "trace_sample.geno",
+        17,
+        9,
+    )
+    assert v_rec.stack is not None
+    assert len(v_rec.stack.frames) == 20
+    assert v_rec.stack.omitted == 7
+    assert v_rec.stack.frames[0].function == "<example>"
+    assert v_rec.stack.frames[-1].function == "recurse"
+
+    # Direct assert inside a test block reports location with no call stack
+    v_direct = by_fn[("test", "direct assert")]
+    assert v_direct.location is not None
+    assert (
+        Path(v_direct.location.filename).name,
+        v_direct.location.line,
+        v_direct.location.column,
+    ) == (
+        "trace_sample.geno",
+        23,
+        5,
+    )
+    assert v_direct.stack is None
+
+    # Nested panic from a test block starts with <test> at the call site
+    v_nested = by_fn[("test", "nested panic")]
+    assert v_nested.location is not None
+    assert (
+        Path(v_nested.location.filename).name,
+        v_nested.location.line,
+        v_nested.location.column,
+    ) == (
+        "trace_sample.geno",
+        4,
+        9,
+    )
+    assert v_nested.stack is not None
+    assert [
+        (
+            f.function,
+            Path(f.location.filename).name if f.location else None,
+            f.location.line if f.location else None,
+            f.location.column if f.location else None,
+        )
+        for f in v_nested.stack.frames
+    ] == [
+        ("<test>", "trace_sample.geno", 27, 13),
+        ("outer", "trace_sample.geno", 11, 12),
+        ("inner", "trace_sample.geno", 4, 9),
+    ]
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_compiled_project_tests_report_cross_module_locations_and_stacks(
+    tmp_path: Path, backend: str
+) -> None:
+    """Multi-module compiled test failures name the dependency file and module."""
+    (tmp_path / "geno.toml").write_text(
+        'entrypoint = "Main"\nfiles = ["Lib", "Main"]\n', encoding="utf-8"
+    )
+    (tmp_path / "Lib.geno").write_text(
+        """export func boom(n: Int) -> Int
+    example 1 -> 1
+    if n < 0 then
+        panic("lib boom")
+    end if
+    return n
+end func
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "Main.geno").write_text(
+        """import Lib
+
+test "calls lib"
+    let x = Lib.boom(-1)
+    assert x == 0
+end test
+""",
+        encoding="utf-8",
+    )
+    suite = run_project_test_suite(tmp_path, backend=backend)
+    main_res = next(r for r in suite.file_results if Path(r.path).name == "Main.geno")
+    assert main_res.harness_result is not None
+    [violation] = main_res.harness_result.violations
+    assert violation.location is not None
+    assert (
+        Path(violation.location.filename).name,
+        violation.location.line,
+        violation.location.column,
+    ) == ("Lib.geno", 4, 9)
+    assert violation.stack is not None
+    assert [
+        (
+            f.function,
+            Path(f.location.filename).name if f.location else None,
+            f.location.line if f.location else None,
+        )
+        for f in violation.stack.frames
+    ] == [
+        ("<test>", "Main.geno", 4),
+        ("Lib.boom", "Lib.geno", 4),
+    ]
+
+
+@pytest.mark.parametrize("backend", COMPILED)
+def test_compiled_json_report_includes_location_and_stack(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], backend: str
+) -> None:
+    """`geno test --backend python|js --json` emits structured location and stack."""
+    path = _write(tmp_path, TRACE_SOURCE, "trace_json.geno")
+    with pytest.raises(SystemExit) as exc:
+        run_tests(str(path), json_output=True, backend=backend)
+    assert exc.value.code == 1
+    payload = json.loads(capsys.readouterr().out)
+    violations = payload["files"][0]["violations"]
+    nested = next(v for v in violations if v["function"] == "nested panic")
+    assert nested["location"]["line"] == 4
+    assert nested["location"]["column"] == 9
+    assert Path(nested["location"]["filename"]).name == "trace_json.geno"
+    assert [frame["function"] for frame in nested["stack"]] == [
+        "<test>",
+        "outer",
+        "inner",
+    ]
+    rec = next(v for v in violations if v["function"] == "recurse")
+    assert rec["stack_omitted"] == 7

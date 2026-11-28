@@ -34,9 +34,16 @@ from typing import TYPE_CHECKING, Any
 
 from .ast_nodes import FunctionDef
 from .base_compiler import TEST_REGISTRY_NAME, CompiledTestCase
-from .diagnostics import format_labeled_error
+from .diagnostics import GenoStack, StackFrame, format_labeled_error
 from .harness import HARNESS_CAPABILITIES, CaseOutcome, HarnessResult, SpecViolation
 from .panic_outcome import CallFailure, check_panics_example, compiled_limit
+from .runtime_report import (
+    EXAMPLE_ORIGIN,
+    STACK_HEAD,
+    TEST_ORIGIN,
+    bound_frames,
+)
+from .tokens import SourceLocation
 
 if TYPE_CHECKING:
     from .test_runner import FileTestResult
@@ -78,6 +85,9 @@ def _main():
     )
     tests = namespace[{TEST_REGISTRY_NAME!r}]
     render = namespace["_geno_format_bounded"]
+    trace_table = namespace.get("_GENO_TRACE")
+    trace_anchor = namespace.get("_geno_trace_anchor")
+    failure_report = namespace.get("_geno_failure_report")
 
     def show(value):
         return render(value, {_DISPLAY_LIMIT})
@@ -153,6 +163,27 @@ def _main():
         clause = getattr(exc, "clause", None)
         denied = getattr(exc, "_geno_capability_denied", None)
         env_denied = getattr(exc, "_geno_env_policy_denied", None)
+        frames = []
+        omitted = 0
+        location = None
+        if (
+            trace_table is not None
+            and trace_anchor is not None
+            and failure_report is not None
+        ):
+            try:
+                raw_frames, omitted, raw_loc = failure_report(
+                    exc, trace_table, trace_anchor
+                )
+                frames = [
+                    [name, list(pos) if pos is not None else None]
+                    for name, pos in raw_frames
+                ]
+                location = list(raw_loc) if raw_loc is not None else None
+            except Exception:
+                frames = []
+                omitted = 0
+                location = None
         return {{
             "type": type(exc).__name__,
             "message": str(exc) or type(exc).__name__,
@@ -162,6 +193,9 @@ def _main():
             # The compiled runtime fails with these types; anything else (a
             # NameError, a TypeError) is the host's own error, not Geno's.
             "host": not isinstance(exc, _GENO_FAILURES),
+            "frames": frames,
+            "omitted": omitted,
+            "location": location,
         }}
 
     def finish(value):
@@ -240,6 +274,7 @@ _main()
 # program cannot redefine.
 _JS_DRIVER = f"""
 ;(async () => {{
+    Error.stackTraceLimit = Infinity;
     const _fs = require("fs");
     const _plan = JSON.parse(_fs.readFileSync(process.env.GENO_TEST_PLAN, "utf8"));
     const _emit = (record) => _fs.appendFileSync(_plan.results, JSON.stringify(record) + "\\n");
@@ -324,6 +359,18 @@ _JS_DRIVER = f"""
     const _describe = (error) => {{
         const isError = error instanceof Error;
         const contract = isError && error instanceof _GenoContractViolation ? error.clause : null;
+        let frames = [];
+        let omitted = 0;
+        let location = null;
+        if (typeof _GENO_TRACE !== "undefined" && typeof _genoTraceAnchor === "function") {{
+            try {{
+                [frames, omitted, location] = _genoFailureReport(error, _GENO_TRACE, _genoTraceAnchor);
+            }} catch (_unused) {{
+                frames = [];
+                omitted = 0;
+                location = null;
+            }}
+        }}
         return {{
             type: isError ? error.name : typeof error,
             message: isError ? (error.message || error.name) : String(error),
@@ -331,6 +378,9 @@ _JS_DRIVER = f"""
             denied: false,
             contract: contract === "requires" || contract === "ensures" ? contract : null,
             host: !isError || _HOST_ERRORS.includes(error.name),
+            frames,
+            omitted,
+            location,
         }};
     }};
     _emit({{event: "ready"}});
@@ -409,6 +459,7 @@ def _build(dep_graph: Any, backend: str) -> _Build:
 
         compiler = Compiler()
         compiler.test_cases = cases
+        compiler.trace_absolute_paths = True
         if multi:
             code = compiler.compile_project(dep_graph)
         else:
@@ -419,6 +470,7 @@ def _build(dep_graph: Any, backend: str) -> _Build:
 
     js_compiler = JSCompiler()
     js_compiler.test_cases = cases
+    js_compiler.trace_absolute_paths = True
     # The driver uses runtime helpers the program may not: keep them all.
     if multi:
         code = js_compiler.compile_project(dep_graph, tree_shake=False)
@@ -715,6 +767,68 @@ def _timeout_text(timeout: float | None) -> str:
     return f"Execution timed out after {seconds} seconds"
 
 
+def _parse_trace_location(raw: object) -> SourceLocation | None:
+    """Decode one ``[filename, line, column]`` trace position."""
+    if not isinstance(raw, list) or len(raw) != 3:
+        return None
+    filename, line, column = raw
+    if (
+        not isinstance(filename, str)
+        or not isinstance(line, int)
+        or not isinstance(column, int)
+    ):
+        return None
+    return SourceLocation(line=line, column=column, filename=filename)
+
+
+def _trace_from_error(
+    case: CompiledTestCase, record: dict[str, Any], error: dict[str, Any]
+) -> tuple[SourceLocation | None, GenoStack | None]:
+    """Reconstruct ``(location, stack)`` from a compiled test case's trace payload."""
+    if record.get("outcome") != "threw":
+        return None, None
+    raw_frames = error.get("frames")
+    frames: list[StackFrame] = []
+    if isinstance(raw_frames, list):
+        for entry in raw_frames:
+            if not isinstance(entry, list) or len(entry) != 2:
+                continue
+            name, raw_pos = entry
+            if isinstance(name, str):
+                frames.append(StackFrame(name, _parse_trace_location(raw_pos)))
+    raw_omitted = error.get("omitted")
+    omitted = raw_omitted if isinstance(raw_omitted, int) and raw_omitted > 0 else 0
+    location = _parse_trace_location(error.get("location"))
+    if location is None and frames:
+        location = frames[-1].location
+
+    if case.kind == "test":
+        if not frames:
+            return location, None
+        if len(frames) == 1 and omitted == 0 and frames[0].function == case.function:
+            # Failure happened directly in the `test` block body (proposal 0018).
+            return frames[0].location or location, None
+        if frames[0].function == case.function:
+            frames[0] = StackFrame(TEST_ORIGIN, frames[0].location)
+        return location, GenoStack(tuple(frames), omitted)
+
+    # Example case: prepend the `<example>` origin pseudo-frame when a Geno
+    # call stack was captured, matching `Interpreter.mark_example_origin`.
+    if frames:
+        origin_frame = StackFrame(EXAMPLE_ORIGIN, case.location)
+        if omitted > 0:
+            kept = (
+                origin_frame,
+                *frames[: max(STACK_HEAD - 1, 0)],
+                *frames[STACK_HEAD:],
+            )
+            stack: GenoStack | None = GenoStack(kept, omitted + 1)
+        else:
+            stack = bound_frames([origin_frame, *frames])
+        return location or case.location, stack
+    return location or case.location, None
+
+
 def _judge(
     backend: str, case: CompiledTestCase, record: dict[str, Any], timeout: float | None
 ) -> tuple[SpecViolation | None, CaseOutcome]:
@@ -723,8 +837,21 @@ def _judge(
     # As the interpreter's runner records them: a test block has no ordinal.
     ordinal = case.ordinal if case.kind == "example" else 0
 
-    def failed(kind: str, message: str, actual: str | None = None) -> tuple[Any, Any]:
-        violation = SpecViolation(kind=kind, function=case.function, message=message)
+    def failed(
+        kind: str,
+        message: str,
+        actual: str | None = None,
+        *,
+        location: SourceLocation | None = None,
+        stack: GenoStack | None = None,
+    ) -> tuple[Any, Any]:
+        violation = SpecViolation(
+            kind=kind,
+            function=case.function,
+            message=message,
+            location=location,
+            stack=stack,
+        )
         return violation, CaseOutcome(
             case.kind, case.function, ordinal, False, actual, message
         )
@@ -732,6 +859,7 @@ def _judge(
     passed = (None, CaseOutcome(case.kind, case.function, ordinal, True))
     outcome = record.get("outcome")
     error = record.get("error") or {}
+    trace_location, trace_stack = _trace_from_error(case, record, error)
 
     if outcome == "crashed":
         detail = record.get("detail") or f"exit status {record.get('status')}"
@@ -745,7 +873,12 @@ def _judge(
             return passed
         thrown = str(error.get("message"))
         text = _timeout_text(timeout) if outcome == "timeout" else thrown
-        return failed("test", f"Runtime Error: {text}")
+        return failed(
+            "test",
+            f"Runtime Error: {text}",
+            location=trace_location,
+            stack=trace_stack,
+        )
 
     if case.expects_panic:
         if outcome == "returned":
@@ -759,7 +892,12 @@ def _judge(
             )
         elif record.get("phase") != "call":
             # An input that panics is a broken example, not a satisfied one.
-            return failed("example", f"Runtime error: {error.get('message')}")
+            return failed(
+                "example",
+                f"Runtime error: {error.get('message')}",
+                location=trace_location,
+                stack=trace_stack,
+            )
         else:
             failure = _classify(backend, error)
             if failure is None:
@@ -770,7 +908,11 @@ def _judge(
                 )
             else:
                 reason = check_panics_example(failure, case.panic_message)
-        return passed if reason is None else failed("example", reason)
+        return (
+            passed
+            if reason is None
+            else failed("example", reason, location=trace_location, stack=trace_stack)
+        )
 
     if outcome == "equal":
         return passed
@@ -782,7 +924,10 @@ def _judge(
     if outcome == "timeout":
         return failed("example", f"Runtime error: {_timeout_text(timeout)}")
     return failed(
-        error.get("contract") or "example", f"Runtime error: {error.get('message')}"
+        error.get("contract") or "example",
+        f"Runtime error: {error.get('message')}",
+        location=trace_location,
+        stack=trace_stack,
     )
 
 
