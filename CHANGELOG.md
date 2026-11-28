@@ -13,6 +13,17 @@ package version stays 0.6.0, and the Draft
 
 ### Added
 
+- Conservative static copy elision (`geno/copy_elision.py`) in both the Python
+  and JavaScript compilers:
+  - Elides all defensive `_geno_deepcopy` / `_deepCopy` calls across whole
+    programs and multi-module projects that contain zero value-container field
+    writes (and no `extern` FFI boundaries).
+  - Performs type-scoped mutation reachability when field writes exist:
+    scalars, `Bytes`, functions, explicit reference collections (`Array`,
+    `Vec`, `MutableMap`, `Set`), unrelated non-mutated records, fresh
+    alias-free literals/constructors, non-mutated tuple/record destructured
+    fields, and immutable `let` bindings inside pure non-escaping leaf
+    functions all omit copies while preserving full Geno value semantics.
 - Everyday ergonomics and module polish across all three backends (interpreter,
   compiled Python, and compiled JavaScript), formatter, and LSP:
   - Numeric literals: digit separators (`1_000_000`, `3.141_592`), radix

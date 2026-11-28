@@ -332,7 +332,7 @@ class TestRecorderLines:
 end func
 """
         code = compile_to_python(source, filename="kinds.geno")
-        assert _statement_of(code, "total = _geno_deepcopy(0)")[0] == (
+        assert _statement_of(code, "total = 0")[0] == (
             "kinds.geno",
             2,
             5,

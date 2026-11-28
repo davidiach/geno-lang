@@ -3608,18 +3608,23 @@ try {
         assert "_deepCopy" not in js_code.split("function main")[1]
 
     def test_var_map_from_call_deep_copies(self):
-        """Function call results are deep-copied for safety."""
+        """Function call results holding mutated records are deep-copied for safety."""
         source = """
-        func main() -> Map[String, Int]
-            let pairs: List[Tuple[String, Int]] = [("a", 1)]
-            var m: Map[String, Int] = map_from_list(pairs)
-            return m
+        type Point = Point(x: Int, y: Int)
+
+        func main() -> Int
+            var p: Point = Point(1, 2)
+            let pairs: List[Tuple[String, Point]] = [("a", p)]
+            var m: Map[String, Point] = map_from_list(pairs)
+            p.x = 10
+            return m["a"].x
         end func
         """
         js_code = compile_to_js(source)
         assert isinstance(js_code, str)
         main_body = js_code.split("function main")[1]
         assert "let m = _deepCopy(" in main_body
+        assert compile_and_run_js(source) == "1"
 
 
 class TestJSCompilerStateReset:
@@ -4068,36 +4073,43 @@ class TestJSDeepCopyOptimization:
         assert compile_and_run_js(source) == "1"
 
     def test_function_call_still_deep_copies(self):
-        """Function calls may return references to captured state."""
+        """Function calls returning mutated record containers still deep-copy."""
         source = """
-        func make_list() -> List[Int]
-            example () -> [1, 2]
-            return [1, 2]
+        type Point = Point(x: Int, y: Int)
+
+        func make_list() -> List[Point]
+            example () -> [Point(1, 2)]
+            return [Point(1, 2)]
         end func
 
-        func main() -> List[Int]
-            let xs: List[Int] = make_list()
-            return xs
+        func main() -> Int
+            var xs: List[Point] = make_list()
+            xs[0].x = 9
+            return xs[0].x
         end func
         """
         js_code = compile_to_js(source)
         assert isinstance(js_code, str)
         main_section = js_code.split("function main")[1]
         assert "_deepCopy" in main_section
+        assert compile_and_run_js(source) == "9"
 
     def test_variable_alias_still_deep_copies(self):
         source = """
-        func main() -> List[Int]
-            let xs: List[Int] = [1, 2, 3]
-            let ys: List[Int] = xs
-            return ys
+        type Point = Point(x: Int, y: Int)
+
+        func main() -> Int
+            var p: Point = Point(1, 2)
+            let q: Point = p
+            p.x = 10
+            return q.x
         end func
         """
         js_code = compile_to_js(source)
         assert isinstance(js_code, str)
         main_section = js_code.split("function main")[1]
         assert main_section.count("_deepCopy") >= 1
-        assert compile_and_run_js(source) == "[1, 2, 3]"
+        assert compile_and_run_js(source) == "1"
 
     def test_list_literal_with_mutable_element_still_deep_copies(self):
         source = """
