@@ -408,9 +408,12 @@ def _normalize_spacing(stripped: str) -> str:
         tight = token.type is _T.COLON and bool(open_brackets) and open_brackets[-1]
         pieces.append(_Piece(token.type, text, start, prefix, tight))
 
+    is_import_line = pieces[0].kind is _T.IMPORT or (
+        len(pieces) >= 2 and pieces[0].kind is _T.EXPORT and pieces[1].kind is _T.IMPORT
+    )
     parts = [pieces[0].text]
     for previous, piece in pairwise(pieces):
-        parts.append(_space_between(previous, piece))
+        parts.append(_space_between(previous, piece, is_import_line=is_import_line))
         parts.append(piece.text)
     line = "".join(parts)
     if comment:
@@ -419,7 +422,9 @@ def _normalize_spacing(stripped: str) -> str:
     return line
 
 
-def _space_between(previous: _Piece, piece: _Piece) -> str:
+def _space_between(
+    previous: _Piece, piece: _Piece, *, is_import_line: bool = False
+) -> str:
     kind = piece.kind
     if kind in _NO_SPACE_BEFORE and kind is not _ELLIPSIS:
         return ""
@@ -427,6 +432,8 @@ def _space_between(previous: _Piece, piece: _Piece) -> str:
         return ""
     if kind is _T.QUESTION and not piece.prefix:
         return ""  # ``f(x)?`` propagates
+    if is_import_line and kind is _T.LPAREN and previous.kind is _T.TYPE_IDENTIFIER:
+        return " "  # ``import Math (sqrt, abs)``
     if kind in (_T.LPAREN, _T.LBRACKET) and (
         previous.kind in _OPERAND_ENDS
         or previous.kind is _T.FN

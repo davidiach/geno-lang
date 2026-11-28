@@ -13,6 +13,22 @@ package version stays 0.6.0, and the Draft
 
 ### Added
 
+- Everyday ergonomics and module polish across all three backends (interpreter,
+  compiled Python, and compiled JavaScript), formatter, and LSP:
+  - Numeric literals: digit separators (`1_000_000`, `3.141_592`), radix
+    integer literals (`0xFF_FF`, `0b1010_0101`, `0o755`), and scientific
+    notation floats (`1e-6`, `1.5e20`, `1E+10`), preserved verbatim by
+    `geno fmt`.
+  - Record ergonomics: field shorthand (`host:` -> `host: host`) in constructor
+    calls, function calls, `with` updates, and named constructor patterns, plus
+    irrefutable single-constructor `let`/`var` record destructuring
+    (`let Config(host, port) = cfg`, `let Config(host:, ..) = cfg`).
+  - Module ergonomics: selective imports with item aliases
+    (`import Math (sqrt as s, abs, Point as Pt)`) and re-exports
+    (`export import Internal (parse)` / `export import Internal`) with chained
+    re-export and JS generic specialization support.
+  - Configurable `example` checking: `[checks] examples = "all" | "exported" | "off"`
+    in `geno.toml` (default `"all"`) plus per-function `@no_example`.
 - First-class `Bytes` type, binary I/O, and scoped streaming I/O across all
   three backends (interpreter, compiled Python, and compiled JavaScript):
   - Immutable `Bytes` value type (`bytes` in Python, `Uint8Array` in JS),

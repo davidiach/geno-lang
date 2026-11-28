@@ -85,6 +85,7 @@ from .ast_nodes import (  # Types; Expressions; Patterns; Statements; Definition
     ModuleConstant,
     Parameter,
     Pattern,
+    PatternDestructureStatement,
     Pipeline,
     PlaceholderExpr,
     Program,
@@ -137,10 +138,10 @@ from .extern import python_binding
 from .float_promotion import float_shape
 from .host_names import HOST_NAME_SUFFIX, geno_runtime_names
 from .manifest import validate_module_name
+from .parser_patterns import pattern_bound_names
 from .runtime_prelude import RUNTIME_PRELUDE
 from .runtime_report import TRACE_AWAIT_KEY, TRACE_CALL_KEY, TRACE_TABLE_PLACEHOLDER
 from .runtime_report import TraceRecorder as _TraceRecorder
-from .stdlib_scope import binds_unqualified
 from .tail_calls import TailCallPlan, plan_tail_calls
 from .tokens import SourceLocation
 from .types import AsyncType, FloatType, ListType, TupleType, UserType
@@ -846,6 +847,12 @@ class Compiler(BaseCompiler, ASTVisitor):
                 )
                 scope.update(stmt.names)
                 continue
+            if isinstance(stmt, PatternDestructureStatement):
+                self._collect_loop_var_refs_in_expr(
+                    stmt.value, scope, referenced, active
+                )
+                scope.update(pattern_bound_names(stmt.pattern))
+                continue
             if isinstance(stmt, AssignStatement):
                 if stmt.target in active and stmt.target not in scope:
                     referenced.add(stmt.target)
@@ -1196,20 +1203,39 @@ class Compiler(BaseCompiler, ASTVisitor):
         )
         main_defn = None
         module_impl_exports: dict[str, list[str]] = {}
+        module_own_exports: dict[str, list[str]] = {}
+        module_public_exports: dict[str, list[str]] = {}
         module_runtime_exports: dict[str, list[str]] = {}
+        module_type_variants: dict[str, dict[str, list[str]]] = {}
+        module_reexport_bindings: dict[str, dict[str, tuple[str, str]]] = {}
 
         for mod_name in dep_graph.sorted_modules:
             program = dep_graph.parsed[mod_name]
             self._register_module_param_names(mod_name, program)
             public_exports, impl_exports = self._module_runtime_exports(program)
+            module_own_exports[mod_name] = public_exports + impl_exports
+            module_type_variants[mod_name] = self._collect_module_type_variants(
+                program, module_type_variants
+            )
+            extra_reexports, reexport_bindings, _ = (
+                self._collect_reexported_runtime_names(
+                    program,
+                    module_public_exports,
+                    module_type_variants,
+                    set(public_exports) | set(impl_exports),
+                )
+            )
+            all_public = public_exports + extra_reexports
+            module_public_exports[mod_name] = all_public
+            module_reexport_bindings[mod_name] = reexport_bindings
             module_impl_exports[mod_name] = impl_exports
-            module_runtime_exports[mod_name] = public_exports + impl_exports
+            module_runtime_exports[mod_name] = all_public + impl_exports
 
         # Compile each module in topological order
         for mod_name in dep_graph.sorted_modules:
             program = dep_graph.parsed[mod_name]
             runtime_exports = module_runtime_exports[mod_name]
-            own_export_names = set(runtime_exports)
+            own_export_names = set(module_own_exports[mod_name])
             # A module constant is a local top-level name, so an imported name
             # it collides with must not be re-emitted beside it: the local one
             # wins, as it does for a locally defined function.
@@ -1218,12 +1244,11 @@ class Compiler(BaseCompiler, ASTVisitor):
                 for defn in program.definitions
                 if isinstance(defn, ModuleConstant)
             }
-            imported_runtime_names: dict[str, str] = {}
-            ambiguous_imported_names: set[str] = set()
             active_module_bindings = {
                 (defn.alias or defn.module_name): module_bindings[defn.module_name]
                 for defn in program.definitions
                 if isinstance(defn, ImportStatement)
+                and defn.items is None
                 and defn.module_name in module_bindings
             }
             export_collisions = own_export_names & active_module_bindings.keys()
@@ -1234,22 +1259,16 @@ class Compiler(BaseCompiler, ASTVisitor):
                 )
             self._active_module_bindings = active_module_bindings
 
-            for defn in program.definitions:
-                if not isinstance(defn, ImportStatement) or defn.alias:
-                    continue
-                imported_program = dep_graph.parsed.get(defn.module_name)
-                for export_name in module_runtime_exports.get(defn.module_name, []):
-                    if export_name in own_local_names:
-                        continue
-                    if not binds_unqualified(imported_program, export_name):
-                        continue  # see geno/stdlib_scope.py
-                    if export_name in imported_runtime_names:
-                        ambiguous_imported_names.add(export_name)
-                    else:
-                        imported_runtime_names[export_name] = defn.module_name
-
-            for ambiguous in ambiguous_imported_names:
-                imported_runtime_names.pop(ambiguous, None)
+            imported_runtime_names = self._collect_imported_runtime_bindings(
+                program,
+                dep_graph,
+                module_runtime_exports,
+                module_type_variants,
+                own_local_names,
+            )
+            for local_name, binding in module_reexport_bindings[mod_name].items():
+                if local_name not in own_local_names:
+                    imported_runtime_names.setdefault(local_name, binding)
 
             self._validate_reserved_local_names(
                 program,
@@ -1266,10 +1285,12 @@ class Compiler(BaseCompiler, ASTVisitor):
             self._writeln(f"def {factory_name}():")
             self._indent()
 
-            for export_name, imported_module in sorted(imported_runtime_names.items()):
+            for local_name, (imported_module, src_name) in sorted(
+                imported_runtime_names.items()
+            ):
                 self._writeln(
-                    f"{self._mangle_name(export_name)} = "
-                    f"getattr({module_bindings[imported_module]}, {export_name!r})"
+                    f"{self._mangle_name(local_name)} = "
+                    f"getattr({module_bindings[imported_module]}, {src_name!r})"
                 )
 
             # First pass: collect definitions
@@ -1302,6 +1323,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             self._dedent()
             self._writeln(f"{module_bindings[mod_name]} = {factory_name}()")
             self._active_module_bindings = {}
+            self._imported_func_param_names = {}
             self._display_module = None
 
         for mod_name in dep_graph.sorted_modules:
@@ -2218,6 +2240,8 @@ class Compiler(BaseCompiler, ASTVisitor):
             self._compile_var_statement(cast(VarStatement, stmt))
         elif stmt_type is TupleDestructureStatement:
             self._compile_tuple_destructure(cast(TupleDestructureStatement, stmt))
+        elif stmt_type is PatternDestructureStatement:
+            self._compile_pattern_destructure(cast(PatternDestructureStatement, stmt))
         elif stmt_type is AssignStatement:
             self._compile_assign_statement(cast(AssignStatement, stmt))
         elif stmt_type is IndexAssignStatement:
@@ -2252,6 +2276,8 @@ class Compiler(BaseCompiler, ASTVisitor):
             self._compile_var_statement(stmt)
         elif isinstance(stmt, TupleDestructureStatement):
             self._compile_tuple_destructure(stmt)
+        elif isinstance(stmt, PatternDestructureStatement):
+            self._compile_pattern_destructure(stmt)
         elif isinstance(stmt, AssignStatement):
             self._compile_assign_statement(stmt)
         elif isinstance(stmt, IndexAssignStatement):
@@ -2509,6 +2535,20 @@ class Compiler(BaseCompiler, ASTVisitor):
             target = self._declare_block_binding(name)
             self._writeln(f"{target} = _geno_deepcopy({temporary}[{index}])")
 
+    def _compile_pattern_destructure(self, stmt: PatternDestructureStatement) -> None:
+        value = self._promote_expr_to_expected_float(
+            self._compile_expr(stmt.value),
+            getattr(stmt.value, "_expected_runtime_type", None),
+            stmt.value,
+        )
+        temporary = self._fresh_temp()
+        self._writeln(f"{temporary} = {value}")
+        for name, access_expr in self._pattern_destructure_bindings(
+            stmt.pattern, temporary
+        ):
+            target = self._declare_block_binding(name)
+            self._writeln(f"{target} = _geno_deepcopy({access_expr})")
+
     def _compile_return_statement(self, stmt: ReturnStatement) -> None:
         value = self._compile_expr(stmt.value)
         value = self._promote_expr_to_expected_float(
@@ -2696,12 +2736,17 @@ class Compiler(BaseCompiler, ASTVisitor):
                 )
 
             # Handle subpatterns
+            resolved_ctor = pattern._resolved_constructor or pattern.constructor
             for i, subpat in enumerate(pattern.subpatterns):
                 # Get field name from type definition
                 field_name = (
                     pattern.field_names[i]
                     if pattern.field_names is not None
-                    else self._get_constructor_field_name(pattern.constructor, i)
+                    else (
+                        pattern._constructor_field_names[i]
+                        if i < len(pattern._constructor_field_names)
+                        else self._get_constructor_field_name(resolved_ctor, i)
+                    )
                 )
                 field_access = f"get_field({scrutinee}, {field_name!r})"
 
@@ -2845,7 +2890,9 @@ class Compiler(BaseCompiler, ASTVisitor):
             if type_identifier.name == "None":
                 return "None_"
             # Check if this is a nullary constructor (type variant with no fields)
-            variant = self._constructor_to_variant.get(type_identifier.name)
+            variant = self._constructor_to_variant.get(
+                type_identifier._resolved_constructor or type_identifier.name
+            )
             name = self._mangle_name(type_identifier.name)
             if variant is not None and not variant.fields:
                 return f"{name}()"
@@ -3034,7 +3081,9 @@ class Compiler(BaseCompiler, ASTVisitor):
                 return self._active_module_bindings[expr.name]
             if expr.name == "None":
                 return "None_"
-            variant = self._constructor_to_variant.get(expr.name)
+            variant = self._constructor_to_variant.get(
+                expr._resolved_constructor or expr.name
+            )
             name = self._mangle_name(expr.name)
             if variant is not None and not variant.fields:
                 return f"{name}()"

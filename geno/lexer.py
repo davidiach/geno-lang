@@ -14,8 +14,15 @@ from .tokens import KEYWORDS, SourceLocation, Token, TokenType
 
 _WHITESPACE = " \t\r\n"
 _STRING_ESCAPE_MAP = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", '"': '"'}
-_NUMBER_RE = re.compile(r"[0-9]+(?:\.[0-9]+)?")
+_NUMBER_RE = re.compile(
+    r"0[xX][0-9A-Fa-f_]+|0[bB][01_]+|0[oO][0-7_]+|[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9_]+)?"
+)
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_RADIX_SPECS: dict[str, tuple[int, str, str]] = {
+    "x": (16, "0123456789abcdefABCDEF", "hexadecimal"),
+    "b": (2, "01", "binary"),
+    "o": (8, "01234567", "octal"),
+}
 _SINGLE_CHAR_TOKENS = {
     "+": TokenType.PLUS,
     "-": TokenType.MINUS,
@@ -55,6 +62,146 @@ def _is_ascii_alpha(ch: str) -> bool:
 
 def _is_ascii_alnum(ch: str) -> bool:
     return _is_ascii_digit(ch) or _is_ascii_alpha(ch)
+
+
+def _scan_numeric_literal(
+    source: str,
+    source_len: int,
+    start_pos: int,
+    line: int,
+    column: int,
+    filename: str,
+    *,
+    follows_import: bool,
+) -> tuple[Token, int]:
+    """Scan an integer or floating-point literal starting at ``start_pos``.
+
+    Supports:
+    - Decimal integers with optional digit separators: ``1_000_000``
+    - Radix integers: ``0xff``, ``0xFF_FF``, ``0b1010_0101``, ``0o755``
+    - Floating-point literals with optional separators and scientific notation:
+      ``3.141_592``, ``1e-6``, ``1.5e20``, ``1E+10``
+    """
+    start_loc = SourceLocation(line, column, filename)
+    pos = start_pos
+
+    # Radix-prefixed integers: 0x..., 0b..., 0o...
+    if (
+        not follows_import
+        and source[pos] == "0"
+        and pos + 1 < source_len
+        and source[pos + 1].lower() in _RADIX_SPECS
+    ):
+        prefix_char = source[pos + 1]
+        base, valid_digits, label = _RADIX_SPECS[prefix_char.lower()]
+        digits_start = pos + 2
+        pos = digits_start
+        while pos < source_len and (source[pos] in valid_digits or source[pos] == "_"):
+            pos += 1
+        raw_digits = source[digits_start:pos]
+        if pos < source_len and (_is_ascii_alnum(source[pos]) or source[pos] == "_"):
+            raise LexerError(
+                f"Invalid digit '{source[pos]}' in {label} integer literal",
+                SourceLocation(line, column + pos - start_pos, filename),
+            )
+        if not raw_digits:
+            raise LexerError(
+                f"Expected digits after '0{prefix_char}' in {label} integer literal",
+                start_loc,
+            )
+        if raw_digits.startswith("_") or raw_digits.endswith("_") or "__" in raw_digits:
+            raise LexerError(
+                f"Invalid underscore placement in {label} integer literal",
+                start_loc,
+            )
+        clean_digits = raw_digits.replace("_", "")
+        if len(clean_digits) > 1000:
+            raise LexerError(
+                "Integer literal too long (max 1000 digits)",
+                start_loc,
+            )
+        return Token(TokenType.INTEGER, int(clean_digits, base), start_loc), pos
+
+    # Decimal integer part
+    while pos < source_len and (
+        _is_ascii_digit(source[pos]) or (not follows_import and source[pos] == "_")
+    ):
+        pos += 1
+    int_part = source[start_pos:pos]
+    if int_part.endswith("_") or "__" in int_part:
+        raise LexerError(
+            "Invalid underscore placement in numeric literal",
+            start_loc,
+        )
+
+    is_float = False
+    frac_part = ""
+    if pos + 1 < source_len and source[pos] == "." and _is_ascii_digit(source[pos + 1]):
+        is_float = True
+        pos += 1  # consume '.'
+        frac_start = pos
+        while pos < source_len and (
+            _is_ascii_digit(source[pos]) or (not follows_import and source[pos] == "_")
+        ):
+            pos += 1
+        frac_part = source[frac_start:pos]
+        if frac_part.endswith("_") or "__" in frac_part:
+            raise LexerError(
+                "Invalid underscore placement in float literal",
+                start_loc,
+            )
+
+    exp_part = ""
+    if not follows_import and pos < source_len and source[pos] in ("e", "E"):
+        is_float = True
+        pos += 1  # consume 'e'/'E'
+        if pos < source_len and source[pos] in ("+", "-"):
+            pos += 1
+        exp_start = pos
+        while pos < source_len and (_is_ascii_digit(source[pos]) or source[pos] == "_"):
+            pos += 1
+        exp_part = source[exp_start:pos]
+        if (
+            not exp_part
+            or exp_part.startswith("_")
+            or exp_part.endswith("_")
+            or "__" in exp_part
+        ):
+            raise LexerError(
+                "Invalid exponent in float literal",
+                start_loc,
+            )
+
+    # A numeric literal cannot run directly into an identifier.
+    # Treating ``123abc`` as two independent tokens lets the parser silently
+    # reinterpret a typo as a different program. Keep malformed import names
+    # tokenized separately so the parser can synchronize and report later
+    # definitions too.
+    adjacent_identifier = pos < source_len and (
+        _is_ascii_alpha(source[pos]) or source[pos] == "_"
+    )
+    if adjacent_identifier and not follows_import:
+        raise LexerError(
+            "Expected a separator between numeric literal and identifier",
+            SourceLocation(line, column + pos - start_pos, filename),
+        )
+
+    if not is_float:
+        clean_int = int_part.replace("_", "")
+        if len(clean_int) > 1000:
+            raise LexerError("Integer literal too long (max 1000 digits)", start_loc)
+        return Token(TokenType.INTEGER, int(clean_int), start_loc), pos
+
+    clean_int = int_part.replace("_", "")
+    clean_frac = frac_part.replace("_", "")
+    clean_exp = exp_part.replace("_", "")
+    if len(clean_int) > 1000 or len(clean_frac) > 1000 or len(clean_exp) > 1000:
+        raise LexerError(
+            "Float literal too long (max 1000 digits per part)",
+            start_loc,
+        )
+    raw_clean = source[start_pos:pos].replace("_", "")
+    return Token(TokenType.FLOAT, float(raw_clean), start_loc), pos
 
 
 # How deeply string literals may nest inside f-string interpolations, as in
@@ -375,7 +522,6 @@ class Lexer:
         filename = self.filename
         identifier_match = _IDENTIFIER_RE.match
         keyword_get = KEYWORDS.get
-        number_match = _NUMBER_RE.match
         single_char_tokens = _SINGLE_CHAR_TOKENS
         token_cls = Token
         source_location_cls = SourceLocation
@@ -475,43 +621,18 @@ class Lexer:
 
             # Numbers.
             if "0" <= char <= "9":
-                match = number_match(source, pos)
-                assert match is not None
                 start_pos = pos
-                text = match.group(0)
-                pos = match.end()
-
-                # A numeric literal cannot run directly into an identifier.
-                # Treating ``123abc`` as two independent tokens lets the
-                # parser silently reinterpret a typo as a different program.
-                # Keep malformed import names tokenized separately so the
-                # parser can synchronize and report later definitions too.
-                adjacent_identifier = pos < source_len and (
-                    _is_ascii_alpha(source[pos]) or source[pos] == "_"
-                )
                 follows_import = bool(tokens) and tokens[-1].type is TokenType.IMPORT
-                if adjacent_identifier and not follows_import:
-                    raise LexerError(
-                        "Expected a separator between numeric literal and identifier",
-                        source_location_cls(line, column + pos - start_pos, filename),
-                    )
-
-                int_part_end = text.find(".")
-                if int_part_end == -1:
-                    if len(text) > 1000:
-                        raise LexerError(
-                            "Integer literal too long (max 1000 digits)", start_loc
-                        )
-                    append_token(token_cls(TokenType.INTEGER, int(text), start_loc))
-                else:
-                    int_digits = int_part_end
-                    frac_digits = len(text) - int_part_end - 1
-                    if int_digits > 1000 or frac_digits > 1000:
-                        raise LexerError(
-                            "Float literal too long (max 1000 digits per part)",
-                            start_loc,
-                        )
-                    append_token(token_cls(TokenType.FLOAT, float(text), start_loc))
+                num_token, pos = _scan_numeric_literal(
+                    source,
+                    source_len,
+                    start_pos,
+                    line,
+                    column,
+                    filename,
+                    follows_import=follows_import,
+                )
+                append_token(num_token)
                 column += pos - start_pos
                 continue
 

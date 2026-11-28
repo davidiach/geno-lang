@@ -1,0 +1,24 @@
+// v0.7 everyday ergonomics: numeric literals, record shorthand, irrefutable
+// let/var record destructuring, and @no_example.
+type Config = Config(host: String = "127.0.0.1", port: Int = 8080, flags: Int = 0)
+
+@no_example
+func describe(host: String, port: Int, flags: Int) -> String
+    return f"{host}:{port}:{flags}"
+end func
+
+func main() -> Unit with io
+    let host = "api.local"
+    let port = 8_443
+    let flags = 0xFF_00 + 0b1010_0101 + 0o755
+    let eps = 1e-3
+    let big = 1.5e2
+    let cfg = Config(host:, port:, flags:)
+    let cfg2 = cfg with (port: 9_000, flags:)
+    let Config(host: h, port: p, flags: f) = cfg2
+    let Config(host:, ..) = cfg
+    let line = describe(host:, port:, flags:)
+    print(f"{h}:{p}:{f}")
+    print(line)
+    print(f"{eps}:{big}")
+end func

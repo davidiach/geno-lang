@@ -467,7 +467,7 @@ class ExhaustivenessMixin:
                 specialized.append(wildcards + list(tail))
             elif (
                 isinstance(first, ConstructorPattern)
-                and first.constructor == constructor
+                and (first._resolved_constructor or first.constructor) == constructor
             ):
                 # Pattern checking reports constructor arity errors separately.
                 # Normalize malformed rows here so exhaustiveness analysis can

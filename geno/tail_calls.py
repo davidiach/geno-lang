@@ -37,6 +37,7 @@ from .ast_nodes import (
     ListComprehension,
     MatchExpr,
     MatchStatement,
+    PatternDestructureStatement,
     Pipeline,
     RestPattern,
     ReturnStatement,
@@ -107,6 +108,8 @@ def _bound_names(defn: FunctionDef) -> set[str]:
             names.add(node.name)
         elif isinstance(node, TupleDestructureStatement):
             names.update(node.names)
+        elif isinstance(node, PatternDestructureStatement):
+            pass  # VariablePattern children are visited by _walk below
         elif isinstance(node, (ForStatement, ListComprehension)):
             names.add(node.variable)
         elif isinstance(node, (VariablePattern, RestPattern)):

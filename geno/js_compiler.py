@@ -75,6 +75,7 @@ from .ast_nodes import (
     ModuleConstant,
     Parameter,
     Pattern,
+    PatternDestructureStatement,
     Pipeline,
     PlaceholderExpr,
     Program,
@@ -110,6 +111,7 @@ from .entrypoint import (
 )
 from .extern import js_binding
 from .format_spec import FormatSpecError, parse_format_spec
+from .parser_patterns import pattern_bound_names
 
 if TYPE_CHECKING:
     from .target_profile import TargetProfile
@@ -138,7 +140,6 @@ from .runtime_report import (
     TRACE_TABLE_PLACEHOLDER,
     TraceRecorder,
 )
-from .stdlib_scope import binds_unqualified
 from .tail_calls import TailCallPlan, plan_tail_calls
 from .tokens import SourceLocation
 from .types import (
@@ -828,6 +829,8 @@ class JSCompiler(BaseCompiler):
                 names = [stmt.name]
             elif isinstance(stmt, TupleDestructureStatement):
                 names = stmt.names
+            elif isinstance(stmt, PatternDestructureStatement):
+                names = sorted(pattern_bound_names(stmt.pattern))
             else:
                 continue
             for name in names:
@@ -1393,15 +1396,51 @@ class JSCompiler(BaseCompiler):
             examples=self.test_cases is not None,
         )
         module_impl_exports: dict[str, list[str]] = {}
+        module_own_exports: dict[str, list[str]] = {}
+        module_public_exports: dict[str, list[str]] = {}
+        module_spec_exports: dict[str, list[str]] = {}
+        module_spec_map: dict[str, dict[str, list[str]]] = {}
         module_runtime_exports: dict[str, list[str]] = {}
+        module_type_variants: dict[str, dict[str, list[str]]] = {}
+        module_reexport_bindings: dict[str, dict[str, tuple[str, str]]] = {}
         for mod_name in dep_graph.sorted_modules:
             program = dep_graph.parsed[mod_name]
             self._register_module_param_names(mod_name, program)
             public_exports, impl_exports = self._module_runtime_exports(program)
+            own_specs = self._spec_plan.export_names(mod_name, public_exports)
+            own_spec_map: dict[str, list[str]] = {}
+            for exp_name in public_exports:
+                exp_specs = [
+                    spec.export_name
+                    for spec in self._spec_plan.specializations(mod_name, exp_name)
+                ]
+                if exp_specs:
+                    own_spec_map[exp_name] = exp_specs
+            module_own_exports[mod_name] = public_exports + own_specs + impl_exports
+            module_type_variants[mod_name] = self._collect_module_type_variants(
+                program, module_type_variants
+            )
+            extra_reexports, reexport_bindings, reexported_spec_map = (
+                self._collect_reexported_runtime_names(
+                    program,
+                    module_public_exports,
+                    module_type_variants,
+                    set(public_exports) | set(own_specs) | set(impl_exports),
+                    extra_spec_map=module_spec_map,
+                )
+            )
+            reexported_specs = [n for n in extra_reexports if "$g" in n]
+            reexported_public = [n for n in extra_reexports if "$g" not in n]
+            module_public_exports[mod_name] = public_exports + reexported_public
+            module_spec_exports[mod_name] = own_specs + reexported_specs
+            combined_spec_map = dict(reexported_spec_map)
+            combined_spec_map.update(own_spec_map)
+            module_spec_map[mod_name] = combined_spec_map
+            module_reexport_bindings[mod_name] = reexport_bindings
             module_impl_exports[mod_name] = impl_exports
             module_runtime_exports[mod_name] = (
-                public_exports
-                + self._spec_plan.export_names(mod_name, public_exports)
+                module_public_exports[mod_name]
+                + module_spec_exports[mod_name]
                 + impl_exports
             )
 
@@ -1409,7 +1448,7 @@ class JSCompiler(BaseCompiler):
         for mod_name in dep_graph.sorted_modules:
             program = dep_graph.parsed[mod_name]
             runtime_exports = module_runtime_exports[mod_name]
-            own_export_names = set(runtime_exports)
+            own_export_names = set(module_own_exports[mod_name])
             # A module constant is a local top-level name, so an imported name
             # it collides with must not be re-emitted beside it: the local one
             # wins, as it does for a locally defined function.
@@ -1418,12 +1457,11 @@ class JSCompiler(BaseCompiler):
                 for defn in program.definitions
                 if isinstance(defn, ModuleConstant)
             }
-            imported_runtime_names: dict[str, str] = {}
-            ambiguous_imported_names: set[str] = set()
             active_module_bindings = {
                 (defn.alias or defn.module_name): module_bindings[defn.module_name]
                 for defn in program.definitions
                 if isinstance(defn, ImportStatement)
+                and defn.items is None
                 and defn.module_name in module_bindings
             }
             export_collisions = own_export_names & active_module_bindings.keys()
@@ -1434,22 +1472,17 @@ class JSCompiler(BaseCompiler):
                 )
             self._active_module_bindings = active_module_bindings
 
-            for defn in program.definitions:
-                if not isinstance(defn, ImportStatement) or defn.alias:
-                    continue
-                imported_program = dep_graph.parsed.get(defn.module_name)
-                for export_name in module_runtime_exports.get(defn.module_name, []):
-                    if export_name in own_local_names:
-                        continue
-                    if not binds_unqualified(imported_program, export_name):
-                        continue  # see geno/stdlib_scope.py
-                    if export_name in imported_runtime_names:
-                        ambiguous_imported_names.add(export_name)
-                    else:
-                        imported_runtime_names[export_name] = defn.module_name
-
-            for ambiguous in ambiguous_imported_names:
-                imported_runtime_names.pop(ambiguous, None)
+            imported_runtime_names = self._collect_imported_runtime_bindings(
+                program,
+                dep_graph,
+                module_runtime_exports,
+                module_type_variants,
+                own_local_names,
+                extra_spec_map=module_spec_map,
+            )
+            for local_name, binding in module_reexport_bindings[mod_name].items():
+                if local_name not in own_local_names:
+                    imported_runtime_names.setdefault(local_name, binding)
 
             self._validate_reserved_local_names(
                 program,
@@ -1463,10 +1496,12 @@ class JSCompiler(BaseCompiler):
             self._writeln(f"const {module_bindings[mod_name]} = (() => {{")
             self._indent()
 
-            for export_name, imported_module in sorted(imported_runtime_names.items()):
+            for local_name, (imported_module, src_name) in sorted(
+                imported_runtime_names.items()
+            ):
                 self._writeln(
-                    f"const {self._mangle_name(export_name)} = "
-                    f"{module_bindings[imported_module]}[{export_name!r}];"
+                    f"const {self._mangle_name(local_name)} = "
+                    f"{module_bindings[imported_module]}[{src_name!r}];"
                 )
 
             # First pass: collect definitions
@@ -1497,6 +1532,7 @@ class JSCompiler(BaseCompiler):
             self._dedent()
             self._writeln("})();")
             self._active_module_bindings = {}
+            self._imported_func_param_names = {}
 
         for mod_name in dep_graph.sorted_modules:
             for impl_name in module_impl_exports[mod_name]:
@@ -2755,6 +2791,8 @@ class JSCompiler(BaseCompiler):
             self._compile_var_statement(stmt)
         elif isinstance(stmt, TupleDestructureStatement):
             self._compile_tuple_destructure(stmt)
+        elif isinstance(stmt, PatternDestructureStatement):
+            self._compile_pattern_destructure(stmt)
         elif isinstance(stmt, AssignStatement):
             self._compile_assign_statement(stmt)
         elif isinstance(stmt, IndexAssignStatement):
@@ -3618,6 +3656,17 @@ class JSCompiler(BaseCompiler):
             target = self._compiled_identifier_name(name)
             self._writeln(f"{keyword}{target} = _deepCopy({temporary}[{index}]);")
 
+    def _compile_pattern_destructure(self, stmt: PatternDestructureStatement) -> None:
+        value = self._compile_expr(stmt.value)
+        temporary = self._fresh_temp()
+        self._writeln(f"const {temporary} = {value};")
+        for name, access_expr in self._pattern_destructure_bindings(
+            stmt.pattern, temporary
+        ):
+            keyword = self._binding_keyword(name, "let" if stmt.mutable else "const")
+            target = self._compiled_identifier_name(name)
+            self._writeln(f"{keyword}{target} = _deepCopy({access_expr});")
+
     # ``_compile_{assign,index_assign}_statement`` live on ``BaseCompiler`` —
     # JS differs from Python only in the trailing ``;`` terminator, supplied
     # by ``_statement_terminator`` below.
@@ -3775,16 +3824,21 @@ class JSCompiler(BaseCompiler):
             return (f"_valuesEqual({scrutinee}, {value_str})", bindings)
 
         if isinstance(pattern, ConstructorPattern):
-            if pattern.constructor == "None":
+            resolved_ctor = pattern._resolved_constructor or pattern.constructor
+            if resolved_ctor == "None":
                 cond = f"{scrutinee}._tag === 'None'"
             else:
-                cond = f"{scrutinee}._tag === '{pattern.constructor}'"
+                cond = f"{scrutinee}._tag === '{resolved_ctor}'"
 
             for i, subpat in enumerate(pattern.subpatterns):
                 field_name = (
                     pattern.field_names[i]
                     if pattern.field_names is not None
-                    else self._get_constructor_field_name(pattern.constructor, i)
+                    else (
+                        pattern._constructor_field_names[i]
+                        if i < len(pattern._constructor_field_names)
+                        else self._get_constructor_field_name(resolved_ctor, i)
+                    )
                 )
                 field_access = f"get_field({scrutinee}, {field_name!r})"
                 sub_cond, sub_bindings = self._compile_pattern_condition(
@@ -3936,7 +3990,9 @@ class JSCompiler(BaseCompiler):
                 return self._active_module_bindings[expr.name]
             if expr.name == "None":
                 return "None_"
-            variant = self._constructor_to_variant.get(expr.name)
+            variant = self._constructor_to_variant.get(
+                expr._resolved_constructor or expr.name
+            )
             name = self._mangle_name(expr.name)
             if variant is not None and not variant.fields:
                 return f"{name}()"

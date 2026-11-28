@@ -81,6 +81,7 @@ _DEPENDENCY_NAME_RE = re.compile(
 )
 _MODULE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _MAX_PROJECT_CONFIG_BYTES = 1024 * 1024
+VALID_EXAMPLE_POLICIES: tuple[str, ...] = ("all", "exported", "off")
 
 
 def _read_bounded_regular_text(
@@ -210,6 +211,7 @@ class Manifest:
     version: str | None = None
     targets: list[str] = field(default_factory=list)
     exports: list[str] = field(default_factory=list)  # exported module names
+    checks_examples: str = "all"  # [checks] examples = "all" | "exported" | "off"
     _raw: dict = field(default_factory=dict, repr=False)
 
 
@@ -273,6 +275,20 @@ def parse_manifest(path: Path, *, allow_symlink: bool = False) -> Manifest:
         raise ValueError("Manifest field 'exports' must be a table")
     export_modules = _string_list(exports_section, "modules", label="exports.modules")
 
+    # Parse checks section ([checks] examples = "all" | "exported" | "off")
+    checks_section = raw.get("checks", {})
+    if not isinstance(checks_section, dict):
+        raise ValueError("Manifest field 'checks' must be a table")
+    checks_examples = checks_section.get("examples", "all")
+    if not isinstance(checks_examples, str):
+        raise ValueError("Manifest field 'checks.examples' must be a string")
+    if checks_examples not in VALID_EXAMPLE_POLICIES:
+        allowed = ", ".join(f'"{item}"' for item in VALID_EXAMPLE_POLICIES)
+        raise ValueError(
+            f"Invalid checks.examples value '{checks_examples}' in geno.toml; "
+            f"expected one of {allowed}"
+        )
+
     entrypoint = _optional_string(raw, "entrypoint")
     if entrypoint is not None:
         validate_manifest_entrypoint(entrypoint)
@@ -285,6 +301,7 @@ def parse_manifest(path: Path, *, allow_symlink: bool = False) -> Manifest:
         version=_optional_string(raw, "version"),
         targets=targets,
         exports=export_modules,
+        checks_examples=checks_examples,
         _raw=raw,
     )
 
@@ -314,6 +331,7 @@ _KNOWN_TOP_LEVEL_KEYS = frozenset(
         "target",
         "dependencies",
         "exports",
+        "checks",
     }
 )
 
@@ -441,6 +459,13 @@ def save_manifest(manifest: Manifest, path: Path) -> None:
         for m in manifest.exports:
             lines.append(f'    "{_toml_escape(m)}",')
         lines.append("]")
+
+    raw_checks = manifest._raw.get("checks")
+    if manifest.checks_examples != "all" or isinstance(raw_checks, dict):
+        checks_out = dict(raw_checks) if isinstance(raw_checks, dict) else {}
+        checks_out["examples"] = manifest.checks_examples
+        lines.append("")
+        _append_toml_table(lines, ["checks"], checks_out)
 
     if manifest.dependencies:
         lines.append("")

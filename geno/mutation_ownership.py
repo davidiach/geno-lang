@@ -107,6 +107,7 @@ from .ast_nodes import (
     MatchStatement,
     Parameter,
     Pattern,
+    PatternDestructureStatement,
     Pipeline,
     PipelineStage,
     PlaceholderExpr,
@@ -132,6 +133,7 @@ from .builtin_registry import (
     BORROWED_ARGUMENT_POSITIONS,
     FRESH_COLLECTION_BUILTINS,
 )
+from .parser_patterns import pattern_bound_names
 
 __all__ = [
     "function_owned_names",
@@ -350,6 +352,13 @@ class _OwnershipWalker:
         for name in stmt.names:
             self.disqualify(name)
 
+    def _pattern_destructure(
+        self, stmt: PatternDestructureStatement, _returned: bool
+    ) -> None:
+        self._value(stmt.value)
+        for name in pattern_bound_names(stmt.pattern):
+            self.disqualify(name)
+
     def _assign_statement(self, stmt: AssignStatement, _returned: bool) -> None:
         self._value(stmt.value)
         self._reassign(stmt.target, stmt.value)
@@ -549,6 +558,7 @@ _STATEMENT_HANDLERS: dict[type[Statement], _NodeHandler] = {
     LetStatement: _OwnershipWalker._let_statement,
     VarStatement: _OwnershipWalker._var_statement,
     TupleDestructureStatement: _OwnershipWalker._tuple_destructure,
+    PatternDestructureStatement: _OwnershipWalker._pattern_destructure,
     AssignStatement: _OwnershipWalker._assign_statement,
     IndexAssignStatement: _OwnershipWalker._index_assign_statement,
     FieldAssignStatement: _OwnershipWalker._field_assign_statement,

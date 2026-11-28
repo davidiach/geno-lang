@@ -62,6 +62,7 @@ from .ast_nodes import (  # Types; Expressions; Patterns; Statements; Specificat
     MatchStatement,
     ModuleConstant,
     Pattern,
+    PatternDestructureStatement,
     Pipeline,
     PlaceholderExpr,
     Program,
@@ -546,6 +547,7 @@ class Interpreter:
         """
         self.global_env = Environment()
         self.type_defs: dict[str, TypeDef] = {}
+        self._scoped_type_defs: dict[str, TypeDef] = {}
         self._field_default_entries: dict[
             tuple[str, str, str], tuple[Expression, Any, Environment]
         ] = {}
@@ -1748,6 +1750,7 @@ class Interpreter:
                             self._constructor_to_type.pop(v.name, None)
                     self.type_defs[defn.name] = defn
                     scope = defn._json_constructor_scope or f".{defn.name}"
+                    self._scoped_type_defs[scope] = defn
                     for variant in defn.variants:
                         self._constructor_to_type[variant.name] = defn.name
                         field_types_map = dict(variant.fields)
@@ -1874,7 +1877,10 @@ class Interpreter:
 
         # Determine if module uses explicit exports
         has_exports = any(
-            (isinstance(d, (TypeAlias, TypeDef, FunctionDef)) and d.exported)
+            (
+                isinstance(d, (TypeAlias, TypeDef, FunctionDef, ImportStatement))
+                and d.exported
+            )
             for d in mod_program.definitions
         )
 
@@ -1888,6 +1894,7 @@ class Interpreter:
                         self._constructor_to_type.pop(v.name, None)
                 self.type_defs[defn.name] = defn
                 scope = defn._json_constructor_scope or f"{name}.{defn.name}"
+                self._scoped_type_defs[scope] = defn
                 for variant in defn.variants:
                     self._constructor_to_type[variant.name] = defn.name
                     field_types_map = dict(variant.fields)
@@ -1909,7 +1916,22 @@ class Interpreter:
         module_ns: dict[str, Closure] = {}
         module_functions: dict[str, FunctionDef] = {}
         for defn in mod_program.definitions:
-            if isinstance(defn, FunctionDef):
+            if isinstance(defn, ImportStatement) and defn.exported:
+                src_import = module_imports.get(defn.module_name)
+                if src_import is None:
+                    continue
+                src_ns, src_funcs = src_import
+                if defn.items is None:
+                    for fname, fclosure in src_ns.items():
+                        module_ns[fname] = fclosure
+                        module_functions[fname] = src_funcs[fname]
+                else:
+                    for item in defn.items:
+                        if item.name in src_ns:
+                            local = item.local_name
+                            module_ns[local] = src_ns[item.name]
+                            module_functions[local] = src_funcs[item.name]
+            elif isinstance(defn, FunctionDef):
                 tail_plan = mark_self_tail_calls(defn)
                 closure = Closure(
                     params=defn.params,
@@ -1960,6 +1982,15 @@ class Interpreter:
     ) -> None:
         """Apply an already loaded module using this import statement's shape."""
         module_ns, module_functions = module_import
+        if import_stmt.items is not None:
+            for item in import_stmt.items:
+                if item.name in module_ns:
+                    local = item.local_name
+                    closure = module_ns[item.name]
+                    self.functions[local] = module_functions[item.name]
+                    self._function_closures[local] = closure
+                    import_env.bind(local, closure)
+            return
         ns_name = import_stmt.alias or import_stmt.module_name
         import_env.bind(ns_name, _ModuleNamespace(ns_name, dict(module_ns)))
         if import_stmt.alias is None:
@@ -2484,11 +2515,12 @@ class Interpreter:
 
     def _eval_type_identifier(self, expr: TypeIdentifier, env: Environment) -> Any:
         """Evaluate a type identifier (nullary constructor)."""
+        ctor_name = expr._resolved_constructor or expr.name
         # Check if it's a nullary constructor
-        for type_def in self.type_defs.values():
+        for type_def in (*self._scoped_type_defs.values(), *self.type_defs.values()):
             for variant in type_def.variants:
-                if variant.name == expr.name and not variant.fields:
-                    return ConstructorValue(expr.name, {})
+                if variant.name == ctor_name and not variant.fields:
+                    return ConstructorValue(ctor_name, {})
 
         # Check if it's a module namespace
         namespace = env.lookup(expr.name)
@@ -3794,11 +3826,19 @@ class Interpreter:
         time so they are resolved dynamically through the same path as
         user-defined types.
         """
-        parent_type = self._constructor_to_type.get(expr.constructor)
-        if parent_type is not None:
-            type_def = self.type_defs[parent_type]
+        ctor_name = expr._resolved_constructor or expr.constructor
+        type_def: TypeDef | None = (
+            self._scoped_type_defs.get(expr._constructor_scope)
+            if expr._constructor_scope
+            else None
+        )
+        if type_def is None:
+            parent_type = self._constructor_to_type.get(ctor_name)
+            if parent_type is not None:
+                type_def = self.type_defs.get(parent_type)
+        if type_def is not None:
             for variant in type_def.variants:
-                if variant.name == expr.constructor:
+                if variant.name == ctor_name:
                     field_names = [field_name for field_name, _ in variant.fields]
                     default_fields = set(variant.field_defaults.keys())
                     if expr.argument_names is None and not default_fields:
@@ -3833,12 +3873,12 @@ class Interpreter:
                     for field_name, index in zip(field_names, order):
                         if index == -1:
                             fields[field_name] = self._eval_field_default(
-                                scope, expr.constructor, field_name
+                                scope, ctor_name, field_name
                             )
                         else:
                             fields[field_name] = values[index]
 
-                    return ConstructorValue(expr.constructor, fields)
+                    return ConstructorValue(ctor_name, fields)
 
         raise RuntimeError(f"Unknown constructor: {expr.constructor}", expr.location)
 
@@ -3914,7 +3954,8 @@ class Interpreter:
         if isinstance(pattern, ConstructorPattern):
             if not isinstance(value, ConstructorValue):
                 return None
-            if value.constructor != pattern.constructor:
+            expected_ctor = pattern._resolved_constructor or pattern.constructor
+            if value.constructor != expected_ctor:
                 return None
             if pattern.field_names is not None:
                 # Only a program that skipped type checking still names its
@@ -4192,6 +4233,24 @@ class Interpreter:
             )
         for name, elem in zip(stmt.names, value):
             env.bind(name, self._deep_copy_value(elem), mutable=stmt.mutable)
+
+    def _exec_pattern_destructure(
+        self, stmt: PatternDestructureStatement, env: Environment
+    ) -> None:
+        """Execute an irrefutable record destructuring statement."""
+        value = _promote_int_to_expected_float(
+            self.eval_expr(stmt.value, env),
+            getattr(stmt.value, "_expected_runtime_type", None),
+            stmt.value,
+        )
+        bindings = self._match_pattern(stmt.pattern, value)
+        if bindings is None:
+            raise RuntimeError(
+                f"Record destructuring failed to match {stmt.pattern.constructor}",
+                stmt.location,
+            )
+        for name, bound_val in bindings.items():
+            env.bind(name, self._deep_copy_value(bound_val), mutable=stmt.mutable)
 
     def _exec_assign(self, stmt: AssignStatement, env: Environment) -> None:
         """Execute an assignment."""
@@ -4631,6 +4690,7 @@ _STMT_DISPATCH: dict[type, Any] = {
     LetStatement: Interpreter._exec_let,
     VarStatement: Interpreter._exec_var,
     TupleDestructureStatement: Interpreter._exec_tuple_destructure,
+    PatternDestructureStatement: Interpreter._exec_pattern_destructure,
     AssignStatement: Interpreter._exec_assign,
     IndexAssignStatement: Interpreter._exec_index_assign,
     FieldAssignStatement: Interpreter._exec_field_assign,

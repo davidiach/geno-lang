@@ -34,6 +34,7 @@ from .ast_nodes import (
     MatchStatement,
     Parameter,
     Pattern,
+    PatternDestructureStatement,
     Program,
     RestPattern,
     Statement,
@@ -114,13 +115,20 @@ class _Finder:
             scope.names[name] = None
 
     def bind_pattern(self, pattern: Pattern, scope: _Scope) -> None:
+        self._declare_pattern(pattern, False, scope)
+
+    def _declare_pattern(self, pattern: Pattern, mutable: bool, scope: _Scope) -> None:
         if isinstance(pattern, (VariablePattern, RestPattern)):
-            self.bind_immutable(pattern.name, scope)
+            if pattern.name is not None:
+                if mutable:
+                    self.declare(pattern.name, True, pattern.location, scope)
+                else:
+                    self.bind_immutable(pattern.name, scope)
             return
         for value in _field_values(pattern):
             for item in _flatten(value):
                 if isinstance(item, Pattern):
-                    self.bind_pattern(item, scope)
+                    self._declare_pattern(item, mutable, scope)
 
     # -- traversal --------------------------------------------------------
 
@@ -154,6 +162,9 @@ class _Finder:
             self.expression(stmt.value, scope)
             for name in stmt.names:
                 self.declare(name, stmt.mutable, stmt.location, scope)
+        elif isinstance(stmt, PatternDestructureStatement):
+            self.expression(stmt.value, scope)
+            self._declare_pattern(stmt.pattern, stmt.mutable, scope)
         elif isinstance(stmt, IfStatement):
             self.expression(stmt.condition, scope)
             self.block(stmt.then_body, scope.child())

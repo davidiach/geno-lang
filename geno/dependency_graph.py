@@ -34,7 +34,9 @@ from .project_graph import ProjectGraph, ResolvedFile
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
 
-_PARSE_CACHE_VERSION = 5  # typed JSON adds bracketed call syntax to the AST
+_PARSE_CACHE_VERSION = (
+    6  # Phase 4: selective/re-exported imports, record destructure, @no_example
+)
 _CACHE_ROOT_ENV = "GENO_CACHE_DIR"
 _DISABLE_CACHE_ENV = "GENO_DISABLE_DEP_GRAPH_CACHE"
 _CACHE_PICKLE_PROTOCOL = 3
@@ -533,7 +535,7 @@ def _rewrite_dependency_imports(
         rewritten_name = package_modules.get(defn.module_name, defn.module_name)
         if rewritten_name != defn.module_name:
             source_name = rewritten_name
-            if defn.alias is None:
+            if defn.alias is None and defn.items is None:
                 # An unaliased import provides both unqualified exports and its
                 # original namespace. An explicit alias alone would hide the
                 # unqualified exports, so retain both import shapes.

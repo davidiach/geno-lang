@@ -19,6 +19,7 @@ from .ast_nodes import (
     FunctionDef,
     Identifier,
     ImplDef,
+    ImportItem,
     ImportStatement,
     InferredType,
     ModuleConstant,
@@ -121,11 +122,14 @@ class Parser(
     def _parse_definition(self) -> Definition:
         """Parse a top-level definition (func, type, trait, impl, export, or import)."""
         untested_reason: str | None = None
+        no_example = False
         json_attrs: dict[str, str] | None = None
         if self._check(TokenType.AT):
             attr_name, attr_val = self._parse_top_level_annotation()
             if attr_name == "untested":
                 untested_reason = str(attr_val)
+            elif attr_name == "no_example":
+                no_example = True
             else:
                 json_attrs = attr_val
 
@@ -143,11 +147,27 @@ class Parser(
                         raise self._error(
                             "@json annotation is only valid on type definitions"
                         )
+                    if no_example:
+                        raise self._error(
+                            "Cannot combine @no_example and @untested on the same function"
+                        )
                     untested_reason = str(attr_val)
+                elif attr_name == "no_example":
+                    if json_attrs is not None:
+                        raise self._error(
+                            "@json annotation is only valid on type definitions"
+                        )
+                    if no_example:
+                        raise self._error("Duplicate @no_example annotation")
+                    no_example = True
                 else:
                     if json_attrs is not None:
                         raise self._error(
                             "Duplicate @json annotation on type definition"
+                        )
+                    if no_example:
+                        raise self._error(
+                            "@no_example annotation is only valid on functions"
                         )
                     json_attrs = attr_val
 
@@ -159,6 +179,11 @@ class Parser(
             if untested_reason is not None:
                 raise self._error(
                     "@untested is not needed on an extern function: it has no "
+                    "body, so it needs no examples"
+                )
+            if no_example:
+                raise self._error(
+                    "@no_example is not needed on an extern function: it has no "
                     "body, so it needs no examples"
                 )
             defn = self._parse_extern_def()
@@ -182,11 +207,17 @@ class Parser(
                         "@untested is not needed on an extern function: it has no "
                         "body, so it needs no examples"
                     )
+                if no_example:
+                    raise self._error(
+                        "@no_example is not needed on an extern function: it has no "
+                        "body, so it needs no examples"
+                    )
                 defn = self._parse_extern_def(is_async=True, location=async_location)
                 defn.exported = is_exported
                 return defn
             defn = self._parse_function_def(is_async=True)
             defn.untested_reason = untested_reason
+            defn.no_example = no_example
             defn.exported = is_exported
             return defn
         if self._check(TokenType.FUNC):
@@ -194,11 +225,14 @@ class Parser(
                 raise self._error("@json annotation is only valid on type definitions")
             defn = self._parse_function_def()
             defn.untested_reason = untested_reason
+            defn.no_example = no_example
             defn.exported = is_exported
             return defn
         elif self._check(TokenType.TYPE):
             if untested_reason is not None:
                 raise self._error("@untested annotation is only valid on functions")
+            if no_example:
+                raise self._error("@no_example annotation is only valid on functions")
             type_defn = self._parse_type_def()
             if json_attrs is not None:
                 if not isinstance(type_defn, TypeDef):
@@ -214,14 +248,16 @@ class Parser(
                 raise self._error("@json annotation is only valid on type definitions")
             if untested_reason is not None:
                 raise self._error("@untested annotation is only valid on functions")
-            if is_exported:
-                raise self._error("'export' cannot be used with 'import'")
-            return self._parse_import()
+            if no_example:
+                raise self._error("@no_example annotation is only valid on functions")
+            return self._parse_import(exported=is_exported)
         elif self._check(TokenType.TRAIT):
             if json_attrs is not None:
                 raise self._error("@json annotation is only valid on type definitions")
             if untested_reason is not None:
                 raise self._error("@untested annotation is only valid on functions")
+            if no_example:
+                raise self._error("@no_example annotation is only valid on functions")
             if is_exported:
                 raise self._error("'export' on traits is not yet supported")
             return self._parse_trait_def()
@@ -230,6 +266,8 @@ class Parser(
                 raise self._error("@json annotation is only valid on type definitions")
             if untested_reason is not None:
                 raise self._error("@untested annotation is only valid on functions")
+            if no_example:
+                raise self._error("@no_example annotation is only valid on functions")
             if is_exported:
                 raise self._error("'export' cannot be used with 'impl'")
             return self._parse_impl_def()
@@ -238,6 +276,8 @@ class Parser(
                 raise self._error("@json annotation is only valid on type definitions")
             if untested_reason is not None:
                 raise self._error("@untested annotation is only valid on functions")
+            if no_example:
+                raise self._error("@no_example annotation is only valid on functions")
             if is_exported:
                 raise self._error("'export' cannot be used with 'test'")
             return self._parse_test_block()
@@ -246,6 +286,8 @@ class Parser(
                 raise self._error("@json annotation is only valid on type definitions")
             if untested_reason is not None:
                 raise self._error("@untested annotation is only valid on functions")
+            if no_example:
+                raise self._error("@no_example annotation is only valid on functions")
             if is_exported:
                 raise self._error(
                     "'export' on module constants is not yet supported; "
@@ -302,7 +344,7 @@ class Parser(
         )
 
     def _parse_top_level_annotation(self) -> tuple[str, Any]:
-        """Parse a top-level annotation: ``@untested("...")`` or ``@json(...)``."""
+        """Parse a top-level annotation: ``@untested("...")``, ``@no_example``, or ``@json(...)``."""
         self._expect(TokenType.AT)
         name = self._expect(TokenType.IDENTIFIER, "Expected annotation name after '@'")
         if name.value == "untested":
@@ -314,10 +356,18 @@ class Parser(
                 raise self._error("@untested reason string must not be empty")
             self._expect(TokenType.RPAREN, "Expected ')' after reason string")
             return ("untested", str(reason.value))
+        if name.value == "no_example":
+            if self._check(TokenType.LPAREN):
+                raise self._error(
+                    "@no_example does not take arguments; "
+                    'use @untested("reason") to record a reason'
+                )
+            return ("no_example", True)
         if name.value == "json":
             return ("json", self._parse_type_json_options())
         raise self._error(
-            f"Unknown annotation '@{name.value}', expected '@untested' or '@json'"
+            f"Unknown annotation '@{name.value}', "
+            "expected '@untested', '@no_example', or '@json'"
         )
 
     def _parse_type_json_options(self) -> dict[str, str]:
@@ -365,21 +415,97 @@ class Parser(
         self._expect(TokenType.RPAREN, "Expected ')' after @json options")
         return options
 
-    def _parse_import(self) -> ImportStatement:
-        """Parse: import ModuleName [as Alias]"""
+    def _parse_import(self, *, exported: bool = False) -> ImportStatement:
+        """Parse:
+        - ``[export] import ModuleName``
+        - ``import ModuleName as Alias``
+        - ``[export] import ModuleName (item1, item2 as alias2, ...)``
+        """
         location = self._current().location
         self._expect(TokenType.IMPORT)
         name = self._expect(
             TokenType.TYPE_IDENTIFIER, "Expected module name (PascalCase)"
         )
-        alias = None
+        alias: str | None = None
+        items: list[ImportItem] | None = None
         if self._check(TokenType.IDENTIFIER) and self._current().value == "as":
+            if exported:
+                raise self._error(
+                    "Cannot use 'export import' with a module alias; re-export "
+                    "specific items with 'export import Module (item)' or all "
+                    "exports with 'export import Module'"
+                )
             self._advance()  # consume 'as'
             alias_tok = self._expect(
                 TokenType.TYPE_IDENTIFIER, "Expected alias name (PascalCase) after 'as'"
             )
             alias = alias_tok.value
-        return ImportStatement(location=location, module_name=name.value, alias=alias)
+            if self._check(TokenType.LPAREN):
+                raise self._error(
+                    "Cannot combine a module alias ('as') with selective imports '(...)'"
+                )
+        elif self._match(TokenType.LPAREN):
+            if self._check(TokenType.RPAREN):
+                raise self._error(
+                    f"Selective import list for module '{name.value}' cannot be empty"
+                )
+            items = []
+            seen_local: set[str] = set()
+            while True:
+                if self._check(TokenType.IDENTIFIER):
+                    item_tok = self._advance()
+                    is_type_item = False
+                elif self._check(TokenType.TYPE_IDENTIFIER):
+                    item_tok = self._advance()
+                    is_type_item = True
+                else:
+                    raise self._error(
+                        "Expected exported function, type, or constructor name "
+                        f"in selective import from '{name.value}'"
+                    )
+                item_alias: str | None = None
+                if self._check(TokenType.IDENTIFIER) and self._current().value == "as":
+                    self._advance()
+                    if is_type_item:
+                        alias_tok = self._expect(
+                            TokenType.TYPE_IDENTIFIER,
+                            f"Expected PascalCase alias after 'as' for '{item_tok.value}'",
+                        )
+                    else:
+                        alias_tok = self._expect(
+                            TokenType.IDENTIFIER,
+                            f"Expected snake_case alias after 'as' for '{item_tok.value}'",
+                        )
+                    item_alias = str(alias_tok.value)
+                local_name = (
+                    item_alias if item_alias is not None else str(item_tok.value)
+                )
+                if local_name in seen_local:
+                    raise ParseError(
+                        f"Duplicate imported name '{local_name}' in import from '{name.value}'",
+                        item_tok.location,
+                        ErrorCode.PARSE_INVALID_SYNTAX,
+                    )
+                seen_local.add(local_name)
+                items.append(
+                    ImportItem(
+                        name=str(item_tok.value),
+                        alias=item_alias,
+                        location=item_tok.location,
+                    )
+                )
+                if not self._match(TokenType.COMMA):
+                    break
+                if self._check(TokenType.RPAREN):
+                    break
+            self._expect(TokenType.RPAREN, "Expected ')' after selective import list")
+        return ImportStatement(
+            location=location,
+            module_name=name.value,
+            alias=alias,
+            items=items,
+            exported=exported,
+        )
 
     def _parse_test_block(self) -> TestBlock:
         """Parse: test "name" ... end test"""

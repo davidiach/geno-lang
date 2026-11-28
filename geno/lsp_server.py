@@ -1849,6 +1849,7 @@ class GenoLanguageServer:
                         filename=context.filename,
                         modules=context.merged_module_sources(),
                         target=target_name,
+                        example_policy=context.project.example_policy,
                         _module_name=context.module_name,
                         _check_default_run=True,
                         # Diagnostics here land on this URI, so warn only

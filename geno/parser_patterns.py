@@ -319,8 +319,15 @@ class PatternParserMixin(ParserBase):
                 )
             self._expect(TokenType.COLON)
             names.append(name_token.value)
-            patterns.append(self._parse_pattern())
+            if self._check(TokenType.COMMA, TokenType.RPAREN):
+                patterns.append(
+                    VariablePattern(location=name_token.location, name=name_token.value)
+                )
+            else:
+                patterns.append(self._parse_pattern())
             if not self._match(TokenType.COMMA):
+                return names, patterns, False
+            if self._check(TokenType.RPAREN):
                 return names, patterns, False
 
     def _parse_pattern_element(self) -> Pattern:

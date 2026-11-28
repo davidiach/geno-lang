@@ -613,3 +613,25 @@ expected_stdout = "3\n486921\nSGkh\nBytes(486921)\ntrue\n72\n6921\n4142\ntrue\n"
 expected_exit_status = 0
 expected_stderr = ""
 expected_json_value = '{"_tuple": []}'
+
+# Proposal 0028 (Accepted): numeric literals (separators, 0x/0b/0o, scientific),
+# record field shorthand, irrefutable single-constructor let destructuring,
+# selective imports/re-exports, and @no_example.
+[[cases]]
+id = "ergonomics-07"
+path = "programs/ergonomics_07.geno"
+kind = "run"
+targets = [
+    "interpreter",
+    "cli-process",
+    "cli-direct",
+    "cli-json",
+    "python",
+    "js",
+    "js-esm",
+]
+capabilities = ["print"]
+expected_stdout = "api.local:9000:65938\napi.local:8443:65938\n0.001:150.0\n"
+expected_exit_status = 0
+expected_stderr = ""
+expected_json_value = '{"_tuple": []}'
