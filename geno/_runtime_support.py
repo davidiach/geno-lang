@@ -7239,8 +7239,10 @@ def bytes_to_utf8(data: Any) -> Any:
     raw = _require_bytes("bytes_to_utf8", data)
     try:
         text = raw.decode("utf-8", errors="strict")
-    except UnicodeDecodeError as exc:
-        return Err(f"bytes_to_utf8: {exc}")
+    except UnicodeDecodeError:
+        # Fixed text, not the host decoder's message: the `Err` is a value
+        # the program can observe, so it must match the JavaScript backend.
+        return Err("bytes_to_utf8: invalid UTF-8 encoding")
     _check_string_result_size("bytes_to_utf8", len(text))
     return Ok(text)
 

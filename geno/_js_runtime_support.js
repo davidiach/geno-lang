@@ -3286,7 +3286,9 @@ function bytes_to_utf8(data) {
     try {
         text = new globalThis.TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(raw);
     } catch (e) {
-        return Err("bytes_to_utf8: " + (e && e.message ? e.message : _GENO_STRING(e)));
+        // Fixed text, not the host decoder's message: the `Err` is a value
+        // the program can observe, so it must match the Python backends.
+        return Err("bytes_to_utf8: invalid UTF-8 encoding");
     }
     _checkStringResultSize("bytes_to_utf8", _stringLength(text));
     return Ok(text);

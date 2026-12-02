@@ -630,6 +630,13 @@ package version stays 0.6.0, and the Draft
 
 ### Fixed
 
+- `bytes_to_utf8` returns the same `Err` on every backend for bytes that are
+  not valid UTF-8: `bytes_to_utf8: invalid UTF-8 encoding`. The text used to
+  be the host decoder's exception message, so it differed between the
+  interpreter and compiled Python (`'utf-8' codec can't decode byte 0xff in
+  position 0: invalid start byte`) and compiled JavaScript (`The encoded data
+  was not valid for encoding utf-8`), and so did `percent_decode` in
+  `Url.geno`, which returns it.
 - Compiled JavaScript: a `Unit` function that ended without a `return`
   yielded a value that did not equal `()`, so `nothing() == ()` was `false`
   there and `true` on the interpreter and in compiled Python. Found by

@@ -4114,8 +4114,12 @@ def builtin_bytes_to_utf8(
     raw = _require_bytes("bytes_to_utf8", data)
     try:
         text = raw.decode("utf-8", errors="strict")
-    except UnicodeDecodeError as exc:
-        return ConstructorValue("Err", {"error": f"bytes_to_utf8: {exc}"})
+    except UnicodeDecodeError:
+        # Fixed text, not the host decoder's message: the `Err` is a value
+        # the program can observe, so it must match the JavaScript backend.
+        return ConstructorValue(
+            "Err", {"error": "bytes_to_utf8: invalid UTF-8 encoding"}
+        )
     limit = _effective_max_collection_size(max_collection_size)
     _check_result_string_size("bytes_to_utf8", len(text), limit)
     return ConstructorValue("Ok", {"value": text})
