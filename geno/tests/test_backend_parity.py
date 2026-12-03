@@ -2786,6 +2786,79 @@ class TestBackendParity:
         )
 
     @pytest.mark.skipif(not HAS_NODE, reason="Node.js not available")
+    def test_parse_float_accepts_only_ascii_digits_across_backends(self):
+        """Like `parse_int`, `parse_float` reads `0`-`9` only.
+
+        The Python backends used to accept every Unicode decimal digit
+        (Arabic-Indic, fullwidth, Devanagari, ...) and JavaScript none.
+        """
+        rejected = ["١.٥", "１.５", "१२", "1.٥", "٥.1", "-٣", ".٥", "٣."]
+        accepted = ["1.5", "12", "-3", ".5", "3."]
+        lines = "\n".join(
+            f'            print(to_string(parse_float("{text}")))'
+            for text in [*rejected, *accepted]
+        )
+        source = f"""
+        func main() -> Unit
+{lines}
+            return ()
+        end func
+        """
+
+        _assert_expected_backend_outputs(
+            label="parse_float ASCII digits",
+            context=source,
+            expected=(
+                "None\n" * len(rejected)
+                + "Some(value: 1.5)\nSome(value: 12.0)\nSome(value: -3.0)\n"
+                + "Some(value: 0.5)\nSome(value: 3.0)\n"
+            ),
+            interp_out=_interpreter_output(source),
+            py_out=_compiled_python_output(source),
+            js_out=_compiled_js_output(source),
+        )
+
+    @pytest.mark.skipif(not HAS_NODE, reason="Node.js not available")
+    def test_parse_int_and_parse_float_trim_like_string_trim_across_backends(self):
+        """Both parsers trim exactly what `string_trim` trims, then parse.
+
+        JavaScript used to trim with `String.prototype.trim`, which keeps
+        U+001C-U+001F and U+0085 and removes U+FEFF, the opposite of
+        `string_trim`. The interpreter's `parse_float` also rejected the
+        U+001C-U+001F it had just trimmed.
+        """
+        trimmed = [
+            *[9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760],
+            *[8192, 8202, 8232, 8233, 8239, 8287, 12288],
+        ]
+        # U+180E, U+200B and U+FEFF are not whitespace to `string_trim`.
+        kept = [6158, 8203, 65279]
+        code_points = ", ".join(str(cp) for cp in [*trimmed, *kept])
+        source = f"""
+        func main() -> Unit
+            for cp in [{code_points}] do
+                let pad = from_char_code(cp)
+                print(to_string(parse_int(pad + "42" + pad)))
+                print(to_string(parse_float(pad + "1.5" + pad)))
+                print(string_trim(pad + "42" + pad) == "42")
+            end for
+            return ()
+        end func
+        """
+
+        _assert_expected_backend_outputs(
+            label="parse_int/parse_float trimming",
+            context=source,
+            expected=(
+                "Some(value: 42)\nSome(value: 1.5)\ntrue\n" * len(trimmed)
+                + "None\nNone\nfalse\n" * len(kept)
+            ),
+            interp_out=_interpreter_output(source),
+            py_out=_compiled_python_output(source),
+            js_out=_compiled_js_output(source),
+        )
+
+    @pytest.mark.skipif(not HAS_NODE, reason="Node.js not available")
     def test_nested_field_write_does_not_reach_aliased_sibling(self):
         """Fields that held one value are independent after a snapshot (#129)."""
         source = """

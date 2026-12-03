@@ -1812,15 +1812,18 @@ function multiply(a, b) { return _safe_mul(a, b); }
 // Conversions
 // =============================================================================
 
-function _isDecimalIntString(s) { return /^-?[0-9]+$/.test(s.trim()); }
+// parse_int and parse_float trim what string_trim trims (Python str.strip),
+// not String.prototype.trim: that keeps U+001C-U+001F and U+0085 and removes
+// U+FEFF, so the same text parsed differently on the Python backends.
+function _isDecimalIntString(trimmed) { return /^-?[0-9]+$/.test(trimmed); }
 
 function parse_int(s) {
     if (typeof s !== 'string' || s.length === 0) return None_;
     if (_stringLength(s) > 1000) {
         throw new Error("parse_int: input string too long (max 1000 characters)");
     }
-    const trimmed = s.trim();
-    if (!_isDecimalIntString(s)) return None_;
+    const trimmed = _trimPythonWhitespace(s, true, true);
+    if (!_isDecimalIntString(trimmed)) return None_;
     let parsed;
     try {
         parsed = BigInt(trimmed);
@@ -1836,8 +1839,8 @@ function parse_float(s) {
     if (_stringLength(s) > 1000) {
         throw new Error("parse_float: input string too long (max 1000 characters)");
     }
-    const trimmed = s.trim();
-    if (!/^-?(\d+\.?\d*|\.\d+)$/.test(trimmed)) return None_;
+    const trimmed = _trimPythonWhitespace(s, true, true);
+    if (!/^-?(?:[0-9]+\.?[0-9]*|\.[0-9]+)$/.test(trimmed)) return None_;
     const n = parseFloat(trimmed);
     if (!_GENO_NUMBER.isFinite(n)) return None_;
     return Some(n);

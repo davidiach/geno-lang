@@ -34,6 +34,9 @@ from .values import (
 )
 
 _DECIMAL_INT_RE = re.compile(r"^-?[0-9]+$")
+# ASCII digits only, like _DECIMAL_INT_RE: `\d` would also match every other
+# Unicode decimal digit, which `float()` accepts and JavaScript does not.
+_DECIMAL_FLOAT_RE = re.compile(r"^-?(?:[0-9]+\.?[0-9]*|\.[0-9]+)$")
 
 DEFAULT_MAX_COLLECTION_SIZE = 10_000_000
 _MAX_SAFE_JS_INT = 2**53 - 1
@@ -362,10 +365,14 @@ def builtin_parse_float(s: str) -> ConstructorValue:
         raise RuntimeError(f"parse_float expects string, got {type(s).__name__}")
     if len(s) > 1000:
         raise RuntimeError("parse_float: input string too long (max 1000 characters)")
-    if not re.match(r"^-?(\d+\.?\d*|\.\d+)$", s.strip()):
+    # Validate and convert the same trimmed text. `float()` strips less than
+    # `str.strip()` does (not U+001C-U+001F), so given `s` it would reject
+    # input that passes the check.
+    trimmed = s.strip()
+    if _DECIMAL_FLOAT_RE.fullmatch(trimmed) is None:
         return ConstructorValue("None", {})
     try:
-        value = float(s)
+        value = float(trimmed)
     except ValueError:
         return ConstructorValue("None", {})
     if not math.isfinite(value):
