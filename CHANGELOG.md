@@ -630,6 +630,26 @@ package version stays 0.6.0, and the Draft
 
 ### Fixed
 
+- `bytes_to_utf8` returns the same `Err` on every backend for bytes that are
+  not valid UTF-8: `bytes_to_utf8: invalid UTF-8 encoding`. The text used to
+  be the host decoder's exception message, so it differed between the
+  interpreter and compiled Python (`'utf-8' codec can't decode byte 0xff in
+  position 0: invalid start byte`) and compiled JavaScript (`The encoded data
+  was not valid for encoding utf-8`), and so did `percent_decode` in
+  `Url.geno`, which returns it.
+- `parse_int` and `parse_float` accept the same text on every backend: both
+  trim what `string_trim` trims, then read ASCII digits only.
+  - `parse_float` no longer accepts other Unicode decimal digits on the
+    interpreter and in compiled Python: `parse_float("١.٥")` and
+    `parse_float("１.５")` were `Some(1.5)` there and `None` in compiled
+    JavaScript, and are now `None` everywhere, as `parse_int` already was.
+  - Compiled JavaScript trimmed with `String.prototype.trim`, so text padded
+    with U+001C-U+001F or U+0085 was `None` there and parsed on the Python
+    backends, and text with a leading or trailing U+FEFF (a byte-order mark)
+    parsed there and was `None` on the Python backends. JavaScript now
+    matches the Python backends in both cases.
+  - The interpreter's `parse_float` returned `None` for text padded with
+    U+001C-U+001F, which compiled Python parsed; it now parses it too.
 - Compiled JavaScript: a `Unit` function that ended without a `return`
   yielded a value that did not equal `()`, so `nothing() == ()` was `false`
   there and `true` on the interpreter and in compiled Python. Found by

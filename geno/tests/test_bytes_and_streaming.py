@@ -256,6 +256,42 @@ end func
 
 
 @pytest.mark.parametrize("run", BACKENDS)
+def test_bytes_to_utf8_error_text_is_the_same_on_every_backend(run: Any) -> None:
+    """The `Err` of a pure builtin is a value programs can match and print.
+
+    `bytes_to_utf8` used to put the host decoder's exception message in it,
+    so the same bytes gave different text on Python and on JavaScript.
+    """
+    # Invalid start byte, stray continuation byte, truncated sequence, bad
+    # continuation, UTF-16 surrogate, overlong encoding, above U+10FFFF, and
+    # an invalid byte after valid text.
+    cases = [
+        "ff",
+        "80",
+        "e282",
+        "e228a1",
+        "eda080",
+        "c080",
+        "f4908080",
+        "6162ff",
+    ]
+    lines = "\n".join(
+        f'    print(to_string(bytes_to_utf8(result_unwrap(bytes_from_hex("{c}")))))'
+        for c in cases
+    )
+    source = f"""
+func main() -> Unit with io
+{lines}
+    print(to_string(bytes_to_utf8(result_unwrap(bytes_from_hex("e282ac")))))
+end func
+"""
+    assert run(source).splitlines() == [
+        *['Err(error: "bytes_to_utf8: invalid UTF-8 encoding")'] * len(cases),
+        'Ok(value: "€")',
+    ]
+
+
+@pytest.mark.parametrize("run", BACKENDS)
 def test_bytes_ordering_equality_maps_sets_and_sorting(run: Any) -> None:
     source = """
 func main() -> Unit with io
