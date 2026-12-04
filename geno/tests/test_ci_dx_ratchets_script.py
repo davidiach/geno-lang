@@ -524,6 +524,21 @@ def test_agent_text_surface_reports_dead_references(tmp_path: Path) -> None:
     ]
 
 
+def test_agent_text_checks_make_commands_but_ignores_prose(tmp_path: Path) -> None:
+    (tmp_path / "Makefile").write_text("lint:\n\ttrue\n", encoding="utf-8")
+    (tmp_path / "CONTRIBUTING.md").write_text(
+        "Please make sure the tests pass before you make a pull request.\n"
+        "Run `make lint` and `make missing-inline`.\n\n"
+        "```bash\n# make sure lint passes\nmake lint && make missing-fenced\n```\n",
+        encoding="utf-8",
+    )
+
+    assert ratchets.check_agent_text_surface(tmp_path) == [
+        "CONTRIBUTING.md names a make target that does not exist: missing-fenced",
+        "CONTRIBUTING.md names a make target that does not exist: missing-inline",
+    ]
+
+
 def test_agent_text_surface_reports_unknown_local_ci_mode(
     tmp_path: Path, monkeypatch
 ) -> None:

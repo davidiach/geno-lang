@@ -19,7 +19,7 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Sequence
+from typing import Iterator, Sequence
 
 COMMIT_TYPES = ("feat", "fix", "docs", "test", "refactor", "perf", "ci", "chore")
 SUBJECT_PATTERN = re.compile(
@@ -28,9 +28,14 @@ SUBJECT_PATTERN = re.compile(
 # Subjects git writes itself.
 GENERATED_SUBJECT_PREFIXES = ("Merge ", "Revert ", "fixup! ", "squash! ", "amend! ")
 
-VALIDATION_HEADING = re.compile(r"^#{1,6}\s*Local Validation\s*$", re.M | re.I)
-NEXT_HEADING = re.compile(r"^#{1,6}\s", re.M)
-FENCED_BLOCK = re.compile(r"```[^\n]*\n(.*?)```", re.S)
+HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)\s*$")
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+FIELD_LABEL = re.compile(
+    r"^(commands?|results?|skipped checks(?: or local environment constraints)?)"
+    r"(?:\s*:\s*(.*)|$)",
+    re.I,
+)
+INLINE_RECORD = re.compile(r"^(?:[-*+] |\d+[.)] )?`([^`]+)`(.*)$")
 TEMPLATE_PLACEHOLDERS = (
     "<paste local validation results here>",
     "<changed-paths...>",
@@ -51,26 +56,78 @@ def subject_errors(subject: str) -> list[str]:
     ]
 
 
+def _markdown_blocks(body: str) -> Iterator[tuple[str, str]]:
+    """Yield heading markers, complete fenced blocks, and ordinary text lines."""
+    lines = iter(body.splitlines())
+    for line in lines:
+        if fence := FENCE.match(line):
+            marker = fence[1]
+            block: list[str] = []
+            for inner in lines:
+                closing = FENCE.match(inner)
+                if closing and closing[1].startswith(marker) and not closing[2].strip():
+                    yield "code", "\n".join(block)
+                    break
+                block.append(inner)
+        elif heading := HEADING.match(line):
+            yield heading[1], re.sub(r"\s+#+$", "", heading[2])
+        else:
+            yield "text", line.strip()
+
+
 def body_errors(body: str) -> list[str]:
-    """Return why *body* does not record local validation."""
-    heading = VALIDATION_HEADING.search(body)
-    if heading is None:
+    """Check the template fields or inline command/outcome records."""
+    level = 0
+    field = ""
+    recorded: set[str] = set()
+    placeholders: set[str] = set()
+    for kind, content in _markdown_blocks(body):
+        if kind.startswith("#"):
+            if not level and content.casefold() == "local validation":
+                level = len(kind)
+                continue
+            if level and len(kind) <= level:
+                break
+        if not level:
+            continue
+        placeholders.update(item for item in TEMPLATE_PLACEHOLDERS if item in content)
+
+        if kind != "code":
+            label = FIELD_LABEL.fullmatch(content.replace("**", ""))
+            if label:
+                field = label[1].lower().split()[0].removesuffix("s")
+                content = label[2] or ""
+            elif kind.startswith("#"):
+                field = ""
+                continue
+
+        if not content.strip() or field == "skipped":
+            continue
+        if field == "result":
+            recorded.add("result")
+        elif field == "command" or kind == "code":
+            # A fenced command followed by "Results: ..." is also common.
+            if any(
+                line.strip() and not line.lstrip().startswith("#")
+                for line in content.splitlines()
+            ):
+                recorded.add("command")
+        elif inline := INLINE_RECORD.fullmatch(content):
+            recorded.add("command")
+            if any(char.isalnum() for char in inline[2]):
+                recorded.add("result")
+
+    if not level:
         return ["pull request body has no `Local Validation` section"]
-
-    following = NEXT_HEADING.search(body, heading.end())
-    section = body[heading.end() : following.start() if following else None]
-
     errors = [
-        f"`Local Validation` still contains the template placeholder {placeholder}"
-        for placeholder in TEMPLATE_PLACEHOLDERS
-        if placeholder in section
+        f"`Local Validation` still contains the template placeholder {item}"
+        for item in sorted(placeholders)
     ]
-    blocks = [block.strip() for block in FENCED_BLOCK.findall(section)]
-    if not any(blocks):
-        errors.append(
-            "`Local Validation` lists no commands: put the commands you ran "
-            "and their results in fenced blocks"
-        )
+    for name in ("command", "result"):
+        if name not in recorded:
+            errors.append(
+                f"`Local Validation` lists no {name}s: fill in the {name}s field"
+            )
     return errors
 
 

@@ -627,11 +627,15 @@ def check_contribution_policy_surface(root: Path = ROOT) -> list[str]:
     return errors
 
 
-def _documented_repo_paths(text: str, root: Path) -> list[str]:
-    """Return repo paths named in backticks or fenced blocks of *text*."""
-    top_level = {child.name for child in root.iterdir()}
+def _documented_code_spans(text: str) -> list[str]:
     spans = re.findall(r"```[^\n]*\n(.*?)```", text, flags=re.S)
     spans += re.findall(r"`([^`\n]+)`", re.sub(r"```.*?```", "", text, flags=re.S))
+    return spans
+
+
+def _documented_repo_paths(spans: list[str], root: Path) -> list[str]:
+    """Return repo paths named in backticks or fenced blocks."""
+    top_level = {child.name for child in root.iterdir()}
     paths: list[str] = []
     for span in spans:
         for token in span.split():
@@ -652,8 +656,9 @@ def _documented_repo_paths(text: str, root: Path) -> list[str]:
     return paths
 
 
-def _documented_make_targets(text: str) -> list[str]:
-    return sorted(set(re.findall(r"\bmake ([a-z][a-z0-9-]*)", text)))
+def _documented_make_targets(spans: list[str]) -> list[str]:
+    command = r"(?:^|&&|\|\||;)[ \t]*(?:\$[ \t]+)?make[ \t]+([a-z][a-z0-9-]*)"
+    return sorted({name for span in spans for name in re.findall(command, span, re.M)})
 
 
 def _documented_local_ci_modes(text: str) -> list[str]:
@@ -699,12 +704,13 @@ def check_agent_text_surface(root: Path = ROOT) -> list[str]:
         if not path.exists():
             continue
         text = path.read_text(encoding="utf-8")
-        for documented in _documented_repo_paths(text, root):
+        spans = _documented_code_spans(text)
+        for documented in _documented_repo_paths(spans, root):
             if not (root / documented).exists():
                 errors.append(
                     f"{relative} names a path that does not exist: {documented}"
                 )
-        for target in _documented_make_targets(text):
+        for target in _documented_make_targets(spans):
             if target not in make_targets:
                 errors.append(
                     f"{relative} names a make target that does not exist: {target}"

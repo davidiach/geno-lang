@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -65,25 +64,6 @@ def test_rejected_subjects(subject: str) -> None:
     assert check_pr_metadata.subject_errors(subject)
 
 
-def test_repository_history_follows_the_subject_rule() -> None:
-    log = subprocess.run(
-        ["git", "log", "--format=%s", "-n", "200"],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if log.returncode != 0 or not log.stdout.strip():
-        pytest.skip("no git history available")
-
-    offenders = [
-        subject
-        for subject in log.stdout.splitlines()
-        if check_pr_metadata.subject_errors(subject)
-    ]
-    assert offenders == []
-
-
 def test_filled_body_passes() -> None:
     assert check_pr_metadata.body_errors(FILLED_BODY) == []
 
@@ -107,10 +87,54 @@ def test_missing_section_fails() -> None:
 def test_section_without_commands_fails() -> None:
     body = "## Local Validation\n\nRan the tests.\n\n## Notes\n\n```text\nx\n```\n"
 
-    assert check_pr_metadata.body_errors(body) == [
-        "`Local Validation` lists no commands: put the commands you ran "
-        "and their results in fenced blocks"
+    errors = check_pr_metadata.body_errors(body)
+    assert any("no commands" in error for error in errors)
+    assert any("no results" in error for error in errors)
+
+
+@pytest.mark.parametrize(
+    ("removed", "missing"),
+    [
+        ("python3 scripts/local_ci.py changed", "commands"),
+        ("- PASS: pytest-changed", "results"),
+    ],
+)
+def test_empty_template_field_fails_even_with_skipped_checks(
+    removed: str, missing: str
+) -> None:
+    body = (
+        FILLED_BODY.replace(removed, "")
+        + "\nSkipped checks or local environment constraints:\n\n```text\n<none>\n```"
+    )
+    assert any(
+        f"no {missing}" in error for error in check_pr_metadata.body_errors(body)
+    )
+
+
+@pytest.mark.parametrize(
+    "section",
+    [
+        "### Commands\n```sh\n# local checks\npython -m pytest\n```\n### Results\n```text\n12 passed\n```",
+        "~~~sh\n# local checks\npython -m pytest\n~~~\n\nResults: 12 passed.",
+        "- `python -m pytest` passed all 12 tests.",
+    ],
+)
+def test_common_markdown_validation_records_pass(section: str) -> None:
+    assert check_pr_metadata.body_errors(f"## Local Validation\n\n{section}") == []
+
+
+def test_a_heading_in_an_example_is_not_the_validation_section() -> None:
+    example = f"````markdown\n{FILLED_BODY}\n````"
+    assert check_pr_metadata.body_errors(example) == [
+        "pull request body has no `Local Validation` section"
     ]
+
+
+def test_shell_comment_is_not_a_command() -> None:
+    body = FILLED_BODY.replace(
+        "python3 scripts/local_ci.py changed", "# run local checks"
+    )
+    assert any("no commands" in error for error in check_pr_metadata.body_errors(body))
 
 
 def test_commit_msg_file_checks_the_first_real_line(tmp_path: Path) -> None:

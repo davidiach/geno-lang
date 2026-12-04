@@ -88,8 +88,9 @@ def test_check_rejects_the_foreign_spelling(rule: str) -> None:
 
 
 def test_integer_division_truncates() -> None:
-    source = (
-        "func half(n: Int) -> Int\n    example 7 -> 3\n    return n / 2\nend func\n"
+    result = geno.run(
+        "func main() -> List[Int]\n    return [7 / 2, -7 / 2]\nend func\n"
     )
 
-    assert geno.check(source).ok
+    assert result.ok, result.diagnostics
+    assert result.value == [3, -3]

@@ -1,5 +1,6 @@
 """Tests for the local CI workflow helper."""
 
+import os
 import subprocess
 import sys
 
@@ -308,15 +309,14 @@ class TestRunSteps:
 def _repo_files() -> list[str]:
     """Tracked files only: untracked build output is not part of the repo."""
     result = subprocess.run(
-        ["git", "ls-files"],
+        ["git", "ls-files", "-z"],
         cwd=local_ci.REPO_ROOT,
         capture_output=True,
-        text=True,
         check=False,
     )
-    if result.returncode != 0 or not result.stdout.strip():
+    if result.returncode != 0 or not result.stdout:
         pytest.skip("no git index available")
-    return result.stdout.splitlines()
+    return [os.fsdecode(path) for path in result.stdout.split(b"\0") if path]
 
 
 class TestSubsystemTable:
@@ -348,7 +348,7 @@ class TestSubsystemTable:
             for target in subsystem.tests:
                 assert (local_ci.REPO_ROOT / target).is_file(), target
             for check in subsystem.checks:
-                script = local_ci.CHECK_COMMANDS[check][0]
+                script = local_ci.CHECK_COMMANDS[check][1]
                 assert (local_ci.REPO_ROOT / script).is_file(), script
 
     def test_subsystem_names_are_unique(self):
@@ -418,6 +418,50 @@ class TestBuildChangedSteps:
 
         assert "ci-dx-ratchets" in [step.name for step in steps]
 
+    def test_deleted_production_python_selects_debt_ratchets(self):
+        steps = local_ci.build_changed_steps(["geno/parser_obsolete.py"])
+        assert "ci-dx-ratchets" in [step.name for step in steps]
+        assert "ruff-check-changed" not in [step.name for step in steps]
+
+    @pytest.mark.parametrize(
+        ("path", "targets"),
+        [
+            (
+                "geno/tests/golden/typechecker/call_named_args_ok.expected",
+                ["test_typechecker_semantic_golden.py"],
+            ),
+            (
+                "geno/tests/fuzzing/arith.py",
+                ["test_backend_parity.py", "test_differential_fuzzing.py"],
+            ),
+            (
+                "geno/lsp_server.py",
+                [
+                    "test_lsp.py",
+                    "test_lsp_cache.py",
+                    "test_lsp_helpers.py",
+                    "test_lsp_typed.py",
+                ],
+            ),
+        ],
+    )
+    def test_shared_inputs_run_their_consumer_suites(self, path, targets):
+        steps = local_ci.build_changed_steps([path])
+        pytest_command = next(
+            step for step in steps if step.name == "pytest-changed"
+        ).command
+        for filename in targets:
+            assert f"geno/tests/{filename}" in pytest_command
+
+    def test_vscode_only_runs_its_extension_gate(self):
+        steps = local_ci.build_changed_steps(["vscode-geno/src/extension.ts"])
+        gate = next(step for step in steps if step.name == "release-gate-vscode")
+        assert gate.command == ("bash", "scripts/release-gate-vscode.sh")
+        assert gate.env["PYTHON"] == sys.executable
+        assert "release-gate-vscode" not in [
+            step.name for step in local_ci.build_changed_steps(["geno/formatter.py"])
+        ]
+
     def test_test_only_change_skips_the_debt_ratchets(self):
         steps = local_ci.build_changed_steps(["geno/tests/test_lexer.py"])
 
@@ -466,10 +510,27 @@ class TestBuildChangedSteps:
 
         assert "tests-accompany-change" not in [step.name for step in steps]
 
-    def test_top_level_example_change_checks_examples(self):
-        steps = local_ci.build_changed_steps(["examples/fibonacci.geno"])
+    def test_standalone_examples_check_the_actual_changed_files(self):
+        paths = ["examples/fibonacci.geno", "examples/apps/calculator.geno"]
+        steps = local_ci.build_changed_steps(paths)
+        assert [
+            step.command[-1]
+            for step in steps
+            if step.command and step.command[1:4] == ("-m", "geno", "check")
+        ] == sorted(paths)
 
-        assert steps[-1].name == "examples-check"
+    def test_nested_example_edits_check_the_manifest_project_once(self):
+        project = "examples/apps/geno-check"
+        paths = [
+            f"{project}/{name}"
+            for name in ("geno.toml", "CsvRules.geno", "Removed.geno")
+        ]
+        steps = local_ci.build_changed_steps(paths)
+        assert [
+            step.command
+            for step in steps
+            if step.command and step.command[1:4] == ("-m", "geno", "check")
+        ] == [(sys.executable, "-m", "geno", "check", project)]
 
     def test_deleted_path_still_selects_its_subsystem(self):
         steps = local_ci.build_changed_steps(["geno/std/Removed.geno"])
@@ -524,6 +585,22 @@ class TestChangedPaths:
             "staged.py",
             "untracked.py",
         ]
+
+    def test_includes_both_sides_of_rename_and_preserves_git_path_names(
+        self, tmp_path, monkeypatch
+    ):
+        git = self._repo(tmp_path, monkeypatch)
+        renamed = "renamed-é.py"
+        git("mv", "kept.py", renamed)
+        untracked = "new-é.py"
+        (tmp_path / untracked).write_text("x = 0\n")
+        expected = ["kept.py", renamed, untracked]
+        if os.name != "nt":
+            # A newline is part of one POSIX filename, not a path separator.
+            newline = "new\nfile.py"
+            (tmp_path / newline).touch()
+            expected.append(newline)
+        assert local_ci.changed_paths("HEAD") == sorted(expected)
 
     def test_explicit_base_overrides_the_default(self, tmp_path, monkeypatch):
         git = self._repo(tmp_path, monkeypatch)

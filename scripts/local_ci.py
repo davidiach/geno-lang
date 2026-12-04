@@ -50,18 +50,23 @@ class Subsystem:
 
 # Validators a subsystem can ask for, in the order `changed` mode runs them.
 CHECK_COMMANDS: dict[str, tuple[str, ...]] = {
-    "prelude-bindings": ("scripts/update_prelude_bindings.py", "--check"),
-    "builtin-parity": ("scripts/validate_builtin_parity.py",),
-    "validate-spec": ("scripts/validate_spec.py",),
-    "validate-supported-targets": ("scripts/validate_supported_targets.py",),
-    "seeded-mistakes": ("scripts/seeded_mistakes.py", "--check"),
-    "security-bounty": ("scripts/security_bounty.py",),
-    "selfhost-parity": ("scripts/check_selfhost_parity.py",),
-    "version-alignment": ("scripts/check_version_alignment.py",),
-    "validate-dependencies": ("scripts/validate_dependencies.py",),
-    "validate-benchmark": ("scripts/validate_benchmark.py", "--strict-budgets"),
-    "anytype-recovery-ratchet": ("scripts/check_anytype_recovery.py",),
-    "ci-dx-ratchets": ("scripts/check_ci_dx_ratchets.py",),
+    "prelude-bindings": (PYTHON_BIN, "scripts/update_prelude_bindings.py", "--check"),
+    "builtin-parity": (PYTHON_BIN, "scripts/validate_builtin_parity.py"),
+    "validate-spec": (PYTHON_BIN, "scripts/validate_spec.py"),
+    "validate-supported-targets": (PYTHON_BIN, "scripts/validate_supported_targets.py"),
+    "seeded-mistakes": (PYTHON_BIN, "scripts/seeded_mistakes.py", "--check"),
+    "security-bounty": (PYTHON_BIN, "scripts/security_bounty.py"),
+    "selfhost-parity": (PYTHON_BIN, "scripts/check_selfhost_parity.py"),
+    "version-alignment": (PYTHON_BIN, "scripts/check_version_alignment.py"),
+    "validate-dependencies": (PYTHON_BIN, "scripts/validate_dependencies.py"),
+    "validate-benchmark": (
+        PYTHON_BIN,
+        "scripts/validate_benchmark.py",
+        "--strict-budgets",
+    ),
+    "anytype-recovery-ratchet": (PYTHON_BIN, "scripts/check_anytype_recovery.py"),
+    "ci-dx-ratchets": (PYTHON_BIN, "scripts/check_ci_dx_ratchets.py"),
+    "release-gate-vscode": ("bash", "scripts/release-gate-vscode.sh"),
 }
 
 SUBSYSTEMS: tuple[Subsystem, ...] = (
@@ -219,7 +224,6 @@ SUBSYSTEMS: tuple[Subsystem, ...] = (
             "geno/_cli_format.py",
             "geno/cli/*",
             "geno/formatter.py",
-            "geno/lsp_*.py",
             "geno/package_*.py",
             "geno/packages.json",
             "geno/project_*.py",
@@ -232,7 +236,6 @@ SUBSYSTEMS: tuple[Subsystem, ...] = (
             "geno/doc_generator.py",
             "geno/migrate.py",
             "geno/py.typed",
-            "vscode-geno/*",
         ),
         tests=(
             "geno/tests/test_cli.py",
@@ -240,10 +243,27 @@ SUBSYSTEMS: tuple[Subsystem, ...] = (
             "geno/tests/test_tooling.py",
             "geno/tests/test_test_runner.py",
             "geno/tests/test_project_resolution_consistency.py",
+        ),
+        checks=("version-alignment",),
+    ),
+    Subsystem(
+        name="lsp",
+        patterns=("geno/lsp_*.py",),
+        tests=(
+            "geno/tests/test_lsp.py",
+            "geno/tests/test_lsp_cache.py",
+            "geno/tests/test_lsp_helpers.py",
+            "geno/tests/test_lsp_typed.py",
+        ),
+    ),
+    Subsystem(
+        name="vscode",
+        patterns=("vscode-geno/*", "scripts/release-gate-vscode.sh"),
+        tests=(
             "geno/tests/test_vscode_extension_manifest.py",
             "geno/tests/test_vscode_snippets.py",
         ),
-        checks=("version-alignment",),
+        checks=("version-alignment", "release-gate-vscode"),
     ),
     Subsystem(
         name="stdlib",
@@ -369,13 +389,19 @@ SUBSYSTEMS: tuple[Subsystem, ...] = (
         ),
         checks=("version-alignment", "validate-dependencies", "ci-dx-ratchets"),
     ),
-    # A changed test file is run as itself; fixtures ride with their suite.
+    # Changed tests run directly. Fixtures and support modules run their consumers.
+    Subsystem(name="tests", patterns=("geno/tests/test_*.py",)),
     Subsystem(
-        name="tests",
-        patterns=(
-            "geno/tests/test_*.py",
-            "geno/tests/golden/*",
-            "geno/tests/fuzzing/*",
+        name="typechecker-goldens",
+        patterns=("geno/tests/golden/typechecker/*",),
+        tests=("geno/tests/test_typechecker_semantic_golden.py",),
+    ),
+    Subsystem(
+        name="fuzzing",
+        patterns=("geno/tests/fuzzing/*",),
+        tests=(
+            "geno/tests/test_differential_fuzzing.py",
+            "geno/tests/test_backend_parity.py",
         ),
     ),
 )
@@ -635,17 +661,18 @@ def is_unvalidated(path: str) -> bool:
     return _matches(path.replace("\\", "/"), UNVALIDATED_PATTERNS)
 
 
-def _git_lines(*args: str) -> list[str]:
+def _git_output(*args: str) -> bytes:
     result = subprocess.run(  # noqa: S603
         ("git", *args),  # noqa: S607
         cwd=REPO_ROOT,
         capture_output=True,
-        text=True,
         check=False,
     )
     if result.returncode != 0:
-        raise ValueError(f"git {' '.join(args)} failed: {result.stderr.strip()}")
-    return [line for line in result.stdout.splitlines() if line]
+        raise ValueError(
+            f"git {' '.join(args)} failed: {os.fsdecode(result.stderr).strip()}"
+        )
+    return result.stdout
 
 
 def _default_base_ref() -> str:
@@ -663,10 +690,48 @@ def _default_base_ref() -> str:
 
 def changed_paths(base: str | None = None) -> list[str]:
     """List paths that differ from the merge base with *base*, plus untracked."""
-    merge_base = _git_lines("merge-base", base or _default_base_ref(), "HEAD")[0]
-    tracked = _git_lines("diff", "--name-only", merge_base)
-    untracked = _git_lines("ls-files", "--others", "--exclude-standard")
-    return sorted({*tracked, *untracked})
+    merge_base = (
+        _git_output("merge-base", base or _default_base_ref(), "HEAD")
+        .decode("ascii")
+        .strip()
+    )
+    # Both sides of a rename can contribute tests. NUL records preserve Git paths
+    # containing non-ASCII characters, embedded newlines or quotes.
+    tracked = _git_output("diff", "--no-renames", "--name-only", "-z", merge_base)
+    untracked = _git_output("ls-files", "--others", "--exclude-standard", "-z")
+    return sorted(
+        {os.fsdecode(path) for path in (tracked + untracked).split(b"\0") if path}
+    )
+
+
+def _changed_example_steps(paths: Sequence[str]) -> list[Step]:
+    """Type-check an example project once, or its changed standalone files."""
+    targets: set[Path] = set()
+    for path in paths:
+        relative = Path(path)
+        if not relative.parts or relative.parts[0] != "examples":
+            continue
+        if relative.suffix != ".geno" and relative.name != "geno.toml":
+            continue
+        project = next(
+            (
+                parent
+                for parent in relative.parents
+                if parent != Path(".") and (REPO_ROOT / parent / "geno.toml").is_file()
+            ),
+            None,
+        )
+        if project is not None:
+            targets.add(project)
+        elif (REPO_ROOT / relative).is_file():
+            targets.add(relative)
+    return [
+        Step(
+            name=f"example-check {target.as_posix()}",
+            command=(PYTHON_BIN, "-m", "geno", "check", target.as_posix()),
+        )
+        for target in sorted(targets)
+    ]
 
 
 def build_changed_steps(paths: Sequence[str]) -> list[Step]:
@@ -703,7 +768,7 @@ def build_changed_steps(paths: Sequence[str]) -> list[Step]:
     # The debt budgets count every production Python file, so a new untyped
     # function or broad handler anywhere moves them.
     if any(
-        path.endswith(".py") and not _matches(path, TEST_PATTERNS) for path in existing
+        path.endswith(".py") and not _matches(path, TEST_PATTERNS) for path in paths
     ):
         wanted_checks.add("ci-dx-ratchets")
 
@@ -718,12 +783,11 @@ def build_changed_steps(paths: Sequence[str]) -> list[Step]:
             for step in build_targeted_steps(python_paths, tests, typecheck_tests=False)
         )
     steps.extend(
-        Step(name=name, command=(PYTHON_BIN, *command))
+        Step(name=name, command=command, env={"PYTHON": PYTHON_BIN})
         for name, command in CHECK_COMMANDS.items()
         if name in wanted_checks
     )
-    if any(_matches(path, ("examples/*.geno",)) for path in existing):
-        steps.append(Step(name="examples-check", runner=_check_examples))
+    steps.extend(_changed_example_steps(paths))
     changes_product = any(
         _matches(path, PRODUCT_PATTERNS) and not _matches(path, TEST_PATTERNS)
         for path in paths
@@ -861,7 +925,7 @@ def build_release_steps() -> list[Step]:
         ),
         Step(
             name="release-gate-vscode",
-            command=("bash", "scripts/release-gate-vscode.sh"),
+            command=CHECK_COMMANDS["release-gate-vscode"],
             env=release_gate_env,
         ),
         Step(

@@ -60,3 +60,7 @@ def test_execution_surface_lists_the_manifest_builtins(capability: str) -> None:
 def test_reference_table_has_no_unknown_capability() -> None:
     # `ffi` gates extern calls, not builtins, so the manifest has no row for it.
     assert set(_reference_rows()) - set(CAPABILITY_MAP) == {"ffi"}
+
+
+def test_execution_surface_has_no_unknown_capability() -> None:
+    assert set(_execution_surface_rows()) == set(CAPABILITY_MAP)

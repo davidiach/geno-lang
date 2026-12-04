@@ -13,16 +13,19 @@ pre-commit install --hook-type pre-commit --hook-type commit-msg
 
 ## Making a change
 
-1. Open an issue for a bug or a feature request. For a bug, include the steps
-   that reproduce it and the behavior you expected.
+1. When reporting a bug, include the steps that reproduce it and the behavior
+   you expected. Link the issue in your pull request if one exists.
 2. Make the change, with tests.
 3. Run `python3 scripts/local_ci.py changed`. It lints and type-checks your diff
    and runs the tests and validators of every subsystem the diff touches.
-   `full` and `release` run the wider gates and need `pip install -e ".[dev,lsp]"`;
-   `--dry-run` prints any plan without running it.
+   For language-server changes or the wider `full` and `release` gates, run
+   `python3 -m pip install -e ".[dev,lsp]"` first. Use `--dry-run` to see which
+   checks will run.
 4. Open a pull request from the template. CI checks that the title is a
    [Conventional Commits](https://www.conventionalcommits.org/) subject and that
-   the Local Validation section is filled in.
+   the Local Validation section is filled in. Before merging, routine changes
+   need green relevant checks and human approval from a subsystem owner. See
+   [Governance](GOVERNANCE.md#decision-classes) for the review policy.
 
 A change to the language contract starts as a
 [design proposal](docs/proposals/README.md).

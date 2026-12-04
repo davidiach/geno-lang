@@ -19,6 +19,6 @@ repos:
     hooks:
       - id: commit-subject
         name: conventional commit subject
-        entry: python3 scripts/check_pr_metadata.py --commit-msg-file
-        language: system
+        entry: python scripts/check_pr_metadata.py --commit-msg-file
+        language: python
         stages: [commit-msg]
