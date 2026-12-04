@@ -79,7 +79,7 @@ files:
 
 - `ruff check`
 - `ruff format --check`
-- file-scoped `mypy` with `--follow-imports=skip`
+- file-scoped `mypy` with `--follow-imports=silent`
 - `compileall`
 - `ruff` security lint for `geno/` paths
 - explicit `pytest` targets

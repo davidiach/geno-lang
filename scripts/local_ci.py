@@ -562,7 +562,12 @@ def build_targeted_steps(
                                 *mypy_targets,
                                 "--ignore-missing-imports",
                                 "--no-error-summary",
-                                "--follow-imports=skip",
+                                # Imports are analysed but only the named
+                                # files are reported. With "skip" every
+                                # imported name is Any, which reports
+                                # no-any-return errors the full profile
+                                # does not have.
+                                "--follow-imports=silent",
                             ),
                         )
                     ]

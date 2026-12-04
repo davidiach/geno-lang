@@ -411,6 +411,24 @@ class TestBuildChangedSteps:
         assert "mypy-changed" not in by_name
         assert by_name["pytest-changed"].command[-1] == "geno/tests/test_lexer.py"
 
+    @pytest.mark.timeout(600)
+    def test_file_scoped_mypy_agrees_with_the_full_profile(self):
+        """Files that pass ``mypy geno/`` also pass when they are named alone."""
+        steps = local_ci.build_changed_steps(
+            ["geno/builtins.py", "geno/interpreter.py"]
+        )
+        mypy_step = next(step for step in steps if step.name == "mypy-changed")
+
+        result = subprocess.run(
+            mypy_step.command,
+            cwd=local_ci.REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        assert result.returncode == 0, result.stdout
+
     def test_non_python_change_runs_tests_and_validators_only(self):
         steps = local_ci.build_changed_steps(["geno/std/List.geno"])
 
