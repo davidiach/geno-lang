@@ -306,8 +306,9 @@ class TestRunSteps:
 
 
 def _repo_files() -> list[str]:
+    """Tracked files only: untracked build output is not part of the repo."""
     result = subprocess.run(
-        ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+        ["git", "ls-files"],
         cwd=local_ci.REPO_ROOT,
         capture_output=True,
         text=True,

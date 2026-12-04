@@ -687,7 +687,8 @@ def build_changed_steps(paths: Sequence[str]) -> list[Step]:
         raise ValueError(
             "No subsystem in scripts/local_ci.py covers: "
             + ", ".join(unmapped)
-            + ". Add each path to SUBSYSTEMS (or UNVALIDATED_PATTERNS)."
+            + ". Add each path to SUBSYSTEMS (or UNVALIDATED_PATTERNS), or to "
+            ".gitignore if it is build output."
         )
 
     existing = [path for path in paths if (REPO_ROOT / path).is_file()]
