@@ -21,10 +21,10 @@ ROOT = Path(__file__).resolve().parents[1]
 PYTHON_DEBT_TARGETS = ("geno", "benchmark", "experiment", "analysis", "scripts")
 EXCLUDED_DEBT_PREFIXES = (("geno", "tests"),)
 
-RUFF_GLOBAL_IGNORE_BUDGET = 24
+RUFF_GLOBAL_IGNORE_BUDGET = 22
 RUFF_PER_FILE_IGNORE_BUDGET = 24
 TYPE_IGNORE_BUDGET = 41
-UNTYPED_FUNCTION_BUDGET = 423
+UNTYPED_FUNCTION_BUDGET = 421
 # +1 for the compiled http_listen handler boundary (H-03): a compiled Geno
 # route handler can raise anything, so a broad `except Exception` that returns
 # a generic 500 (and never leaks a traceback to the client) is required.
@@ -36,7 +36,35 @@ UNTYPED_FUNCTION_BUDGET = 423
 # module and calling the host function run arbitrary host code, so one broad
 # handler in `_geno_extern_invoke` turns whatever it raises into a Geno panic
 # that names the extern.
-BROAD_EXCEPTION_HANDLER_BUDGET = 57
+BROAD_EXCEPTION_HANDLER_BUDGET = 56
+PRODUCTION_MYPY_REQUIRED_FLAGS = (
+    "warn_return_any",
+    "warn_unused_configs",
+    "check_untyped_defs",
+)
+PRODUCTION_MYPY_OVERRIDE_MODULES = frozenset(
+    {"tomli", "tomllib", "lsprotocol", "pygls.*"}
+)
+# AGENTS.md is injected into every agent session. Raising this needs the same
+# evidence a new dependency would: show the text changes outcomes.
+AGENT_INSTRUCTIONS_BYTE_BUDGET = 1_000
+INSTRUCTION_FILES = (
+    "AGENTS.md",
+    "CONTRIBUTING.md",
+    ".github/PULL_REQUEST_TEMPLATE.md",
+)
+# What to do when a change pushes a budget over: the count never goes up.
+BUDGET_REMEDIES = {
+    "ruff-global-ignores": "fix the finding instead of ignoring the rule",
+    "ruff-per-file-ignores": "fix the finding instead of ignoring it for the file",
+    "type-ignore-comments": "fix the type error instead of adding `# type: ignore`",
+    "untyped-functions": (
+        "annotate every parameter and the return type of each function this change adds"
+    ),
+    "broad-exception-handlers": (
+        "catch the specific exception instead of `except Exception`"
+    ),
+}
 WINDOWS_PACKAGE_POLICY_TEST = (
     "geno/tests/test_package_manager.py::TestManifestParse::"
     "test_manifest_filesystem_sensitive_dependency_name_raises"
@@ -52,8 +80,17 @@ class BudgetResult:
     budget: int
 
     @property
+    def exceeded(self) -> bool:
+        return self.actual > self.budget
+
+    @property
+    def stale(self) -> bool:
+        """A count fell and the budget did not follow it down."""
+        return self.actual < self.budget
+
+    @property
     def passed(self) -> bool:
-        return self.actual <= self.budget
+        return self.actual == self.budget
 
 
 def _repo_parts(path: Path, root: Path = ROOT) -> tuple[str, ...]:
@@ -512,17 +549,200 @@ def check_test_typing_profile_surface(root: Path = ROOT) -> list[str]:
     return errors
 
 
+def check_production_typing_profile(root: Path = ROOT) -> list[str]:
+    """Verify the production mypy profile is not relaxed to make code pass.
+
+    Relaxations for tests belong in ``mypy-tests.ini``.
+    """
+    pyproject = _load_pyproject(root / "pyproject.toml")
+    mypy_config = cast(dict[str, Any], pyproject["tool"]["mypy"])
+    errors: list[str] = []
+
+    for flag in PRODUCTION_MYPY_REQUIRED_FLAGS:
+        if mypy_config.get(flag) is not True:
+            errors.append(f"production mypy profile must keep {flag} = true")
+
+    allowed_keys = {
+        "python_version",
+        "exclude",
+        "overrides",
+        *PRODUCTION_MYPY_REQUIRED_FLAGS,
+    }
+    for key in sorted(set(mypy_config) - allowed_keys):
+        errors.append(
+            f"production mypy profile gained {key}: relax test typing in "
+            "mypy-tests.ini, or allow the key in scripts/check_ci_dx_ratchets.py"
+        )
+
+    excludes = mypy_config.get("exclude", [])
+    for pattern in excludes:
+        if pattern != "^geno/tests/":
+            errors.append(f"production mypy profile must not exclude {pattern}")
+
+    for override in mypy_config.get("overrides", []):
+        modules = override.get("module", [])
+        modules = [modules] if isinstance(modules, str) else list(modules)
+        for module in modules:
+            if module not in PRODUCTION_MYPY_OVERRIDE_MODULES:
+                errors.append(
+                    f"production mypy profile has an override for {module}: "
+                    "only optional third-party imports may be overridden"
+                )
+        for key in sorted(set(override) - {"module", "ignore_missing_imports"}):
+            errors.append(f"production mypy override must not set {key}")
+    return errors
+
+
+def check_contribution_policy_surface(root: Path = ROOT) -> list[str]:
+    """Verify commit and pull request conventions are checked, not described."""
+    errors: list[str] = []
+
+    workflow_path = root / ".github" / "workflows" / "pr-metadata.yml"
+    workflow = (
+        workflow_path.read_text(encoding="utf-8") if workflow_path.exists() else ""
+    )
+    for snippet, label in {
+        "scripts/check_pr_metadata.py": "metadata check command",
+        "types: [opened, edited, reopened, synchronize]": (
+            "re-check when the title or description is edited"
+        ),
+        "PR_TITLE: ${{ github.event.pull_request.title }}": "title via environment",
+        "PR_BODY: ${{ github.event.pull_request.body }}": "body via environment",
+        "timeout-minutes:": "bounded job timeout",
+    }.items():
+        if snippet not in workflow:
+            errors.append(f"pr-metadata workflow missing {label}")
+    if re.search(r"run:.*\$\{\{\s*github\.event\.pull_request", workflow):
+        errors.append(
+            "pr-metadata workflow must not interpolate pull request fields "
+            "into a shell command"
+        )
+
+    hooks_path = root / ".pre-commit-config.yaml"
+    hooks = hooks_path.read_text(encoding="utf-8") if hooks_path.exists() else ""
+    if "scripts/check_pr_metadata.py --commit-msg-file" not in hooks:
+        errors.append("pre-commit config missing the commit subject hook")
+    if "stages: [commit-msg]" not in hooks:
+        errors.append("commit subject hook must run at the commit-msg stage")
+    return errors
+
+
+def _documented_code_spans(text: str) -> list[str]:
+    spans = re.findall(r"```[^\n]*\n(.*?)```", text, flags=re.S)
+    spans += re.findall(r"`([^`\n]+)`", re.sub(r"```.*?```", "", text, flags=re.S))
+    return spans
+
+
+def _documented_repo_paths(spans: list[str], root: Path) -> list[str]:
+    """Return repo paths named in backticks or fenced blocks."""
+    top_level = {child.name for child in root.iterdir()}
+    paths: list[str] = []
+    for span in spans:
+        for token in span.split():
+            token = token.strip("\"'(),;:").split("::", 1)[0]
+            if not token or any(char in token for char in "<>*$[]{}=|"):
+                continue
+            first = token.split("/", 1)[0]
+            looks_like_path = token.endswith("/") or re.search(
+                r"\.[A-Za-z0-9]+$", token
+            )
+            if (
+                "/" in token
+                and first in top_level
+                and looks_like_path
+                and token not in paths
+            ):
+                paths.append(token)
+    return paths
+
+
+def _documented_make_targets(spans: list[str]) -> list[str]:
+    command = r"(?:^|&&|\|\||;)[ \t]*(?:\$[ \t]+)?make[ \t]+([a-z][a-z0-9-]*)"
+    return sorted({name for span in spans for name in re.findall(command, span, re.M)})
+
+
+def _documented_local_ci_modes(text: str) -> list[str]:
+    return sorted(set(re.findall(r"scripts/local_ci\.py ([a-z][a-z-]*)", text)))
+
+
+def check_agent_text_surface(root: Path = ROOT) -> list[str]:
+    """Keep contributor instructions short and their references live.
+
+    ``AGENTS.md`` is loaded into every agent session, so it has a byte budget:
+    a rule that can be checked belongs in a script or test, not in that file.
+    Every path, make target, and local CI mode the instruction files name must
+    exist.
+    """
+    errors: list[str] = []
+
+    agents_path = root / "AGENTS.md"
+    if agents_path.exists():
+        size = len(agents_path.read_bytes())
+        if size > AGENT_INSTRUCTIONS_BYTE_BUDGET:
+            errors.append(
+                f"AGENTS.md is {size} bytes, over its "
+                f"{AGENT_INSTRUCTIONS_BYTE_BUDGET}-byte budget: make the new rule "
+                "a check under scripts/ or geno/tests/ instead of prose"
+            )
+
+    makefile_path = root / "Makefile"
+    makefile = (
+        makefile_path.read_text(encoding="utf-8") if makefile_path.exists() else ""
+    )
+    make_targets = set(re.findall(r"^([A-Za-z0-9_-]+):", makefile, flags=re.M))
+
+    local_ci_modes: set[str] = set()
+    if (root / "scripts" / "local_ci.py").exists():
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        from scripts import local_ci
+
+        local_ci_modes = set(local_ci.MODES)
+
+    for relative in INSTRUCTION_FILES:
+        path = root / relative
+        if not path.exists():
+            continue
+        text = path.read_text(encoding="utf-8")
+        spans = _documented_code_spans(text)
+        for documented in _documented_repo_paths(spans, root):
+            if not (root / documented).exists():
+                errors.append(
+                    f"{relative} names a path that does not exist: {documented}"
+                )
+        for target in _documented_make_targets(spans):
+            if target not in make_targets:
+                errors.append(
+                    f"{relative} names a make target that does not exist: {target}"
+                )
+        for mode in _documented_local_ci_modes(text):
+            if local_ci_modes and mode not in local_ci_modes:
+                errors.append(
+                    f"{relative} names a local CI mode that does not exist: {mode}"
+                )
+    return errors
+
+
 def collect_errors(root: Path = ROOT) -> list[str]:
     """Collect all ratchet and CI surface failures."""
     errors: list[str] = []
     for result in check_debt_budgets(root):
-        if not result.passed:
+        if result.exceeded:
             errors.append(
-                f"{result.name} budget exceeded: {result.actual} > {result.budget}"
+                f"{result.name} budget exceeded: {result.actual} > {result.budget}: "
+                f"{BUDGET_REMEDIES[result.name]}"
+            )
+        elif result.stale:
+            errors.append(
+                f"{result.name} budget is stale: lower it to {result.actual} "
+                f"(currently {result.budget})"
             )
     errors.extend(check_local_ci_surface(root))
     errors.extend(check_workflow_surface(root))
     errors.extend(check_test_typing_profile_surface(root))
+    errors.extend(check_production_typing_profile(root))
+    errors.extend(check_contribution_policy_surface(root))
+    errors.extend(check_agent_text_surface(root))
     return errors
 
 
