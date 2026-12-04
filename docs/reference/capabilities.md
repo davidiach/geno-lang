@@ -16,12 +16,12 @@ builtins your program needs. The normative per-surface list is
 | `print` | `print` | Console output |
 | `clock` | `clock_now`, `clock_format`, `clock_parse`, `clock_elapsed`, `sleep_ms`, `datetime_now`, `datetime_format`, `datetime_parse`, `datetime_elapsed` | Timestamps, timing |
 | `random` | `random_int`, `random_float`, `math_random_int`, `math_random_float` | Random number generation |
-| `fs` | `fs_read_text`, `fs_write_text`, `fs_list_dir`, `fs_exists`, `fs_metadata`, `fs_symlink_metadata`, `fs_canonicalize` | File I/O and metadata |
-| `http` | `http_fetch`, `http_post`, `http_request` | HTTP requests (http/https only) |
+| `fs` | `fs_read_text`, `fs_write_text`, `fs_read_bytes`, `fs_write_bytes`, `fs_each_line`, `fs_each_chunk`, `fs_list_dir`, `fs_exists`, `fs_metadata`, `fs_symlink_metadata`, `fs_canonicalize` | File I/O and metadata |
+| `http` | `http_fetch`, `http_fetch_bytes`, `http_post`, `http_request` | HTTP requests (http/https only) |
 | `regex` | `regex_match`, `regex_find_all`, `regex_replace` | Regular expressions |
 | `env` | `env_get`, `env_get_or`, `cli_args` | Environment variables, CLI args |
 | `process` | `exec`, `exec_with_input`, `spawn`, `spawn_with_input` | Process execution |
-| `stdin` | `stdin_read_all` | Standard input |
+| `stdin` | `stdin_read_all`, `stdin_each_line` | Standard input |
 | `serve` | `http_listen`, `http_route`, `http_respond` | HTTP server |
 | `ffi` | every extern function (0.7 draft, Experimental) | Host functions declared with `extern func` |
 

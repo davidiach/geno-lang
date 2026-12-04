@@ -30,13 +30,14 @@ The following builtin families are part of the supported runtime surface and rem
 ## Capability-Gated Builtins
 
 - `print` requires `print`
-- `clock_now`, `clock_format`, `clock_parse`, `clock_elapsed` require `clock`
-- `random_int`, `random_float` require `random`
-- `fs_read_text`, `fs_write_text`, `fs_list_dir`, `fs_exists`, `fs_metadata`, `fs_symlink_metadata`, and `fs_canonicalize` require `fs` (all require host callbacks in the interpreter)
-- `http_fetch`, `http_post`, `http_request` require `http` (fetch/post/request also need host callbacks)
+- `clock_now`, `clock_format`, `clock_parse`, `clock_elapsed`, `sleep_ms`, `datetime_now`, `datetime_format`, `datetime_parse`, `datetime_elapsed` require `clock`
+- `random_int`, `random_float`, `math_random_int`, `math_random_float` require `random`
+- `fs_read_text`, `fs_write_text`, `fs_read_bytes`, `fs_write_bytes`, `fs_each_line`, `fs_each_chunk`, `fs_list_dir`, `fs_exists`, `fs_metadata`, `fs_symlink_metadata`, and `fs_canonicalize` require `fs` (all require host callbacks in the interpreter)
+- `http_fetch`, `http_fetch_bytes`, `http_post`, `http_request` require `http` (these also need host callbacks)
 - `regex_match`, `regex_find_all`, `regex_replace` require `regex`
 - `env_get`, `env_get_or`, `cli_args` require `env`
-- `exec`, `exec_with_input` require `process`
+- `exec`, `exec_with_input`, `spawn`, `spawn_with_input` require `process`
+- `stdin_read_all`, `stdin_each_line` require `stdin`
 - `http_listen`, `http_route`, `http_respond` require `serve`
 
 ## Sandbox Constraints
