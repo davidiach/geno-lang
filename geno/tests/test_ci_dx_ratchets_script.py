@@ -407,8 +407,15 @@ def test_exceeded_budget_is_an_error(monkeypatch) -> None:
 
     assert errors == [
         "type-ignore-comments budget exceeded: "
-        f"{ratchets.TYPE_IGNORE_BUDGET + 1} > {ratchets.TYPE_IGNORE_BUDGET}"
+        f"{ratchets.TYPE_IGNORE_BUDGET + 1} > {ratchets.TYPE_IGNORE_BUDGET}: "
+        "fix the type error instead of adding `# type: ignore`"
     ]
+
+
+def test_every_budget_names_its_remedy() -> None:
+    names = {result.name for result in ratchets.check_debt_budgets()}
+
+    assert set(ratchets.BUDGET_REMEDIES) == names
 
 
 def _write_mypy_profile(tmp_path: Path, body: str) -> None:

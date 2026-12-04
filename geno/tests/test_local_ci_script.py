@@ -389,6 +389,7 @@ class TestBuildChangedSteps:
             "builtin-parity",
             "validate-spec",
             "validate-supported-targets",
+            "ci-dx-ratchets",
             "tests-accompany-change",
         ]
         pytest_command = by_name["pytest-changed"].command
@@ -410,6 +411,16 @@ class TestBuildChangedSteps:
 
         assert "mypy-changed" not in by_name
         assert by_name["pytest-changed"].command[-1] == "geno/tests/test_lexer.py"
+
+    def test_production_python_change_runs_the_debt_ratchets(self):
+        steps = local_ci.build_changed_steps(["geno/_runtime_support.py"])
+
+        assert "ci-dx-ratchets" in [step.name for step in steps]
+
+    def test_test_only_change_skips_the_debt_ratchets(self):
+        steps = local_ci.build_changed_steps(["geno/tests/test_lexer.py"])
+
+        assert "ci-dx-ratchets" not in [step.name for step in steps]
 
     @pytest.mark.timeout(600)
     def test_file_scoped_mypy_agrees_with_the_full_profile(self):

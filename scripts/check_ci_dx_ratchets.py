@@ -53,6 +53,18 @@ INSTRUCTION_FILES = (
     "CONTRIBUTING.md",
     ".github/PULL_REQUEST_TEMPLATE.md",
 )
+# What to do when a change pushes a budget over: the count never goes up.
+BUDGET_REMEDIES = {
+    "ruff-global-ignores": "fix the finding instead of ignoring the rule",
+    "ruff-per-file-ignores": "fix the finding instead of ignoring it for the file",
+    "type-ignore-comments": "fix the type error instead of adding `# type: ignore`",
+    "untyped-functions": (
+        "annotate every parameter and the return type of each function this change adds"
+    ),
+    "broad-exception-handlers": (
+        "catch the specific exception instead of `except Exception`"
+    ),
+}
 WINDOWS_PACKAGE_POLICY_TEST = (
     "geno/tests/test_package_manager.py::TestManifestParse::"
     "test_manifest_filesystem_sensitive_dependency_name_raises"
@@ -711,7 +723,8 @@ def collect_errors(root: Path = ROOT) -> list[str]:
     for result in check_debt_budgets(root):
         if result.exceeded:
             errors.append(
-                f"{result.name} budget exceeded: {result.actual} > {result.budget}"
+                f"{result.name} budget exceeded: {result.actual} > {result.budget}: "
+                f"{BUDGET_REMEDIES[result.name]}"
             )
         elif result.stale:
             errors.append(

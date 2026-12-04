@@ -699,6 +699,12 @@ def build_changed_steps(paths: Sequence[str]) -> list[Step]:
         if target not in tests:
             tests.append(target)
     wanted_checks = {check for subsystem in selected for check in subsystem.checks}
+    # The debt budgets count every production Python file, so a new untyped
+    # function or broad handler anywhere moves them.
+    if any(
+        path.endswith(".py") and not _matches(path, TEST_PATTERNS) for path in existing
+    ):
+        wanted_checks.add("ci-dx-ratchets")
 
     print(f"Changed paths: {len(paths)}")
     print("Subsystems: " + (", ".join(s.name for s in selected) or "none"))
