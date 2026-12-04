@@ -47,7 +47,7 @@ PRODUCTION_MYPY_OVERRIDE_MODULES = frozenset(
 )
 # AGENTS.md is injected into every agent session. Raising this needs the same
 # evidence a new dependency would: show the text changes outcomes.
-AGENT_INSTRUCTIONS_BYTE_BUDGET = 10_000
+AGENT_INSTRUCTIONS_BYTE_BUDGET = 1_000
 INSTRUCTION_FILES = (
     "AGENTS.md",
     "CONTRIBUTING.md",

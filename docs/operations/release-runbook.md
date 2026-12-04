@@ -32,7 +32,7 @@ python3 -m pip install --no-deps --no-build-isolation -e .
 whole production package against the 80% coverage floor. Installing only
 `.[dev]` skips the LSP tests and can leave coverage below that floor. The release
 tools lock targets Linux/Python 3.11; use that environment to reproduce publishing.
-For other local development environments, see the [local CI setup](local-ci.md).
+For other local development environments, see [CONTRIBUTING.md](../../CONTRIBUTING.md).
 
 Then run the canonical release gate:
 

@@ -22,7 +22,7 @@ for an infrastructure reason, call that out separately from code failures.
 Commands:
 
 ```text
-python3 scripts/local_ci.py targeted --paths <changed-paths...> --tests <pytest-targets...>
+python3 scripts/local_ci.py changed
 ```
 
 Results:
