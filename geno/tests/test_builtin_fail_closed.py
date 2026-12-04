@@ -210,3 +210,65 @@ def test_compiled_python_builtins_consult_the_isolated_host(capability: str) -> 
         f'{COMPILED_HOST_ACCESSOR}("{capability}"), so an isolated run would '
         "read the worker's own host instead of the caller's policy"
     )
+
+
+SECURITY_CORPUS = GENO / "tests" / "security_corpus"
+
+# Gated builtins that no security-corpus program calls without the
+# capability. The set only shrinks: a new gated builtin comes with a corpus
+# program whose first line is ``# EXPECT: E412``.
+CORPUS_REFUSAL_GAPS = frozenset(
+    {
+        "clock_elapsed",
+        "clock_format",
+        "clock_parse",
+        "datetime_elapsed",
+        "datetime_format",
+        "datetime_now",
+        "datetime_parse",
+        "fs_each_chunk",
+        "fs_each_line",
+        "fs_read_bytes",
+        "fs_write_bytes",
+        "http_fetch_bytes",
+        "http_request",
+        "http_respond",
+        "http_route",
+        "math_random_float",
+        "math_random_int",
+        "print_",
+        "random_float",
+        "regex_find_all",
+        "regex_replace",
+        "sleep_ms",
+        "spawn",
+        "spawn_with_input",
+        "stdin_each_line",
+    }
+)
+
+
+def _refused_in_security_corpus() -> set[str]:
+    named: set[str] = set()
+    for path in SECURITY_CORPUS.rglob("*.geno"):
+        text = path.read_text(encoding="utf-8")
+        if text.startswith("# EXPECT: E412"):
+            named |= _names(text)
+    return named
+
+
+def test_gated_builtin_has_a_refusal_program_in_the_security_corpus() -> None:
+    gated = {name for name, (_params, cap) in BUILTIN_MANIFEST.items() if cap}
+    uncovered = gated - _refused_in_security_corpus()
+
+    missing = sorted(uncovered - CORPUS_REFUSAL_GAPS)
+    assert not missing, (
+        f"{missing} are capability-gated but no program under "
+        "geno/tests/security_corpus/ calls them without the capability: add "
+        "capability_denied_<name>.geno starting with '# EXPECT: E412'"
+    )
+    covered_now = sorted(CORPUS_REFUSAL_GAPS - uncovered)
+    assert not covered_now, (
+        f"{covered_now} have a refusal program now: remove them from "
+        "CORPUS_REFUSAL_GAPS"
+    )
