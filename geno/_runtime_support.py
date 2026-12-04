@@ -1158,7 +1158,12 @@ def parse_int(s: str) -> Any:
 
 
 def _is_valid_float_str(s: str) -> bool:
-    """Check if string matches pattern: -?(digits.?digits? | .digits)"""
+    """Check if string matches pattern: -?(digits.?digits? | .digits)
+
+    Digits are ASCII `0`-`9` only. `str.isdigit()` is also true for every
+    other Unicode decimal digit, which `float()` accepts and JavaScript
+    does not.
+    """
     i = 0
     n = len(s)
     if n == 0:
@@ -1170,13 +1175,13 @@ def _is_valid_float_str(s: str) -> bool:
     has_digits_before = False
     has_dot = False
     has_digits_after = False
-    while i < n and s[i].isdigit():
+    while i < n and "0" <= s[i] <= "9":
         has_digits_before = True
         i += 1
     if i < n and s[i] == ".":
         has_dot = True
         i += 1
-    while i < n and s[i].isdigit():
+    while i < n and "0" <= s[i] <= "9":
         has_digits_after = True
         i += 1
     if i != n:
@@ -7239,8 +7244,10 @@ def bytes_to_utf8(data: Any) -> Any:
     raw = _require_bytes("bytes_to_utf8", data)
     try:
         text = raw.decode("utf-8", errors="strict")
-    except UnicodeDecodeError as exc:
-        return Err(f"bytes_to_utf8: {exc}")
+    except UnicodeDecodeError:
+        # Fixed text, not the host decoder's message: the `Err` is a value
+        # the program can observe, so it must match the JavaScript backend.
+        return Err("bytes_to_utf8: invalid UTF-8 encoding")
     _check_string_result_size("bytes_to_utf8", len(text))
     return Ok(text)
 
