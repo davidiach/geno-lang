@@ -98,6 +98,7 @@ from .builtin_registry import (
 )
 from .capabilities import capability_denied_message
 from .constructor_args import constructor_argument_order
+from .copy_elision import CopyElisionPlan
 from .diagnostics import ErrorCode
 from .execution_limits import DEFAULT_MAX_RECURSION_DEPTH, call_with_recursion_room
 from .extern import python_binding
@@ -123,7 +124,7 @@ from .sandbox import TimeoutError as SandboxTimeout
 from .stdlib_scope import binds_unqualified
 from .tail_calls import mark_self_tail_calls
 from .tokens import SourceLocation
-from .types import FloatType
+from .types import FloatType, FuncType, Type
 
 # Re-export runtime value types for backward compatibility
 from .value_copy import copy_value
@@ -343,7 +344,7 @@ def _expected_runtime_type_is_float(expected_type: Any) -> bool:
 
 
 def _unshared_part(value: Any) -> Any:
-    """Return a one-level copy of a value-type container about to be written.
+    """Return a one-level copy of a value-type container.
 
     Reference types (Array, Vec, MutableMap, ...) and scalars come back as is,
     and so does a tuple: it cannot be written in place, so a write through it
@@ -356,6 +357,23 @@ def _unshared_part(value: Any) -> Any:
     if isinstance(value, dict):
         return dict(value)
     return value
+
+
+# A direct index write cannot mutate a value collection in the interpreter.
+# A field-write path may still replace elements of one, so keep the
+# conservative field-write model, even when evaluating a standalone AST.
+_CALL_ARG_COPY_PLAN = CopyElisionPlan(has_untyped_index_writes=False)
+
+
+def _snapshot_call_argument(value: Any, type_hint: Type | None) -> Any:
+    """Snapshot only roots that could expose a later field write."""
+    if not isinstance(value, (ConstructorValue, list, dict)):
+        return value
+    if isinstance(type_hint, Type) and not _CALL_ARG_COPY_PLAN.type_may_reach_mutation(
+        type_hint
+    ):
+        return value
+    return _unshared_part(value)
 
 
 def _put_field(parent: ConstructorValue, name: str, value: Any) -> None:
@@ -2864,12 +2882,12 @@ class Interpreter:
         return self._reorder_evaluated_args(evaluated, param_names, location)
 
     def _eval_argument(self, expr: Expression, env: Environment) -> Any:
-        """Evaluate a call argument, widening Ints bound to Float slots (#137)."""
+        """Snapshot a value argument and widen Ints bound to Float slots (#137)."""
         value = self.eval_expr(expr, env)
         shape = expr._float_promotion
         if shape is not None and shape is not FLOAT_PROMOTION_UNKNOWN:
             value = _promote_to_float_shape(value, shape)
-        return value
+        return _snapshot_call_argument(value, expr._resolved_type)
 
     def _reorder_evaluated_args(
         self,
@@ -3761,26 +3779,33 @@ class Interpreter:
     def _eval_pipeline(self, expr: Pipeline, env: Environment) -> Any:
         """Evaluate a pipeline expression."""
         current = self.eval_expr(expr.initial, env)
+        current_type = expr.initial._resolved_type
 
         for stage in expr.stages:
             func = self.eval_expr(stage.function, env)
 
-            # Build argument list, replacing placeholders with current value
-            args = []
-            placeholder_found = False
+            # Without a placeholder the piped value is the first argument,
+            # so snapshot it before evaluating any later argument's effects.
+            has_placeholder = any(
+                isinstance(arg, PlaceholderExpr) for arg in stage.arguments
+            )
+            args = (
+                []
+                if has_placeholder
+                else [_snapshot_call_argument(current, current_type)]
+            )
             for arg_expr in stage.arguments:
                 if isinstance(arg_expr, PlaceholderExpr):
-                    args.append(current)
-                    placeholder_found = True
+                    args.append(_snapshot_call_argument(current, current_type))
                 else:
-                    args.append(self.eval_expr(arg_expr, env))
-
-            # If no placeholder, prepend current value
-            if not placeholder_found:
-                args = [current] + args
+                    args.append(self._eval_argument(arg_expr, env))
 
             current = self._call_function(
                 func, args, stage.location, self._bound_arguments[-1]
+            )
+            stage_type = stage.function._resolved_type
+            current_type = (
+                stage_type.return_type if isinstance(stage_type, FuncType) else None
             )
 
         return current

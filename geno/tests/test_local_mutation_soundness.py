@@ -16,10 +16,8 @@ same output.
 
 ``KNOWN_GAPS`` pins, as current behaviour, the places where a caller can
 observe a write the checker does not charge: the mutating-builtin known
-limitation, the three ways masking widens it (a builtin writer that 0.6
-charged only for its local loop counter among them), and the
-argument-passing alias (proposal 0019, section 6 and Unresolved Questions 1
-and 7). Closing any of them must change these tests deliberately. The
+limitation and the ways masking widens it (proposal 0019, section 6 and
+Unresolved Question 1). Closing any of them must change these tests deliberately. The
 repository's own functions of the builtin-writer shape declare
 ``with mutation``, which is pinned too.
 
@@ -1437,6 +1435,151 @@ end func
         {"seen": PURE, "seen_fields": PURE, "apply": PURE, "main": IO},
         _lines("[1, 2, 3]", "[P(x: 0), P(x: 0)]", "[1, 2, 3]"),
     ),
+    # Storing the callee closure via an explicit reference does not undo
+    # the snapshot of the record it captured.
+    "argument-snapshot-in-stored-closure": Case(
+        """
+@untested("returns a closure")
+func keep(q: P) -> () -> Int
+    return fn() -> q.x
+end func
+
+@untested("calls back")
+func record(cb: (() -> Int) -> Unit, start: Int) -> Int
+    var s = P(x: start)
+    cb(keep(s))
+    s.x = 7
+    return s.x
+end func
+
+func main() -> Unit with io
+    let store: Vec[() -> Int] = vec_new()
+    let r = record(fn(g: () -> Int) do
+        vec_push(store, g)
+    end fn, 1)
+    let peek = vec_get(store, 0)
+    print(r)
+    print(peek())
+end func
+""",
+        {"keep": PURE, "record": PURE, "main": IO},
+        _lines(7, 1),
+    ),
+    # A direct record and a record inside a List are both value types.
+    "argument-passing-snapshots-values": Case(
+        """
+@untested("returns a closure")
+func keep(q: P) -> () -> Int
+    return fn() -> q.x
+end func
+
+@untested("returns a closure")
+func keep_list(ys: List[P]) -> () -> Int
+    return fn() -> ys[0].x
+end func
+
+func alias_record(start: Int) -> Int
+    example 1 -> 1
+    var s = P(x: start)
+    let peek = keep(s)
+    s.x = 7
+    return peek()
+end func
+
+func alias_list(start: Int) -> Int
+    example 1 -> 1
+    var ys = [P(x: start)]
+    let g = keep_list(ys)
+    ys[0].x = 5
+    return g()
+end func
+
+func main() -> Unit with io
+    var s = P(x: 1)
+    let peek = keep(s)
+    s.x = 7
+    print(peek())
+    print(alias_record(1))
+    print(alias_list(1))
+end func
+""",
+        {"alias_record": PURE, "alias_list": PURE, "main": IO},
+        _lines(1, 1, 1),
+    ),
+    "argument-snapshot-in-named-indirect-and-pipeline-calls": Case(
+        """
+@untested("returns a closure")
+func keep(q: P, offset: Int) -> () -> Int
+    return fn() -> q.x + offset
+end func
+
+func main() -> Unit with io
+    var p = P(x: 0)
+    let named = keep(offset: 1, q: p)
+    let f = keep
+    let indirect = f(p, 2)
+    let pipe = p |> keep(_, 3)
+    let pipeline_arg = 4 |> keep(p, _)
+    p.x = 5
+    print(named())
+    print(indirect())
+    print(pipe())
+    print(pipeline_arg())
+    print(p.x)
+end func
+""",
+        {"keep": PURE, "main": IO},
+        _lines(1, 2, 3, 4, 5),
+    ),
+    "argument-snapshot-precedes-later-argument-effects": Case(
+        """
+@untested("returns a closure")
+func keep(q: P, offset: Int) -> () -> Int
+    return fn() -> q.x + offset
+end func
+
+func main() -> Unit with io, mutation
+    var p = P(x: 0)
+    let change = fn() do
+        p.x = 5
+        return 0
+    end fn
+    let direct = keep(p, change())
+    print(direct())
+    print(p.x)
+    p.x = 0
+    let explicit = p |> keep(_, change())
+    print(explicit())
+    print(p.x)
+    p.x = 0
+    let implicit = p |> keep(change())
+    print(implicit())
+    print(p.x)
+end func
+""",
+        {"keep": PURE, "main": IO_MUTATION},
+        _lines(0, 5, 0, 5, 0, 5),
+    ),
+    "argument-snapshot-preserves-explicit-reference-fields": Case(
+        """
+@untested("returns a closure")
+func keep(value: Holder) -> () -> Int
+    return fn() -> value.cells[0]
+end func
+
+func main() -> Unit with io, mutation
+    var cells = array_new(1, 0)
+    var h = Holder(cells: cells)
+    let peek = keep(h)
+    h.cells = array_new(1, 7)
+    cells[0] = 5
+    print(peek())
+    print(h.cells[0])
+end func
+""",
+        {"keep": PURE, "main": IO_MUTATION},
+        _lines(5, 7),
+    ),
 }
 
 
@@ -1526,80 +1669,6 @@ end func
 """,
         {"stash": PURE, "stash_field": PURE, "main": IO},
         _lines(5, 6),
-    ),
-    # Section 6, widening 2: a callee builds a closure over a `var`-held
-    # value (argument passing does not snapshot), and a pure callback stores
-    # it with a builtin.
-    "widening-callee-closure-stored-by-a-pure-callback": Case(
-        """
-@untested("returns a closure")
-func keep(q: P) -> () -> Int
-    return fn() -> q.x
-end func
-
-@untested("calls back")
-func record(cb: (() -> Int) -> Unit, start: Int) -> Int
-    var s = P(x: start)
-    cb(keep(s))
-    s.x = 7
-    return s.x
-end func
-
-func main() -> Unit with io
-    let store: Vec[() -> Int] = vec_new()
-    let r = record(fn(g: () -> Int) do
-        vec_push(store, g)
-    end fn, 1)
-    let peek = vec_get(store, 0)
-    print(r)
-    print(peek())
-end func
-""",
-        {"keep": PURE, "record": PURE, "main": IO},
-        _lines(7, 7),
-    ),
-    # Unresolved Question 7: passing a `var`-held constructor value does not
-    # snapshot it, so a closure the callee builds sees later field writes.
-    # The writer stays pure; the alias only changes what it computes itself.
-    "argument-passing-alias": Case(
-        """
-@untested("returns a closure")
-func keep(q: P) -> () -> Int
-    return fn() -> q.x
-end func
-
-@untested("returns a closure")
-func keep_list(ys: List[P]) -> () -> Int
-    return fn() -> ys[0].x
-end func
-
-func alias_record(start: Int) -> Int
-    example 1 -> 7
-    var s = P(x: start)
-    let peek = keep(s)
-    s.x = 7
-    return peek()
-end func
-
-func alias_list(start: Int) -> Int
-    example 1 -> 5
-    var ys = [P(x: start)]
-    let g = keep_list(ys)
-    ys[0].x = 5
-    return g()
-end func
-
-func main() -> Unit with io
-    var s = P(x: 1)
-    let peek = keep(s)
-    s.x = 7
-    print(peek())
-    print(alias_record(1))
-    print(alias_list(1))
-end func
-""",
-        {"alias_record": PURE, "alias_list": PURE, "main": IO},
-        _lines(7, 7, 5),
     ),
 }
 

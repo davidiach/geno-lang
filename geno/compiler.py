@@ -3263,12 +3263,16 @@ class Compiler(BaseCompiler, ASTVisitor):
         # An Int inside a Float list, Option, Result, tuple or map (#137).
         return f"_promote_float_shape({value}, {shape!r})"
 
+    _call_snapshot_helper = "_geno_unshared_part"
+
     def _compile_call_argument(self, value: Expression) -> str:
-        """Widen an Int argument bound to a Float parameter (#137)."""
+        """Snapshot a call argument and widen it for a Float parameter (#137)."""
         shape = value._float_promotion
         if shape is FLOAT_PROMOTION_UNKNOWN:
             shape = None
-        return self._promote_to_float_shape(self._compile_expr(value), shape)
+        return self._promote_to_float_shape(
+            super()._compile_call_argument(value), shape
+        )
 
     def _promote_list_element(self, value: str, expected_type: object) -> str:
         if isinstance(expected_type, ListType):
@@ -3917,11 +3921,13 @@ class Compiler(BaseCompiler, ASTVisitor):
 
     def _compile_pipeline(self, expr: Pipeline) -> str:
         """Compile a pipeline expression."""
+        current_expr: Expression | None = expr.initial
         current = self._compile_expr(expr.initial)
 
         for stage in expr.stages:
             current_temp = self._fresh_temp()
             func = self._compile_expr(stage.function)
+            argument = self._snapshot_call_value(current_temp, current_expr)
 
             # Build arguments, handling placeholders
             args = []
@@ -3929,13 +3935,13 @@ class Compiler(BaseCompiler, ASTVisitor):
 
             for arg_expr in stage.arguments:
                 if isinstance(arg_expr, PlaceholderExpr):
-                    args.append(current_temp)
+                    args.append(argument)
                     placeholder_found = True
                 else:
-                    args.append(self._compile_expr(arg_expr))
+                    args.append(self._compile_call_argument(arg_expr))
 
             if not placeholder_found:
-                args = [current_temp] + args
+                args = [argument] + args
 
             arg_str = ", ".join(args)
             self._trace_candidate(
@@ -3943,6 +3949,8 @@ class Compiler(BaseCompiler, ASTVisitor):
             )
             self._trace_indirect_call(stage.function, stage.location or expr.location)
             current = f"(lambda {current_temp}: {func}({arg_str}))({current})"
+
+            current_expr = None
 
         return current
 

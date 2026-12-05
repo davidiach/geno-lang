@@ -316,10 +316,13 @@ def test_the_draft_records_local_mutation_masking() -> None:
         "index assignment or a mutating builtin"
     ) in section
     assert "*Known limitation (0.7 draft).*" in section
-    assert "does not snapshot it on any backend" in section
+    assert "Argument snapshots (see 3.2.1)" in section
     # The shapes compiled JavaScript used to diverge on (#241, #242).
-    assert "is not changed by a later field write through the same place" in section
-    assert "a `for` loop over an `Array` iterates a snapshot of its elements" in section
+    assert "include element and field reads" in section
+    assert (
+        "A `for` loop over an `Array` also iterates a snapshot of its elements"
+        in section
+    )
 
     policy = (ROOT / "docs/operations/compatibility-policy.md").read_text()
     assert "\n### 0.7 (draft): local mutation is not an effect\n" in policy

@@ -1038,9 +1038,19 @@ class BaseCompiler(ABC):
         )
         return names, values, f"{function_name}({arguments})"
 
+    _call_snapshot_helper: str
+
     def _compile_call_argument(self, value: Expression) -> str:
-        """Compile one call argument; backends may widen it to its parameter."""
-        return self._compile_expr(value)
+        """Compile one argument, preserving the value read at the call site."""
+        return self._snapshot_call_value(self._compile_expr(value), value)
+
+    def _snapshot_call_value(self, value: str, expr: Expression | None) -> str:
+        # Field writes already unshare each descendant in the write path.
+        # Only the root needs separating here; explicit reference types
+        # retain their identity in the runtime helper.
+        if self._needs_deep_copy(expr, mutable_binding=True):
+            return f"{self._call_snapshot_helper}({value})"
+        return value
 
     def _compile_field_default_call(
         self, scope: str, constructor: str, field_name: str

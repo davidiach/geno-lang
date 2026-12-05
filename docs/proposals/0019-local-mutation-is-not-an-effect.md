@@ -1358,6 +1358,10 @@ list of causes explains.
    section 6 describes the behaviour before that fix. The argument-passing
    deviation on every backend remains (#243).
 
+   **Update for #243:** value arguments now snapshot across all three backends.
+   The earlier examples record the behavior before that fix. Explicit
+   reference collections still share identity, including through records.
+
 ## Implementation Plan
 
 Four sequential packages; each leaves the tree green and builds on the

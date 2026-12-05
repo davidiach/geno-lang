@@ -533,6 +533,7 @@ _JS_LOCAL_RESERVED_NAMES = (
             "get_field",
             "_genoOwnField",
             "_genoOwnIndex",
+            "_genoUnsharedPart",
             "_genoSlice",
             "_genoFormatSpec",
             "_GenoTailCall",
@@ -2083,7 +2084,7 @@ class JSCompiler(BaseCompiler):
             part = self._mangle_name(p.name)
             if p.default_value is not None:
                 if trace is None:
-                    part += f" = {self._compile_expr(p.default_value)}"
+                    part += f" = {self._compile_call_argument(p.default_value)}"
                 else:
                     # Each default value is a statement of its own, located at
                     # the default expression and written on a line of its
@@ -2092,7 +2093,7 @@ class JSCompiler(BaseCompiler):
                     statement = trace.statement(p.default_value.location)
                     trace.stack.append(statement)
                     try:
-                        default = self._compile_expr(p.default_value)
+                        default = self._compile_call_argument(p.default_value)
                     finally:
                         trace.stack.pop()
                     indent = "    " * (self.indent_level + 1)
@@ -2516,7 +2517,7 @@ class JSCompiler(BaseCompiler):
             ordered = self._tail_call_order(call)
         temporaries = {id(arg): self._fresh_temp() for arg in call.arguments}
         bindings = [
-            f"{temporaries[id(arg)]} = {self._compile_expr(arg.value)}"
+            f"{temporaries[id(arg)]} = {self._compile_call_argument(arg.value)}"
             for arg in call.arguments
         ]
         values = [
@@ -2541,7 +2542,7 @@ class JSCompiler(BaseCompiler):
         if all(a is b for a, b in zip(call.arguments, written)):
             # Written in parameter order: the values evaluate in place.
             values = [
-                "undefined" if arg is None else self._compile_expr(arg.value)
+                "undefined" if arg is None else self._compile_call_argument(arg.value)
                 for arg in ordered
             ]
             return f"new _GenoTailCall({', '.join(values)})"
@@ -4248,6 +4249,8 @@ class JSCompiler(BaseCompiler):
         values = ", ".join(temporaries[id(a)] for a in ordered)
         return f"(({parameters}) => {name}({values}, {shape}, {types}))({sources})"
 
+    _call_snapshot_helper = "_genoUnsharedPart"
+
     def _compile_function_call(self, expr: FunctionCall) -> str:
         if id(expr) in self._tail_trampoline_calls:
             return self._compile_tail_trampoline_call(expr)
@@ -4285,7 +4288,7 @@ class JSCompiler(BaseCompiler):
 
         func = self._compile_expr(expr.function)
         args = ", ".join(
-            "undefined" if arg is None else self._compile_expr(arg.value)
+            "undefined" if arg is None else self._compile_call_argument(arg.value)
             for arg in ordered_args
         )
         self._trace_candidate(self._trace_callee(func), expr.location)
@@ -4576,23 +4579,25 @@ class JSCompiler(BaseCompiler):
         return [arg for arg in result if arg is not None]
 
     def _compile_pipeline(self, expr: Pipeline) -> str:
+        current_expr: Expression | None = expr.initial
         current = self._compile_expr(expr.initial)
 
         for stage in expr.stages:
             current_temp = self._fresh_temp()
             func = self._compile_expr(stage.function)
+            argument = self._snapshot_call_value(current_temp, current_expr)
             args = []
             placeholder_found = False
 
             for arg_expr in stage.arguments:
                 if isinstance(arg_expr, PlaceholderExpr):
-                    args.append(current_temp)
+                    args.append(argument)
                     placeholder_found = True
                 else:
-                    args.append(self._compile_expr(arg_expr))
+                    args.append(self._compile_call_argument(arg_expr))
 
             if not placeholder_found:
-                args = [current_temp] + args
+                args = [argument] + args
 
             arg_str = ", ".join(args)
             self._trace_candidate(
@@ -4600,6 +4605,8 @@ class JSCompiler(BaseCompiler):
             )
             self._trace_indirect_call(stage.function, stage.location or expr.location)
             current = f"(({current_temp}) => {func}({arg_str}))({current})"
+
+            current_expr = None
 
         return current
 

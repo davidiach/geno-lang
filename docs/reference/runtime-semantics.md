@@ -36,8 +36,9 @@ are always `false`, including comparisons between two NaN values.
 Primitive values, immutable collections, and user-defined constructor values
 have value semantics. Rebinding an existing constructor value creates a
 snapshot: later field assignment through a mutable binding does not modify the
-previous binding. This applies to declarations, later assignments, and
-destructuring bindings, including records nested inside immutable collections.
+previous binding. This applies to declarations, later assignments,
+destructuring bindings and function arguments, including records nested inside
+immutable collections.
 A `with` expression also creates an independent value, and its result may be
 bound with `var` and mutated.
 
@@ -84,10 +85,8 @@ only the writing function or lambda can observe is not a `mutation`:
   such a variable is charged `mutation` itself, because its later calls see
   the change.
 - Writing a field or element of a value its own variable holds. Binding,
-  assigning, destructuring and storing a constructor value take a snapshot,
-  so no other variable or collection shares it (passing it as an argument,
-  and on compiled JavaScript a `for` loop over an `Array`, are the
-  exceptions described below).
+  assigning, destructuring, storing and passing a constructor value take a
+  snapshot, so no other variable or collection shares that record storage.
 - Writing the elements of an `Array`, `Vec` or `MutableMap` held by an
   *owned* variable: one initialized and reassigned only from allocating
   builtins (`array_new`, `vec_new`, `mutable_map_new`, `array_copy` and the
@@ -99,15 +98,10 @@ A write below a reference-typed element is still charged, owned root or not:
 `array_new(h, array_new(w, 0))` puts the same row array in every slot, so
 `g[i][j] = v` changes every row on every backend.
 
-Three current behaviours sit at the edge of that argument. The test suite
-pins each one on all three backends, recording compiled JavaScript's output
-separately where it differs, so a change to any of them shows up
-deliberately.
+The test suite checks these cases on all three backends:
 
-- **Argument passing does not snapshot.** Passing a `var`-held constructor
-  value to a function hands the callee the same object, so a closure the
-  callee builds over that parameter sees later in-place writes through the
-  caller's `var`:
+- **Argument passing snapshots value types.** A closure over a constructor
+  parameter does not see later field writes to the caller's original value:
 
   ```geno
   type P = P(x: Int)
@@ -125,24 +119,11 @@ deliberately.
   end func
   ```
 
-  This prints `7` on every backend, which departs from the snapshot rule of
-  spec section 3.2.1; it is a known runtime deviation (proposal 0019,
-  Unresolved Question 7). Masking `s.x = 7` is still sound: the alias changes
-  only what `main` itself computes, and the closure can reach storage a
-  caller sees only through a write that is charged or through an uncharged
-  builtin store.
+  This prints `1` on every backend. An element or field read passed as an
+  argument (`keep(a[0])`, `keep(ys[0])`, `keep(b.p)`, then `a[0].x = 5`)
+  does not alias on any backend either. If a record contains an explicit
+  reference collection, the snapshot shares that collection's identity.
 
-  A whole variable passed as an argument (`keep(s)`, or `keep_list(ys)` for
-  a `List` of records) aliases on every backend. An element or field read
-  passed as an argument (`keep(a[0])`, `keep(ys[0])`, `keep(b.p)`, then
-  `a[0].x = 5`) does not alias on any backend: the closure returns `0`,
-  because the field write first gives the slot its own copy of the record.
-  Binding the same read first (`let q = a[0]`) takes a snapshot as well.
-  Compiled JavaScript returned `5` here before this was fixed. A whole
-  tuple variable is the exception: a tuple cannot be written in place, so
-  a field write through one of its elements (`t.0.x = 5`) rebinds the
-  variable to a tuple rebuilt around a copy of that element, and a callee
-  or closure handed `t` keeps the tuple it was given, on every backend.
 - **A `for` loop over an `Array` iterates a snapshot.** A write the loop
   body makes to a later slot (`a[2] = 99`) or to a field of an element
   (`a[1].x = n`) does not show up in the same loop, on any backend. Compiled
@@ -153,10 +134,10 @@ deliberately.
   that pushes onto a parameter's `Vec` is inferred pure. That is a known
   limitation of the checker, not the rule: spec 3.5 says such a write is a
   `mutation`, and a later checker may enforce it. Together with masking it
-  lets a write reach a caller in three ways, each through such a store: a
+  can let a write reach a caller through such a store: a
   builtin stores a closure over one of the function's variables into the
   caller's collection (`vec_push(param_v, fn() -> n)`, then `n = 5`); a
-  pure callback stores a closure like `peek` above; or, most commonly, a
+  pure callback stores a closure over a mutable binding; or a
   function writes its caller's collection with a builtin
   (`array_set(array: grid, ...)`) and also updates a local loop counter,
   which 0.6 charged and 0.7 masks, so the function is inferred pure. Declare
