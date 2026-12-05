@@ -3765,19 +3765,17 @@ class Interpreter:
         for stage in expr.stages:
             func = self.eval_expr(stage.function, env)
 
-            # Build argument list, replacing placeholders with current value
-            args = []
-            placeholder_found = False
+            # Without a placeholder the piped value is the first argument,
+            # so snapshot it before evaluating any later argument's effects.
+            has_placeholder = any(
+                isinstance(arg, PlaceholderExpr) for arg in stage.arguments
+            )
+            args = [] if has_placeholder else [_unshared_part(current)]
             for arg_expr in stage.arguments:
                 if isinstance(arg_expr, PlaceholderExpr):
                     args.append(_unshared_part(current))
-                    placeholder_found = True
                 else:
                     args.append(self._eval_argument(arg_expr, env))
-
-            # If no placeholder, prepend current value
-            if not placeholder_found:
-                args = [_unshared_part(current)] + args
 
             current = self._call_function(
                 func, args, stage.location, self._bound_arguments[-1]

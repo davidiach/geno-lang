@@ -1531,6 +1531,35 @@ end func
         {"keep": PURE, "main": IO},
         _lines(1, 2, 3, 4, 5),
     ),
+    "argument-snapshot-precedes-later-argument-effects": Case(
+        """
+@untested("returns a closure")
+func keep(q: P, offset: Int) -> () -> Int
+    return fn() -> q.x + offset
+end func
+
+func main() -> Unit with io, mutation
+    var p = P(x: 0)
+    let change = fn() do
+        p.x = 5
+        return 0
+    end fn
+    let direct = keep(p, change())
+    print(direct())
+    print(p.x)
+    p.x = 0
+    let explicit = p |> keep(_, change())
+    print(explicit())
+    print(p.x)
+    p.x = 0
+    let implicit = p |> keep(change())
+    print(implicit())
+    print(p.x)
+end func
+""",
+        {"keep": PURE, "main": IO_MUTATION},
+        _lines(0, 5, 0, 5, 0, 5),
+    ),
     "argument-snapshot-preserves-explicit-reference-fields": Case(
         """
 @untested("returns a closure")
