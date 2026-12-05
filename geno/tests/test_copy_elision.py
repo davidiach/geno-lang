@@ -91,6 +91,8 @@ class TestZeroWriteElision:
         assert "_geno_deepcopy(" not in _py_function_body(py_code, "main")
         assert "_deepCopy(" not in _js_function_body(js_code, "build_configs")
         assert "_deepCopy(" not in _js_function_body(js_code, "main")
+        assert "_geno_unshared_part(" not in _py_function_body(py_code, "main")
+        assert "_genoUnsharedPart(" not in _js_function_body(js_code, "main")
 
     def test_pure_program_with_ref_collections_still_elides(self) -> None:
         """Index writes on typed Array/Vec/MutableMap do not disable value elision."""

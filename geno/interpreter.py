@@ -343,7 +343,7 @@ def _expected_runtime_type_is_float(expected_type: Any) -> bool:
 
 
 def _unshared_part(value: Any) -> Any:
-    """Return a one-level copy of a value-type container about to be written.
+    """Return a one-level copy of a value-type container.
 
     Reference types (Array, Vec, MutableMap, ...) and scalars come back as is,
     and so does a tuple: it cannot be written in place, so a write through it
@@ -2864,12 +2864,12 @@ class Interpreter:
         return self._reorder_evaluated_args(evaluated, param_names, location)
 
     def _eval_argument(self, expr: Expression, env: Environment) -> Any:
-        """Evaluate a call argument, widening Ints bound to Float slots (#137)."""
+        """Snapshot a value argument and widen Ints bound to Float slots (#137)."""
         value = self.eval_expr(expr, env)
         shape = expr._float_promotion
         if shape is not None and shape is not FLOAT_PROMOTION_UNKNOWN:
             value = _promote_to_float_shape(value, shape)
-        return value
+        return _unshared_part(value)
 
     def _reorder_evaluated_args(
         self,
@@ -3770,14 +3770,14 @@ class Interpreter:
             placeholder_found = False
             for arg_expr in stage.arguments:
                 if isinstance(arg_expr, PlaceholderExpr):
-                    args.append(current)
+                    args.append(_unshared_part(current))
                     placeholder_found = True
                 else:
-                    args.append(self.eval_expr(arg_expr, env))
+                    args.append(self._eval_argument(arg_expr, env))
 
             # If no placeholder, prepend current value
             if not placeholder_found:
-                args = [current] + args
+                args = [_unshared_part(current)] + args
 
             current = self._call_function(
                 func, args, stage.location, self._bound_arguments[-1]

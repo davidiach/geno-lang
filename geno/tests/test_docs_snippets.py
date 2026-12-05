@@ -384,10 +384,8 @@ def test_common_pitfalls_observable_write_fix_is_pure():
         assert shape in section, shape
 
 
-def test_runtime_semantics_argument_alias_is_current_behaviour():
-    """The documented argument-passing alias (proposal 0019, Unresolved
-    Question 7) is what the interpreter does; a runtime fix must update the
-    page. The soundness tests pin the compiled backends."""
+def test_runtime_semantics_argument_snapshot():
+    """The documentation example follows the interpreter and compiled backends."""
     import textwrap
 
     import geno
@@ -403,8 +401,8 @@ def test_runtime_semantics_argument_alias_is_current_behaviour():
     )
     result = geno.run(code, config=geno.RunConfig(capabilities=["print"]))
     assert result.ok, [d.message for d in result.diagnostics]
-    assert result.output == "7\n"
-    assert "This prints `7` on every backend" in section
+    assert result.output == "1\n"
+    assert "This prints `1` on every backend" in section
     # The two shapes compiled JavaScript used to diverge on (#241, #242) are
     # documented as agreeing; test_write_path_parity runs them on each backend.
     prose = " ".join(section.split())

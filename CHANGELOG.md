@@ -630,6 +630,10 @@ package version stays 0.6.0, and the Draft
 
 ### Fixed
 
+- Passing a record by value now snapshots it on the interpreter, compiled
+  Python, and compiled JavaScript. A closure over the parameter no longer
+  sees later field writes to the original record. Explicit reference
+  collections still share identity (#243).
 - `bytes_to_utf8` returns the same `Err` on every backend for bytes that are
   not valid UTF-8: `bytes_to_utf8: invalid UTF-8 encoding`. The text used to
   be the host decoder's exception message, so it differed between the

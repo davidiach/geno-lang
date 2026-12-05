@@ -299,8 +299,8 @@ caller can observe (section 3.5 of `docs/spec/v0.7.md`). That accepts programs
   elements of collections it allocated (E310 in 0.6), such as
   `main() -> Unit with io` with a local counter.
 
-No program changes meaning. Effects are static and no backend reads them, so
-every program that ran in 0.6 runs the same way, and `geno test --properties`
+Effect inference alone does not change runtime behavior. Effects are static
+and no backend reads them, and `geno test --properties`
 ("no effects but mutation") selects the same functions. Section 3.5 states
 that a mutating builtin applied to a reachable collection is a `mutation`,
 which restates the 0.6 text; the reference checker still does not enforce it
@@ -309,6 +309,12 @@ rejected keep their diagnostic codes. Only messages that print an inferred
 function type change, by leaving out a `mutation` that is now masked, and so
 do the local-binding hover, function hover (which now names the inferred
 effects of a function that declares none) and the REPL's `:type`.
+
+Separately, 0.7 fixes the argument snapshot deviation in issue #243. In 0.6,
+a closure over a record parameter could see later field writes to the
+caller's `var`. It now keeps the value passed to the call on all three
+backends. Explicit reference collections, including fields of a record,
+continue to share identity.
 
 One class of function loses `mutation` although its caller can observe its
 writes. A function that changes its caller's collection only through
