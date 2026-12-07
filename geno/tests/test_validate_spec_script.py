@@ -21,6 +21,47 @@ def test_current_spec_passes_validation():
     assert validate_spec(_load_spec()) == []
 
 
+@pytest.fixture
+def development_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> dict[str, Any]:
+    """A synthetic next minor keeps the validator covered during a release freeze."""
+    from scripts import validate_spec as validator
+
+    human_spec = "docs/spec/v0.7.md"
+    conformance = "conformance/v0.7/manifest.toml"
+    for name, content in (
+        (human_spec, "# Geno Language Specification v0.7\nDraft\n"),
+        (conformance, 'language_version = "0.7"\nstatus = "development"\n'),
+    ):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True)
+        path.write_text(content, encoding="utf-8")
+    monkeypatch.setattr(validator, "ROOT", tmp_path)
+    return {
+        "language_series": "0.6",
+        "development_line": {
+            "series": "0.7",
+            "status": "draft",
+            "human_spec": human_spec,
+            "conformance": conformance,
+            "additions": ["A new language feature."],
+        },
+    }
+
+
+def _development_errors(contract: dict[str, Any]) -> list[str]:
+    from scripts.validate_spec import _validate_development_line
+
+    errors: list[str] = []
+    _validate_development_line(contract, errors)
+    return errors
+
+
+def test_valid_development_contract(development_contract: dict[str, Any]) -> None:
+    assert _development_errors(development_contract) == []
+
+
 @pytest.mark.parametrize(
     ("field", "value", "message"),
     [
@@ -34,45 +75,33 @@ def test_current_spec_passes_validation():
     ],
 )
 def test_invalid_development_contract_is_reported(
-    field: str, value: object, message: str
+    development_contract: dict[str, Any], field: str, value: object, message: str
 ) -> None:
-    spec = _load_spec()
-    spec["development_line"][field] = value
-
-    assert any(message in error for error in validate_spec(spec))
+    development_contract["development_line"][field] = value
+    assert any(message in error for error in _development_errors(development_contract))
 
 
 def test_development_line_is_optional_for_released_contracts() -> None:
     spec = _load_spec()
-    del spec["development_line"]
-
+    spec.pop("development_line", None)
     assert validate_spec(spec) == []
 
 
-def test_development_corpus_cannot_claim_to_be_frozen(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from scripts import validate_spec as validator
-
+def test_development_line_must_be_an_object() -> None:
     spec = _load_spec()
-    line = spec["development_line"]
-    for path in (line["human_spec"], line["conformance"]):
-        target = tmp_path / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text((ROOT / path).read_text(encoding="utf-8"), encoding="utf-8")
-    corpus = tmp_path / line["conformance"]
-    corpus.write_text(
-        corpus.read_text(encoding="utf-8").replace(
-            'status = "development"', 'status = "frozen"'
-        ),
-        encoding="utf-8",
+    spec["development_line"] = "0.8"
+    assert any("must be an object" in error for error in validate_spec(spec))
+
+
+def test_development_corpus_cannot_claim_to_be_frozen(
+    tmp_path: Path, development_contract: dict[str, Any]
+) -> None:
+    corpus = tmp_path / development_contract["development_line"]["conformance"]
+    corpus.write_text('language_version = "0.7"\n', encoding="utf-8")
+    assert any(
+        "must be marked status = 'development'" in error
+        for error in _development_errors(development_contract)
     )
-    monkeypatch.setattr(validator, "ROOT", tmp_path)
-    errors: list[str] = []
-
-    validator._validate_development_line(spec, errors)
-
-    assert any("must be marked status = 'development'" in error for error in errors)
 
 
 def test_missing_builtin_is_reported():

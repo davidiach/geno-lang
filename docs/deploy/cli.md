@@ -24,9 +24,9 @@ Importing generated Python or Node ESM does not invoke `main` or terminate the
 importing process. Embedding through `geno.api.run()` returns the value to the
 host instead of applying executable behavior.
 
-## Runtime failures (0.7 development line)
+## Runtime failures (0.7)
 
-On the 0.7 development line (Draft
+In Geno 0.7 (accepted
 [proposal 0018](../proposals/0018-runtime-failure-diagnostics.md)), an
 uncaught runtime failure in a standalone Python artifact or a Node entry
 build prints a Geno report, not a host traceback: the Geno frames, mapped

@@ -136,8 +136,7 @@ Response (error, HTTP 400):
 }
 ```
 
-A runtime failure is also an HTTP 400 with `"ok": false`. On the 0.7
-development line (Draft
+A runtime failure is also an HTTP 400 with `"ok": false`. In Geno 0.7 (accepted
 [proposal 0018](../proposals/0018-runtime-failure-diagnostics.md)) its
 diagnostic carries the failure `location` and the Geno `stack`, outermost
 frame first and each positioned inside its own function, plus

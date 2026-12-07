@@ -123,7 +123,31 @@ async function testLanguageClientFileFilters(): Promise<void> {
   }), /Invalid pattern/);
 }
 
+function testSyntaxHighlighting(): void {
+  type Pattern = { name: string; match: string };
+  const grammar = require("../syntaxes/geno.tmLanguage.json") as {
+    repository: Record<string, { patterns: Pattern[] }>;
+  };
+  const numbers = grammar.repository.numbers.patterns;
+  for (const [literal, kind] of [
+    ["3.141_592", "float"], ["1e-6", "float"], ["1E+10", "float"], ["1_0.5e2_0", "float"],
+    ["0o755", "integer.octal"], ["0O7_55", "integer.octal"], ["0xFF_FF", "integer.hex"],
+    ["0b1010_0101", "integer.binary"], ["1_000_000", "integer"],
+  ]) {
+    const pattern = numbers.find(({ match }) => new RegExp(match).test(literal));
+    assert.strictEqual(pattern?.name, `constant.numeric.${kind}.geno`, literal);
+    assert.strictEqual(new RegExp(pattern!.match).exec(literal)?.[0], literal);
+  }
+  for (const invalid of ["0o8", "0x_FF", "1__2", "1_", "1e_2"]) {
+    assert.ok(!numbers.some(({ match }) => new RegExp(match).test(invalid)), invalid);
+  }
+  const types = grammar.repository["builtin-types"].patterns;
+  assert.ok(types.some(({ match }) => new RegExp(match).test("Bytes")));
+  assert.ok(!types.some(({ match }) => new RegExp(match).test("BytesBuilder")));
+}
+
 async function main(): Promise<void> {
+  testSyntaxHighlighting();
   await testLanguageClientFileFilters();
   const extension = require("./extension") as {
     activate(context: { subscriptions: unknown[] }): void;

@@ -53,12 +53,12 @@ $ geno run score.geno
 - `example` clauses are executable specifications.
 - `requires` states a checked precondition.
 - Explicit `end` tokens make generated block boundaries unambiguous.
-- On the 0.7 development line, `example 1, 0 panics "division"` states that a
+- In Geno 0.7, `example 1, 0 panics "division"` states that a
   call must panic, and `geno test --properties` (experimental) checks
   `requires`/`ensures` on generated inputs and prints a failing input, shrunk,
   in the form that follows `example` ([spec v0.7](docs/spec/v0.7.md) sections
   5.3.1 and 5.4).
-- Also on the 0.7 development line, `extern func` (experimental) declares a
+- Also in Geno 0.7, `extern func` (experimental) declares a
   typed host function, and every call needs the `ffi` capability, which the
   sandboxed lanes refuse ([spec v0.7](docs/spec/v0.7.md) section 9.11.2).
 
@@ -75,6 +75,11 @@ cd hello
 geno test Main.geno
 geno run Main.geno
 ```
+
+The unpinned install selects the latest stable release. To try the 0.7
+candidate once it is on PyPI, run `python -m pip install geno-lang==0.7.0rc1`
+in a fresh virtual environment. Before publication, run
+`python -m pip install .` from the candidate checkout.
 
 The generated program finishes with:
 
@@ -127,11 +132,12 @@ Geno is immutable by default and includes:
 The [Language Tour](docs/guide/language-tour.md) explains these features with
 runnable examples. Target-specific behavior is documented in
 [Portable Runtime Semantics](docs/reference/runtime-semantics.md).
-The [Language Specification](docs/spec/v0.6.md) is the normative pre-1.0
-contract for the 0.6 series, synced with 0.6.0;
-[v0.5](docs/spec/v0.5.md) remains the normative contract for the 0.5 series
-and [v0.4](docs/spec/v0.4.md) stays frozen for 0.4. Coming from 0.5? Run
-`geno migrate`, then see the [migration notes](CHANGELOG.md#migration-to-06).
+The [0.7 language specification](docs/spec/v0.7.md) defines the contract for
+the 0.7 release candidate. The [0.6 specification](docs/spec/v0.6.md)
+remains the contract for the published 0.6 series. See the [compatibility
+and migration notes](docs/operations/compatibility-policy.md#recorded-breaking-changes)
+when upgrading from 0.6. For upgrades from 0.5, run `geno migrate` and
+follow the [0.6 migration notes](CHANGELOG.md#migration-to-06).
 
 ## Examples
 
@@ -159,10 +165,9 @@ for trusted code:
 geno run --unsafe --cap env,fs,print report.geno -- data/input.csv
 ```
 
-On the 0.7 development line, `--cap` grants exactly the capabilities it
-lists, and the program keeps its process isolation and limits. Only
-`process`, `serve` and, for now, `stdin` (and `http` on Windows) need
-`--unsafe`:
+In Geno 0.7, `--cap` grants exactly the requested capabilities and keeps
+process isolation and limits. The isolated lane refuses `ffi`, `process`,
+`serve`, `stdin`, and `http` on Windows. For an isolated filesystem read:
 
 ```bash
 geno run --cap env,fs,print report.geno -- data/input.csv

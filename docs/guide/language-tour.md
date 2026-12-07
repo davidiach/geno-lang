@@ -188,8 +188,7 @@ an `Int` holds on every backend. `ensures` states what every result satisfies,
 and `result` names the returned value. Both are checked on every call,
 including the examples'.
 
-`example -1 panics` states that a call ends in a panic; it is new in the 0.7
-development line ([spec v0.7](../spec/v0.7.md), section 5.3.1). There is no
+`example -1 panics` states that a call ends in a panic; it is new in Geno 0.7 ([spec v0.7](../spec/v0.7.md), section 5.3.1). There is no
 arrow, because a panic is not a value: `example -1 -> panic("...")` is
 rejected (E330) with a fix that writes the `panics` form. A message after
 `panics` must be part of the panic's message, compared ignoring case:
@@ -198,7 +197,7 @@ rejected (E330) with a fix that writes the `panics` form. A message after
 hitting the step limit, is not a panic and fails the example.
 
 Examples check the contracts on the inputs you wrote. `geno test --properties`
-(experimental, also new in the 0.7 line; spec v0.7 section 5.4) checks them on
+(experimental, also new in Geno 0.7; spec v0.7 section 5.4) checks them on
 generated inputs too. It calls each function that has no effects but mutation
 on a hundred generated inputs, discarding the ones its `requires` rejects. A
 call fails the check when an `ensures` breaks, when the function panics
@@ -290,7 +289,7 @@ list more. A function with an effect cannot be passed where a function type
 without it is expected.
 
 Changing state that only the function's own call can see is not an effect
-(new in the 0.7 development line, [spec v0.7](../spec/v0.7.md) section 3.5).
+(new in Geno 0.7, [spec v0.7](../spec/v0.7.md) section 3.5).
 A local `var`, the fields of a record it holds, and an `Array`, `Vec` or
 `MutableMap` the function allocates and keeps to itself are private to the
 call. So these functions are pure, and `map` accepts them:
@@ -751,8 +750,7 @@ let output: String = json_stringify(value: JsonObject([("key", JsonString("value
 // output: {"key":"value"}
 ```
 
-To decode straight to your own types, and encode them, use typed JSON (0.7
-development line):
+To decode straight to your own types, and encode them, use typed JSON (0.7):
 
 ```geno
 type Role = Admin | Member
@@ -774,8 +772,7 @@ says where, such as `$.roles[0]: expected one of "Admin", "Member", got
 
 ## Extern Functions
 
-An extern function gives a host function a Geno signature (0.7 development
-line, Experimental):
+An extern function gives a host function a Geno signature (0.7, Experimental):
 
 ```geno
 extern func host_sqrt(x: Float) -> Float with ffi
@@ -788,8 +785,9 @@ The interpreter and compiled Python call the `python` binding, a
 `module:attribute`; compiled JavaScript calls the `js` binding, a
 `module#export` or a global path. Every call needs the `ffi` capability,
 which only trusted lanes grant: `geno run --unsafe --cap ffi`, or a compiled
-program run with `--cap ffi`. The host's result is checked against the
-declared type, and a host exception is a panic that names the extern.
+program run with `--cap ffi`. Results are checked against the declared type.
+A host exception becomes `Err` for a `Result[T, String]` extern and a panic
+naming the extern for other return types.
 
 ## Tuples
 
@@ -847,9 +845,11 @@ end func
 
 ## Modules
 
-Split code across files. An import makes the imported module's exports
-visible, but not what that module imports in turn: to call a function from
-`Utils`, import `Utils` itself.
+An import makes a module's exports available. To bind just one function,
+write `import Utils (helper)` or give it an alias with
+`import Utils (helper as increment)`. A module can expose a dependency's
+exports with `export import Utils`, or just selected names with
+`export import Utils (helper)`. Ordinary imports stay private.
 
 ```geno
 // Utils.geno

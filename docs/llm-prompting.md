@@ -70,17 +70,17 @@ Key syntax rules:
 ```
 
 Four forms need no rule in the prompt, because they are what models already
-write (0.7 development line, proposal 0023): format specs in f-strings
+write (0.7, proposal 0023): format specs in f-strings
 (`f"{x:.2f}"`, `f"{n:05d}"`, `f"{total:,}"`, `f"{name:>10}"`), slices of a
 List or a String (`xs[1:3]`, `xs[-2:]`, `s[1:-1]`), patterns that name fields
 (`Cfg(port: p, ..)`) and `if let Some(x) = value then ... end if`.
 
-Typed JSON (0.7 development line, proposal 0021) replaces hand-written
+Typed JSON (0.7, proposal 0021) replaces hand-written
 `JsonValue` matching: `let user: User = json_decode(body)?` decodes to a
 program's own type and `json_encode(user)` encodes it. Name the type in
 brackets where the context does not give it: `json_decode[List[User]](text)`.
 
-Extern functions (0.7 development line, proposal 0025, Experimental) reach a
+Extern functions (0.7, proposal 0025, Experimental) reach a
 host function the builtins do not cover. Only suggest one when the program
 will run as trusted code with `--cap ffi`:
 
@@ -496,7 +496,7 @@ preferring when two modules define the same name.
 
 ### 20. Examples that expect a panic, and `requires` as the domain
 
-*0.7 development line ([spec v0.7](spec/v0.7.md), section 5.3.1).* An example
+*0.7 ([spec v0.7](spec/v0.7.md), section 5.3.1).* An example
 can state that a call panics. Write `panics` after the inputs, with no arrow,
 optionally followed by a string the panic's message must contain (compared
 ignoring case). Models trained on Rust's `#[should_panic]` or pytest's
@@ -572,7 +572,7 @@ the body, adding the missing `requires`, or adding the panics example.
 
 ### 21. Declaring `with mutation` for a local accumulator
 
-*0.7 development line ([spec v0.7](spec/v0.7.md), section 3.5).* Changing
+*0.7 ([spec v0.7](spec/v0.7.md), section 3.5).* Changing
 state that only the function's own call can see is not an effect: a local
 `var`, the fields of a record held in one, and an `Array`, `Vec` or
 `MutableMap` the function allocates and keeps to itself. Do not declare
@@ -713,7 +713,7 @@ repair as its "autofix" metric beside pass@1.
 
 ### Reading runtime failures
 
-*0.7 development line (Draft
+*0.7 (accepted
 [proposal 0018](proposals/0018-runtime-failure-diagnostics.md)).* When a
 program checks but fails while running, the report says what failed, where,
 how the program got there and with which values. Give the model the whole

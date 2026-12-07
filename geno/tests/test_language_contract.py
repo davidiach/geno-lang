@@ -1,4 +1,4 @@
-"""Language-contract regression tests for the normative 0.4 series."""
+"""Language-contract regression tests for the normative language specification."""
 
 from __future__ import annotations
 
@@ -6,8 +6,6 @@ import json
 import re
 from pathlib import Path
 from typing import Any, cast
-
-import pytest
 
 from scripts.validate_spec import validate_spec
 
@@ -44,11 +42,11 @@ def test_diagnostic_code_drift_is_rejected() -> None:
     )
 
 
-def test_the_draft_panic_form_code_is_published() -> None:
+def test_the_v07_panic_form_code_is_published() -> None:
     """E330 (proposal 0017) is in the code list, and its addition is recorded."""
     spec = _load_spec()
     assert "E330" in spec["diagnostics"]["codes"]
-    assert any("E330" in addition for addition in spec["development_line"]["additions"])
+    assert any("E330" in addition for addition in spec["changes_from_previous_series"])
 
     spec["diagnostics"]["codes"].remove("E330")
     errors = validate_spec(spec)
@@ -115,41 +113,24 @@ def test_normative_human_spec_is_identifiable() -> None:
     assert any("normative" in line.lower() for line in opening)
 
 
-def test_development_line_names_the_draft_spec_and_corpus() -> None:
-    """The Draft 0.7 line (proposal 0017) is recorded beside the 0.6 contract."""
+def test_v07_contract_identifies_the_frozen_corpus() -> None:
     spec = _load_spec()
-    line = spec["development_line"]
-
-    assert line["series"] == "0.7"
-    assert line["status"] == "draft"
-    assert (ROOT / line["human_spec"]).is_file()
-    assert (ROOT / line["conformance"]).is_file()
-    assert any("panics" in addition for addition in line["additions"])
-    # The normative fields still describe the 0.6 series.
-    assert spec["language_series"] == "0.6"
-    assert spec["human_spec"] == "docs/spec/v0.6.md"
+    assert spec["language_series"] == "0.7"
+    assert spec["human_spec"] == "docs/spec/v0.7.md"
+    assert any("panics" in change for change in spec["changes_from_previous_series"])
 
 
-def test_the_draft_spec_says_it_is_not_normative() -> None:
-    opening = (ROOT / "docs/spec/v0.7.md").read_text().splitlines()[:12]
-
-    text = " ".join(line.lstrip("> ") for line in opening)
-    assert opening[0] == "# Geno Language Specification v0.7"
-    assert "Draft contract for the unreleased 0.7 development line" in text
-    assert "v0.6 remains normative for the 0.6 series" in text
-
-
-def _draft_changes() -> list[str]:
-    """The bullet entries of the Draft spec's 'Changes from 0.6' list."""
+def _v07_changes() -> list[str]:
+    """The bullet entries of the 0.7 spec's 'Changes from 0.6' list."""
     text = (ROOT / "docs/spec/v0.7.md").read_text(encoding="utf-8")
-    start = text.index("Changes from 0.6 so far:")
+    start = text.index("Changes from 0.6:")
     end = text.index("\nEverything else is unchanged", start)
     return re.split(r"\n- ", text[start:end])[1:]
 
 
-def test_every_draft_change_links_its_proposal() -> None:
+def test_every_v07_change_links_its_proposal() -> None:
     """Each 0.7 change cites the proposal that made it, and the link resolves."""
-    entries = _draft_changes()
+    entries = _v07_changes()
 
     assert entries
     for entry in entries:
@@ -170,8 +151,8 @@ def _proposal_status(number: str) -> str:
 def test_proposal_status_labels_match_the_proposals() -> None:
     """A status written beside a 0.7 proposal is the one that proposal records.
 
-    Acceptance is recorded in each proposal. The Draft spec, ``spec.json`` and
-    the development corpus repeat it, so they must not drift from it.
+    Acceptance is recorded in each proposal. The 0.7 spec, ``spec.json`` and
+    the frozen corpus repeat it, so they must not drift from it.
     """
     text = (ROOT / "docs/spec/v0.7.md").read_text(encoding="utf-8")
     labelled = re.findall(
@@ -184,11 +165,11 @@ def test_proposal_status_labels_match_the_proposals() -> None:
         assert label == _proposal_status(number), f"proposal {number} in the spec"
 
     # Each change in the 0.7 list states the status of the proposal behind it.
-    for entry in _draft_changes():
+    for entry in _v07_changes():
         for number in set(re.findall(r"\]\(\.\./proposals/(\d{4})-", entry)):
             assert f"({_proposal_status(number)})" in entry, entry[:80]
 
-    for addition in _load_spec()["development_line"]["additions"]:
+    for addition in _load_spec()["changes_from_previous_series"]:
         match = re.match(r"[^(]*\(proposal (\d{4}), (\w+)", addition)
         assert match is not None, addition[:80]
         assert match.group(2) == _proposal_status(match.group(1)), addition[:80]
@@ -198,18 +179,18 @@ def test_proposal_status_labels_match_the_proposals() -> None:
         assert label == _proposal_status(number), f"proposal {number} in the corpus"
 
 
-def test_the_draft_records_accepted_cold_write_forms() -> None:
+def test_v07_records_accepted_cold_write_forms() -> None:
     """The accepted 0026 additions coexist with the other 0.7 proposals."""
     additions = [
         addition
-        for addition in _load_spec()["development_line"]["additions"]
+        for addition in _load_spec()["changes_from_previous_series"]
         if "proposal 0026" in addition
     ]
     assert len(additions) == 5
     assert all("Accepted" in addition for addition in additions)
     (entry,) = [
         entry
-        for entry in _draft_changes()
+        for entry in _v07_changes()
         if "](../proposals/0026-cold-write-forms.md)" in entry
     ]
     assert "(Accepted)" in entry
@@ -217,40 +198,40 @@ def test_the_draft_records_accepted_cold_write_forms() -> None:
         assert section in entry, section
 
 
-def test_the_draft_records_property_checks() -> None:
-    """Property checks (proposal 0017) are in the Draft spec and spec.json."""
+def test_v07_records_property_checks() -> None:
+    """Property checks (proposal 0017) are in the 0.7 spec and spec.json."""
     spec = _load_spec()
     text = (ROOT / "docs/spec/v0.7.md").read_text(encoding="utf-8")
 
     assert any(
-        "--properties" in addition for addition in spec["development_line"]["additions"]
+        "--properties" in addition for addition in spec["changes_from_previous_series"]
     )
     assert "\n### 5.4 Property Checks\n" in text
     assert any(
         "Section 5.4" in entry and "0017-panic-examples-and-property-checks" in entry
-        for entry in _draft_changes()
+        for entry in _v07_changes()
     )
 
 
 def _runtime_report_section() -> str:
-    """Section 6.9.1 of the Draft spec (proposal 0018)."""
+    """Section 6.9.1 of the 0.7 spec (proposal 0018)."""
     text = (ROOT / "docs/spec/v0.7.md").read_text(encoding="utf-8")
     start = text.index("\n#### 6.9.1 Runtime Failure Reports\n")
     return text[start : text.index("\n### 6.10 ", start)]
 
 
-def test_the_draft_records_runtime_diagnostics() -> None:
-    """Proposal 0018 is in the Draft spec, its Changes list and spec.json."""
+def test_v07_records_runtime_diagnostics() -> None:
+    """Proposal 0018 is in the 0.7 spec, its Changes list and spec.json."""
     from geno import runtime_report
 
     spec = _load_spec()
     assert any(
         "proposal 0018" in addition and "`stack`" in addition
-        for addition in spec["development_line"]["additions"]
+        for addition in spec["changes_from_previous_series"]
     )
     (entry,) = [
         entry
-        for entry in _draft_changes()
+        for entry in _v07_changes()
         if "](../proposals/0018-runtime-failure-diagnostics.md)" in entry
     ]
     for section in ("4.1.1", "5.1", "5.2", "5.4", "6.9.1", "7.14", "9.11.1"):
@@ -275,39 +256,43 @@ def test_the_draft_records_runtime_diagnostics() -> None:
     # The compatibility note the Changes entry links exists.
     policy = (ROOT / "docs/operations/compatibility-policy.md").read_text()
     assert (
-        "\n### 0.7 (draft): runtime failures report a Geno stack, and contract "
+        "\n### 0.7: runtime failures report a Geno stack, and contract "
         "failures name their arguments\n"
     ) in policy
 
 
 def _effects_section() -> str:
-    """Section 3.5 of the Draft spec (proposal 0019)."""
+    """Section 3.5 of the 0.7 spec (proposal 0019)."""
     text = (ROOT / "docs/spec/v0.7.md").read_text(encoding="utf-8")
     start = text.index("\n### 3.5 Function Effects\n")
     return text[start : text.index("\n## 4. Declarations\n", start)]
 
 
-def test_the_draft_records_local_mutation_masking() -> None:
-    """Proposal 0019 is in the Draft spec, its Changes list and spec.json."""
+def test_v07_records_local_mutation_masking() -> None:
+    """Proposal 0019 is in the 0.7 spec, its Changes list and spec.json."""
     spec = _load_spec()
     assert any(
         "proposal 0019" in addition and "known limitation" in addition
-        for addition in spec["development_line"]["additions"]
+        for addition in spec["changes_from_previous_series"]
     )
-    # The 0.6-normative effect block is left alone, as 0017 and 0018 left theirs.
-    assert spec["effect_system"]["inference"].startswith(
-        "Effects are inferred from effectful builtins, mutation,"
-    )
+    inference = spec["effect_system"]["inference"]
+    assert "writes observable outside the writing function or lambda" in inference
+    assert "mutating builtins" in inference and "#244" in inference
 
     link = "](../proposals/0019-local-mutation-is-not-an-effect.md)"
-    (entry,) = [entry for entry in _draft_changes() if link in entry]
+    (entry,) = [entry for entry in _v07_changes() if link in entry]
     assert any(link in line for line in entry.splitlines())
     assert "3.5" in entry.splitlines()[0]
     assert not any(line.lstrip().startswith("- ") for line in entry.splitlines())
-    assert "#07-draft-local-mutation-is-not-an-effect)" in entry
+    assert "#07-local-mutation-is-not-an-effect)" in entry
 
     section = " ".join(_effects_section().split())
-    assert "The valid effect names in Geno 0.7 are" in section
+    effects_line = section.split("The valid effect names in Geno 0.7 are ", 1)[1].split(
+        ". ", 1
+    )[0]
+    assert set(re.findall(r"`(\w+)`", effects_line)) == set(
+        spec["effect_system"]["valid_effects"]
+    )
     assert "Declaring a `var` is never an effect." in section
     # The builtin rule is normative; the checker's gap is a non-normative note.
     assert (
@@ -315,7 +300,7 @@ def test_the_draft_records_local_mutation_masking() -> None:
         "writing function or lambda is a `mutation`, whether the write is an "
         "index assignment or a mutating builtin"
     ) in section
-    assert "*Known limitation (0.7 draft).*" in section
+    assert "*Known limitation (0.7).*" in section
     assert "Argument snapshots (see 3.2.1)" in section
     # The shapes compiled JavaScript used to diverge on (#241, #242).
     assert "include element and field reads" in section
@@ -325,11 +310,11 @@ def test_the_draft_records_local_mutation_masking() -> None:
     )
 
     policy = (ROOT / "docs/operations/compatibility-policy.md").read_text()
-    assert "\n### 0.7 (draft): local mutation is not an effect\n" in policy
+    assert "\n### 0.7: local mutation is not an effect\n" in policy
 
 
 def _isolated_lane_section() -> str:
-    """Section 9.11.1 of the Draft spec (proposal 0013)."""
+    """Section 9.11.1 of the 0.7 spec (proposal 0013)."""
     text = (ROOT / "docs/spec/v0.7.md").read_text(encoding="utf-8")
     start = text.index(
         "\n### 9.11.1 Capability Grants in the Isolated `geno run` Lane\n"
@@ -337,20 +322,19 @@ def _isolated_lane_section() -> str:
     return text[start : text.index("\n### 9.12 ", start)]
 
 
-def test_the_draft_records_isolated_run_capabilities() -> None:
-    """Proposal 0013 is in the Draft spec, its Changes list and spec.json."""
+def test_v07_records_isolated_run_capabilities() -> None:
+    """Proposal 0013 is in the 0.7 spec, its Changes list and spec.json."""
     spec = _load_spec()
     text = (ROOT / "docs/spec/v0.7.md").read_text(encoding="utf-8")
 
     assert any(
-        "proposal 0013" in addition
-        for addition in spec["development_line"]["additions"]
+        "proposal 0013" in addition for addition in spec["changes_from_previous_series"]
     )
     assert _isolated_lane_section()
     assert any(
         "9.11.1" in entry
         and "](../proposals/0013-isolated-run-capabilities.md)" in entry
-        for entry in _draft_changes()
+        for entry in _v07_changes()
     )
     # Section 9.11's env list names every builtin the `env` grant unlocks.
     builtins = text[text.index("\n### 9.11 Capability-Gated Builtins\n") :]
@@ -373,7 +357,7 @@ def _platform_rows() -> dict[str, tuple[str, str, str]]:
     return rows
 
 
-def test_the_draft_platform_table_matches_the_lane_rules() -> None:
+def test_the_v07_platform_table_matches_the_lane_rules() -> None:
     """The spec's matrix cannot drift from `geno.capabilities` (proposal 0013)."""
     from geno.capabilities import KNOWN_CAPABILITIES, isolated_run_capabilities
 
@@ -386,7 +370,7 @@ def test_the_draft_platform_table_matches_the_lane_rules() -> None:
         assert (linux, macos, windows) == (posix, posix, nt), name
 
 
-def test_the_draft_names_every_reserved_host_name() -> None:
+def test_v07_names_every_reserved_host_name() -> None:
     from geno.capabilities import ISOLATED_HOST_PRIVATE_NAMES
 
     section = _isolated_lane_section()
@@ -397,38 +381,14 @@ def test_the_draft_names_every_reserved_host_name() -> None:
     assert named >= ISOLATED_HOST_PRIVATE_NAMES
 
 
-def test_an_absent_development_line_is_valid() -> None:
-    spec = _load_spec()
-    del spec["development_line"]
-
-    assert validate_spec(spec) == []
-
-
-@pytest.mark.parametrize(
-    ("field", "value", "fragment"),
-    [
-        ("series", "0.6", "must be newer than language series"),
-        ("series", "seven", "major.minor"),
-        ("status", "normative", "status' must be 'draft'"),
-        ("human_spec", "docs/spec/v0.6.md", "Development human specification"),
-        ("conformance", "conformance/v0.6/manifest.toml", "Development conformance"),
-        ("additions", [], "non-empty list of strings"),
-        ("additions", ["x", "x"], "duplicate entries"),
-    ],
-)
-def test_development_line_drift_is_rejected(
-    field: str, value: object, fragment: str
-) -> None:
-    spec = _load_spec()
-    spec["development_line"][field] = value
-
-    errors = validate_spec(spec)
-
-    assert any(fragment in error for error in errors), errors
-
-
-def test_development_line_must_be_an_object() -> None:
-    spec = _load_spec()
-    spec["development_line"] = "0.7"
-
-    assert any("must be an object" in error for error in validate_spec(spec))
+def test_v07_changes_cover_bytes_and_everyday_ergonomics() -> None:
+    changes = _load_spec()["changes_from_previous_series"]
+    for proposal, features in (
+        ("0027", ("Bytes", "fs_each_chunk")),
+        ("0028", ("0x", "export import", "@no_example")),
+    ):
+        relevant = " ".join(
+            change for change in changes if f"proposal {proposal}" in change
+        )
+        for feature in features:
+            assert feature in relevant
