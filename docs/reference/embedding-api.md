@@ -213,7 +213,7 @@ class Diagnostic:
     contract: ContractDetails | None = None  # Contract failures (0.7 line)
 ```
 
-On the 0.7 development line (Draft
+In Geno 0.7 (accepted
 [proposal 0018](../proposals/0018-runtime-failure-diagnostics.md)), a
 runtime failure's diagnostic carries its failure `location` (the `panic` or
 failing builtin call, the failing expression, or the failed clause) and a

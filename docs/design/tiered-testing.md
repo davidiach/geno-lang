@@ -155,11 +155,13 @@ end test
 | 4 | `main` / `async` | Optional | Optional | Optional | OK |
 | 5 | Package exports | Required | Optional extra | No | No |
 
-Tier 5 is the target package-public policy. The current implementation supports
-`export`, `test` blocks, and `@untested`, but does not yet enforce the stricter
-"exported functions must have examples" rule.
+Tier 5 is the target package-public policy. In Geno 0.7, a package can use
+`[checks] examples = "exported"` to require examples on explicitly exported
+functions. The checker still accepts normal exemptions such as a covering
+`test` block, `@untested`, or `@no_example` on an export. Tier 5 calls for
+inline examples on every exported function.
 
-### Property checks across the tiers (0.7 development line)
+### Property checks across the tiers (0.7)
 
 `geno test --properties` (Experimental; [spec v0.7](../spec/v0.7.md) section
 5.4, [proposal 0017](../proposals/0017-panic-examples-and-property-checks.md))
@@ -217,7 +219,7 @@ with a shrunk counterexample.
 
 ## Syntax Details
 
-### Panics examples (0.7 development line)
+### Panics examples (0.7)
 
 ```geno
 func safe_div(a: Int, b: Int) -> Int

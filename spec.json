@@ -1,41 +1,35 @@
 {
   "name": "Geno",
-  "version": "0.6.0",
+  "version": "0.7.0-rc.1",
   "description": "Machine-readable specification for the Geno programming language",
   "format_version": 1,
-  "language_series": "0.6",
+  "language_series": "0.7",
   "status": "normative-pre-1.0",
-  "human_spec": "docs/spec/v0.6.md",
+  "human_spec": "docs/spec/v0.7.md",
   "compatibility_policy": "docs/operations/compatibility-policy.md",
-  "development_line": {
-    "series": "0.7",
-    "status": "draft",
-    "human_spec": "docs/spec/v0.7.md",
-    "conformance": "conformance/v0.7/manifest.toml",
-    "additions": [
-      "Panic examples (proposal 0017, Accepted): `example <inputs> panics` and `example <inputs> panics \"message\"` state that the call must panic; `example () panics` for a zero-argument function. A resource limit or a host refusal does not satisfy one. `panics` stays an identifier.",
-      "E330 (proposal 0017, Accepted): an example whose expected value is written as a panic (`-> panics`, `-> panics \"m\"`, `-> panic`, `-> panic(\"m\")`) is an error with a fix that writes the `panics` form; `example panics` and `panics \"\"` are E201 and E202 with fixes. `-> panic(...)`, which 0.6 accepted although such an example could never pass, is a recorded 0.7 breaking change.",
-      "Property checks (proposal 0017, Accepted; Experimental): `geno test --properties [--trials N] [--seed S]` calls each eligible function on generated inputs, discards inputs its own `requires` rejects, and fails on an `ensures` violation, a panic (unless the function has a panics example) or a resource limit, printing a shrunk counterexample as `example` inputs. Runs are deterministic for a seed (default 0); budgets are counted in interpreter steps (200,000 per call); plain `geno test` is unchanged. A failed contract carries structured `clause`, `reason`, `clause_index`, `call_depth` and `result_display` fields.",
-      "Capability grants in the isolated `geno run` lane (proposal 0013, Accepted): `geno run --cap LIST` runs in the default process-isolated lane with exactly the listed capabilities for examples and `main`, keeping the hard wall-clock kill and the memory, CPU, file-size and process limits; without `--cap` the grant stays `clock`, `print`, `random`. The lane grants `clock`, `env`, `fs`, `http` (not on Windows), `print`, `random` and `regex`; `stdin` is implemented but refused before launch until its platform gate passes, and `process` and `serve` are refused with a message naming `--unsafe`. `--cap env` gives `cli_args()` the program arguments and exposes only variables named with `--allow-env NAME` (case-insensitive on Windows). Isolated `fs` writes have portable per-file and per-run quotas (64 MiB each with `fs`; `--max-file-size-bytes`, `--max-total-write-bytes`) that return `Err`. Examples share the run's grant, deadline, output budget and host bindings with `main`. `_GENO_HOST`, `_GenoHostUnavailable`, `_geno_host_module` and `_geno_environ` are reserved runtime names on every target.",
-      "Runtime failure reports (proposal 0018, Accepted): every runtime failure (panic, runtime error, contract failure, capability or host-policy denial, resource limit) reports its `file:line:col` location and the Geno call stack, most recent call last, each frame positioned inside its own function and bounded to the first 10 and last 10 frames with an omitted count. This holds on every `geno run` lane, in `geno test`, the embedding API and the hosted server, and in standalone compiled Python and Node entry builds, which map host frames through an embedded trace table at failure time and print the Geno report instead of a host traceback (`GENO_TRACEBACK=host` adds the host's). A failed `requires`/`ensures` names the function, the call's argument values, the clause's source text and, for `ensures`, the result (`Precondition failed: safe_div(a: 8, b: 0) requires b != 0`). JSON diagnostics gain `stack`, `stack_omitted` and `contract` (and `location` where it was missing); location and stack never enter the message that `panics \"substring\"` matches; exit statuses and codes are unchanged.",
-      "Local mutation is not an effect (proposal 0019, Accepted): declaring a `var`, assigning a variable of the writing function or lambda, writing a field or element of a value such a variable holds, and writing elements of an `Array`, `Vec` or `MutableMap` the function allocated with an allocating builtin and never let escape (an owned variable) do not contribute `mutation`. A lambda that assigns a captured variable carries `mutation`; the function creating it does not. Writes through a parameter's collection or a copy of one, below a reference-typed field or element, or through a captured variable keep `mutation`. Writing a reference collection reachable from outside the writer is `mutation`, mutating builtins included; the reference checker does not yet charge mutating builtins on any receiver (a known limitation). Effects stay static, no backend changes, and declared `with mutation` stays legal. Where function types must be equal (assigning a `var`, same-block redeclaration, a generic parameter bound by an earlier argument), a function that lost `mutation` no longer matches one that kept it, a recorded 0.7 breaking change.",
-      "Compound assignment (proposal 0026, Accepted): target op= value for + - * / % is target = target op value. The assignable variable, field or index target may not contain a call; the operator and = must be adjacent.",
-      "Tuple loop and comprehension patterns (proposal 0026, Accepted): for (i, x) in xs.enumerate() do and [k for (k, v) in pairs if v > 1] unpack matching tuples, with nesting, optional type annotations and _ wildcards. Hidden bindings do not capture user names. A tuple-pattern comprehension rejects await in its element or filter outside nested lambdas; a tuple-pattern for loop supports await.",
-      "String literals in f-string interpolations (proposal 0026, Accepted): expressions may contain strings, including braces, quotes, comment markers and nested f-strings. Braces outside literals remain rejected; literal/interpolation nesting is bounded at 50 levels. Diagnostics use the original expression location.",
-      "Untyped method receivers (proposal 0026, Accepted): the first self parameter in a trait or impl may omit its type, meaning Self or the implementing type respectively. Other parameters still require types.",
-      "Diagnostic fixes (proposal 0026, Accepted): a match without with, braced record types and updates, Rust struct literals, unparenthesized tuple loops, assignments to let bindings, foreign conversion names, and a missing return type inferred from return values. Rewrites preserve comments or are withheld when they cannot; geno.fix and geno check --fix apply the fixes.",
-      "If let (proposal 0023, Accepted): if let PATTERN = value then ... [else ...] end if runs the then branch with the pattern's bindings when the value matches; it is a statement or an if expression, chains with else if and else if let, accepts or-patterns and takes no guard.",
-      "Slices (proposal 0023, Accepted): xs[a:b], xs[a:], xs[:b] and xs[:] take part of a List or a String. Bounds are Int; a negative bound counts from the end and a bound past either end is clamped, so a slice never fails. A String slices by code point. A step is a parse error.",
-      "Named-field patterns (proposal 0023, Accepted): a constructor pattern may name its fields in any order, Cfg(port: p, host: _), and end with .. to ignore the rest, Cfg(port: p, ..). It names all of its fields or none; an unknown or missing field is E308.",
-      "F-string format specs (proposal 0023, Accepted): f\"{value:spec}\" with spec [[fill]align][sign][0][width][,][.precision][type]; types d x X o b for an Int, f e % for an Int or a Float, s for any value. Output equals Python's format on every backend, ties rounding to even. A spec that is malformed or does not fit the value's type is E331.",
-      "Self tail calls (proposal 0022, Accepted): a top-level, non-async function's call to itself by its plain name, in tail position (the value of a return, a branch of an if or match expression in tail position, or the last statement of a Unit function), replaces the running call on every backend, so tail recursion runs in constant stack and does not count toward the recursion depth limit. Argument order, defaults, requires, ensures for every logical call and closure captures are kept; a runtime failure report shows one frame for the replaced calls. Mutual recursion, impl methods, calls through function values and calls whose result is used nest as before.",
-      "Test backends (proposal 0024, Accepted): geno test --backend interpreter|python|js|all chooses where examples and test blocks run. python and js compile the file or project as geno compile does, with every example and test block registered as a case, and run the cases in a subprocess with the test grant and a hard per-case timeout; main is not called. all runs the three and reports as a divergence each case that passes on one backend and fails on another, or returns a different wrong value on each. The default stays the interpreter, --properties is interpreter only, js needs node, and the --json payload of a compiled or all run names its backend while a plain run's is unchanged.",
-      "Typed JSON (proposal 0021, Accepted): json_decode[T](text) -> Result[T, String], json_encode(value) -> String and json_encode_pretty(value, indent) work on the type the call names in brackets or its context gives. Int, Float, String, Bool, Unit (null), List/Array/Vec/Set (array), tuples (fixed-length array), Option (value or null; a missing Option field is None unless it has a field default), Map[String, V] (object), Result ({ok} or {err}) and JsonValue map directly; a type with one constructor with fields is an object, a type whose constructors have no fields is the constructor's name, and any other type is an object with a type discriminator. Type declarations accept @json(rename_all: \"camelCase\"|\"snake_case\"|\"kebab-case\"|\"PascalCase\"|\"SCREAMING_SNAKE_CASE\", unknown: \"ignore\"|\"reject\") and individual fields/variants accept @json(name: \"...\"); variant fields may also declare pure default values used by both constructor calls and json_decode. Unknown object fields are ignored by default or rejected when unknown: \"reject\". A mismatch is Err with a path, as in $.items[2].age: expected Int, got String, identical on every backend. A type with no JSON form or an invalid/colliding @json mapping is E332.",
-      "Extern functions (proposal 0025, Accepted): `[export] [async] extern func name(params) -> Type with ffi` followed by one binding per line, `python \"module:attribute\"` and/or `js \"module#export\"` or `js \"Global.path\"`, then `end func`, declares a host function. `extern` is contextual. Parameter and return types are Int, Float, String, Bytes, Bool, Unit, List, tuples, Option, Map[String, V], JsonValue, and user records/enums/tagged unions built from those; top-level return may also be Result[T, String] to turn host exceptions or Promise rejections into Err(message) instead of panicking; any other type is E333. An `async extern func` returns Async[T] and awaits returned Python awaitables or JS Promises. A call needs the `ffi` capability on every backend, and `ffi` is an effect. The host result is checked against the declared type at run time; a mismatch, a binding that does not load, or an exception on a non-Result extern panics. A target-aware check rejects a use of an extern on a target that never grants `ffi` (browser, python-hosted) and, on python-cli and node-cli, a use of one with no binding for the target's runtime.",
-      "Bytes and streaming I/O (proposal 0027, Accepted): first-class immutable `Bytes` type (`bytes` in Python, `Uint8Array` in JS) bounded by `max_collection_size`, with indexing (`b[i] -> Int`), slicing (`b[a:b] -> Bytes`), concatenation (`+`), `Ord`/`Hash` support, `extern func` marshaling, and pure builtins `bytes_from_list`, `bytes_to_list`, `bytes_from_utf8`, `bytes_to_utf8`, `bytes_from_hex`, `bytes_to_hex`, `bytes_from_base64`, `bytes_to_base64`, `bytes_length`, `bytes_slice`, `bytes_concat`. Binary and scoped streaming I/O add `fs_read_bytes`, `fs_write_bytes`, `fs_each_line`, `fs_each_chunk` (`fs`), `http_fetch_bytes` (`http`), and `stdin_each_line` (`stdin`), propagating callback effects soundly and closing handles in `finally`.",
-      "Everyday ergonomics and module polish (proposal 0028, Accepted): numeric literals gain digit separators (`1_000_000`, `3.141_592`), radix integers (`0xFF_FF`, `0b1010_0101`, `0o755`) and scientific floats (`1e-6`, `1.5e20`); records gain `name:` field shorthand in calls, constructors, `with` updates and named patterns plus irrefutable single-constructor `let`/`var` destructuring; modules gain selective imports (`import Mod (a, b as c, Point as Pt)`) and re-exports (`export import`); and `example` checking supports `[checks] examples = \"all\" | \"exported\" | \"off\"` in `geno.toml` (default `\"all\"`) plus `@no_example`."
-    ]
-  },
+  "changes_from_previous_series": [
+    "Panic examples (proposal 0017, Accepted): `example <inputs> panics` and `example <inputs> panics \"message\"` state that the call must panic; `example () panics` for a zero-argument function. A resource limit or a host refusal does not satisfy one. `panics` stays an identifier.",
+    "E330 (proposal 0017, Accepted): an example whose expected value is written as a panic (`-> panics`, `-> panics \"m\"`, `-> panic`, `-> panic(\"m\")`) is an error with a fix that writes the `panics` form; `example panics` and `panics \"\"` are E201 and E202 with fixes. `-> panic(...)`, which 0.6 accepted although such an example could never pass, is a recorded 0.7 breaking change.",
+    "Property checks (proposal 0017, Accepted; Experimental): `geno test --properties [--trials N] [--seed S]` calls each eligible function on generated inputs, discards inputs its own `requires` rejects, and fails on an `ensures` violation, a panic (unless the function has a panics example) or a resource limit, printing a shrunk counterexample as `example` inputs. Runs are deterministic for a seed (default 0); budgets are counted in interpreter steps (200,000 per call); plain `geno test` is unchanged. A failed contract carries structured `clause`, `reason`, `clause_index`, `call_depth` and `result_display` fields.",
+    "Capability grants in the isolated `geno run` lane (proposal 0013, Accepted): `geno run --cap LIST` runs in the default process-isolated lane with exactly the listed capabilities for examples and `main`, keeping the hard wall-clock kill and the memory, CPU, file-size and process limits; without `--cap` the grant stays `clock`, `print`, `random`. The lane grants `clock`, `env`, `fs`, `http` (not on Windows), `print`, `random` and `regex`; `stdin` is implemented but refused before launch until its platform gate passes, and `process` and `serve` are refused with a message naming `--unsafe`. `--cap env` gives `cli_args()` the program arguments and exposes only variables named with `--allow-env NAME` (case-insensitive on Windows). Isolated `fs` writes have portable per-file and per-run quotas (64 MiB each with `fs`; `--max-file-size-bytes`, `--max-total-write-bytes`) that return `Err`. Examples share the run's grant, deadline, output budget and host bindings with `main`. `_GENO_HOST`, `_GenoHostUnavailable`, `_geno_host_module` and `_geno_environ` are reserved runtime names on every target.",
+    "Runtime failure reports (proposal 0018, Accepted): every runtime failure (panic, runtime error, contract failure, capability or host-policy denial, resource limit) reports its `file:line:col` location and the Geno call stack, most recent call last, each frame positioned inside its own function and bounded to the first 10 and last 10 frames with an omitted count. This holds on every `geno run` lane, in `geno test`, the embedding API and the hosted server, and in standalone compiled Python and Node entry builds, which map host frames through an embedded trace table at failure time and print the Geno report instead of a host traceback (`GENO_TRACEBACK=host` adds the host's). A failed `requires`/`ensures` names the function, the call's argument values, the clause's source text and, for `ensures`, the result (`Precondition failed: safe_div(a: 8, b: 0) requires b != 0`). JSON diagnostics gain `stack`, `stack_omitted` and `contract` (and `location` where it was missing); location and stack never enter the message that `panics \"substring\"` matches; exit statuses and codes are unchanged.",
+    "Local mutation is not an effect (proposal 0019, Accepted): declaring a `var`, assigning a variable of the writing function or lambda, writing a field or element of a value such a variable holds, and writing elements of an `Array`, `Vec` or `MutableMap` the function allocated with an allocating builtin and never let escape (an owned variable) do not contribute `mutation`. A lambda that assigns a captured variable carries `mutation`; the function creating it does not. Writes through a parameter's collection or a copy of one, below a reference-typed field or element, or through a captured variable keep `mutation`. Writing a reference collection reachable from outside the writer is `mutation`, mutating builtins included; the reference checker does not yet charge mutating builtins on any receiver (a known limitation). Effects stay static, no backend changes, and declared `with mutation` stays legal. Where function types must be equal (assigning a `var`, same-block redeclaration, a generic parameter bound by an earlier argument), a function that lost `mutation` no longer matches one that kept it, a recorded 0.7 breaking change.",
+    "Compound assignment (proposal 0026, Accepted): target op= value for + - * / % is target = target op value. The assignable variable, field or index target may not contain a call; the operator and = must be adjacent.",
+    "Tuple loop and comprehension patterns (proposal 0026, Accepted): for (i, x) in xs.enumerate() do and [k for (k, v) in pairs if v > 1] unpack matching tuples, with nesting, optional type annotations and _ wildcards. Hidden bindings do not capture user names. A tuple-pattern comprehension rejects await in its element or filter outside nested lambdas; a tuple-pattern for loop supports await.",
+    "String literals in f-string interpolations (proposal 0026, Accepted): expressions may contain strings, including braces, quotes, comment markers and nested f-strings. Braces outside literals remain rejected; literal/interpolation nesting is bounded at 50 levels. Diagnostics use the original expression location.",
+    "Untyped method receivers (proposal 0026, Accepted): the first self parameter in a trait or impl may omit its type, meaning Self or the implementing type respectively. Other parameters still require types.",
+    "Diagnostic fixes (proposal 0026, Accepted): a match without with, braced record types and updates, Rust struct literals, unparenthesized tuple loops, assignments to let bindings, foreign conversion names, and a missing return type inferred from return values. Rewrites preserve comments or are withheld when they cannot; geno.fix and geno check --fix apply the fixes.",
+    "If let (proposal 0023, Accepted): if let PATTERN = value then ... [else ...] end if runs the then branch with the pattern's bindings when the value matches; it is a statement or an if expression, chains with else if and else if let, accepts or-patterns and takes no guard.",
+    "Slices (proposal 0023, Accepted): xs[a:b], xs[a:], xs[:b] and xs[:] take part of a List, a String or Bytes. Bounds are Int; a negative bound counts from the end and a bound past either end is clamped, so a slice never fails. A String slices by code point. A step is a parse error.",
+    "Named-field patterns (proposal 0023, Accepted): a constructor pattern may name its fields in any order, Cfg(port: p, host: _), and end with .. to ignore the rest, Cfg(port: p, ..). It names all of its fields or none; an unknown or missing field is E308.",
+    "F-string format specs (proposal 0023, Accepted): f\"{value:spec}\" with spec [[fill]align][sign][0][width][,][.precision][type]; types d x X o b for an Int, f e % for an Int or a Float, s for any value. Output equals Python's format on every backend, ties rounding to even. A spec that is malformed or does not fit the value's type is E331.",
+    "Self tail calls (proposal 0022, Accepted): a top-level, non-async function's call to itself by its plain name, in tail position (the value of a return, a branch of an if or match expression in tail position, or the last statement of a Unit function), replaces the running call on every backend, so tail recursion runs in constant stack and does not count toward the recursion depth limit. Argument order, defaults, requires, ensures for every logical call and closure captures are kept; a runtime failure report shows one frame for the replaced calls. Mutual recursion, impl methods, calls through function values and calls whose result is used nest as before.",
+    "Test backends (proposal 0024, Accepted): geno test --backend interpreter|python|js|all chooses where examples and test blocks run. python and js compile the file or project as geno compile does, with every example and test block registered as a case, and run the cases in a subprocess with the test grant and a hard per-case timeout; main is not called. all runs the three and reports as a divergence each case that passes on one backend and fails on another, or returns a different wrong value on each. The default stays the interpreter, --properties is interpreter only, js needs node, and the --json payload of a compiled or all run names its backend while a plain run's is unchanged.",
+    "Typed JSON (proposal 0021, Accepted): json_decode[T](text) -> Result[T, String], json_encode(value) -> String and json_encode_pretty(value, indent) work on the type the call names in brackets or its context gives. Int, Float, String, Bool, Unit (null), List/Array/Vec/Set (array), tuples (fixed-length array), Option (value or null; a missing Option field is None unless it has a field default), Map[String, V] (object), Result ({ok} or {err}) and JsonValue map directly; a type with one constructor with fields is an object, a type whose constructors have no fields is the constructor's name, and any other type is an object with a type discriminator. Type declarations accept @json(rename_all: \"camelCase\"|\"snake_case\"|\"kebab-case\"|\"PascalCase\"|\"SCREAMING_SNAKE_CASE\", unknown: \"ignore\"|\"reject\") and individual fields/variants accept @json(name: \"...\"); variant fields may also declare pure default values used by both constructor calls and json_decode. Unknown object fields are ignored by default or rejected when unknown: \"reject\". A mismatch is Err with a path, as in $.items[2].age: expected Int, got String, identical on every backend. A type with no JSON form or an invalid/colliding @json mapping is E332.",
+    "Extern functions (proposal 0025, Accepted): `[export] [async] extern func name(params) -> Type with ffi` followed by one binding per line, `python \"module:attribute\"` and/or `js \"module#export\"` or `js \"Global.path\"`, then `end func`, declares a host function. `extern` is contextual. Parameter and return types are Int, Float, String, Bytes, Bool, Unit, List, tuples, Option, Map[String, V], JsonValue, and user records/enums/tagged unions built from those; top-level return may also be Result[T, String] to turn host exceptions or Promise rejections into Err(message) instead of panicking; any other type is E333. An `async extern func` returns Async[T] and awaits returned Python awaitables or JS Promises. A call needs the `ffi` capability on every backend, and `ffi` is an effect. The host result is checked against the declared type at run time; a mismatch, a binding that does not load, or an exception on a non-Result extern panics. A target-aware check rejects a use of an extern on a target that never grants `ffi` (browser, python-hosted) and, on python-cli and node-cli, a use of one with no binding for the target's runtime.",
+    "Bytes and streaming I/O (proposal 0027, Accepted): first-class immutable `Bytes` type (`bytes` in Python, `Uint8Array` in JS) bounded by `max_collection_size`, with indexing (`b[i] -> Int`), slicing (`b[a:b] -> Bytes`), concatenation (`+`), `Ord`/`Hash` support, `extern func` marshaling, and pure builtins `bytes_from_list`, `bytes_to_list`, `bytes_from_utf8`, `bytes_to_utf8`, `bytes_from_hex`, `bytes_to_hex`, `bytes_from_base64`, `bytes_to_base64`, `bytes_length`, `bytes_slice`, `bytes_concat`. Binary and scoped streaming I/O add `fs_read_bytes`, `fs_write_bytes`, `fs_each_line`, `fs_each_chunk` (`fs`), `http_fetch_bytes` (`http`), and `stdin_each_line` (`stdin`), propagating callback effects soundly and closing handles in `finally`.",
+    "Everyday ergonomics and module polish (proposal 0028, Accepted): numeric literals gain digit separators (`1_000_000`, `3.141_592`), radix integers (`0xFF_FF`, `0b1010_0101`, `0o755`) and scientific floats (`1e-6`, `1.5e20`); records gain `name:` field shorthand in calls, constructors, `with` updates and named patterns plus irrefutable single-constructor `let`/`var` destructuring; modules gain selective imports (`import Mod (a, b as c, Point as Pt)`) and re-exports (`export import`); and `example` checking supports `[checks] examples = \"all\" | \"exported\" | \"off\"` in `geno.toml` (default `\"all\"`) plus `@no_example`."
+  ],
 
   "keywords": [
     "and", "assert", "async", "await", "break", "catch", "continue",
@@ -46,15 +40,15 @@
   ],
 
   "literals": {
-    "integer": {"pattern": "[0-9]+", "examples": ["0", "42", "1000003"]},
-    "float": {"pattern": "[0-9]+\\.[0-9]+", "examples": ["3.14", "0.0"]},
+    "integer": {"pattern": "(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[oO][0-7](?:_?[0-7])*|0[bB][01](?:_?[01])*|[0-9](?:_?[0-9])*)", "examples": ["0", "1_000_003", "0xFF_FF", "0b1010_0101", "0o755"]},
+    "float": {"pattern": "[0-9](?:_?[0-9])*(?:\\.[0-9](?:_?[0-9])*(?:[eE][+-]?[0-9](?:_?[0-9])*)?|[eE][+-]?[0-9](?:_?[0-9])*)", "examples": ["3.14", "3.141_592", "1e-6", "1.5e20"]},
     "string": {"delimiters": ["\"", "\"\"\""], "escape": "\\", "examples": ["\"hello\"", "\"\"\"multi\\nline\"\"\""]},
-    "fstring": {"prefix": "f", "interpolation": "{expr}", "examples": ["f\"Hello {name}\""]},
+    "fstring": {"prefix": "f", "interpolation": "{expr[:format_spec]}", "format_spec": "[[fill]align][sign][0][width][,][.precision][type]", "examples": ["f\"Hello {name}\"", "f\"{price:.2f}\"", "f\"{total:,}\""]},
     "boolean": ["true", "false"]
   },
 
   "types": {
-    "primitive": ["Int", "Float", "Bool", "String", "Unit"],
+    "primitive": ["Int", "Float", "Bool", "String", "Bytes", "Unit"],
     "collections": ["List[T]", "Array[T]", "Vec[T]", "Set[T]", "Map[K, V]", "MutableMap[K, V]"],
     "algebraic": ["Option[T]", "Result[T, E]"],
     "builtin_algebraic": ["JsonValue", "HttpRequest", "HttpResponse", "ProcessResult", "FileKind", "FileMetadata"],
@@ -72,7 +66,7 @@
     "integer_division": "truncates toward zero",
     "portable_javascript_int": {"min": -9007199254740991, "max": 9007199254740991, "literal_behavior_outside_range": "target check and compilation error", "computed_behavior_outside_range": "runtime error"},
     "python_interpreter_integer_limit": "RunConfig.max_integer_bits (default 33219 bits)",
-    "constructor_values": "value semantics; rebinding snapshots and with returns an independent value",
+    "constructor_values": "Record bindings, ordinary call arguments and with updates take value snapshots. Array, Vec, Set and MutableMap fields preserve reference semantics.",
     "mutable_reference_types": ["Array[T]", "Vec[T]", "Set[T]", "MutableMap[K, V]"],
     "map_order": "insertion order; updating an existing key preserves its position",
     "map_index": "partial; a missing key raises a runtime error",
@@ -84,7 +78,7 @@
       "result_status": "main() -> Result[T, E]: Err(e) writes 'Error: <display of e>' to stderr and exits 1; Ok(v) is handled as a main returning v: T",
       "preserve_output_before_exit": true,
       "normal_nonzero_has_traceback": false,
-      "uncaught_runtime_error": "nonzero with diagnostic or standalone-host traceback",
+      "uncaught_runtime_error": "nonzero with a Geno diagnostic and available Geno stack frames; GENO_TRACEBACK=host also shows the underlying traceback in compiled programs",
       "embedding_terminates_host": false,
       "generated_python_import_executes_main": false,
       "generated_node_esm_import_executes_main": false,
@@ -117,7 +111,7 @@
       "clock", "env", "ffi", "fs", "http", "io", "mutation", "process",
       "random", "regex", "stdin"
     ],
-    "inference": "Effects are inferred from effectful builtins, mutation, and calls to effectful functions. A panic is not an effect.",
+    "inference": "Effects are inferred from effectful builtins, calls and writes observable outside the writing function or lambda. Local variable assignments and writes to owned collections do not contribute mutation. Assigning a captured variable or writing through externally reachable collections contributes mutation. The reference checker does not yet charge mutating builtins on a receiver (issue #244). A panic is not an effect.",
     "declaration": "A declared effect set is an upper bound; inferred effects not present in it are rejected.",
     "capability_relationship": "Effects are static declarations; runtime capabilities independently authorize effectful operations."
   },
@@ -144,7 +138,7 @@
       {"level": 5, "operators": ["^"], "kind": "bitwise"},
       {"level": 6, "operators": ["&"], "kind": "bitwise"},
       {"level": 7, "operators": ["<<", ">>"], "kind": "bitwise"},
-      {"level": 8, "operators": ["+", "-"], "kind": "arithmetic", "notes": "+ also concatenates two Strings or two Lists of one element type"},
+      {"level": 8, "operators": ["+", "-"], "kind": "arithmetic", "notes": "+ also concatenates two Strings, two Bytes values, or two Lists of one element type"},
       {"level": 9, "operators": ["*", "/", "%"], "kind": "arithmetic"},
       {"level": 10, "operators": ["**"], "kind": "arithmetic", "associativity": "right"},
       {"level": 11, "operators": ["-", "~"], "kind": "unary_prefix"}
@@ -156,14 +150,14 @@
     "extern_function": {
       "template": "[async] extern func name(param: Type, ...) -> ReturnType with ffi\\n  python \"module:attribute\"\\n  js \"module#export\"\\nend func",
       "notes": [
-        "Development line 0.7 (proposal 0025, Accepted): no body, examples, contracts, defaults or type parameters; at least one binding; top-level Result[T, String] return turns host exceptions/rejections into Err",
+        "No body, examples, contracts, defaults or type parameters; at least one binding; top-level Result[T, String] return turns host exceptions/rejections into Err",
         "A js binding is either \"module#export\" or a global path such as \"Math.sqrt\"; the browser and python-hosted targets reject externs, since they never grant ffi"
       ]
     },
     "function": {
-      "template": "func name(param: Type, ...) -> ReturnType [with effect, ...]\\n  [requires condition]\\n  [ensures condition]\\n  [example (args) -> result]\\n  body\\nend func",
+      "template": "func name(param: Type, ...) -> ReturnType [with effect, ...]\\n  [requires condition]\\n  [ensures condition]\\n  [example args -> result | example args panics [substring]]\\n  body\\nend func",
       "notes": [
-        "Every function must have at least one example clause (except main, async, app helpers)",
+        "The default example policy requires an example clause for eligible functions. The project can select all, exported or off with [checks] examples in geno.toml. A function may use @no_example or @untested to opt out.",
         "Named arguments are required when a function has 3+ required parameters or a call supplies 3+ arguments; a method call's receiver is not counted (xs.fold(0, f) is positional); range is positional-only",
         "Zero-arg examples use: example () -> value (or example -> value)"
       ]
@@ -177,20 +171,25 @@
       "mutable": "var name[: Type] = expr",
       "notes": ["Local let/var type annotations are optional when the initializer type is unambiguous", "var for mutable bindings (NOT let mut)", "Module-level let binds a compile-time constant; see syntax.module_constant"]
     },
+    "record_binding": "let | var Constructor(field:, other: pattern, ..) = expr; the pattern must be irrefutable",
+    "compound_assignment": "target op= expr, with +, -, *, / or %. The assignable target may not contain calls.",
     "module_constant": {
       "template": "let name[: Type] = literal",
       "notes": ["Declared at module level, outside any function, and always immutable: 'var' is rejected there", "The initializer must be a literal, a negated numeric literal, or a list or tuple of those; calls, operators, f-strings and references to other bindings are rejected", "Names follow the snake_case variable convention", "Private to the declaring module: 'export let' is not supported and an importing module does not see the name"]
     },
     "type_definition": "type Name[T] = Variant1(field: Type) | Variant2(x: Int, y: String) (variants may span lines, with an optional leading '|')",
+    "method_receiver": "A first parameter named self may omit its type in a trait or impl method.",
     "trait": "trait Name\\n  func method(self: Self, ...) -> Type\\nend trait",
     "impl": "impl TraitName for Type\\n  func method(self: Type, ...) -> Type\\n    body\\n  end func\\nend impl",
+    "if_let": "if let pattern = expr then ... [else ...] end if",
+    "slice": "value[start:stop] with optional Int bounds; List, String and Bytes preserve their type",
     "if_else": "if condition then\\n  body\\nelse\\n  body\\nend if",
     "match": "match expr with\\n  | Pattern -> result\\n  | Pattern when guard -> result\\n  | _ -> default\\nend match",
-    "for_loop": "for x: Type in iterable do\\n  body\\nend for",
+    "for_loop": "for binding in iterable do\\n  body\\nend for",
     "while_loop": "while condition do\\n  body\\nend while",
     "panic": "panic(\"message\")",
     "import": "[export] import ModuleName [as Alias | (item1, item2 as local, ...)]",
-    "list_comprehension": "[expr for var: Type in iterable if condition]",
+    "list_comprehension": "[expr for binding in iterable if condition]; both comprehensions and for loops accept a name, optionally typed, or a nested tuple pattern",
     "pipe": "x |> f |> g(_, extra) |> h",
     "functional_update": "record with (field1: new_val1, field2:)",
     "propagation": "value?",
@@ -200,7 +199,7 @@
   "patterns": {
     "wildcard": "_",
     "variable": "x",
-    "constructor": "Some(x)",
+    "constructor": "Some(x) or Config(host: name, port:, ..)",
     "literal": "0, \"hello\", true",
     "list": "[], [x], [x, y, z]",
     "tuple": "(a, b), (x, _, z)",
@@ -389,8 +388,27 @@
       {"name": "set_union", "signature": "(a: Set[T], b: Set[T]) -> Set[T]"},
       {"name": "set_intersection", "signature": "(a: Set[T], b: Set[T]) -> Set[T]"}
     ],
+    "bytes": [
+      {"name": "bytes_from_list", "signature": "(xs: List[Int]) -> Result[Bytes, String]"},
+      {"name": "bytes_to_list", "signature": "(data: Bytes) -> List[Int]"},
+      {"name": "bytes_from_utf8", "signature": "(text: String) -> Bytes"},
+      {"name": "bytes_to_utf8", "signature": "(data: Bytes) -> Result[String, String]"},
+      {"name": "bytes_from_hex", "signature": "(text: String) -> Result[Bytes, String]"},
+      {"name": "bytes_to_hex", "signature": "(data: Bytes) -> String"},
+      {"name": "bytes_from_base64", "signature": "(text: String) -> Result[Bytes, String]"},
+      {"name": "bytes_to_base64", "signature": "(data: Bytes) -> String"},
+      {"name": "bytes_length", "signature": "(data: Bytes) -> Int"},
+      {"name": "bytes_slice", "signature": "(data: Bytes, start: Int, stop: Int) -> Bytes"},
+      {"name": "bytes_concat", "signature": "(left: Bytes, right: Bytes) -> Bytes"}
+    ],
     "io": [
-      {"name": "print", "signature": "(value: T) -> Unit"}
+      {"name": "print", "signature": "(value: T) -> Unit"},
+      {"name": "fs_read_bytes", "signature": "(path: String) -> Result[Bytes, String]"},
+      {"name": "fs_write_bytes", "signature": "(path: String, content: Bytes) -> Result[Unit, String]"},
+      {"name": "fs_each_line", "signature": "(path: String, callback: (String) -> Result[Bool, String] with clock, env, ffi, fs, http, io, mutation, process, random, regex, stdin) -> Result[Unit, String]"},
+      {"name": "fs_each_chunk", "signature": "(path: String, chunk_size: Int, callback: (Bytes) -> Result[Bool, String] with clock, env, ffi, fs, http, io, mutation, process, random, regex, stdin) -> Result[Unit, String]"},
+      {"name": "http_fetch_bytes", "signature": "(url: String) -> Result[Bytes, String]"},
+      {"name": "stdin_each_line", "signature": "(callback: (String) -> Result[Bool, String] with clock, env, ffi, fs, http, io, mutation, process, random, regex, stdin) -> Result[Unit, String]"}
     ],
     "graphics": [
       {"name": "draw_rect", "signature": "(x: Int, y: Int, width: Int, height: Int, color: String) -> Unit"},
@@ -453,7 +471,7 @@
   },
 
   "standard_library_modules": [
-    "List", "String", "Math", "Option", "Result", "Map", "DateTime", "Path"
+    "Args", "Crypto", "DateTime", "List", "Log", "Map", "Math", "Option", "Path", "Result", "String", "Url"
   ],
 
   "execution_targets": [
@@ -487,11 +505,11 @@
   "error_handling": {
     "model": "One error model: a failure the caller should handle is returned as Result[T, E] (or Option[T]); a bug ends the program with a panic. throw, try and catch were removed in Geno 0.6 and are rejected with E205.",
     "panic": {
-      "description": "panic(message) ends the program with message and has type Never. Every runtime error (index out of range, division by zero, unwrap on None, a failed contract, an exceeded resource limit) is also a panic. Geno code cannot observe or recover from a panic.",
+      "description": "panic(message) ends the program with message and has type Never. Ordinary runtime errors such as an out-of-range index, division by zero or unwrap on None can satisfy a panics example. Resource-limit failures and host refusals cannot. Geno code cannot observe or recover from a panic.",
       "syntax": "panic(\"message\")"
     },
     "propagation": {
-      "description": "The '?' operator propagates None from Option[T] or Err from Result[T, E]. If the value is None or Err, the enclosing function immediately returns None or Err. Otherwise, the inner value is unwrapped.",
+      "description": "The '?' operator propagates None from Option[T] or Err from Result[T, E]. A propagated None or Err immediately returns from the enclosing function, except inside requires or ensures where it is a contract violation. Otherwise, the inner value is unwrapped.",
       "syntax": "value?",
       "applies_to": ["Option[T]", "Result[T, E]"]
     }

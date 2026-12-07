@@ -77,7 +77,7 @@
   <div class="docline-in">
     <span><b>GENO</b></span>
     <span class="docline-mid">LANGUAGE DATASHEET · PUBLIC PREVIEW · OCTOBER 2026</span>
-    <span>REV. 0.5.0</span>
+    <span>REV. 0.7.0-rc.1</span>
   </div>
 </div>
 
@@ -89,7 +89,7 @@
     <div class="p1-head">
       <p class="status-line">
         <span class="chip-status"><i></i>Preview</span>
-        <a class="status-rel" href="blog/geno-0-5-0.html">0.5.0 release notes <span aria-hidden="true">→</span></a><span class="sl-more"><span class="sep">/</span><span>Apache-2.0</span><span class="sep">/</span><span>Python 3.10–3.13</span></span>
+        <a class="status-rel" href="docs/changelog.html">0.7.0-rc.1 release notes <span aria-hidden="true">→</span></a><span class="sl-more"><span class="sep">/</span><span>Apache-2.0</span><span class="sep">/</span><span>Python 3.10–3.13</span></span>
       </p>
       <p class="partno" aria-hidden="true"><span class="partno-g">GENO</span><span class="partno-v">0.5</span></p>
       <h1 id="title" class="p1-title">A programming language for code you didn&rsquo;t write.</h1>
@@ -400,7 +400,7 @@ Compiled to score.js</pre>
   <!-- 6 PLAYGROUND -->
   <section class="sec" id="playground" aria-labelledby="h6">
     <h2 id="h6" class="h-main"><span class="no">6</span>Playground<span class="alias" aria-hidden="true">Evaluation module</span></h2>
-    <p class="sec-lede">The real Geno 0.5.0 toolchain, running in this tab on CPython compiled to WebAssembly (Pyodide). The first run downloads Python, about 13 MB, and your browser caches it. Your code never leaves the page.</p>
+    <p class="sec-lede">The Geno 0.7.0-rc.1 toolchain, running in this tab on CPython compiled to WebAssembly (Pyodide). The first run downloads Python, about 13 MB, and your browser caches it. Your code never leaves the page.</p>
     <div class="evm" data-playground id="evm" data-example="0">
       <div class="evm-bar">
         <label class="evm-sel"><span class="sr">Example program</span><select data-pg="examples" id="evm-examples"></select></label>
@@ -497,18 +497,19 @@ $ geno run Main.geno
             <tr><td data-label="Capability"><code>process</code></td><td data-label="Unlocks">Run other programs</td><td data-label="Plain geno run"><span class="no-cap">Denied</span></td></tr>
             <tr><td data-label="Capability"><code>regex</code></td><td data-label="Unlocks">Regular expressions</td><td data-label="Plain geno run"><span class="no-cap">Denied</span></td></tr>
             <tr><td data-label="Capability"><code>stdin</code></td><td data-label="Unlocks">Standard input</td><td data-label="Plain geno run"><span class="no-cap">Denied</span></td></tr>
+            <tr><td data-label="Capability"><code>ffi</code></td><td data-label="Unlocks">Call an external host function</td><td data-label="Plain geno run"><span class="no-cap">Denied</span></td></tr>
             <tr><td data-label="Capability"><code>serve</code></td><td data-label="Unlocks">Listen for HTTP requests</td><td data-label="Plain geno run"><span class="no-cap">Denied</span></td></tr>
           </tbody>
         </table>
       </div>
-      <p class="fn">(1) <code>geno run app.geno</code> compiles to Python and runs it in an isolated process with <code>print</code>, <code>clock</code> and <code>random</code>. Every other call is refused where it happens: this default lane names the <code>--cap</code> to grant, while <code>--unsafe</code>, <code>--json</code> and the embedding API name the refused builtin (code <code>E412</code>). On the 0.7 development line, the same lane grants every capability but <code>process</code> and <code>serve</code> with <code>--cap</code>; <code>stdin</code>, and <code>http</code> on Windows, follow once their platform checks pass. The published 0.6 release refuses <code>--cap</code> in this lane.</p>
+      <p class="fn">(1) <code>geno run app.geno</code> compiles to Python and runs it in an isolated process with <code>print</code>, <code>clock</code> and <code>random</code>. Every other call is refused where it happens: this default lane names the <code>--cap</code> to grant, while <code>--unsafe</code>, <code>--json</code> and the embedding API name the refused builtin (code <code>E412</code>). The 0.7 release candidate accepts explicit grants for <code>print</code>, <code>clock</code>, <code>random</code>, <code>env</code>, <code>fs</code>, and <code>regex</code> in this lane. It also accepts <code>http</code> on Linux and macOS. The published 0.6 release refuses <code>--cap</code> in this lane.</p>
       <div class="grant">
         <p class="grant-h">Granting a capability</p>
 <pre class="term term-static"><code data-lang="sh">$ geno run --cap print,fs app.geno            # 0.7 line: isolated process, as plain geno run
 $ geno run --unsafe --cap print,fs app.geno   # 0.6: direct interpreter, trusted code only
 $ geno run --json --cap print,env app.geno    # embedding API, JSON result
 $ python app.py --cap print,fs                # compiled Python</code></pre>
-        <p><code>--cap</code> grants exactly the capabilities it lists, so name <code>print</code> too if the program prints. A grant never switches off process isolation. On the 0.7 development line, the default lane keeps its wall-clock kill and its memory, CPU and process limits, and refuses <code>process</code> and <code>serve</code> before the program starts. Only <code>geno run --unsafe</code> grants those, with no process isolation; capability checks and step limits still apply. In the published 0.6 release, the default lane refuses every <code>--cap</code>, so any grant needs <code>--unsafe</code>.</p>
+        <p><code>--cap</code> grants exactly the capabilities it lists, so name <code>print</code> too if the program prints. A grant never switches off process isolation. In the 0.7 release candidate, isolated runs keep their wall-clock, memory, CPU and process limits. The worker refuses <code>process</code>, <code>serve</code>, <code>ffi</code> and <code>stdin</code> before starting the program. Use the direct interpreter or a supported compiled target for trusted programs that need those capabilities. In the published 0.6 release, the default lane refuses every <code>--cap</code>, so any grant needs <code>--unsafe</code>.</p>
         <p class="fn">Granted is not unlimited. With <code>fs</code>, paths resolve inside the run&rsquo;s filesystem roots (the project, the working directory and path arguments) and, on the 0.7 line, isolated writes are capped at 64&nbsp;MiB; with <code>env</code>, a 0.7 isolated run sees only the variables named with <code>--allow-env</code>; with <code>http</code>, loopback and private-network addresses are refused and responses are read through size limits. Generated JavaScript is trusted code, not a sandbox. See the <a href="https://github.com/davidiach/geno-lang/blob/main/SECURITY.md">security policy</a>.</p>
       </div>
 
@@ -998,7 +999,7 @@ $ geno dev   # live reload</code></pre>
         <div>
           <h4 class="h-mini">Reference</h4>
           <ul>
-            <li><a href="docs/spec/v0.5.html">Language specification 0.5</a></li>
+            <li><a href="docs/spec/v0.7.html">Language specification 0.7 (RC)</a></li>
             <li><a href="docs/reference/capabilities.html">Capability reference</a></li>
             <li><a href="docs/reference/runtime-semantics.html">Runtime semantics</a></li>
             <li><a href="docs/SUPPORTED_TARGETS.html">Supported targets</a></li>
@@ -1067,7 +1068,9 @@ $ geno dev   # live reload</code></pre>
         <table class="spec spec-stack rev">
           <thead><tr><th scope="col">Revision</th><th scope="col">Date</th><th scope="col">Changes</th></tr></thead>
           <tbody>
-            <tr class="rev-now"><td data-label="Revision"><b>0.5.0</b></td><td data-label="Date">2026-10-14</td><td data-label="Changes">0.5.0-rc.1 promoted unchanged; still pre-1.0</td></tr>
+            <tr class="rev-now"><td data-label="Revision"><b>0.7.0-rc.1</b></td><td data-label="Date">2026-12-07</td><td data-label="Changes">First 0.7 candidate, with typed JSON, bytes and streaming I/O, and cross-backend example testing</td></tr>
+            <tr><td data-label="Revision">0.6.0</td><td data-label="Date">2026-10-25</td><td data-label="Changes">Generic functions and bounds, method calls, contextual inference and Result propagation</td></tr>
+            <tr><td data-label="Revision">0.5.0</td><td data-label="Date">2026-10-14</td><td data-label="Changes">0.5.0-rc.1 promoted unchanged; still pre-1.0</td></tr>
             <tr><td data-label="Revision">0.5.0-rc.1</td><td data-label="Date">2026-10-14</td><td data-label="Changes"><code>main() -&gt; Int</code> becomes the exit status; named constructor arguments; an <code>Async</code> value runs once; module constants; normative 0.5 specification</td></tr>
             <tr><td data-label="Revision">0.4.4</td><td data-label="Date">2026-09-20</td><td data-label="Changes"><code>geno check</code> validates lowering through the Python backend</td></tr>
             <tr><td data-label="Revision">0.4.2</td><td data-label="Date">2026-07-22</td><td data-label="Changes">Versioned specification, frozen conformance corpus, weekly 2,000-case differential fuzzing</td></tr>
@@ -1126,7 +1129,7 @@ $ geno dev   # live reload</code></pre>
       </div>
       <nav class="foot-nav" aria-label="Footer">
         <div><h3>Product</h3><a href="#install">Install</a><a href="playground.html">Playground</a><a href="#modes">Targets</a><a href="#performance">Benchmarks</a></div>
-        <div><h3>Learn</h3><a href="docs/guide/language-tour.html">Tour</a><a href="docs/">Docs</a><a href="docs/spec/v0.5.html">Spec</a><a href="blog/">Blog</a></div>
+        <div><h3>Learn</h3><a href="docs/guide/language-tour.html">Tour</a><a href="docs/">Docs</a><a href="docs/spec/v0.7.html">Spec</a><a href="blog/">Blog</a></div>
         <div><h3>Project</h3><a href="https://github.com/davidiach/geno-lang">GitHub</a><a href="docs/changelog.html">Changelog</a><a href="https://github.com/davidiach/geno-lang/blob/main/SECURITY.md">Security</a><a href="blog/feed.xml">RSS</a></div>
       </nav>
     </div>

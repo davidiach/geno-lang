@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,7 @@ from scripts.run_conformance import (
 )
 
 ROOT = Path(__file__).resolve().parents[2]
+V07_MANIFEST = ROOT / "conformance/v0.7/manifest.toml"
 
 
 def test_v04_manifest_is_frozen_and_complete() -> None:
@@ -171,12 +173,11 @@ def test_two_development_corpora_are_refused(tmp_path: Path) -> None:
         development_manifest_paths(spec_path=spec_path, conformance_root=corpus_root)
 
 
-def test_the_repository_development_corpus_is_v07() -> None:
-    (path,) = development_manifest_paths()
-    manifest = load_manifest(path)
+def test_v07_corpus_is_frozen_and_covers_accepted_features() -> None:
+    manifest = load_manifest(V07_MANIFEST)
 
     assert manifest.language_version == "0.7"
-    assert manifest.status == "development"
+    assert manifest.status is None
     assert {case.id for case in manifest.cases} >= {
         "panic-example-passes",
         "panic-example-zero-arg",
@@ -219,8 +220,7 @@ _RUNTIME_REPORT_LANES = {
 def test_the_runtime_report_cases_run_on_every_reporting_lane(case_id: str) -> None:
     """Every lane reports the same frames: the text lanes on stderr, `--json`
     in its envelope's `expected_diagnostic` (backend parity, proposal 0018)."""
-    (path,) = development_manifest_paths()
-    manifest = load_manifest(path)
+    manifest = load_manifest(V07_MANIFEST)
     (case,) = [case for case in manifest.cases if case.id == case_id]
 
     assert set(case.targets) == _RUNTIME_REPORT_LANES
@@ -262,8 +262,7 @@ def _assert_lanes_passed(results) -> None:
 def test_the_isolated_grant_cases_run_on_every_lane(case_id: str) -> None:
     """Proposal 0013's v0.7 cases agree across the four lanes that run examples
     and the compiled Python and JavaScript backends (backend parity)."""
-    (path,) = development_manifest_paths()
-    manifest = load_manifest(path)
+    manifest = load_manifest(V07_MANIFEST)
     (case,) = [case for case in manifest.cases if case.id == case_id]
 
     assert set(case.targets) == {
@@ -282,8 +281,7 @@ def test_the_isolated_grant_cases_run_on_every_lane(case_id: str) -> None:
 
 def test_the_isolated_grant_is_exact_in_every_lane_with_a_stderr() -> None:
     """`--cap regex` denies `print`: no lane restores the default grant."""
-    (path,) = development_manifest_paths()
-    manifest = load_manifest(path)
+    manifest = load_manifest(V07_MANIFEST)
 
     results = run_suite(
         manifest, case_ids=frozenset({"isolated-grant-is-exact"}), timeout=60.0
@@ -310,8 +308,7 @@ def test_the_local_mutation_case_runs_on_every_lane() -> None:
     """A program 0.6 rejected (E300, E310) checks and runs identically on the
     interpreter lanes and the compiled backends: effects are static, so no
     backend reads them (proposal 0019)."""
-    (path,) = development_manifest_paths()
-    manifest = load_manifest(path)
+    manifest = load_manifest(V07_MANIFEST)
     (case,) = [case for case in manifest.cases if case.id == "local-mutation-is-pure"]
 
     assert case.kind == "run"
@@ -337,8 +334,7 @@ def test_the_observable_mutation_cases_stay_e300(case_id: str) -> None:
     """Writing through a copy of a parameter's array, and a lambda assigning a
     captured variable, keep `mutation` (proposal 0019), so each case expects
     exactly the one E300 that 0.6 reported."""
-    (path,) = development_manifest_paths()
-    manifest = load_manifest(path)
+    manifest = load_manifest(V07_MANIFEST)
     (case,) = [case for case in manifest.cases if case.id == case_id]
 
     assert case.kind == "diagnostic"
@@ -351,16 +347,30 @@ def test_the_observable_mutation_cases_stay_e300(case_id: str) -> None:
     ]
 
 
-def test_all_retained_runs_the_development_corpus_last(
+def test_v07_carries_forward_v06_sources_and_expectations() -> None:
+    previous = load_manifest(ROOT / "conformance/v0.6/manifest.toml")
+    current = load_manifest(V07_MANIFEST)
+    cases = {case.id: case for case in current.cases}
+    for old in previous.cases:
+        new = cases[old.id]
+        path = current.path.parent / old.path.relative_to(previous.path.parent)
+        assert new == replace(old, path=path)
+        assert new.path.read_bytes() == old.path.read_bytes()
+
+
+def test_all_retained_runs_the_current_and_previous_frozen_corpora(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     assert main(["--all-retained", "--target", "checker"]) == 0
     headings = [
         line for line in capsys.readouterr().out.splitlines() if "conformance:" in line
     ]
-    assert headings[-1].startswith("Geno 0.7 conformance:")
-    assert headings[-1].endswith("development cases")
-    assert all(heading.endswith("frozen cases") for heading in headings[:-1])
+    frozen = [line for line in headings if line.endswith("frozen cases")]
+    expected = [
+        load_manifest(path).language_version for path in retained_manifest_paths()
+    ]
+    assert [line.split()[1] for line in frozen] == expected
+    assert headings[: len(frozen)] == frozen
 
 
 def test_a_manifest_status_other_than_development_is_refused(tmp_path: Path) -> None:
@@ -1218,16 +1228,11 @@ def test_the_runtime_error_case_covers_every_lane_owning_a_stderr() -> None:
     so neither can satisfy a stderr expectation.
     """
     manifest = load_manifest(retained_manifest_paths()[-1])
-    error_cases = [
-        case for case in manifest.cases if case.expected_exit_class == "nonzero"
+    (case,) = [
+        case for case in manifest.cases if case.id == "runtime-error-out-of-bounds"
     ]
-
-    assert error_cases
-    for case in error_cases:
-        assert set(case.targets) == set(RUNTIME_TARGETS) - {
-            "interpreter",
-            "cli-json",
-        }, case.id
+    assert case.expected_exit_class == "nonzero"
+    assert set(case.targets) == set(RUNTIME_TARGETS) - {"interpreter", "cli-json"}
 
 
 def test_v05_exit_status_cases_cover_every_executable_boundary() -> None:

@@ -73,7 +73,7 @@ function's return contract or escape to an enclosing loop.
 
 ## Effects and local state
 
-*0.7 development line (Draft
+*0.7 (accepted
 [proposal 0019](../proposals/0019-local-mutation-is-not-an-effect.md); the
 contract is [spec v0.7 section 3.5](../spec/v0.7.md#35-function-effects)).*
 Effects are a static property. No backend reads them, so the rule below
@@ -182,8 +182,8 @@ with status 0 and displays nothing, and every other declared return type keeps
 its displayed result and status 0. Output emitted before a returned result is
 preserved, and a normal nonzero status carries no traceback and no diagnostic. A
 genuine uncaught runtime error instead exits nonzero and emits a diagnostic: in
-the 0.6 releases, a host traceback for a standalone generated artifact, and on
-the 0.7 development line the runtime failure report below on every boundary.
+the 0.6 releases, a host traceback for a standalone generated artifact, and in
+Geno 0.7 the runtime failure report below on every boundary.
 
 Browser-targeted ESM has no process boundary, so it keeps displaying an `Int`
 result. That choice is made from the compile target's profile, not by looking for
@@ -206,7 +206,7 @@ and every other result kind is success with the value left unprinted.
 
 ## Runtime failure reports
 
-*0.7 development line (Draft
+*0.7 (accepted
 [proposal 0018](../proposals/0018-runtime-failure-diagnostics.md); the
 contract is [spec v0.7 section 6.9.1](../spec/v0.7.md#691-runtime-failure-reports)).*
 A runtime failure is a panic, a runtime error (index, key, division,
@@ -237,7 +237,7 @@ Runtime Error: Precondition failed: safe_div(a: 8, b: 0) requires b != 0
   contains the location or the stack, so no file name, position or frame name
   from the report can satisfy a `panics "substring"` example or a property
   check. Contract failure messages themselves changed in this line (see the
-  [compatibility policy](../operations/compatibility-policy.md#07-draft-runtime-failures-report-a-geno-stack-and-contract-failures-name-their-arguments)):
+  [compatibility policy](../operations/compatibility-policy.md#07-runtime-failures-report-a-geno-stack-and-contract-failures-name-their-arguments)):
   a substring only the 0.6 wording had (`"Precondition failed for"`,
   `"requires clause"`, `"evaluated to false"`) no longer matches, and an
   argument value or the clause text (`"b != 0"`) can now match.
