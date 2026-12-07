@@ -8,7 +8,18 @@ For a published release:
 pip install geno-lang
 ```
 
-For an unpublished checkout or development:
+To evaluate the 0.7 release candidate after it is published on PyPI, install
+the prerelease explicitly in a fresh virtual environment:
+
+```bash
+python -m pip install geno-lang==0.7.0rc1
+geno --version
+```
+
+Before publication, install directly from the candidate checkout with
+`python -m pip install .`.
+
+For development:
 
 ```bash
 git clone https://github.com/davidiach/geno-lang.git

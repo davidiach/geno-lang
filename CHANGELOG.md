@@ -7,9 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-This section opens the 0.7 development line. Nothing in it is released: the
-package version stays 0.6.0, and the Draft
-[`docs/spec/v0.7.md`](docs/spec/v0.7.md) specifies the additions.
+## [0.7.0-rc.1] - 2026-12-07
+
+The first 0.7 release candidate includes typed JSON, bytes and streaming I/O,
+scoped capability grants, cross-backend example testing, and the source and
+module changes below. The [0.7 specification](docs/spec/v0.7.md) defines the
+candidate contract. The [migration notes](#changed-breaking) cover the changes
+that can affect 0.6 programs. Expanded traits are deferred to the 0.8 planning
+cycle. [Feature tracker](https://github.com/davidiach/geno-lang/issues/250)
 
 ### Added
 
@@ -202,11 +207,9 @@ package version stays 0.6.0, and the Draft
   do `-> panic(...)` forms that call the program's own `panic`. A zero-argument
   `example panics` is E201 with a fix that adds `()`, and an empty message,
   `panics ""`, is E202 with a fix that deletes it.
-- `docs/spec/v0.7.md`, the Draft contract of the 0.7 development line, forked
-  from v0.6, and `conformance/v0.7`, a development corpus marked
-  `status = "development"` that `scripts/run_conformance.py --all-retained`
-  runs after the retained v0.5 and v0.6 corpora. `spec.json` records the draft
-  in a new `development_line` object, which `scripts/validate_spec.py` checks.
+- The frozen 0.7 conformance corpus includes the 38 retained 0.6 cases
+  and 44 new cases. `scripts/run_conformance.py --all-retained` checks the
+  0.6 and 0.7 corpora. `spec.json` identifies 0.7 as the candidate series.
 - `geno test --properties` (Experimental), from the same proposal
   ([spec v0.7](docs/spec/v0.7.md) section 5.4). It calls every function that
   has no effects but mutation on generated arguments (100 per function, or
@@ -410,12 +413,12 @@ package version stays 0.6.0, and the Draft
   panics before the call is made. Such a program still compiled and ran with
   `geno compile`, `geno build` and `geno run --no-check-examples`; it no longer
   checks. `geno check --fix` migrates it. Recorded in the
-  [compatibility policy](docs/operations/compatibility-policy.md#07-draft-an-examples-expected-value-cannot-be-a-panic-call).
+  [compatibility policy](docs/operations/compatibility-policy.md#07-an-examples-expected-value-cannot-be-a-panic-call).
 
   ```geno
   // before (0.6)
   example 1, 0 -> panic("division")
-  // after (0.7 draft)
+  // after (0.7)
   example 1, 0 panics "division"
   ```
 
@@ -429,7 +432,7 @@ package version stays 0.6.0, and the Draft
   earlier; the example phase also runs under the time left of `--timeout`
   rather than a fresh allowance. Timeout messages still name `--timeout`.
   Recorded in the
-  [compatibility policy](docs/operations/compatibility-policy.md#07-draft-examples-share-the-isolated-runs-grant-and-budgets).
+  [compatibility policy](docs/operations/compatibility-policy.md#07-examples-share-the-isolated-runs-grant-and-budgets).
   To migrate, skip examples in an operational run or raise the limit:
 
   ```bash
@@ -453,13 +456,13 @@ package version stays 0.6.0, and the Draft
   false"`) no longer do, and a substring of an argument value or of the
   clause text (`"b != 0"`) can now match a contract failure. No corpus in the
   repository uses an old substring. Recorded in the
-  [compatibility policy](docs/operations/compatibility-policy.md#07-draft-runtime-failures-report-a-geno-stack-and-contract-failures-name-their-arguments).
+  [compatibility policy](docs/operations/compatibility-policy.md#07-runtime-failures-report-a-geno-stack-and-contract-failures-name-their-arguments).
   To migrate, match the new prefix, or read the structured fields:
 
   ```geno
   // before (0.6)
   example 1, 0 panics "Precondition failed for safe_div"
-  // after (0.7 draft)
+  // after (0.7)
   example 1, 0 panics "Precondition failed: safe_div("
   ```
 - `geno test` violation messages no longer start with a location (proposal
@@ -470,7 +473,7 @@ package version stays 0.6.0, and the Draft
   failures such as panics already had, in text output and in `--json`'s
   `message`. The position moves to the violation's new `location` and
   `stack`. Recorded in the
-  [compatibility policy](docs/operations/compatibility-policy.md#07-draft-runtime-failures-report-a-geno-stack-and-contract-failures-name-their-arguments).
+  [compatibility policy](docs/operations/compatibility-policy.md#07-runtime-failures-report-a-geno-stack-and-contract-failures-name-their-arguments).
   To migrate, read the position from `--json`'s `location` rather than
   parsing it out of `message`:
 
@@ -490,13 +493,13 @@ package version stays 0.6.0, and the Draft
   "Type mismatch in assignment: expected (Int) -> Int, got (Int) -> Int with
   mutation". No repository program or benchmark solution hits this, and
   no documentation snippet besides the ones showing the break. Recorded in
-  the [compatibility policy](docs/operations/compatibility-policy.md#07-draft-local-mutation-is-not-an-effect).
+  the [compatibility policy](docs/operations/compatibility-policy.md#07-local-mutation-is-not-an-effect).
   To migrate, restore the 0.6 type on the function or on the binding:
 
   ```geno
   // before (0.6 inferred the effect)
   func local_sum(n: Int) -> Int
-  // after (0.7 draft)
+  // after (0.7)
   func local_sum(n: Int) -> Int with mutation
   ```
 
@@ -509,7 +512,7 @@ package version stays 0.6.0, and the Draft
   limit or the timeout stops it, where 0.6 reported "maximum recursion depth
   exceeded", and its failure reports show one frame for the function (see
   self tail calls under Added, and the
-  [compatibility policy](docs/operations/compatibility-policy.md#07-draft-a-self-tail-call-does-not-nest)).
+  [compatibility policy](docs/operations/compatibility-policy.md#07-a-self-tail-call-does-not-nest)).
   A recursion whose result is still used reaches the recursion limit as
   before.
 - A capability denial in the default `geno run` lane, in `main` or in an
@@ -630,6 +633,11 @@ package version stays 0.6.0, and the Draft
 
 ### Fixed
 
+- The isolated worker compiles the Python syntax tree it already validated.
+  Removing the second parse lowers peak memory use when starting a program.
+  [macOS worker investigation](https://github.com/davidiach/geno-lang/issues/286)
+- The VS Code extension ships `minimatch` 11.0.10, which fixes the matcher
+  cache issue in 11.0.9. [Advisory](https://github.com/advisories/GHSA-3924-r96c-gp9w)
 - Passing a record by value now snapshots it on the interpreter, compiled
   Python, and compiled JavaScript. A closure over the parameter no longer
   sees later field writes to the original record. Explicit reference

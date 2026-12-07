@@ -236,7 +236,7 @@ config = geno.RunConfig(
 
 ### Granting Capabilities on the Command Line
 
-On the 0.7 development line, `geno run --cap ...` grants exactly the listed
+In Geno 0.7, `geno run --cap ...` grants exactly the listed
 capabilities while the program stays in the process sandbox, with its hard
 wall-clock kill and memory, CPU, file-size and process limits
 ([proposal 0013](docs/proposals/0013-isolated-run-capabilities.md)):
@@ -281,7 +281,7 @@ is for trusted code only. In the 0.7 lane:
 
 ### Extern Functions (`ffi`)
 
-The 0.7 development line adds extern functions
+Geno 0.7 adds extern functions
 ([proposal 0025](docs/proposals/0025-extern-functions.md), Experimental): an
 `extern func` gives a host Python or JavaScript function a Geno signature.
 Host code runs with the full authority of the process, outside the step

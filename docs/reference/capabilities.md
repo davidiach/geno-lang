@@ -23,11 +23,11 @@ builtins your program needs. The normative per-surface list is
 | `process` | `exec`, `exec_with_input`, `spawn`, `spawn_with_input` | Process execution |
 | `stdin` | `stdin_read_all`, `stdin_each_line` | Standard input |
 | `serve` | `http_listen`, `http_route`, `http_respond` | HTTP server |
-| `ffi` | every extern function (0.7 draft, Experimental) | Host functions declared with `extern func` |
+| `ffi` | every extern function (0.7, Experimental) | Host functions declared with `extern func` |
 
 `ffi` gates no builtin. It gates calls of extern functions
 ([proposal 0025](../proposals/0025-extern-functions.md), section 9.11.2 of the
-0.7 draft), which run host Python or JavaScript code with the full authority
+0.7), which run host Python or JavaScript code with the full authority
 of the process. It is granted only by `geno run --unsafe --cap ffi`, by a
 compiled program run with `--cap ffi`, and by
 `RunConfig(capabilities={..., "ffi"}, allow_ffi=True)`. The default `geno run`
@@ -53,7 +53,7 @@ computation) work, and **all other gated builtins are denied**.
 geno run myfile.geno
 ```
 
-On the 0.7 development line, `--cap` grants **exactly** the capabilities you
+In Geno 0.7, `--cap` grants **exactly** the capabilities you
 list, for examples and `main` alike, and the program stays in the process
 sandbox ([proposal 0013](../proposals/0013-isolated-run-capabilities.md)). The
 published 0.6 release refuses `--cap` in this lane ("--cap is not supported in
@@ -401,7 +401,7 @@ will see error **E412**:
 Error: Capability denied: 'fs_read_text' requires the 'fs' capability
 ```
 
-On the 0.7 development line (Draft
+In Geno 0.7 (accepted
 [proposal 0018](../proposals/0018-runtime-failure-diagnostics.md)) the
 denial is reported like every runtime failure, at the gated call and with
 the Geno stack that reached it, on every lane and in compiled programs. In

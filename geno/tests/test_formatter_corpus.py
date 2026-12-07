@@ -1,7 +1,7 @@
 """`geno fmt` over everything the repository ships (milestone M9).
 
 Every Geno program in the repository is in formatted form, formatting is a
-fixed point, and it never changes what a program parses to. Two fixtures are
+fixed point, and it never changes what a program parses to. Removed-syntax fixtures are
 exempt because they hold syntax 0.6 removed, so they do not parse.
 """
 
@@ -21,6 +21,7 @@ _ROOT = Path(__file__).resolve().parents[2]
 # Removed-syntax fixtures: they exist to be rejected, so they never parse.
 _UNPARSABLE_FIXTURES = {
     "conformance/v0.6/programs/diagnostic_removed_try_catch.geno",
+    "conformance/v0.7/programs/diagnostic_removed_try_catch.geno",
     "geno/tests/security_corpus/try_catch_removed.geno",
 }
 
