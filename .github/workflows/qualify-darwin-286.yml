@@ -1,0 +1,88 @@
+name: Qualify Darwin worker for 0.7
+on:
+  push:
+    branches: [codex/qualify-darwin-286-rc1]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - revision: c8f76748a1b2c299fe0a0d47472ba09fa7d0fb01
+            variant: baseline
+          - revision: 204f5c9198a916d554f991daeb38c05723629a8f
+            variant: candidate
+    name: Darwin 3.11 / ${{ matrix.variant }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ matrix.revision }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -e ".[dev]"
+      - name: Measure allocations while compiling the reported program
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          python - <<'PY'
+          import ast
+          import os
+          import platform
+          import resource
+          import sys
+          import tracemalloc
+          from geno.compiler import compile_to_python, _strip_runtime_prelude_imports
+          from geno.tests.test_runtime_diagnostics_parity import INDEX
+
+          variant = os.environ["VARIANT"]
+          source = _strip_runtime_prelude_imports(compile_to_python(INDEX, "index.geno"))
+          tracemalloc.start()
+          tree = ast.parse(source)
+          for node in ast.walk(tree):
+              pass
+          tracemalloc.reset_peak()
+          bytecode = compile(tree if variant == "candidate" else source, "<string>", "exec")
+          current, peak = tracemalloc.get_traced_memory()
+          print(platform.platform(), sys.version)
+          print(f"{variant}: source bytes={len(source.encode())}, traced compile peak bytes={peak}, peak RSS bytes={resource.getrusage(resource.RUSAGE_SELF).ru_maxrss}")
+          PY
+      - name: Repeat the original isolated CLI lane 50 times
+        run: |
+          python - <<'PY'
+          import collections
+          from pathlib import Path
+          import subprocess
+          import sys
+          import tempfile
+          from geno.tests.test_runtime_diagnostics_parity import INDEX, _parse
+
+          expected = (("index.geno:13:12", "main"), ("index.geno:8:12", "b"), ("index.geno:3:12", "c"))
+          failures = collections.Counter()
+          with tempfile.TemporaryDirectory() as directory:
+              path = Path(directory) / "index.geno"
+              path.write_text(INDEX, encoding="utf-8")
+              for _ in range(50):
+                  p = subprocess.run([sys.executable, "-m", "geno", "run", "--no-check-examples",
+                                      "--cap", "print", str(path)], cwd=directory, capture_output=True,
+                                     text=True, timeout=60)
+                  try:
+                      parsed = _parse(p.stderr)
+                  except (AssertionError, ValueError):
+                      parsed = None
+                  if p.returncode != 1 or parsed is None or parsed.frames != expected or "Index 7 out of bounds" not in parsed.message:
+                      failures[p.stderr[:1000]] += 1
+          print(f"Expected index diagnostic and all three stack frames: {50 - sum(failures.values())}/50")
+          for detail, count in failures.items():
+              print(f"{count} failures: {detail}")
+          if failures:
+              sys.exit(1)
+          PY
+      - name: Run existing Darwin resource-limit and index-parity tests
+        if: always()
+        run: python -m pytest -q geno/tests/test_security.py::TestDarwinResourceLimits geno/tests/test_runtime_diagnostics_parity.py::TestParity::test_an_index_error
