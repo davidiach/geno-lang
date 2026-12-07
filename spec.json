@@ -188,7 +188,7 @@
     "for_loop": "for binding in iterable do\\n  body\\nend for",
     "while_loop": "while condition do\\n  body\\nend while",
     "panic": "panic(\"message\")",
-    "import": "[export] import ModuleName [as Alias | (item1, item2 as local, ...)]",
+    "import": "import ModuleName [as Alias | (item1, item2 as local, ...)] | export import ModuleName [(item1, item2 as exported_name, ...)]",
     "list_comprehension": "[expr for binding in iterable if condition]; both comprehensions and for loops accept a name, optionally typed, or a nested tuple pattern",
     "pipe": "x |> f |> g(_, extra) |> h",
     "functional_update": "record with (field1: new_val1, field2:)",
@@ -531,7 +531,7 @@
 
   "module_system": {
     "description": "Modules are PascalCase .geno files. `run(source, modules={...})` resolves imports only from the provided in-memory module sources. File/project execution (`run_path`, `check_path`, and CLI commands) resolves modules from disk via project resolution and package metadata, then applies explicit module overlays for imported modules of the same name.",
-    "syntax": "[export] import ModuleName [as Alias | (item1, item2 as local, ...)]",
+    "syntax": "import ModuleName [as Alias | (item1, item2 as local, ...)] | export import ModuleName [(item1, item2 as exported_name, ...)]",
     "resolution_order": [
       "Embedding API: imported modules come from the provided modules dict only",
       "File/project execution: imports resolve from the filesystem and project dependency graph (including geno_modules/ packages)",

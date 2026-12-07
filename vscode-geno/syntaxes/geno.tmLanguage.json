@@ -81,19 +81,27 @@
       "patterns": [
         {
           "name": "constant.numeric.float.geno",
-          "match": "\\b\\d+\\.\\d+([eE][+-]?\\d+)?\\b"
+          "match": "\\b[0-9](?:_?[0-9])*(?:\\.[0-9](?:_?[0-9])*)?[eE][+-]?[0-9](?:_?[0-9])*\\b"
+        },
+        {
+          "name": "constant.numeric.float.geno",
+          "match": "\\b[0-9](?:_?[0-9])*\\.[0-9](?:_?[0-9])*\\b"
         },
         {
           "name": "constant.numeric.integer.hex.geno",
-          "match": "\\b0[xX][0-9a-fA-F_]+\\b"
+          "match": "\\b0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*\\b"
         },
         {
           "name": "constant.numeric.integer.binary.geno",
-          "match": "\\b0[bB][01_]+\\b"
+          "match": "\\b0[bB][01](?:_?[01])*\\b"
+        },
+        {
+          "name": "constant.numeric.integer.octal.geno",
+          "match": "\\b0[oO][0-7](?:_?[0-7])*\\b"
         },
         {
           "name": "constant.numeric.integer.geno",
-          "match": "\\b\\d[\\d_]*\\b"
+          "match": "\\b[0-9](?:_?[0-9])*\\b"
         }
       ]
     },
@@ -258,7 +266,7 @@
       "patterns": [
         {
           "name": "support.type.builtin.geno",
-          "match": "\\b(Int|String|Bool|Float|Unit|List|Map|Set|Option|Result|Array|Vec|MutableMap|Async)\\b"
+          "match": "\\b(Int|String|Bool|Float|Bytes|Unit|List|Map|Set|Option|Result|Array|Vec|MutableMap|Async)\\b"
         },
         {
           "name": "support.type.self.geno",
