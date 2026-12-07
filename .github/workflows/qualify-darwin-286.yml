@@ -6,30 +6,36 @@ permissions:
   contents: read
 jobs:
   compare:
-    runs-on: macos-26-intel
+    runs-on: macos-26
+    name: Baseline and candidate on one Apple Silicon macOS 26 VM
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - revision: c8f76748a1b2c299fe0a0d47472ba09fa7d0fb01
-            variant: baseline
-          - revision: 204f5c9198a916d554f991daeb38c05723629a8f
-            variant: candidate
-    name: Darwin 3.11 / ${{ matrix.variant }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ matrix.revision }}
+          ref: c8f76748a1b2c299fe0a0d47472ba09fa7d0fb01
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 204f5c9198a916d554f991daeb38c05723629a8f
+          path: candidate
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.11'
-      - run: python -m pip install -e ".[dev]"
-      - name: Measure allocations while compiling the reported program
-        env:
-          VARIANT: ${{ matrix.variant }}
+      - name: Prepare identical qualification script for both revisions
         run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          python -VV
+          cat > "$RUNNER_TEMP/qualify.bash" <<'BASH'
+          set -euo pipefail
+          export VARIANT="$1"
+          cd "$VARIANT"
+          git rev-parse HEAD
+          python -m venv "$RUNNER_TEMP/geno-$VARIANT"
+          source "$RUNNER_TEMP/geno-$VARIANT/bin/activate"
+          python -m pip install -e ".[dev]"
           python - <<'PY'
           import ast
           import os
@@ -39,7 +45,7 @@ jobs:
           import tracemalloc
           from geno.compiler import compile_to_python, _strip_runtime_prelude_imports
           from geno.tests.test_runtime_diagnostics_parity import INDEX
-
+          
           variant = os.environ["VARIANT"]
           source = _strip_runtime_prelude_imports(compile_to_python(INDEX, "index.geno"))
           tracemalloc.start()
@@ -52,8 +58,6 @@ jobs:
           print(platform.platform(), sys.version)
           print(f"{variant}: source bytes={len(source.encode())}, traced compile peak bytes={peak}, peak RSS bytes={resource.getrusage(resource.RUSAGE_SELF).ru_maxrss}")
           PY
-      - name: Repeat the original isolated CLI lane 50 times
-        run: |
           python - <<'PY'
           import collections
           from pathlib import Path
@@ -61,7 +65,7 @@ jobs:
           import sys
           import tempfile
           from geno.tests.test_runtime_diagnostics_parity import INDEX, _parse
-
+          
           expected = (("index.geno:13:12", "main"), ("index.geno:8:12", "b"), ("index.geno:3:12", "c"))
           failures = collections.Counter()
           with tempfile.TemporaryDirectory() as directory:
@@ -83,6 +87,10 @@ jobs:
           if failures:
               sys.exit(1)
           PY
-      - name: Run existing Darwin resource-limit and index-parity tests
+          python -m pytest -q geno/tests/test_security.py::TestDarwinResourceLimits geno/tests/test_runtime_diagnostics_parity.py::TestParity::test_an_index_error
+          BASH
+      - name: Measure and run baseline 50 times
+        run: bash "$RUNNER_TEMP/qualify.bash" baseline
+      - name: Measure and run candidate 50 times
         if: always()
-        run: python -m pytest -q geno/tests/test_security.py::TestDarwinResourceLimits geno/tests/test_runtime_diagnostics_parity.py::TestParity::test_an_index_error
+        run: bash "$RUNNER_TEMP/qualify.bash" candidate
