@@ -1,6 +1,6 @@
 # Geno Preview Program
 
-> **Status: Preview (0.7 release candidate)** — Geno is available for early evaluation, but
+> **Status: Preview (0.7 series)** — Geno is available for early evaluation, but
 > the structured external beta program has not produced public participant
 > metrics or a retrospective yet.
 
@@ -26,9 +26,7 @@ pip install geno-lang
 geno --version
 ```
 
-For the 0.7 release candidate, use `python -m pip install geno-lang==0.7.0rc1`
-once the candidate is published on PyPI. The unpinned installation selects
-stable releases by default.
+To install exactly 0.7.0, use `python -m pip install geno-lang==0.7.0`.
 
 For an unpublished checkout, clone the repository and run
 `pip install -e .` from its root.

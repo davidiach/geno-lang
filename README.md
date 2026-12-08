@@ -76,10 +76,8 @@ geno test Main.geno
 geno run Main.geno
 ```
 
-The unpinned install selects the latest stable release. To try the 0.7
-candidate once it is on PyPI, run `python -m pip install geno-lang==0.7.0rc1`
-in a fresh virtual environment. Before publication, run
-`python -m pip install .` from the candidate checkout.
+To install this exact release, run `python -m pip install geno-lang==0.7.0`
+in a fresh virtual environment.
 
 The generated program finishes with:
 
@@ -133,8 +131,8 @@ The [Language Tour](docs/guide/language-tour.md) explains these features with
 runnable examples. Target-specific behavior is documented in
 [Portable Runtime Semantics](docs/reference/runtime-semantics.md).
 The [0.7 language specification](docs/spec/v0.7.md) defines the contract for
-the 0.7 release candidate. The [0.6 specification](docs/spec/v0.6.md)
-remains the contract for the published 0.6 series. See the [compatibility
+the 0.7 series. The [0.6 specification](docs/spec/v0.6.md) remains the
+contract for the 0.6 series. See the [compatibility
 and migration notes](docs/operations/compatibility-policy.md#recorded-breaking-changes)
 when upgrading from 0.6. For upgrades from 0.5, run `geno migrate` and
 follow the [0.6 migration notes](CHANGELOG.md#migration-to-06).
