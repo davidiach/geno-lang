@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.7.0] - 2026-12-14
+## [0.7.0] - 2026-12-08
 
 - The [0.7 specification](docs/spec/v0.7.md) is normative for the 0.7 series.
   The release ships the runtime, dependencies and 82 frozen conformance cases
