@@ -15,7 +15,7 @@
 - [Embedding API](reference/embedding-api.md) -- use Geno as a Python library
 - [Portable Runtime Semantics](reference/runtime-semantics.md) -- cross-backend numbers, copies, maps, and output
 - [LLM Prompting Guide](llm-prompting.md) -- system prompts and common LLM mistakes
-- [Language Specification (v0.7)](spec/v0.7.md) -- release-candidate contract and frozen conformance cases for 0.7
+- [Language Specification (v0.7)](spec/v0.7.md) -- normative contract and frozen conformance cases for 0.7
 - Earlier language contracts: [v0.6](spec/v0.6.md), [v0.5](spec/v0.5.md), and [v0.4](spec/v0.4.md)
 - [Supported Targets](SUPPORTED_TARGETS.md) -- compilation targets and builtin availability
 - [Benchmark Results](benchmark/results.md) -- published Geno-vs-Python results or current publication status

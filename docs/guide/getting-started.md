@@ -2,22 +2,14 @@
 
 ## Installation
 
-For a published release:
+Install Geno from PyPI in a fresh virtual environment:
 
 ```bash
-pip install geno-lang
-```
-
-To evaluate the 0.7 release candidate after it is published on PyPI, install
-the prerelease explicitly in a fresh virtual environment:
-
-```bash
-python -m pip install geno-lang==0.7.0rc1
+python -m pip install geno-lang
 geno --version
 ```
 
-Before publication, install directly from the candidate checkout with
-`python -m pip install .`.
+To pin this release, use `python -m pip install geno-lang==0.7.0`.
 
 For development:
 

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-14
+
+- The [0.7 specification](docs/spec/v0.7.md) is normative for the 0.7 series.
+  The release ships the runtime, dependencies and 82 frozen conformance cases
+  qualified in [RC1](https://github.com/davidiach/geno-lang/releases/tag/v0.7.0-rc.1).
+- Highlights include typed JSON, immutable `Bytes`, streaming I/O, scoped
+  capability grants and cross-backend example testing. Geno remains in Preview.
+- When upgrading from 0.6, review the [migration notes](#changed-breaking)
+  for panic examples, isolated example budgets, contract diagnostics, mutation
+  effects and self tail calls. The [compatibility policy](docs/operations/compatibility-policy.md#recorded-breaking-changes)
+  records each change and its rationale.
+
 ## [0.7.0-rc.1] - 2026-12-07
 
 The first 0.7 release candidate includes typed JSON, bytes and streaming I/O,
