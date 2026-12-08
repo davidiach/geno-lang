@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The LLM benchmark's Claude routes run on the current `anthropic` SDK. No
+  Claude request carries `temperature`, which the SDK and current models
+  reject. A reply is read by block type, so one that opens with a thinking
+  block is an answer instead of a recorded error, and a refusal has no answer
+  text.
+- Every benchmark generation records its outcome (`ok`, `error`, `refused`,
+  `truncated` or `empty`) and, for Claude, its stop reason and token counts.
+  `metrics.json` counts outcomes per model and language under
+  `generation_outcomes`, and the report lists them. Scoring is unchanged; the
+  [methodology](docs/benchmark/llm-correctness-methodology.md) no longer
+  publishes a run with `error` or `truncated` generations.
+
 ## [0.7.0] - 2026-12-08
 
 - The [0.7 specification](docs/spec/v0.7.md) is normative for the 0.7 series.

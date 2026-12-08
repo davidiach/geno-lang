@@ -20,6 +20,7 @@ if __package__ in {None, ""}:
 
 from benchmark.runner import BenchmarkRunner, EvaluationResult
 from benchmark.schema import Problem, load_problems
+from experiment.llm_client import Generation
 from experiment.metrics import (
     compare_results,
     compute_difficulty_breakdown,
@@ -97,6 +98,28 @@ class GenerationResult:
     error: str = ""
     # 0 for the initial attempt; 1..max_repair_rounds for repair attempts.
     repair_round: int = 0
+    # How the reply ended, as the provider reports it ("end_turn",
+    # "max_tokens", "refusal", ...). Empty when the generator returns only text.
+    stop_reason: str = ""
+    # "ok", or why there is no answer to judge: "error" (the call failed),
+    # "refused", "truncated" (cut off at the output limit) or "empty" (a reply
+    # with no code). Every outcome is still scored.
+    outcome: str = "ok"
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_creation_tokens: int = 0
+    cache_read_tokens: int = 0
+
+
+def _generation_outcome(gen: GenerationResult) -> str:
+    """Classify a reply that arrived; see ``GenerationResult.outcome``."""
+    if gen.stop_reason == "refusal":
+        return "refused"
+    if gen.stop_reason == "max_tokens":
+        return "truncated"
+    if not gen.extracted_code.strip():
+        return "empty"
+    return "ok"
 
 
 @dataclass
@@ -188,7 +211,7 @@ class ExperimentRunner:
         # Model generation function (to be set by user)
         self._generate_fn: Callable | None = None
 
-    def set_generator(self, fn: Callable[[str, str, str], str]):
+    def set_generator(self, fn: Callable[[str, str, str], str | Generation]):
         """
         Set the function used to generate solutions.
 
@@ -198,7 +221,9 @@ class ExperimentRunner:
             - language: str (target language)
 
         And return:
-            - str: the generated code
+            - str: the generated code, or
+            - Generation: the generated code with the reply's stop reason
+              and token counts, which are then recorded with the result
         """
         self._generate_fn = fn
 
@@ -330,6 +355,7 @@ class ExperimentRunner:
 
         self.run_data.end_time = datetime.now().isoformat()
         self._compute_metrics()
+        self._compute_generation_outcomes()
         self._compute_repair_metrics()
         self._compute_autofix_metrics()
         return self.run_data.to_dict()
@@ -341,14 +367,35 @@ class ExperimentRunner:
         assert self._generate_fn is not None
         start = time.time()
         try:
-            response = self._generate_fn(model, prompt, language)
+            reply = self._generate_fn(model, prompt, language)
+            if isinstance(reply, Generation):
+                response = reply.text
+                gen_result.stop_reason = reply.stop_reason
+                gen_result.input_tokens = reply.input_tokens
+                gen_result.output_tokens = reply.output_tokens
+                gen_result.cache_creation_tokens = reply.cache_creation_tokens
+                gen_result.cache_read_tokens = reply.cache_read_tokens
+            else:
+                response = reply
             gen_result.raw_response = response
             gen_result.extracted_code = self.extract_code(response, language)
             gen_result.generation_time_ms = (time.time() - start) * 1000
+            gen_result.outcome = _generation_outcome(gen_result)
         # Generators are arbitrary callables; any failure becomes a recorded
         # generation error rather than aborting the experiment.
         except Exception as e:
             gen_result.error = str(e)
+            gen_result.outcome = "error"
+
+    def _compute_generation_outcomes(self) -> None:
+        """Count initial generations by outcome, per model and language."""
+        if not self._generate_fn:
+            return
+        summary: dict[str, dict[str, dict[str, int]]] = {}
+        for gen in self.run_data.generation_results:
+            counts = summary.setdefault(gen.model, {}).setdefault(gen.language, {})
+            counts[gen.outcome] = counts.get(gen.outcome, 0) + 1
+        self.run_data.metrics["generation_outcomes"] = summary
 
     def _autofix(
         self,
@@ -720,6 +767,15 @@ class ExperimentRunner:
                     lines.append(
                         f"  {b['difficulty']:<10}: {b['pass_rate']:>6.1%} ({b['n_problems']} problems)"
                     )
+
+            outcomes = self.run_data.metrics.get("generation_outcomes", {}).get(model)
+            if outcomes:
+                lines.append("\nGeneration outcomes (all are scored):")
+                for language, counts in outcomes.items():
+                    detail = ", ".join(
+                        f"{name} {count}" for name, count in sorted(counts.items())
+                    )
+                    lines.append(f"  {language}: {detail}")
 
         lines.append("\n" + "=" * 70)
         lines.append("END OF REPORT")
