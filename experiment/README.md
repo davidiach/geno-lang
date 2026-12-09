@@ -163,7 +163,9 @@ print(client.cache_stats.to_dict())
 ### Step 3c -- Run with a custom generator
 
 Any function with the signature `(model: str, prompt: str, language: str) -> str`
-can be plugged in:
+can be plugged in. It can return an `experiment.llm_client.Generation`
+instead of a string to have the reply's stop reason and token counts
+recorded:
 
 ```python
 import openai
@@ -213,7 +215,8 @@ The experiment automatically records:
 - **Configuration snapshot**: saved to `config.json` in the output
   directory (temperature, max_tokens, trials, problem list)
 - **Per-generation metadata**: model, problem_id, language, trial index,
-  generation time, token count, raw response
+  generation time, raw response, outcome (`ok`, `error`, `refused`,
+  `truncated` or `empty`) and, for Claude, the stop reason and token counts
 
 To pin an exact model version, use the full model identifier from your
 provider (e.g., `claude-sonnet-4-6` rather than `claude-3-sonnet`).
@@ -307,7 +310,7 @@ runner configuration used by the CLI:
 | `models` | list[str] | `["gpt-4"]` | Model identifiers to evaluate |
 | `languages` | list[str] | `["geno", "python"]` | Target languages |
 | `trials_per_condition` | int | `5` | Generations per problem/model/language |
-| `temperature` | float | `0.0` | Sampling temperature |
+| `temperature` | float | `0.0` | Sampling temperature, for models that accept one |
 | `max_tokens` | int | `2048` | Max response tokens |
 | `timeout_seconds` | float | `5.0` | Per-evaluation execution timeout |
 | `output_dir` | str | `"results"` | Artifact directory recorded in `ExperimentConfig` and used by `save_results()` in the Python API |
@@ -346,8 +349,9 @@ python3 scripts/analyze_results.py \
   --output report.md
 ```
 
-For deterministic output set `temperature=0.0` (the default). Note that
-even at temperature 0, LLM outputs are not guaranteed to be bitwise
+`temperature=0.0` (the default) is sent only to models that accept it;
+Claude and GPT-5-class or o-series models run at the provider default.
+Even at temperature 0, LLM outputs are not guaranteed to be bitwise
 identical across runs due to provider-side batching and quantization.
 
 ## Testing the Pipeline Without API Keys

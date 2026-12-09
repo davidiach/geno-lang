@@ -19,6 +19,7 @@ from benchmark.loader import load_all_problems
 from benchmark.schema import Difficulty, Domain, Problem, TypeSignature
 from benchmark.schema import TestCase as BenchmarkTestCase
 from benchmark.seeded_mistakes import MISTAKES, evaluate, seed
+from experiment.llm_client import Generation
 from experiment.prompts import (
     GENO_REFERENCE_PROGRAM,
     GENO_RULES,
@@ -89,12 +90,18 @@ _RUSTY_GENO = (
 )
 
 
-def _run(language_answers: dict[str, str], **config: object) -> ExperimentRunner:
+def _run(
+    language_answers: dict[str, str | Generation | Exception], **config: object
+) -> ExperimentRunner:
+    """Run the identity problem; an exception as the answer is raised."""
     prompts: list[str] = []
 
-    def generator(model: str, prompt: str, language: str) -> str:
+    def generator(model: str, prompt: str, language: str) -> str | Generation:
         prompts.append(prompt)
-        return language_answers[language]
+        answer = language_answers[language]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
     runner = ExperimentRunner(
         ExperimentConfig(
@@ -140,6 +147,82 @@ class TestAutofix:
         assert "The code failed to parse:\n" in repair_prompt
         assert "- [E202] line 3, column 5: Geno has no 'let mut'" in repair_prompt
         assert "  fix: Use 'var'" in repair_prompt
+
+
+_PYTHON_IDENTITY = "```python\ndef identity(x):\n    return x\n```"
+
+
+class TestGenerationOutcomes:
+    def test_a_reply_cut_off_at_the_output_limit_is_truncated_and_still_scored(
+        self,
+    ) -> None:
+        runner = _run(
+            {
+                "python": Generation(
+                    text="```python\ndef identity(x):\n    return",
+                    stop_reason="max_tokens",
+                    input_tokens=40,
+                    output_tokens=2048,
+                    cache_read_tokens=1500,
+                )
+            }
+        )
+        [generation] = runner.run_data.generation_results
+        assert generation.outcome == "truncated"
+        assert generation.stop_reason == "max_tokens"
+        assert generation.input_tokens == 40
+        assert generation.output_tokens == 2048
+        assert generation.cache_read_tokens == 1500
+        assert runner.run_data.metrics["generation_outcomes"] == {
+            "scripted": {"python": {"truncated": 1}}
+        }
+        assert runner.run_data.metrics["scripted_python"]["pass_at_1"] == 0.0
+
+    @pytest.mark.parametrize(
+        ("answer", "outcome"),
+        [
+            (_PYTHON_IDENTITY, "ok"),
+            (Generation(text=_PYTHON_IDENTITY, stop_reason="end_turn"), "ok"),
+            (Generation(text="", stop_reason="refusal"), "refused"),
+            (Generation(text="", stop_reason="end_turn"), "empty"),
+            ("", "empty"),
+            (RuntimeError("provider blip"), "error"),
+        ],
+    )
+    def test_each_generation_is_classified(
+        self, answer: str | Generation | Exception, outcome: str
+    ) -> None:
+        runner = _run({"python": answer})
+        [generation] = runner.run_data.generation_results
+        assert generation.outcome == outcome
+        passed = runner.run_data.metrics["scripted_python"]["pass_at_1"] == 1.0
+        assert passed == (outcome == "ok")
+
+    def test_outcomes_are_counted_per_model_and_language_in_the_report(self) -> None:
+        runner = _run(
+            {"geno": RuntimeError("provider blip"), "python": _PYTHON_IDENTITY},
+            trials_per_condition=2,
+        )
+        assert runner.run_data.metrics["generation_outcomes"] == {
+            "scripted": {"geno": {"error": 2}, "python": {"ok": 2}}
+        }
+        report = runner._generate_report()
+        assert "Generation outcomes (all are scored):" in report
+        assert "  geno: error 2" in report
+        assert "  python: ok 2" in report
+
+    def test_a_run_without_a_generator_reports_no_outcomes(self) -> None:
+        runner = ExperimentRunner(
+            ExperimentConfig(
+                experiment_id="canonical-test",
+                models=["canonical"],
+                languages=["python"],
+                problems=[_identity_problem()],
+            )
+        )
+        runner.run()
+        assert "generation_outcomes" not in runner.run_data.metrics
+        assert "Generation outcomes" not in runner._generate_report()
 
 
 class TestPublishedReport:
