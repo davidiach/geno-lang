@@ -1744,3 +1744,22 @@ end func
         )
         declared = main.replace("with clock", "with io")
         assert check(declared, modules={"Mid": mid, "Util": _UTIL}).ok
+
+
+class TestLocalClosureRebinding:
+    def test_a_closure_name_rebound_by_a_pattern_is_not_followed(self) -> None:
+        message = _e310("""func run(g: Option[() -> Int with mutation]) -> Int with io
+    example None -> 0
+    var n = 0
+    let f = fn() do
+        n = n + 1
+        return n
+    end fn
+    match g with
+        | Some(f) -> return f()
+        | None -> return 0
+    end match
+end func
+""")
+        assert "(assigning captured variable 'n'" not in message
+        assert "'mutation' from calling 'f' at 9:29" in message

@@ -35,7 +35,6 @@ from .ast_nodes import (  # Types; Expressions; Patterns; Statements; Definition
     SLICE_OPERATOR,
     AssertStatement,
     AssignStatement,
-    ASTNode,
     AwaitExpr,
     BinaryOp,
     BooleanLiteral,
@@ -446,8 +445,9 @@ def _write_containers(target: Expression) -> list[Expression] | None:
 def _let_bound_lambdas(defn: FunctionDef) -> dict[str, LambdaExpr]:
     """The lambdas *defn* binds with ``let``, by name, nested ones included.
 
-    A name bound more than once, or also a parameter, is left out: a call of
-    it does not say which binding it reaches.
+    A name bound more than once, by any construct (a parameter, ``var``, a
+    loop variable, a destructure or a pattern), is left out: a call of it
+    does not say which binding it reaches.
     """
     found: dict[str, LambdaExpr] = {}
     ambiguous: set[str] = {param.name for param in defn.params}
@@ -457,14 +457,22 @@ def _let_bound_lambdas(defn: FunctionDef) -> dict[str, LambdaExpr]:
         if isinstance(node, (list, tuple)):
             stack.extend(node)
             continue
-        if not isinstance(node, ASTNode):
+        if not dataclasses.is_dataclass(node) or isinstance(node, type):
             continue
         if isinstance(node, LetStatement) and isinstance(node.value, LambdaExpr):
             if node.name in found:
                 ambiguous.add(node.name)
             found[node.name] = node.value
+        elif isinstance(node, (LetStatement, VarStatement)):
+            ambiguous.add(node.name)
         elif isinstance(node, LambdaExpr):
             ambiguous.update(param.name for param in node.params)
+        elif isinstance(node, ForStatement):
+            ambiguous.add(node.variable)
+        elif isinstance(node, TupleDestructureStatement):
+            ambiguous.update(node.names)
+        elif isinstance(node, Pattern):
+            ambiguous.update(pattern_bound_names(node))
         for field_name, value in vars(node).items():
             if not field_name.startswith("_") and field_name != "location":
                 stack.append(value)
