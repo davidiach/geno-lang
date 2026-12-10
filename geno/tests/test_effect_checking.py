@@ -1607,6 +1607,67 @@ end func
             "Argument 2 type mismatch: expected (Int) -> Int, got (Int) -> Int with io"
         )
 
+    @pytest.mark.parametrize("binder", ["let", "var"])
+    def test_a_local_annotation(self, binder: str) -> None:
+        message = _e300(f"""func total(xs: List[Int]) -> Int
+    example [1, 2] -> 3
+    var sum = 0
+    {binder} add: (Int) -> Unit = fn(x: Int) do
+        sum = sum + x
+    end fn
+    for x in xs do
+        add(x)
+    end for
+    return sum
+end func
+""")
+        assert message == (
+            f"Type mismatch in '{binder} add': declared type (Int) -> Unit, but "
+            "the value has type (Int) -> Unit with mutation. The lambda carries "
+            "'mutation' from assigning captured variable 'sum' at 5:9"
+        )
+
+    def test_a_constructor_argument(self) -> None:
+        message = _e300("""type Wrap = Wrap(f: (Int) -> Int)
+
+func make() -> Wrap
+    example () -> Wrap(fn(x: Int) -> x)
+    return Wrap(fn(x: Int) do
+        print(x)
+        return x
+    end fn)
+end func
+""")
+        assert message == (
+            "Constructor argument 1 type mismatch: expected (Int) -> Int, got "
+            "(Int) -> Int with io. The lambda carries 'io' from calling 'print' "
+            "at 6:9"
+        )
+
+    def test_a_trait_method_argument(self) -> None:
+        message = _e300("""trait Runner
+    func run(self, f: (Int) -> Int) -> Int
+end trait
+
+type Box = Box(n: Int)
+
+impl Runner for Box
+    func run(self, f: (Int) -> Int) -> Int
+        example Box(1), fn(x: Int) -> x -> 1
+        return f(self.n)
+    end func
+end impl
+
+func go(b: Box) -> Int
+    example Box(1) -> 1
+    return b.run(fn(x: Int) do
+        print(x)
+        return x
+    end fn)
+end func
+""")
+        assert message.endswith("The lambda carries 'io' from calling 'print' at 17:9")
+
 
 # ---------------------------------------------------------------------------
 # Inferred effects cross module boundaries (spec 3.5)

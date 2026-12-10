@@ -16,8 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   write names its variable (`assigning captured variable 'n'`, `writing an
   element of 'alias'`), and a call of a closure the function binds with `let`
   also names the write inside that closure. An E300 for a lambda whose effects
-  the expected function type lacks, passed as an argument (positional, named
-  or pipeline) or returned, names where each extra effect comes from, for
+  the expected function type lacks, passed as an argument (positional, named,
+  pipeline, trait-method or constructor), bound by an annotated `let` or
+  `var`, or returned, names where each extra effect comes from, for
   example `The lambda carries 'mutation' from assigning captured variable
   'sum' at 5:9`. Codes, locations and the existing message text are unchanged;
   the cause is appended.

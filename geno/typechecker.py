@@ -5152,7 +5152,10 @@ class TypeChecker(ExhaustivenessMixin):
             if not self._types_strictly_compatible(declared_type, actual_type):
                 self._error(
                     f"Type mismatch in 'let {stmt.name}': declared type {declared_type}, "
-                    f"but the value has type {actual_type}",
+                    f"but the value has type {actual_type}"
+                    + self._lambda_effect_cause(
+                        declared_type, actual_type, stmt.value, env
+                    ),
                     stmt.location,
                 )
             self._bind_local(stmt.name, declared_type, env, stmt.location)
@@ -5239,7 +5242,10 @@ class TypeChecker(ExhaustivenessMixin):
             if not self._types_strictly_compatible(declared_type, actual_type):
                 self._error(
                     f"Type mismatch in 'var {stmt.name}': declared type {declared_type}, "
-                    f"but the value has type {actual_type}",
+                    f"but the value has type {actual_type}"
+                    + self._lambda_effect_cause(
+                        declared_type, actual_type, stmt.value, env
+                    ),
                     stmt.location,
                 )
             self._bind_local(stmt.name, declared_type, env, stmt.location, mutable=True)
@@ -7100,7 +7106,11 @@ class TypeChecker(ExhaustivenessMixin):
                 self._record_expected_runtime_type(call_arg.value, expected_type)
                 if not self._types_compatible(expected_type, arg_type):
                     self._error(
-                        f"Argument {i + 1} type mismatch: expected {expected_type}, got {arg_type}",
+                        f"Argument {i + 1} type mismatch: expected {expected_type}, "
+                        f"got {arg_type}"
+                        + self._lambda_effect_cause(
+                            expected_type, arg_type, call_arg.value, env
+                        ),
                         call_arg.value.location,
                     )
             return impl_func_type.return_type
@@ -8555,13 +8565,19 @@ class TypeChecker(ExhaustivenessMixin):
                         )
                         self._error(
                             f"Constructor argument {i + 1} type mismatch: "
-                            f"expected {expected_type}, got {arg_type}",
+                            f"expected {expected_type}, got {arg_type}"
+                            + self._lambda_effect_cause(
+                                expected_type, arg_type, field_arg, env
+                            ),
                             field_arg.location,
                         )
                 elif not self._types_strictly_compatible(field_type, arg_type):
                     self._error(
                         f"Constructor argument {i + 1} type mismatch: "
-                        f"expected {field_type}, got {arg_type}",
+                        f"expected {field_type}, got {arg_type}"
+                        + self._lambda_effect_cause(
+                            field_type, arg_type, field_arg, env
+                        ),
                         field_arg.location,
                     )
                 self._record_expected_runtime_type(
