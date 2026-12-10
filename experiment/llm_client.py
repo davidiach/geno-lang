@@ -38,7 +38,7 @@ except ImportError:
     openai = None  # type: ignore[assignment]
 
 try:
-    import google.generativeai as genai  # type: ignore[import-not-found, import-untyped]
+    from google import genai  # type: ignore[import-not-found]
 except ImportError:
     genai = None  # type: ignore[assignment]
 
@@ -256,7 +256,7 @@ class AnthropicClient:
 
 # OpenAI reasoning-class models only accept the default temperature; an
 # explicit value is rejected.
-_OPENAI_FIXED_TEMPERATURE_PREFIXES = ("gpt-5", "o1", "o3")
+_OPENAI_FIXED_TEMPERATURE_PREFIXES = ("gpt-5", "o1", "o3", "o4")
 
 
 @dataclass
@@ -277,6 +277,10 @@ class OpenAIClient:
 
     def generate(self, model: str, prompt: str, language: str) -> str:
         """Generate a solution. Compatible with ExperimentRunner.set_generator()."""
+        return self.generate_detailed(model, prompt, language).text
+
+    def generate_detailed(self, model: str, prompt: str, language: str) -> Generation:
+        """Generate a solution, with how the reply ended and what it used."""
         system = _system_prompt(language)
 
         def _call() -> Any:
@@ -297,12 +301,20 @@ class OpenAIClient:
         response = _retry(_call, max_retries=self.max_retries)
 
         usage = response.usage
+        input_tokens = (usage.prompt_tokens or 0) if usage else 0
+        output_tokens = (usage.completion_tokens or 0) if usage else 0
         self.cache_stats.requests += 1
-        if usage:
-            self.cache_stats.input_tokens += usage.prompt_tokens or 0
-            self.cache_stats.output_tokens += usage.completion_tokens or 0
+        self.cache_stats.input_tokens += input_tokens
+        self.cache_stats.output_tokens += output_tokens
 
-        return cast(str, response.choices[0].message.content)
+        choice = response.choices[0]
+        finish_reason = getattr(choice, "finish_reason", None) or ""
+        return Generation(
+            text=cast(str, choice.message.content or ""),
+            stop_reason=str(finish_reason),
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -310,51 +322,77 @@ class OpenAIClient:
 # ---------------------------------------------------------------------------
 
 
+def _gemini_stop_reason(response: Any) -> str:
+    """Return the first candidate's finish reason name, if present."""
+    candidates = getattr(response, "candidates", None) or ()
+    if not candidates:
+        return ""
+    reason = getattr(candidates[0], "finish_reason", None)
+    if reason is None:
+        return ""
+    name = getattr(reason, "name", None)
+    if isinstance(name, str) and name:
+        return name
+    value = getattr(reason, "value", None)
+    if isinstance(value, str) and value:
+        return value
+    return str(reason)
+
+
 @dataclass
 class GeminiClient:
-    """Google Gemini client."""
+    """Google Gemini client using the ``google-genai`` SDK."""
 
-    model: str = "gemini-2.5-pro"
+    model: str = "gemini-3.1-pro"
     max_tokens: int = 2048
     temperature: float = 0.0
     max_retries: int = 3
     cache_stats: CacheStats = field(default_factory=CacheStats)
-    _configured: bool = field(default=False, repr=False)
+    _client: Any = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if genai is None:
-            raise ImportError(
-                "google-generativeai package required: pip install google-generativeai"
-            )
-        if not self._configured:
-            # genai.configure() reads GOOGLE_API_KEY from env by default
-            genai.configure()
-            self._configured = True
+            raise ImportError("google-genai package required: pip install google-genai")
+        # genai.Client() reads GEMINI_API_KEY or GOOGLE_API_KEY from env by default.
+        self._client = genai.Client()
 
     def generate(self, model: str, prompt: str, language: str) -> str:
         """Generate a solution. Compatible with ExperimentRunner.set_generator()."""
+        return self.generate_detailed(model, prompt, language).text
+
+    def generate_detailed(self, model: str, prompt: str, language: str) -> Generation:
+        """Generate a solution, with how the reply ended and what it used."""
         system = _system_prompt(language)
 
         def _call() -> Any:
-            gmodel = genai.GenerativeModel(
-                model_name=model,
-                system_instruction=system,
-                generation_config=genai.types.GenerationConfig(
-                    max_output_tokens=self.max_tokens,
-                    temperature=self.temperature,
-                ),
+            config: dict[str, Any] = {
+                "system_instruction": system,
+                "max_output_tokens": self.max_tokens,
+                "temperature": self.temperature,
+            }
+            return self._client.models.generate_content(
+                model=model,
+                contents=prompt,
+                config=config,
             )
-            return gmodel.generate_content(prompt)
 
         response = _retry(_call, max_retries=self.max_retries)
 
+        meta = getattr(response, "usage_metadata", None)
+        input_tokens = (getattr(meta, "prompt_token_count", None) or 0) if meta else 0
+        output_tokens = (
+            (getattr(meta, "candidates_token_count", None) or 0) if meta else 0
+        )
         self.cache_stats.requests += 1
-        if hasattr(response, "usage_metadata") and response.usage_metadata:
-            meta = response.usage_metadata
-            self.cache_stats.input_tokens += getattr(meta, "prompt_token_count", 0)
-            self.cache_stats.output_tokens += getattr(meta, "candidates_token_count", 0)
+        self.cache_stats.input_tokens += input_tokens
+        self.cache_stats.output_tokens += output_tokens
 
-        return cast(str, response.text)
+        return Generation(
+            text=cast(str, getattr(response, "text", None) or ""),
+            stop_reason=_gemini_stop_reason(response),
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -370,6 +408,7 @@ _PROVIDER_PREFIXES: list[tuple[str, LLMClientClass]] = [
     ("gpt-", OpenAIClient),
     ("o1", OpenAIClient),
     ("o3", OpenAIClient),
+    ("o4", OpenAIClient),
     ("gemini-", GeminiClient),
 ]
 

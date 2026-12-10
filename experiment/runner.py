@@ -111,11 +111,18 @@ class GenerationResult:
     cache_read_tokens: int = 0
 
 
+_REFUSAL_STOP_REASONS = frozenset(
+    {"refusal", "content_filter", "safety", "prohibited_content", "blocklist"}
+)
+_TRUNCATED_STOP_REASONS = frozenset({"max_tokens", "length"})
+
+
 def _generation_outcome(gen: GenerationResult) -> str:
     """Classify a reply that arrived; see ``GenerationResult.outcome``."""
-    if gen.stop_reason == "refusal":
+    reason = gen.stop_reason.lower()
+    if reason in _REFUSAL_STOP_REASONS:
         return "refused"
-    if gen.stop_reason == "max_tokens":
+    if reason in _TRUNCATED_STOP_REASONS:
         return "truncated"
     if not gen.extracted_code.strip():
         return "empty"

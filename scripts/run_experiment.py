@@ -10,18 +10,18 @@ Prerequisites — set the API key(s) for the providers you're using:
 
     export ANTHROPIC_API_KEY=<ANTHROPIC_API_KEY>
     export OPENAI_API_KEY=<OPENAI_API_KEY>
-    export GOOGLE_API_KEY=<GOOGLE_API_KEY>
+    export GEMINI_API_KEY=<GEMINI_API_KEY>  # or GOOGLE_API_KEY
 
 Example usage:
 
     # Dry-run to see how many API calls will be made
     python scripts/run_experiment.py \\
-        --models claude-sonnet-4-6 gpt-5.4 gemini-2.5-pro \\
+        --models claude-sonnet-4-6 gpt-5.4 gemini-3.1-pro \\
         --trials 3 --dry-run
 
     # Full run (writes results to results/<experiment_id>/)
     python scripts/run_experiment.py \\
-        --models claude-sonnet-4-6 gpt-5.4 gemini-2.5-pro \\
+        --models claude-sonnet-4-6 gpt-5.4 gemini-3.1-pro \\
         --trials 3
 
     # Quick smoke-test with one model and easy problems only
@@ -36,7 +36,6 @@ import os
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import cast
 
 # Preserve direct `python scripts/run_experiment.py ...` usage.
 if __package__ in {None, ""}:
@@ -44,7 +43,7 @@ if __package__ in {None, ""}:
 
 from benchmark import filter_by_difficulty, load_all_problems
 from experiment import ExperimentConfig, ExperimentRunner
-from experiment.llm_client import AnthropicClient, Generation, create_client
+from experiment.llm_client import Generation, create_client
 
 
 def _prefer_utf8_stdio() -> None:
@@ -193,9 +192,9 @@ def _build_parser(defaults):
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Supported model prefixes:\n"
-            "  claude-*   → Anthropic  (needs ANTHROPIC_API_KEY)\n"
-            "  gpt-*, o1* → OpenAI     (needs OPENAI_API_KEY)\n"
-            "  gemini-*   → Google     (needs GOOGLE_API_KEY)\n"
+            "  claude-*       → Anthropic  (needs ANTHROPIC_API_KEY)\n"
+            "  gpt-*, o1/3/4* → OpenAI     (needs OPENAI_API_KEY)\n"
+            "  gemini-*       → Google     (needs GEMINI_API_KEY or GOOGLE_API_KEY)\n"
         ),
     )
     parser.add_argument(
@@ -460,9 +459,7 @@ def main():
         # The generator dispatches to the right client per model
         def generate(model: str, prompt: str, language: str) -> str | Generation:
             client = clients[model]
-            if isinstance(client, AnthropicClient):
-                return client.generate_detailed(model, prompt, language)
-            return cast(str, client.generate(model, prompt, language))
+            return client.generate_detailed(model, prompt, language)
 
         runner.set_generator(generate)
     else:

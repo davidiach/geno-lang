@@ -1,0 +1,86 @@
+# Geno
+
+> Geno 0.7.0 is a statically typed, functional-first programming language for reliable small programs written with LLMs. It features executable `example` clauses, `requires`/`ensures` contracts, explicit `end` block boundaries, algebraic data types, capability-gated effects, and compilation to Python and JavaScript.
+
+## Documentation
+
+- [Getting Started](https://geno-lang.org/docs/guide/getting-started.html): Install Geno and build a first project
+- [Language Tour](https://geno-lang.org/docs/guide/language-tour.html): Core syntax, types, ADTs, traits, and error handling
+- [Language Specification v0.7](https://geno-lang.org/docs/spec/v0.7.html): Normative language contract
+- [Machine-Readable Spec (spec.json)](https://github.com/davidiach/geno-lang/blob/main/spec.json): Grammar, builtins, diagnostics, and targets in JSON
+- [LLM Prompting Guide](https://geno-lang.org/docs/llm-prompting.html): Detailed prompting patterns and repair guidance
+- [Capabilities Reference](https://geno-lang.org/docs/reference/capabilities.html): Capability flags, isolation, and security boundaries
+- [Common Pitfalls](https://geno-lang.org/docs/reference/common-pitfalls.html): Frequent mistakes and how Geno diagnostics fix them
+- [Supported Targets](https://geno-lang.org/docs/SUPPORTED_TARGETS.html): Builtin availability across python-cli, node-cli, browser, and python-hosted
+- [Interactive Playground](https://geno-lang.org/playground.html): Run the real Geno 0.7.0 CLI in the browser via WebAssembly
+
+## CLI Quick Reference
+
+- `geno check <file>` — Type-check and report diagnostics with fixes (`--fix` applies machine fixes)
+- `geno test <file>` — Run every `example` clause and `test` block (`--backend python|js|all`, `--properties`)
+- `geno run <file>` — Run in an isolated process (`--cap fs,http,...` grants explicit capabilities)
+- `geno compile <file> -o app.py` / `--target js -o app.js` — Compile to standalone Python or JavaScript
+- `geno build <file> -o dist/` — Build a static browser app (`--single-file` for one HTML file)
+- `geno fmt <file>` — Format source code canonically
+
+## Essential Syntax Rules
+
+You are writing code in Geno, a statically typed, functional-first language.
+
+Key syntax rules:
+- Use `let` for immutable bindings: `let x: Int = 5` or `let x = 5`
+- Use `var` for mutable bindings: `var count: Int = 0` or `var count = 0`
+- Update a `var` by assigning to it: `count = count + 1` or `count += 1`, not
+  `var count = count + 1`
+- Function parameters and return values require type annotations
+- Boolean literals are lowercase: `true`, `false`
+- String concatenation uses `+` (same as arithmetic addition)
+- Integer division truncates: `7 / 2 = 3`
+- Blocks: `if c then ... else if c then ... else ... end if`,
+  `for x in xs do ... end for`, `while c do ... end while`,
+  `match v with | Some(x) -> ... | None -> ... end match`. `then` and `do` are
+  required, and every block closes with `end` and its keyword (`end func`)
+- Logical operators are words: `and`, `or`, `not`. There is no `&&`, `||`, `!`
+  or `null`: an absent value is `None`
+- Return values with `return`; a function's last expression is not returned
+  implicitly
+- Every function needs at least one `example` clause
+- A call that writes 3+ arguments names them: `clamp(value: x, min: 0, max: 9)`.
+  A method call's receiver is not counted, so `xs.fold(0, f)` and
+  `s.replace("a", "b")` stay positional
+- Use `Option[T]` instead of null, `Result[T, E]` for errors. There is no
+  `throw`, `try` or `catch`: return `Err(...)`, propagate with `?` (also from
+  `main() -> Result[Unit, String]`), and call `panic("...")` only for bugs.
+  `fs_read_text`, `fs_write_text`, `http_fetch` and `http_post` return
+  `Result[_, String]`. Use `xs.get(i)` / `xs.first()` for an `Option` instead of
+  an index that may be out of range
+- Generic functions declare type parameters in brackets after the name:
+  `func first_or[T](xs: List[T], fallback: T) -> T`. Calls infer them; never
+  write `first_or[Int](...)` or `<T>`. To use `<`, arithmetic, or a `T` as a map
+  key, add a bound: `[T: Ord]`, `[T: Num]`, `[K: Hash]`, or a trait name
+- Lambda parameters, `for` variables, comprehension variables and tuple
+  destructuring may omit types when context fixes them: `xs.map(fn(x) -> x * 2)`,
+  `for x in xs do`, `[x * 2 for x in xs]`, `let (a, b) = pair`. Loops unpack
+  tuples: `for (i, x) in xs.enumerate() do`. Function parameters and return
+  types are always annotated
+- `if` is an expression when used as a value, with a required `else`:
+  `let label = if x > 0 then "pos" else "neg" end if`. Match arms can share a
+  body: `| Red | Orange -> ...`. Tuple fields: `pair.0`. Map literals:
+  `{"a": 1, "b": 2}`, and `{}` for an empty map
+- Method calls work on any value: `xs.map(f).filter(g).length()`,
+  `s.trim().to_upper()`, `opt.unwrap_or(0)`, `n.to_float()`. The free form works
+  too: `map(opt, f)` is `opt.map(f)`
+- Membership: `x in xs`, `c in "aeiou"`, `key in m`, `x not in xs`. Lists
+  concatenate with `+`: `xs + [4]`
+- Every collection has `length()` and `is_empty()`. Maps: `m.get(k)` (Option),
+  `m.get(k, default)`, `m.contains_key(k)`, `m.insert(k, v)`, `m.remove(k)`,
+  `m.keys()`, `m.values()`. `xs.sort()` needs no comparator. Lists:
+  `xs.sum()`, `xs.min()` and `xs.max()` (Option), `xs.index_of(x)` (Option),
+  `xs.count(pred)`, `xs.unique()`. Strings: `s.index_of(t)` (Option),
+  `s.reverse()`, `s.lines()`, `s.words()`, `c.is_digit()`, `c.is_alpha()`.
+  `min(a, b)`, `max(a, b)`, `range(n)`, `n.to_float()`, `f.to_int()`
+- Comments: `// line` or `/* block */`
+- Doc comments: `/// text`
+- Any ordinary name works, including host names such as `len`, `id`, `list`,
+  `str`, `max` or a constructor `Error`; the compilers rename them. Only
+  names beginning with `_` that the runtime uses are reserved
