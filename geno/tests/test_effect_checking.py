@@ -1700,3 +1700,47 @@ end func
         assert errors == []
         assert checker.global_env.lookup("twice").effects == frozenset({"io"})
         assert checker.global_env.lookup("quad").effects == frozenset()
+
+    def test_the_embedding_api_charges_imported_inferred_effects(self) -> None:
+        from geno import check
+
+        result = check(
+            """import Util
+
+func strict(s: String) -> Unit with clock
+    example "a" -> ()
+    Util.shout(s)
+end func
+""",
+            modules={"Util": _UTIL},
+        )
+        assert [d.code.value for d in result.diagnostics if d.code] == ["E310"]
+        assert "Function 'strict' performs undeclared effects: io" in (
+            result.diagnostics[0].message
+        )
+
+    def test_the_embedding_api_charges_effects_through_two_modules(self) -> None:
+        """Mid's `relay` infers `io` only once Util is checked before Mid."""
+        from geno import check
+
+        mid = """import Util
+
+export func relay(s: String) -> Unit
+    example "a" -> ()
+    Util.shout(s)
+end func
+"""
+        main = """import Mid
+
+func strict(s: String) -> Unit with clock
+    example "a" -> ()
+    Mid.relay(s)
+end func
+"""
+        result = check(main, modules={"Mid": mid, "Util": _UTIL})
+        assert [d.code.value for d in result.diagnostics if d.code] == ["E310"]
+        assert "First use: 'io' from calling 'Mid.relay' at 5:5" in (
+            result.diagnostics[0].message
+        )
+        declared = main.replace("with clock", "with io")
+        assert check(declared, modules={"Mid": mid, "Util": _UTIL}).ok

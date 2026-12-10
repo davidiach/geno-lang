@@ -30,12 +30,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - A function without a `with` clause now carries its inferred effects into
-  other modules. Before, an importing module saw it as pure, so a caller there
-  could print, read files or mutate through it without declaring the effect,
-  and an un-annotated caller was inferred pure (spec 3.5: calling an
-  effectful function propagates its effects). A program that relied on this
-  is now rejected with E310; declare the effect on the caller. No program in
-  this repository needed a change.
+  other modules, in projects and in the embedding API's `modules`. Before, an
+  importing module saw it as pure, so a caller there could print, read files
+  or mutate through it without declaring the effect, and an un-annotated
+  caller was inferred pure (spec 3.5: calling an effectful function
+  propagates its effects). A program that relied on this is now rejected with
+  E310; declare the effect on the caller. No program in this repository
+  needed a change. The embedding API now checks imported modules
+  dependencies first, as `geno check` does.
 - The LLM benchmark's Claude routes run on the current `anthropic` SDK. No
   Claude request carries `temperature`, which the SDK and current models
   reject. A reply is read by block type, so one that opens with a thinking
