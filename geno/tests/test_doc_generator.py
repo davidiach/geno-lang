@@ -252,3 +252,128 @@ end func
         in html
     )
     assert '<div class="example">(2, 0) panics</div>' in html
+
+
+# ---------------------------------------------------------------------------
+# Inferred effects (proposal 0019, Unresolved Question 4; #247, item 2)
+# ---------------------------------------------------------------------------
+
+_INFERRED_SOURCE = """
+/// Infers pure.
+func total(xs: List[Int]) -> Int
+    example [1, 2] -> 3
+    var sum = 0
+    for x in xs do
+        sum = sum + x
+    end for
+    return sum
+end func
+
+/// Infers mutation.
+func bump(counter: Array[Int]) -> Int
+    example array_new(1, 0) -> 1
+    var alias = counter
+    alias[0] = alias[0] + 1
+    return alias[0]
+end func
+
+/// Declares its effect.
+func greet(name: String) -> Unit with io
+    example "a" -> ()
+    print(name)
+end func
+"""
+
+
+def _block(html: str, name: str) -> str:
+    start = html.index(f'id="fn-{name}"')
+    end = html.find('<div class="func-doc"', start)
+    return html[start : end if end != -1 else len(html)]
+
+
+def test_parse_module_without_inferred_effects_renders_no_inferred_line():
+    html = generate_html([parse_module(_INFERRED_SOURCE, "Main.geno")])
+    assert 'inferred-effects">' not in html
+
+
+def test_inferred_effects_are_shown_for_functions_that_declare_none():
+    inferred = {
+        ("total", 3): frozenset(),
+        ("bump", 13): frozenset({"mutation"}),
+        ("greet", 21): frozenset({"io"}),
+    }
+    module = parse_module(_INFERRED_SOURCE, "Main.geno", inferred)
+    html = generate_html([module])
+
+    assert [(f.name, f.inferred_effects) for f in module.functions] == [
+        ("total", frozenset()),
+        ("bump", frozenset({"mutation"})),
+        ("greet", None),
+    ]
+    assert '<p class="inferred-effects">Inferred pure</p>' in _block(html, "total")
+    assert (
+        '<p class="inferred-effects">Inferred <code>with mutation</code></p>'
+        in _block(html, "bump")
+    )
+    assert 'inferred-effects">' not in _block(html, "greet")
+    # Signatures still show only what each function declares.
+    assert html.count('<span class="keyword">with</span>') == 1
+
+
+def test_geno_doc_reads_inferred_effects_from_the_checker(tmp_path):
+    from geno.cli.docs import _resolve_doc_modules
+
+    path = tmp_path / "Main.geno"
+    path.write_text(_INFERRED_SOURCE)
+    (module,) = _resolve_doc_modules(str(path))
+
+    assert [(f.name, f.inferred_effects) for f in module.functions] == [
+        ("total", frozenset()),
+        ("bump", frozenset({"mutation"})),
+        ("greet", None),
+    ]
+
+
+def test_geno_doc_reads_inferred_effects_per_module(tmp_path):
+    from geno.cli.docs import _resolve_doc_modules
+
+    (tmp_path / "Util.geno").write_text(
+        """export func shout(s: String) -> Unit
+    example "a" -> ()
+    print(s)
+end func
+"""
+    )
+    (tmp_path / "Main.geno").write_text(
+        """import Util
+
+func twice(s: String) -> Unit
+    example "a" -> ()
+    Util.shout(s)
+    Util.shout(s)
+end func
+
+func main() -> Unit with io
+    twice("hi")
+end func
+"""
+    )
+    modules = _resolve_doc_modules(str(tmp_path / "Main.geno"))
+
+    assert {
+        (m.name, f.name, f.inferred_effects) for m in modules for f in m.functions
+    } == {
+        ("Util", "shout", frozenset({"io"})),
+        ("Main", "twice", frozenset({"io"})),
+    }
+
+
+def test_geno_doc_documents_a_program_that_does_not_check(tmp_path):
+    from geno.cli.docs import _resolve_doc_modules
+
+    path = tmp_path / "Main.geno"
+    path.write_text(_INFERRED_SOURCE.replace("return sum", 'return "sum"'))
+    (module,) = _resolve_doc_modules(str(path))
+
+    assert [f.name for f in module.functions] == ["total", "bump", "greet"]
+    assert all(f.inferred_effects is None for f in module.functions)

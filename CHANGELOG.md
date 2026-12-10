@@ -21,6 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   example `The lambda carries 'mutation' from assigning captured variable
   'sum' at 5:9`. Codes, locations and the existing message text are unchanged;
   the cause is appended.
+- `geno doc` shows the effects the checker inferred for a function that
+  declares none, under its signature: `Inferred pure` or `Inferred with io`,
+  as editor hover does ([#247](https://github.com/davidiach/geno-lang/issues/247),
+  item 2). Signatures still show only declared effects. A project that does not
+  type-check is documented as before, without the inferred line.
+
 ### Fixed
 
 - A function without a `with` clause now carries its inferred effects into
