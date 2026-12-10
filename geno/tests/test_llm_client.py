@@ -12,6 +12,7 @@ from experiment import llm_client
 from experiment.llm_client import (
     AnthropicClient,
     GeminiClient,
+    Generation,
     OpenAIClient,
     create_client,
 )
@@ -19,7 +20,8 @@ from experiment.llm_client import (
 
 def _anthropic_response(text: str = "ok") -> SimpleNamespace:
     return SimpleNamespace(
-        content=[SimpleNamespace(text=text)],
+        content=[SimpleNamespace(type="text", text=text)],
+        stop_reason="end_turn",
         usage=SimpleNamespace(input_tokens=10, output_tokens=5),
     )
 
@@ -93,7 +95,7 @@ class TestCreateClient:
 
 
 class TestAnthropicRequestParams:
-    def test_temperature_sent_for_sampling_models(
+    def test_request_carries_model_and_output_limit(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         endpoint = _install_fake_anthropic(monkeypatch, _anthropic_response())
@@ -104,17 +106,24 @@ class TestAnthropicRequestParams:
         (call,) = endpoint.calls
         assert call["model"] == "claude-sonnet-4-6"
         assert call["max_tokens"] == 2048
-        assert call["temperature"] == 0.0
 
     @pytest.mark.parametrize(
         "model",
-        ["claude-opus-4-7", "claude-opus-4-8", "claude-fable-5", "claude-mythos-5"],
+        [
+            "claude-sonnet-4-6",
+            "claude-haiku-4-5",
+            "claude-opus-4-8",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+        ],
     )
-    def test_temperature_omitted_for_no_sampling_models(
+    def test_temperature_is_never_sent(
         self, monkeypatch: pytest.MonkeyPatch, model: str
     ) -> None:
         endpoint = _install_fake_anthropic(monkeypatch, _anthropic_response())
-        client = AnthropicClient()
+        client = create_client(model, temperature=0.7)
 
         client.generate(model, "prompt", "python")
 
@@ -131,6 +140,87 @@ class TestAnthropicRequestParams:
 
         (call,) = endpoint.calls
         assert call["system"][0]["cache_control"] == {"type": "ephemeral"}
+
+
+class TestAnthropicReply:
+    def test_answer_is_read_past_leading_thinking_blocks(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        response = SimpleNamespace(
+            content=[
+                SimpleNamespace(type="thinking", thinking=""),
+                SimpleNamespace(type="text", text="first "),
+                SimpleNamespace(type="text", text="second"),
+            ],
+            stop_reason="end_turn",
+            usage=SimpleNamespace(input_tokens=10, output_tokens=5),
+        )
+        _install_fake_anthropic(monkeypatch, response)
+        client = AnthropicClient()
+
+        assert client.generate("claude-opus-5-5", "prompt", "python") == "first second"
+
+    def test_refusal_has_no_answer_text(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        response = SimpleNamespace(
+            content=[SimpleNamespace(type="text", text="I can't help with")],
+            stop_reason="refusal",
+            usage=SimpleNamespace(input_tokens=10, output_tokens=0),
+        )
+        _install_fake_anthropic(monkeypatch, response)
+        client = AnthropicClient()
+
+        generation = client.generate_detailed("claude-fable-5-2", "prompt", "python")
+
+        assert generation.text == ""
+        assert generation.stop_reason == "refusal"
+
+    def test_reply_with_no_content_is_empty(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        response = SimpleNamespace(
+            content=[],
+            stop_reason="refusal",
+            usage=SimpleNamespace(input_tokens=10, output_tokens=0),
+        )
+        _install_fake_anthropic(monkeypatch, response)
+        client = AnthropicClient()
+
+        assert client.generate("claude-fable-5-2", "prompt", "python") == ""
+
+    def test_detailed_reply_reports_stop_reason_and_token_counts(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        response = SimpleNamespace(
+            content=[SimpleNamespace(type="text", text="def f(")],
+            stop_reason="max_tokens",
+            usage=SimpleNamespace(
+                input_tokens=10,
+                output_tokens=2048,
+                cache_creation_input_tokens=None,
+                cache_read_input_tokens=1500,
+            ),
+        )
+        _install_fake_anthropic(monkeypatch, response)
+        client = AnthropicClient()
+
+        generation = client.generate_detailed("claude-sonnet-4-6", "prompt", "geno")
+
+        assert generation == Generation(
+            text="def f(",
+            stop_reason="max_tokens",
+            input_tokens=10,
+            output_tokens=2048,
+            cache_creation_tokens=0,
+            cache_read_tokens=1500,
+        )
+        assert client.cache_stats.to_dict() == {
+            "requests": 1,
+            "cache_creation_tokens": 0,
+            "cache_read_tokens": 1500,
+            "input_tokens": 10,
+            "output_tokens": 2048,
+            "cache_hit_rate": 1.0,
+        }
 
 
 class TestOpenAIRequestParams:

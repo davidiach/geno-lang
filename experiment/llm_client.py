@@ -76,6 +76,19 @@ class CacheStats:
         }
 
 
+@dataclass
+class Generation:
+    """One model reply: its text, how it ended, and what it used."""
+
+    text: str
+    # The provider's stop reason ("end_turn", "max_tokens", "refusal", ...).
+    stop_reason: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_creation_tokens: int = 0
+    cache_read_tokens: int = 0
+
+
 def _system_prompt(language: str) -> str:
     """Build the system prompt for a given target language."""
     if language == "geno":
@@ -131,14 +144,21 @@ def _retry(
 # Anthropic (Claude)
 # ---------------------------------------------------------------------------
 
-# Claude models that removed sampling parameters (`temperature`, `top_p`,
-# `top_k`); requests that include them are rejected with a 400.
-_CLAUDE_NO_SAMPLING_PREFIXES = (
-    "claude-opus-4-7",
-    "claude-opus-4-8",
-    "claude-fable",
-    "claude-mythos",
-)
+
+def _reply_text(response: Any) -> str:
+    """The answer text of a Messages response.
+
+    A reply can begin with ``thinking`` blocks and a declined request can
+    carry no content, so text blocks are read by type and a refusal has no
+    answer text.
+    """
+    if getattr(response, "stop_reason", None) == "refusal":
+        return ""
+    return "".join(
+        block.text
+        for block in response.content
+        if getattr(block, "type", None) == "text"
+    )
 
 
 @dataclass
@@ -147,6 +167,9 @@ class AnthropicClient:
 
     model: str = "claude-sonnet-4-6"
     max_tokens: int = 2048
+    # Accepted so every provider client takes the same settings, but never
+    # sent: current Claude models and current versions of the SDK reject
+    # sampling parameters.
     temperature: float = 0.0
     max_retries: int = 3
     cache_stats: CacheStats = field(default_factory=CacheStats)
@@ -159,34 +182,39 @@ class AnthropicClient:
 
     def generate(self, model: str, prompt: str, language: str) -> str:
         """Generate a solution. Compatible with ExperimentRunner.set_generator()."""
+        return self.generate_detailed(model, prompt, language).text
+
+    def generate_detailed(self, model: str, prompt: str, language: str) -> Generation:
+        """Generate a solution, with how the reply ended and what it used."""
         system_blocks = self._build_system(language)
 
         def _call() -> Any:
-            kwargs: dict[str, Any] = {
-                "model": model,
-                "max_tokens": self.max_tokens,
-                "system": system_blocks,
-                "messages": [{"role": "user", "content": prompt}],
-            }
-            if not model.startswith(_CLAUDE_NO_SAMPLING_PREFIXES):
-                kwargs["temperature"] = self.temperature
-            return self._client.messages.create(**kwargs)
+            return self._client.messages.create(
+                model=model,
+                max_tokens=self.max_tokens,
+                system=system_blocks,
+                messages=[{"role": "user", "content": prompt}],
+            )
 
         response = _retry(_call, max_retries=self.max_retries)
 
-        # Track cache stats
         usage = response.usage
+        cache_creation = getattr(usage, "cache_creation_input_tokens", None) or 0
+        cache_read = getattr(usage, "cache_read_input_tokens", None) or 0
         self.cache_stats.requests += 1
         self.cache_stats.input_tokens += usage.input_tokens
         self.cache_stats.output_tokens += usage.output_tokens
-        if hasattr(usage, "cache_creation_input_tokens"):
-            self.cache_stats.cache_creation_tokens += (
-                usage.cache_creation_input_tokens or 0
-            )
-        if hasattr(usage, "cache_read_input_tokens"):
-            self.cache_stats.cache_read_tokens += usage.cache_read_input_tokens or 0
+        self.cache_stats.cache_creation_tokens += cache_creation
+        self.cache_stats.cache_read_tokens += cache_read
 
-        return cast(str, response.content[0].text)
+        return Generation(
+            text=_reply_text(response),
+            stop_reason=getattr(response, "stop_reason", None) or "",
+            input_tokens=usage.input_tokens,
+            output_tokens=usage.output_tokens,
+            cache_creation_tokens=cache_creation,
+            cache_read_tokens=cache_read,
+        )
 
     def _build_system(self, language: str) -> list[dict]:
         """Build system prompt with caching for the Geno spec."""

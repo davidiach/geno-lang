@@ -13,8 +13,9 @@
 # the published result is auditable.
 #
 # Provider parameter notes (handled by experiment/llm_client.py):
-# - anthropic: claude-opus-4-7/4-8 and the Claude 5 family reject the
-#   `temperature` parameter; the client omits it for those models.
+# - anthropic: current Claude models and the current SDK reject the
+#   `temperature` parameter; the client never sends it, so Claude runs at
+#   the provider default.
 # - openai: GPT-5-class and o-series models require `max_completion_tokens`
 #   and only accept the default temperature; the client handles both.
 

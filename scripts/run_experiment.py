@@ -44,7 +44,7 @@ if __package__ in {None, ""}:
 
 from benchmark import filter_by_difficulty, load_all_problems
 from experiment import ExperimentConfig, ExperimentRunner
-from experiment.llm_client import create_client
+from experiment.llm_client import AnthropicClient, Generation, create_client
 
 
 def _prefer_utf8_stdio() -> None:
@@ -458,8 +458,11 @@ def main():
                 sys.exit(1)
 
         # The generator dispatches to the right client per model
-        def generate(model: str, prompt: str, language: str) -> str:
-            return cast(str, clients[model].generate(model, prompt, language))
+        def generate(model: str, prompt: str, language: str) -> str | Generation:
+            client = clients[model]
+            if isinstance(client, AnthropicClient):
+                return client.generate_detailed(model, prompt, language)
+            return cast(str, client.generate(model, prompt, language))
 
         runner.set_generator(generate)
     else:
