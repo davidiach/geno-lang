@@ -25,7 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   declares none, under its signature: `Inferred pure` or `Inferred with io`,
   as editor hover does ([#247](https://github.com/davidiach/geno-lang/issues/247),
   item 2). Signatures still show only declared effects. A project that does not
-  type-check is documented as before, without the inferred line.
+  type-check, or that nests too deeply for the checker, is documented as
+  before, without the inferred line.
 
 ### Fixed
 

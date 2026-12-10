@@ -377,3 +377,19 @@ def test_geno_doc_documents_a_program_that_does_not_check(tmp_path):
 
     assert [f.name for f in module.functions] == ["total", "bump", "greet"]
     assert all(f.inferred_effects is None for f in module.functions)
+
+
+def test_geno_doc_documents_a_program_too_deep_for_the_checker(tmp_path, monkeypatch):
+    from geno.cli.docs import _resolve_doc_modules
+    from geno.typechecker import TypeChecker
+
+    def overflow(self, *args, **kwargs):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(TypeChecker, "check_project_graph", overflow)
+    path = tmp_path / "Main.geno"
+    path.write_text(_INFERRED_SOURCE)
+    (module,) = _resolve_doc_modules(str(path))
+
+    assert [f.name for f in module.functions] == ["total", "bump", "greet"]
+    assert all(f.inferred_effects is None for f in module.functions)

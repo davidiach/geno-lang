@@ -70,8 +70,9 @@ def _inferred_effects(
     checker = TypeChecker()
     try:
         checker.check_project_graph(dependency_graph, retain_module_checkers=True)
-    except GenoTypeError:
-        # `geno doc` documents programs that do not check, without the line.
+    except (GenoTypeError, RecursionError):
+        # `geno doc` documents programs that do not check, or that nest too
+        # deeply for the checker, from their signatures alone.
         return {}
     inferred: dict[str, dict[tuple[str, int], frozenset[str]]] = {}
     for module_name, module_checker in checker.module_checkers.items():
