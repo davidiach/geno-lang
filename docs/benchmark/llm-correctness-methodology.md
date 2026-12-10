@@ -28,7 +28,8 @@ Run every selected problem under every `(model, language, trial)` condition.
 
 - Languages: `geno`, `python`
 - Trials per condition: 3 minimum
-- Temperature: `0.0`
+- Temperature: `0.0` where the provider accepts it; Claude and GPT-5-class
+  or o-series requests carry none and run at the provider default
 - Max tokens: `2048` unless a provider requires a documented adjustment
 - Execution timeout: `5.0` seconds per evaluation
 - Prompting mode: zero-shot unless the config records `few_shot_examples`
@@ -97,5 +98,8 @@ Commit a result only when:
 - the run config records exact model IDs and run date
 - the result directory contains raw prompts, raw model responses, extracted
   code, evaluations, metrics, and report
+- `generation_outcomes` in `metrics.json` counts no `error` or `truncated`
+  generation: a failed call or a reply cut off at the output limit is not a
+  model answer, so rerun before publishing
 - `docs/benchmark/llm-correctness-results.md` links the exact result directory
   and summarizes the topline claim without omitting failures

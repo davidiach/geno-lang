@@ -1,6 +1,8 @@
 """Tests for geno init project scaffolding."""
 
+import os
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -208,28 +210,32 @@ class TestTemplateEndToEnd:
         assert r.returncode == 0, r.stderr
         assert (tmp_path / "out.html").exists()
 
-    def test_cli_check_and_run(self, tmp_path):
+    def test_cli_readme_workflow(self, tmp_path):
         import subprocess
 
         project = tmp_path / "p"
         create_project(project, "cli")
-        main = str(project / "Main.geno")
+        readme = (project / "README.md").read_text(encoding="utf-8")
+        commands = ["geno check .", "geno test .", "geno run Main.geno"]
+        assert "\n".join(commands) in readme
 
-        r = subprocess.run(
-            [sys.executable, "-m", "geno", "check", main],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        assert r.returncode == 0, r.stderr
-
-        r = subprocess.run(
-            [sys.executable, "-m", "geno", "run", main],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        assert r.returncode == 0, r.stderr
+        # Run from the generated project using the checkout under test.
+        env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[2]))
+        for command in commands:
+            result = subprocess.run(
+                [sys.executable, "-m", *command.split()],
+                cwd=project,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert result.returncode == 0, (command, result.stdout, result.stderr)
+            if command == "geno test .":
+                assert "Main.geno (2/2)" in result.stdout
+            elif command == "geno run Main.geno":
+                assert result.stdout == "=> Hello, World!\n"
+                assert result.stdout in readme
 
     def test_lib_check_and_test(self, tmp_path):
         import subprocess

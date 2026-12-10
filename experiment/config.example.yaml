@@ -26,7 +26,8 @@ languages:
 # Higher values enable pass@k analysis but increase API cost.
 trials_per_condition: 5
 
-# Sampling temperature. Use 0.0 for deterministic output.
+# Sampling temperature, sent to the models that accept one. Claude and
+# GPT-5-class or o-series models run at the provider default.
 temperature: 0.0
 
 # Maximum response tokens per generation

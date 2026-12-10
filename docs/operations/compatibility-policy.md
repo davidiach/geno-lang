@@ -110,9 +110,9 @@ followed by a new `if` statement, it is now rejected with E201, reported at
 the `end`, with a fix that writes `end if`. `geno fmt` never produced the
 two-line form. `conformance/v0.6` adds the `diagnostic-bare-end` case.
 
-### 0.7 (draft): an example's expected value cannot be a `panic(...)` call
+### 0.7: an example's expected value cannot be a `panic(...)` call
 
-Recorded for the unreleased 0.7 development line. 0.6 accepted
+0.6 accepted
 `example 1, 0 -> panic("division")`: `panic` returns `Never`, which every type
 accepts, so the program passed `geno check` and compiled and ran with
 `geno compile`, `geno build` and `geno run --no-check-examples`, none of which
@@ -124,12 +124,12 @@ panic as an expected value (`-> panic(...)`, `-> panic`, `-> panics`,
 meets the five conditions above:
 
 1. [proposal 0017](../proposals/0017-panic-examples-and-property-checks.md)
-   (Draft; it must be accepted before 0.7 is released) records the motivation
+   (Accepted) records the motivation
    and the alternatives, including a warning instead of an error, which it
    rejects;
 2. the impact is stated in `docs/spec/v0.7.md` section 5.3.1 and its "Changes
    from 0.6" list;
-3. `CHANGELOG.md` `[Unreleased]` carries the migration example:
+3. The 0.7 release-candidate entry in `CHANGELOG.md` carries the migration example:
 
    ```geno
    // before
@@ -142,13 +142,13 @@ meets the five conditions above:
    string literal has no automatic fix: write the message text literally, or
    drop it (`example 1, 0 panics`);
 4. no frozen case uses the form, so `conformance/v0.5` and `conformance/v0.6`
-   are unchanged, and the new expectation is the development corpus's
+   are unchanged, and the new expectation is the 0.7 corpus's
    `diagnostic-panic-example-arrow-form` checker case; and
 5. the release owner records it in release evidence when 0.7 is released.
 
-### 0.7 (draft): examples share the isolated run's grant and budgets
+### 0.7: examples share the isolated run's grant and budgets
 
-Recorded for the unreleased 0.7 development line. In 0.6 the default
+In 0.6 the default
 process-isolated `geno run` lane checked examples in an interpreter of their
 own, always with `clock`, `print` and `random`, and with an output allowance
 of their own the size of `--max-output-length`, separate from `main`'s. 0.7
@@ -179,7 +179,7 @@ It meets the five conditions above:
    change in its compatibility section;
 2. the impact is stated in `docs/spec/v0.7.md` sections 5.3.1 and 9.11.1 and
    its "Changes from 0.6" list;
-3. `CHANGELOG.md` `[Unreleased]` carries the migration: skip examples in an
+3. The 0.7 release-candidate entry in `CHANGELOG.md` carries the migration: skip examples in an
    operational run, or raise the limit,
 
    ```bash
@@ -191,15 +191,15 @@ It meets the five conditions above:
    examples;
 4. no frozen case depends on example output or example timing, so
    `conformance/v0.5` and `conformance/v0.6` are unchanged, and the
-   development corpus adds the `isolated-grant-regex` and
+   0.7 corpus adds the `isolated-grant-regex` and
    `isolated-grant-env-cli-args` cases, which the `cli-process` lane runs
    with the case's declared `--cap` and the compiled Python and JavaScript
    lanes run with the same grant; and
 5. the release owner records it in release evidence when 0.7 is released.
 
-### 0.7 (draft): runtime failures report a Geno stack, and contract failures name their arguments
+### 0.7: runtime failures report a Geno stack, and contract failures name their arguments
 
-Recorded for the unreleased 0.7 development line. Every runtime failure now
+Every runtime failure now
 reports its Geno location and call stack on every lane and backend, and a
 failed contract names the function, the call's arguments and the clause.
 Diagnostic wording and stderr layout are not compatibility surfaces, and exit
@@ -259,12 +259,12 @@ recorded anyway, because tests and scripts can observe them:
 It meets the five conditions above:
 
 1. [proposal 0018](../proposals/0018-runtime-failure-diagnostics.md)
-   (Draft; it must be accepted before 0.7 is released) records the
+   (Accepted) records the
    motivation and the alternatives, including keeping the 0.6 frame
    convention and putting the message first, which it rejects;
 2. the impact is stated in `docs/spec/v0.7.md` sections 4.1.1, 5.1, 5.2 and
    6.9.1 and its "Changes from 0.6" list;
-3. `CHANGELOG.md` `[Unreleased]` carries the migration: match a contract
+3. The 0.7 release-candidate entry in `CHANGELOG.md` carries the migration: match a contract
    failure by its new prefix or by the structured fields,
 
    ```geno
@@ -278,14 +278,14 @@ It meets the five conditions above:
    lines, and set `GENO_TRACEBACK=host` where a host traceback is wanted;
 4. no frozen case depends on contract wording, frame lines or host
    tracebacks, so `conformance/v0.5` and `conformance/v0.6` pass unchanged on
-   every target, and the development corpus adds six `runtime-*` cases that
+   every target, and the 0.7 corpus adds six `runtime-*` cases that
    pin the frames on `cli-process`, `cli-direct`, `python`, `js` and `js-esm`
    and the JSON `stack` with `expected_diagnostic` on `cli-json`; and
 5. the release owner records it in release evidence when 0.7 is released.
 
-### 0.7 (draft): local mutation is not an effect
+### 0.7: local mutation is not an effect
 
-Recorded for the unreleased 0.7 development line. 0.6 charged `mutation` for
+0.6 charged `mutation` for
 every `var` declaration and every assignment, so a function that summed into a
 local `var` had the type `(List[Int]) -> Int with mutation` and could not be
 passed where `(List[Int]) -> Int` was expected. 0.7 charges only writes that a
@@ -372,15 +372,14 @@ effects of their branches and elements, so they are unaffected.
 It meets the five conditions above:
 
 1. [proposal 0019](../proposals/0019-local-mutation-is-not-an-effect.md)
-   (Draft; it must be accepted before its implementation merges and before
-   0.7 is released, including the project lead's decision on its Unresolved
-   Question 1, the mutating-builtin limitation, which is not yet recorded)
+   (Accepted, including the known mutating-builtin limitation tracked in
+   [#244](https://github.com/davidiach/geno-lang/issues/244))
    records the motivation, the soundness argument and the alternatives,
    including charging mutating builtins on non-owned receivers now, which it
    defers;
 2. the impact is stated in `docs/spec/v0.7.md` sections 3.5, 6.2, 6.3 and
    7.6 and its "Changes from 0.6" list;
-3. `CHANGELOG.md` `[Unreleased]` carries the migration: restore the 0.6 type
+3. The 0.7 release-candidate entry in `CHANGELOG.md` carries the migration: restore the 0.6 type
    with an annotation, on the function
 
    ```geno
@@ -398,7 +397,7 @@ It meets the five conditions above:
    benchmark canonical solutions or the 483 documentation snippets changed
    status, and no diagnostic message changed;
 4. no frozen case depends on inferred effects, so `conformance/v0.5` and
-   `conformance/v0.6` pass unchanged on every target. The development corpus
+   `conformance/v0.6` pass unchanged on every target. The 0.7 corpus
    adds `local-mutation-is-pure`, a program 0.6 rejected, which runs on all
    seven runtime lanes, and two checker cases that stay E300:
    `diagnostic-mutation-parameter-alias` (a write through a copy of a
@@ -406,9 +405,9 @@ It meets the five conditions above:
    assigns a captured variable, returned as `() -> Int`); and
 5. the release owner records it in release evidence when 0.7 is released.
 
-### 0.7 (draft): a self tail call does not nest
+### 0.7: a self tail call does not nest
 
-Recorded for the unreleased 0.7 development line. A function's call to itself
+A function's call to itself
 in tail position replaces the running call (section 4.1.4 of
 `docs/spec/v0.7.md`). No program that ran to completion in 0.6 changes its
 result or its output. Two observable things change:
@@ -446,28 +445,22 @@ Node.js is optional for local single-backend work. Release and scheduled
 evidence must use `--require-node`; silently omitting a declared production
 backend is not a passing all-target run.
 
-`conformance/v0.6/manifest.toml` is the current corpus, frozen from
-0.6.0-rc.1, and the v0.5 and v0.4 corpora remain in the repository unchanged.
-Release qualification runs both the current corpus and at least the immediately
-preceding minor corpus. Cases may be corrected only when the original fixture
-was internally inconsistent; such corrections require a proposal and a changelog
-entry.
+The current corpus is [v0.7](../../conformance/v0.7/manifest.toml), frozen for
+0.7.0-rc.1. It carries forward the [v0.6 cases](../../conformance/v0.6/manifest.toml).
+Release qualification runs both the current and immediately preceding minor
+corpora. The v0.5 and v0.4 corpora also remain available. Corrections to a
+frozen case require an internally inconsistent fixture, a proposal, and a
+changelog entry.
 
 ### Development Corpus
 
-While the next minor is being developed, its cases live in a development
-corpus: `conformance/v0.7/manifest.toml`, opened by
-[proposal 0017](../proposals/0017-panic-examples-and-property-checks.md) for
-the Draft [`docs/spec/v0.7.md`](../spec/v0.7.md). It is marked
-`status = "development"`, holds only cases new in that line, and is **not
-frozen**: its cases may change with the draft until the minor is released.
-`scripts/run_conformance.py --all-retained` runs it after the retained
-corpora, so release and scheduled evidence keep it green, but it adds no
-compatibility promise. The runner refuses a corpus newer than `spec.json`'s
-`language_series` that is not marked, a marked corpus that is not newer, and
-more than one development corpus. When the minor is promoted, the promotion
-proposal carries the previous corpus's cases forward, drops the mark, and the
-corpus is frozen like the others.
+While a future minor is being developed, its new conformance cases may live
+in one additional corpus marked `status = "development"`. Its language
+version must be newer than `spec.json`'s `language_series`.
+`scripts/run_conformance.py --all-retained` runs it after the two frozen
+corpora. Its cases may change during development. At promotion, the proposal
+carries forward the preceding corpus's cases, removes the development marker,
+and identifies the frozen corpus and normative specification.
 
 A schema 2 case may state a failing `geno run --json` envelope with an
 `expected_diagnostic` table (proposal

@@ -208,3 +208,69 @@ def test_dry_run_reports_repair_inclusive_call_budget(monkeypatch, capsys):
     assert f"Total LLM API calls: {initial}" in out
     assert "Max repair rounds: 2" in out
     assert f"Max LLM API calls including repairs: {initial * 3}" in out
+
+
+def test_claude_run_records_stop_reason_and_token_counts(monkeypatch, tmp_path):
+    """A Claude generation's stop reason and usage reach the results file."""
+    import json
+
+    from benchmark import load_all_problems
+
+    problem = load_all_problems()[0]
+    reply = SimpleNamespace(
+        content=[
+            SimpleNamespace(type="thinking", thinking=""),
+            SimpleNamespace(
+                type="text", text=f"```python\n{problem.python_solution}\n```"
+            ),
+        ],
+        stop_reason="end_turn",
+        usage=SimpleNamespace(
+            input_tokens=40,
+            output_tokens=90,
+            cache_creation_input_tokens=0,
+            cache_read_input_tokens=1500,
+        ),
+    )
+    requests: list[dict] = []
+
+    def create(**kwargs: object) -> SimpleNamespace:
+        requests.append(kwargs)
+        return reply
+
+    fake_sdk = SimpleNamespace(
+        Anthropic=lambda: SimpleNamespace(messages=SimpleNamespace(create=create))
+    )
+    monkeypatch.setattr("experiment.llm_client.anthropic", fake_sdk)
+    monkeypatch.setattr(run_experiment, "load_all_problems", lambda track: [problem])
+    results_path = tmp_path / "results.json"
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "run_experiment.py",
+            "--models",
+            "claude-sonnet-4-6",
+            "--trials",
+            "1",
+            "--temperature",
+            "0.2",
+            "--output",
+            str(results_path),
+        ],
+    )
+
+    run_experiment.main()
+
+    assert requests and all("temperature" not in request for request in requests)
+    payload = json.loads(results_path.read_text(encoding="utf-8"))
+    by_language = {g["language"]: g for g in payload["generation_results"]}
+    python = by_language["python"]
+    assert python["stop_reason"] == "end_turn"
+    assert python["outcome"] == "ok"
+    assert python["input_tokens"] == 40
+    assert python["output_tokens"] == 90
+    assert python["cache_read_tokens"] == 1500
+    assert payload["metrics"]["generation_outcomes"] == {
+        "claude-sonnet-4-6": {"geno": {"ok": 1}, "python": {"ok": 1}}
+    }
+    assert payload["metrics"]["claude-sonnet-4-6_python"]["pass_at_1"] == 1.0

@@ -279,7 +279,7 @@ end func
 ```
 
 A panic is not a value, so an example cannot expect one after `->`. The panics
-example form is new in the 0.7 development line
+example form is new in Geno 0.7
 ([spec v0.7](../spec/v0.7.md), section 5.3.1). Geno 0.6 accepted
 `-> panic("division")`, although the example could never pass: its expected
 value panicked before the call was made. `-> panics`, `-> panics "m"`,
@@ -330,7 +330,7 @@ func bump(counter: Array[Int]) -> Int
 end func
 ```
 
-In the 0.7 development line ([spec v0.7](../spec/v0.7.md), section 3.5),
+In Geno 0.7 ([spec v0.7](../spec/v0.7.md), section 3.5),
 changing state that only the function's own call can see is not an effect: a
 local `var`, the fields of a record held in one, and an `Array`, `Vec` or
 `MutableMap` the function allocates (`array_new`, `array_copy`, `vec_new`,

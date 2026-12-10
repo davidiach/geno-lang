@@ -3862,7 +3862,11 @@ def main():
         if _prelude_blob_code is not None:
             # Hash-verified parent-built prelude (see framing block above).
             exec(_prelude_blob_code, globals_dict)  # nosec B102
-        exec(code, globals_dict)  # nosec B102
+        # Reuse the validated AST so the generated runtime prelude is parsed
+        # only once within the worker's address-space budget (issue #286).
+        program_code = compile(_tree, "<string>", "exec")
+        del _tree
+        exec(program_code, globals_dict)  # nosec B102
         result = globals_dict.get('__result__')
         # The parent keeps only the tail of stderr. A result line that cannot
         # fit inside that capture window would come back with its head cut

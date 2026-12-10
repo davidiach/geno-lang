@@ -1274,6 +1274,28 @@ class TestProcessSandbox:
         if sys.prefix != sys.base_prefix:
             assert Path(command[0]).resolve() != Path(sys.executable).resolve()
 
+    def test_worker_parses_program_only_once(self, monkeypatch):
+        from geno.sandbox import ProcessSandbox, ProcessSandboxConfig
+
+        program = "raise RuntimeError('program diagnostic')"
+        # CPython emits a compile audit event with source bytes each time it
+        # parses text. Compiling a validated AST emits a different payload.
+        probe = f"""
+import sys
+def observe_compile(event, args):
+    if event == "compile" and args[0] == {program.encode()!r}:
+        print("parsed worker source")
+sys.addaudithook(observe_compile)
+"""
+        monkeypatch.setattr(
+            ProcessSandbox, "_WORKER_SCRIPT", probe + ProcessSandbox._WORKER_SCRIPT
+        )
+        sandbox = ProcessSandbox(ProcessSandboxConfig(timeout=5.0))
+        result, output, error = sandbox.execute(program)
+        assert result is None
+        assert error == "program diagnostic"
+        assert output.splitlines() == ["parsed worker source"]
+
     def test_worker_resource_limit_failure_fails_closed(self, monkeypatch):
         """A failed POSIX setrlimit must abort before user code executes."""
         if sys.platform == "win32":
