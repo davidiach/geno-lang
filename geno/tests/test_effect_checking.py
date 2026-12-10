@@ -1806,6 +1806,30 @@ end func
         declared = main.replace("with clock", "with io")
         assert check(declared, modules={"Mid": mid, "Util": _UTIL}).ok
 
+    @pytest.mark.parametrize("operation", ["check", "run"])
+    @pytest.mark.parametrize(
+        "modules",
+        [
+            {"Alpha": "import Missing\n"},
+            {"Alpha": "import Missing\n", "Zebra": ""},
+        ],
+        ids=["alone", "checked-first"],
+    )
+    def test_the_embedding_api_resolves_every_modules_imports(
+        self, operation: str, modules: dict[str, str]
+    ) -> None:
+        """A supplied module's imports resolve even when it is checked first."""
+        from geno import RunConfig, check, run
+
+        source = "func main() -> Unit\n    return ()\nend func\n"
+        result = (
+            check(source, modules=modules)
+            if operation == "check"
+            else run(source, config=RunConfig(modules=modules))
+        )
+        assert not result.ok
+        assert "Unknown module: 'Missing'" in [d.message for d in result.diagnostics]
+
 
 class TestLocalClosureRebinding:
     def test_a_closure_name_rebound_by_a_pattern_is_not_followed(self) -> None:
@@ -1824,3 +1848,47 @@ end func
 """)
         assert "(assigning captured variable 'n'" not in message
         assert "'mutation' from calling 'f' at 9:29" in message
+
+    def test_a_closure_name_rebound_by_a_comprehension_is_not_followed(self) -> None:
+        message = _e310("""func run(gs: List[() -> Int with mutation]) -> List[Int] with io
+    example [] -> []
+    var n = 0
+    let f = fn() do
+        n = n + 1
+        return n
+    end fn
+    return [f() for f: () -> Int with mutation in gs]
+end func
+""")
+        assert message.endswith("First use: 'mutation' from calling 'f' at 8:13")
+
+    def test_a_closure_is_explained_in_the_scope_it_is_defined_in(self) -> None:
+        """A caller that shadows a captured name changes neither the cause
+        nor the diagnostics: the closure still calls the outer `helper`."""
+        source = """func writer() -> Int with io
+    example () -> 1
+    print("ok")
+    return 1
+end func
+
+func sample(flag: Bool) -> Int with clock
+    example true -> 1
+    let helper = writer
+    let f = fn() do
+        let n = helper()
+        return n
+    end fn
+    if flag then
+        let helper = fn(x: Int) -> x
+        return f()
+    end if
+    return 0
+end func
+"""
+        from geno import check
+
+        assert check(source.replace("with clock", "with io")).ok
+        message = _e310(source)
+        assert message.endswith(
+            "First use: 'io' from calling 'f' at 16:16 (calling 'helper' at 11:17)"
+        )
