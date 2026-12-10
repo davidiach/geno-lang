@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Stdlib-only Model Context Protocol server (`geno mcp [--root DIR] [--read-only]`):
+  exposes `geno_check`, `geno_fix`, `geno_test`, `geno_fmt`, `geno_constrain`,
+  and `geno_doc` tools alongside `geno://targets` and `geno://stdlib` resources
+  over stdio JSON-RPC 2.0, with workspace root confinement, opt-in file writes,
+  and sandboxed test limits ([MCP reference](docs/reference/mcp.md)).
+
 ### Fixed
 
 - The LLM benchmark's Claude routes run on the current `anthropic` SDK. No

@@ -13,6 +13,7 @@
 - [Filesystem Metadata and Canonicalization](reference/filesystem.md) -- portable stat, lstat, realpath, and path-policy behavior
 - [Common Pitfalls](reference/common-pitfalls.md) -- the top 10 mistakes and how to fix them
 - [Embedding API](reference/embedding-api.md) -- use Geno as a Python library
+- [MCP Server (`geno mcp`)](reference/mcp.md) -- expose check, fix, test, format, constrain, and doc tools to coding agents
 - [Portable Runtime Semantics](reference/runtime-semantics.md) -- cross-backend numbers, copies, maps, and output
 - [LLM Prompting Guide](llm-prompting.md) -- system prompts and common LLM mistakes
 - [Language Specification (v0.7)](spec/v0.7.md) -- normative contract and frozen conformance cases for 0.7
