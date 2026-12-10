@@ -1606,3 +1606,97 @@ end func
         assert message == (
             "Argument 2 type mismatch: expected (Int) -> Int, got (Int) -> Int with io"
         )
+
+
+# ---------------------------------------------------------------------------
+# Inferred effects cross module boundaries (spec 3.5)
+# ---------------------------------------------------------------------------
+
+_UTIL = """export func shout(s: String) -> Unit
+    example "a" -> ()
+    print(s)
+end func
+
+export func double(n: Int) -> Int
+    example 2 -> 4
+    return n * 2
+end func
+"""
+
+
+def _check_project(tmp_path, main_source: str):
+    """Check a two-module project; return (errors, Main's checker)."""
+    from geno.project_resolution import resolve_project_context
+    from geno.typechecker import TypeError as GenoTypeError
+
+    (tmp_path / "Util.geno").write_text(_UTIL)
+    (tmp_path / "Main.geno").write_text(main_source)
+    resolved = resolve_project_context(str(tmp_path / "Main.geno"))
+    checker = TypeChecker()
+    try:
+        checker.check_project_graph(
+            resolved.dependency_graph, retain_module_checkers=True
+        )
+    except GenoTypeError as error:
+        return [str(error)], None
+    return [], checker.module_checkers["Main"]
+
+
+class TestEffectsAcrossModules:
+    """A function with no `with` clause exports the effects it infers."""
+
+    @pytest.mark.parametrize(
+        ("imports", "call", "callee"),
+        [
+            ("import Util", "Util.shout(s)", "Util.shout"),
+            ("import Util", "shout(s)", "shout"),
+            ("import Util (shout as yell)", "yell(s)", "yell"),
+        ],
+    )
+    def test_an_imported_inferred_effect_must_be_declared(
+        self, tmp_path, imports: str, call: str, callee: str
+    ) -> None:
+        errors, _checker = _check_project(
+            tmp_path,
+            f"""{imports}
+
+func strict(s: String) -> Unit with clock
+    example "a" -> ()
+    {call}
+end func
+
+func main() -> Unit with clock
+    strict("hi")
+end func
+""",
+        )
+        assert len(errors) == 1
+        assert "Function 'strict' performs undeclared effects: io" in errors[0]
+        assert f"First use: 'io' from calling '{callee}' at 5:5" in errors[0]
+
+    def test_an_imported_inferred_effect_propagates_to_inferring_callers(
+        self, tmp_path
+    ) -> None:
+        errors, checker = _check_project(
+            tmp_path,
+            """import Util
+
+func twice(s: String) -> Unit
+    example "a" -> ()
+    Util.shout(s)
+    Util.shout(s)
+end func
+
+func quad(n: Int) -> Int
+    example 1 -> 4
+    return Util.double(Util.double(n))
+end func
+
+func main() -> Unit with io
+    twice("hi")
+end func
+""",
+        )
+        assert errors == []
+        assert checker.global_env.lookup("twice").effects == frozenset({"io"})
+        assert checker.global_env.lookup("quad").effects == frozenset()

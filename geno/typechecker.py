@@ -2556,6 +2556,7 @@ class TypeChecker(ExhaustivenessMixin):
                     func_type, param_names, num_defaults = (
                         self._function_signature_from_def(defn)
                     )
+                    func_type = self._with_settled_effects(defn, func_type)
                     if binds_unqualified(program, defn.name):
                         functions[defn.name] = func_type
                     func_param_names[defn.name] = param_names
@@ -3141,6 +3142,21 @@ class TypeChecker(ExhaustivenessMixin):
                     ErrorCode.TYPE_DUPLICATE_DEFINITION,
                 )
             self._constructor_to_type[constructor_name] = info.name
+
+    def _with_settled_effects(self, defn: FunctionDef, func_type: FuncType) -> FuncType:
+        """*func_type* with the effects inferred for *defn*, if it declares none.
+
+        A function without a `with` clause has the effects its body infers
+        (spec 3.5), and a caller in another module must be charged them as a
+        caller in the same module is. Only a checked module has settled
+        effects; before that the signature is left as declared.
+        """
+        if defn.effects or not self.effects_settled:
+            return func_type
+        settled = self.global_env.lookup(defn.name)
+        if not isinstance(settled, FuncType) or settled.effects == func_type.effects:
+            return func_type
+        return dataclasses.replace(func_type, effects=settled.effects)
 
     def _function_signature_from_def(
         self, defn: FunctionDef
@@ -4220,7 +4236,10 @@ class TypeChecker(ExhaustivenessMixin):
         callee = call.function
         if isinstance(callee, Identifier):
             return f"calling '{callee.name}'"
-        if isinstance(callee, FieldAccess) and isinstance(callee.target, Identifier):
+        if isinstance(callee, FieldAccess) and isinstance(
+            callee.target, (Identifier, TypeIdentifier)
+        ):
+            # A module-qualified call: `Util.shout(...)`.
             return f"calling '{callee.target.name}.{callee.field_name}'"
         return "calling a function value"
 
