@@ -1046,7 +1046,8 @@ end func
         assert _codes(source) == ["E310"]
         assert _messages(source) == [
             "Function 'main' performs undeclared effects: mutation. "
-            "Declared effects: io"
+            "Declared effects: io. First use: 'mutation' from calling 'inc' "
+            "at 12:11 (assigning captured variable 'n' at 9:9)"
         ]
 
     def test_a_parameter_alias_still_needs_a_declared_mutation(self) -> None:
@@ -1067,7 +1068,9 @@ end func
 """
         assert _codes(source) == ["E300"]
         assert _messages(source) == [
-            "Return type mismatch: expected () -> Int, got () -> Int with mutation"
+            "Return type mismatch: expected () -> Int, got () -> Int with mutation. "
+            "The lambda carries 'mutation' from assigning captured variable 'n' "
+            "at 10:9"
         ]
 
     def test_a_nested_lambda_writing_the_enclosing_lambdas_var(self) -> None:
@@ -1407,3 +1410,199 @@ end func
         assert migrated != source
         result = _check(migrated)
         assert result.ok, [str(d) for d in result.diagnostics]
+
+
+# ---------------------------------------------------------------------------
+# E310 names the site that charges each undeclared effect (#247, item 3)
+# ---------------------------------------------------------------------------
+
+
+def _e310(source: str) -> str:
+    """The single E310 message *source* reports, positions as written."""
+    from geno import check
+
+    diagnostics = check(source).diagnostics
+    assert [d.code.value for d in diagnostics if d.code is not None] == ["E310"]
+    return diagnostics[0].message
+
+
+class TestUndeclaredEffectCause:
+    def test_names_the_builtin_call(self) -> None:
+        message = _e310("""func calc(x: Int) -> Int with io
+    example 1 -> 1
+    let s = fs_read_text("x")
+    return x
+end func
+""")
+        assert message == (
+            "Function 'calc' performs undeclared effects: fs. Declared effects: "
+            "io. First use: 'fs' from calling 'fs_read_text' at 3:13"
+        )
+
+    def test_names_the_first_site_of_each_effect(self) -> None:
+        message = _e310("""func two(x: Int) -> Int with clock
+    example 1 -> 1
+    print("a")
+    let s = fs_read_text("x")
+    print(s)
+    return x
+end func
+""")
+        assert message.endswith(
+            "First use: 'fs' from calling 'fs_read_text' at 4:13; "
+            "'io' from calling 'print' at 3:5"
+        )
+
+    def test_names_a_charged_write_through_an_alias(self) -> None:
+        message = _e310(BUMP.replace("-> Int\n", "-> Int with io\n", 1))
+        assert message.endswith(
+            "First use: 'mutation' from writing an element of 'alias' at 5:5"
+        )
+
+    def test_names_a_charged_field_write(self) -> None:
+        message = _e310("""type Point = Point(x: Int, y: Int)
+
+func shift(ps: Array[Point]) -> Unit with io
+    example array_new(1, Point(x: 0, y: 0)) -> ()
+    var qs = ps
+    qs[0].x = 1
+end func
+""")
+        assert message.endswith(
+            "First use: 'mutation' from writing field 'x' of 'qs' at 6:5"
+        )
+
+    def test_follows_a_local_closure_to_its_captured_write(self) -> None:
+        message = _e310("""func count() -> Int with io
+    example () -> 3
+    var total = 0
+    let add = fn(x: Int) do
+        total = total + x
+        return total
+    end fn
+    let twice = fn(x: Int) do
+        let first = add(x)
+        return add(x)
+    end fn
+    return twice(1) + add(1)
+end func
+""")
+        assert message.endswith(
+            "First use: 'mutation' from calling 'twice' at 12:12 (calling 'add' "
+            "at 9:21 (assigning captured variable 'total' at 5:9))"
+        )
+
+    def test_a_lambda_that_is_never_called_is_not_blamed(self) -> None:
+        message = _e310("""func f(x: Int) -> Int with mutation
+    example 1 -> 1
+    let quiet = fn() do
+        print("never called")
+        return 1
+    end fn
+    let seen = fs_exists("y")
+    return x
+end func
+""")
+        assert message.endswith("First use: 'fs' from calling 'fs_exists' at 7:16")
+
+    def test_names_a_function_passed_to_an_effect_polymorphic_builtin(self) -> None:
+        message = _e310("""func echo(line: String) -> Result[Bool, String] with io
+    example "a" -> Ok(true)
+    print(line)
+    return Ok(true)
+end func
+
+func each(path: String) -> Result[Unit, String] with fs
+    example "missing" -> Err("missing")
+    return fs_each_line(path, echo)
+end func
+""")
+        assert message.endswith(
+            "First use: 'io' from passing 'echo' to 'fs_each_line' at 9:31"
+        )
+
+    def test_names_a_call_inside_a_callback_lambda(self) -> None:
+        message = _e310("""func each(path: String) -> Result[Unit, String] with fs
+    example "missing" -> Err("missing")
+    return fs_each_line(path, fn(line: String) do
+        print(line)
+        return Ok(true)
+    end fn)
+end func
+""")
+        assert message.endswith("First use: 'io' from calling 'print' at 4:9")
+
+    def test_names_a_pipeline_stage(self) -> None:
+        message = _e310("""func piped(s: String) -> Unit with clock
+    example "a" -> ()
+    s |> print
+end func
+""")
+        assert message.endswith("First use: 'io' from calling 'print' at 3:10")
+
+
+def _e300(source: str) -> str:
+    """The single E300 message *source* reports, positions as written."""
+    from geno import check
+
+    diagnostics = check(source).diagnostics
+    assert [d.code.value for d in diagnostics if d.code is not None] == ["E300"]
+    return diagnostics[0].message
+
+
+class TestEffectMismatchCause:
+    """An E300 for a lambda with extra effects names where each comes from."""
+
+    def test_a_positional_argument(self) -> None:
+        message = _e300("""func total(xs: List[Int]) -> Int
+    example [1, 2] -> 3
+    var sum = 0
+    let ys = map(xs, fn(x: Int) do
+        sum = sum + x
+        return x
+    end fn)
+    return sum
+end func
+""")
+        assert message == (
+            "Argument 2 type mismatch: expected (Int) -> Int, got (Int) -> Int "
+            "with mutation. The lambda carries 'mutation' from assigning "
+            "captured variable 'sum' at 5:9"
+        )
+
+    def test_a_named_argument(self) -> None:
+        message = _e300("""func shout(xs: List[Int]) -> List[Int]
+    example [1] -> [1]
+    return map(list: xs, transform: fn(x: Int) do
+        print(x)
+        return x
+    end fn)
+end func
+""")
+        assert message.endswith("The lambda carries 'io' from calling 'print' at 4:9")
+
+    def test_a_pipeline_argument(self) -> None:
+        message = _e300("""func shout(xs: List[Int]) -> List[Int]
+    example [1] -> [1]
+    return xs |> map(_, fn(x: Int) -> x + length(fs_list_dir(".").unwrap_or([])))
+end func
+""")
+        assert message.endswith(
+            "The lambda carries 'fs' from calling 'fs_list_dir' at 3:50"
+        )
+
+    def test_a_function_value_that_is_not_a_lambda_gets_no_cause(self) -> None:
+        message = _e300("""func shout(x: Int) -> Int with io
+    example 1 -> 1
+    print(x)
+    return x
+end func
+
+func all(xs: List[Int]) -> List[Int]
+    example [1] -> [1]
+    return map(xs, shout)
+end func
+""")
+        assert message == (
+            "Argument 2 type mismatch: expected (Int) -> Int, got (Int) -> Int with io"
+        )

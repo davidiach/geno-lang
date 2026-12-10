@@ -363,6 +363,12 @@ These shapes also keep `mutation`, although they can look local:
   (`counts |> array_to_list`), and the container of `in` do not count as
   escapes.
 
+The diagnostic names the shape to change. An E310 for an undeclared effect
+ends with the first site that charges it (`First use: 'mutation' from writing
+an element of 'alias' at 5:5`). An E300 for a lambda whose effects the expected
+function type lacks names the site inside the lambda (`The lambda carries
+'mutation' from assigning captured variable 'total' at 4:9`).
+
 The current checker infers no effect for mutating builtins (`vec_push`,
 `array_set`, `set_add`, `mutable_map_set`), even on a parameter. That is a
 known limitation, not the rule, so declare `with mutation` on a function that

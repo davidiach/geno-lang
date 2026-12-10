@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Effect diagnostics name the site that causes the effect
+  ([#247](https://github.com/davidiach/geno-lang/issues/247), item 3). An E310
+  for undeclared effects names the first site that charges each one, for
+  example `First use: 'fs' from calling 'fs_read_text' at 3:13`. A charged
+  write names its variable (`assigning captured variable 'n'`, `writing an
+  element of 'alias'`), and a call of a closure the function binds with `let`
+  also names the write inside that closure. An E300 for a lambda whose effects
+  the expected function type lacks, passed as an argument (positional, named
+  or pipeline) or returned, names where each extra effect comes from, for
+  example `The lambda carries 'mutation' from assigning captured variable
+  'sum' at 5:9`. Codes, locations and the existing message text are unchanged;
+  the cause is appended.
+
 ### Fixed
 
 - The LLM benchmark's Claude routes run on the current `anthropic` SDK. No
