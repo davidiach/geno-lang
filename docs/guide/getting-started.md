@@ -38,8 +38,32 @@ Run it:
 
 ```bash
 geno run hello.geno
-# => "Hello, World!"
+# => Hello, World!
 ```
+
+## Start a CLI project
+
+```bash
+geno init hello --template cli
+cd hello
+geno check .
+geno test .
+geno run Main.geno
+```
+
+When you change a helper in `Main.geno`, add an `example` for the new behavior
+and repeat the last three commands. See [Common Pitfalls](../reference/common-pitfalls.md)
+for the named-argument and example rules.
+
+`geno run` invokes `main` in the entry module. The manifest's `entrypoint`
+selects a module. Selecting another function such as `cli_main` is tracked in
+[#80](https://github.com/davidiach/geno-lang/issues/80). A returned `String` is
+displayed and exits 0. A returned `Int` sets the exit status modulo 256.
+
+If you add `cli_args()`, use `geno run Main.geno --cap env -- input.csv`.
+This grants exactly `env` inside the process sandbox. Include `print` in
+the list if the program calls it. See [#68](https://github.com/davidiach/geno-lang/issues/68)
+and the [capability reference](../reference/capabilities.md) for supported grants.
 
 ## The REPL
 
@@ -145,14 +169,12 @@ end func
 ```
 
 ```bash
-geno run Main.geno --unsafe
+geno run Main.geno
 # 42
 ```
 
-In the 0.5 series `main`'s result is the process's exit status rather than
-something the CLI displays, so a program that wants to show a value prints it.
-Had `main` been declared `-> Int` here, `geno run` would have exited 42 and
-printed nothing. See
+This `main` prints 42 and returns `Unit`, so the command exits 0.
+Returning the integer 42 instead would exit 42 without displaying it. See
 [Entrypoint results and imports](../reference/runtime-semantics.md#entrypoint-results-and-imports).
 
 Import resolution looks for `ModuleName.geno` in the same directory as the importing file.

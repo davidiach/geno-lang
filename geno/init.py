@@ -67,23 +67,16 @@ _TEMPLATES: Dict[str, Dict[str, str]] = {
             'files = [\n    "Main",\n]\n'
         ),
         "Main.geno": (
-            "/// A simple CLI application.\n"
+            "import String\n"
             "\n"
-            "func greet(name: String) -> String\n"
-            '    example "World" -> "Hello, World!"\n'
-            '    example "Geno" -> "Hello, Geno!"\n'
-            '    return "Hello, " + name + "!"\n'
+            "func greet(name: String, greeting: String, punctuation: String) -> String\n"
+            '    example " World ", "Hello", "!" -> "Hello, World!"\n'
+            '    example "Geno", "Welcome", "." -> "Welcome, Geno."\n'
+            '    return greeting + ", " + String.trim(name) + punctuation\n'
             "end func\n"
             "\n"
-            "func format_greeting(greeting: String) -> String\n"
-            '    example "Hello, World!" -> ">>> Hello, World! <<<"\n'
-            '    return ">>> " + greeting + " <<<"\n'
-            "end func\n"
-            "\n"
-            '@untested("entry point")\n'
-            "func main() -> Unit\n"
-            '    print(format_greeting(greet("World")))\n'
-            "    return ()\n"
+            "func main() -> String\n"
+            '    return greet(name: "World", greeting: "Hello", punctuation: "!")\n'
             "end func\n"
         ),
         ".github/workflows/ci.yml": _CI_YML,
@@ -92,17 +85,30 @@ _TEMPLATES: Dict[str, Dict[str, str]] = {
             "\n"
             "A CLI application built with [Geno](https://github.com/davidiach/geno-lang).\n"
             "\n"
-            "## Run\n"
+            "## Edit, check, test, run\n"
+            "\n"
+            "Edit `greet` in `Main.geno` and add an `example` for the behavior you want.\n"
+            "Examples list inputs in parameter order. In `main`, the call to `greet`\n"
+            "names its arguments because the function has three parameters.\n"
+            "\n"
+            "From this directory, check the project, run its examples, then run the demo.\n"
             "\n"
             "```bash\n"
+            "geno check .\n"
+            "geno test .\n"
             "geno run Main.geno\n"
             "```\n"
             "\n"
-            "## Test\n"
+            "With the starter unchanged, the last command displays this line and exits 0.\n"
             "\n"
-            "```bash\n"
-            "geno test .\n"
+            "```text\n"
+            "=> Hello, World!\n"
             "```\n"
+            "\n"
+            "The demo needs no capabilities. `import String` brings `String.trim` into\n"
+            "scope. String literals and the `+` operator work without an import.\n"
+            "See [entrypoints and capabilities](https://github.com/davidiach/geno-lang/blob/main/docs/guide/getting-started.md#start-a-cli-project)\n"
+            "and [common pitfalls](https://github.com/davidiach/geno-lang/blob/main/docs/reference/common-pitfalls.md).\n"
             "\n"
             "## Compile\n"
             "\n"
