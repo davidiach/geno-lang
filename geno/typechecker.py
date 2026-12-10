@@ -5552,7 +5552,10 @@ class TypeChecker(ExhaustivenessMixin):
                 target_type.element_type, value_type
             ):
                 self._error(
-                    f"Type mismatch: expected {target_type.element_type}, got {value_type}",
+                    f"Type mismatch: expected {target_type.element_type}, got {value_type}"
+                    + self._lambda_effect_cause(
+                        target_type.element_type, value_type, stmt.value, env
+                    ),
                     stmt.location,
                 )
         elif isinstance(target_type, VecType):
@@ -5563,7 +5566,10 @@ class TypeChecker(ExhaustivenessMixin):
                 target_type.element_type, value_type
             ):
                 self._error(
-                    f"Type mismatch: expected {target_type.element_type}, got {value_type}",
+                    f"Type mismatch: expected {target_type.element_type}, got {value_type}"
+                    + self._lambda_effect_cause(
+                        target_type.element_type, value_type, stmt.value, env
+                    ),
                     stmt.location,
                 )
         elif isinstance(target_type, MutableMapType):
@@ -5575,7 +5581,10 @@ class TypeChecker(ExhaustivenessMixin):
             self._record_expected_runtime_type(stmt.value, target_type.value_type)
             if not self._types_strictly_compatible(target_type.value_type, value_type):
                 self._error(
-                    f"Map value type mismatch: expected {target_type.value_type}, got {value_type}",
+                    f"Map value type mismatch: expected {target_type.value_type}, got {value_type}"
+                    + self._lambda_effect_cause(
+                        target_type.value_type, value_type, stmt.value, env
+                    ),
                     stmt.location,
                 )
         else:
@@ -6512,7 +6521,8 @@ class TypeChecker(ExhaustivenessMixin):
         for i, t in enumerate(elem_types):
             if not self._types_compatible(elem_type, t):
                 self._error(
-                    f"List element type mismatch: expected {elem_type}, got {t}",
+                    f"List element type mismatch: expected {elem_type}, got {t}"
+                    + self._lambda_effect_cause(elem_type, t, expr.elements[i], env),
                     expr.elements[i].location,
                 )
 
@@ -6585,7 +6595,8 @@ class TypeChecker(ExhaustivenessMixin):
                 )
             if not self._types_compatible(value_type, v_type):
                 self._error(
-                    f"Map value type mismatch: expected {value_type}, got {v_type}",
+                    f"Map value type mismatch: expected {value_type}, got {v_type}"
+                    + self._lambda_effect_cause(value_type, v_type, entry.value, env),
                     entry.value.location,
                 )
             literal = _literal_key(entry.key)

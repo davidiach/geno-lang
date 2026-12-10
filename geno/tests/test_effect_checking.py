@@ -1668,6 +1668,82 @@ end func
 """)
         assert message.endswith("The lambda carries 'io' from calling 'print' at 17:9")
 
+    def test_a_list_element(self) -> None:
+        # Effects that neither lambda's type covers: the list cannot widen to
+        # either, so the second element is the one that mismatches.
+        message = _e300("""func total(xs: List[Int]) -> Int
+    example [1, 2] -> 3
+    var sum = 0
+    let fs = [fn(x: Int) do
+        print(x)
+        return x
+    end fn, fn(x: Int) do
+        sum = sum + x
+        return x
+    end fn]
+    return sum + length(fs)
+end func
+""")
+        assert message == (
+            "List element type mismatch: expected (Int) -> Int with io, got "
+            "(Int) -> Int with mutation. The lambda carries 'mutation' from "
+            "assigning captured variable 'sum' at 8:9"
+        )
+
+    def test_a_map_value(self) -> None:
+        message = _e300("""func total(xs: List[Int]) -> Int
+    example [1, 2] -> 3
+    var sum = 0
+    let fs = {"show": fn(x: Int) do
+        print(x)
+        return x
+    end fn, "add": fn(x: Int) do
+        sum = sum + x
+        return x
+    end fn}
+    return sum + length(fs)
+end func
+""")
+        assert message == (
+            "Map value type mismatch: expected (Int) -> Int with io, got "
+            "(Int) -> Int with mutation. The lambda carries 'mutation' from "
+            "assigning captured variable 'sum' at 8:9"
+        )
+
+    @pytest.mark.parametrize(
+        ("declaration", "target", "mismatch"),
+        [
+            (
+                "Array[(Int) -> Int] = array_new(1, fn(x: Int) -> x)",
+                "fs[0]",
+                "Type mismatch",
+            ),
+            ("Vec[(Int) -> Int] = vec_new()", "fs[0]", "Type mismatch"),
+            (
+                "MutableMap[String, (Int) -> Int] = mutable_map_new()",
+                'fs["show"]',
+                "Map value type mismatch",
+            ),
+        ],
+    )
+    def test_an_indexed_assignment(
+        self, declaration: str, target: str, mismatch: str
+    ) -> None:
+        message = _e300(f"""func run() -> Int
+    example () -> 0
+    var fs: {declaration}
+    {target} = fn(x: Int) do
+        print(x)
+        return x
+    end fn
+    return 0
+end func
+""")
+        assert message == (
+            f"{mismatch}: expected (Int) -> Int, got (Int) -> Int with io. "
+            "The lambda carries 'io' from calling 'print' at 5:9"
+        )
+
 
 # ---------------------------------------------------------------------------
 # Inferred effects cross module boundaries (spec 3.5)

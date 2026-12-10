@@ -18,10 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   also names the write inside that closure. An E300 for a lambda whose effects
   the expected function type lacks, passed as an argument (positional, named,
   pipeline, trait-method or constructor), bound by an annotated `let` or
-  `var`, or returned, names where each extra effect comes from, for
-  example `The lambda carries 'mutation' from assigning captured variable
-  'sum' at 5:9`. Codes, locations and the existing message text are unchanged;
-  the cause is appended.
+  `var`, returned, written as a list element or a map value, or stored by an
+  indexed assignment (`xs[i] = ...`), names where each extra effect comes
+  from, for example `The lambda carries 'mutation' from assigning captured
+  variable 'sum' at 5:9`. Codes, locations and the existing message text are
+  unchanged; the cause is appended.
 - `geno doc` shows the effects the checker inferred for a function that
   declares none, under its signature: `Inferred pure` or `Inferred with io`,
   as editor hover does ([#247](https://github.com/davidiach/geno-lang/issues/247),
