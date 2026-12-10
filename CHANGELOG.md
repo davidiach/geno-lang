@@ -36,7 +36,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   effectful function propagates its effects). A program that relied on this
   is now rejected with E310; declare the effect on the caller. No program in
   this repository needed a change.
-
 - The LLM benchmark's Claude routes run on the current `anthropic` SDK. No
   Claude request carries `temperature`, which the SDK and current models
   reject. A reply is read by block type, so one that opens with a thinking
