@@ -1744,6 +1744,40 @@ end func
             "The lambda carries 'io' from calling 'print' at 5:9"
         )
 
+    def test_a_reassignment(self) -> None:
+        message = _e300("""func run() -> Int
+    example () -> 0
+    var f: (Int) -> Int = fn(x: Int) -> x
+    f = fn(x: Int) do
+        print(x)
+        return x
+    end fn
+    return f(0)
+end func
+""")
+        assert message == (
+            "Type mismatch in assignment: expected (Int) -> Int, got (Int) -> "
+            "Int with io. The lambda carries 'io' from calling 'print' at 5:9"
+        )
+
+    def test_a_field_assignment(self) -> None:
+        message = _e300("""type Holder = Holder(f: (Int) -> Int)
+
+func run() -> Int
+    example () -> 0
+    var h = Holder(fn(x: Int) -> x)
+    h.f = fn(x: Int) do
+        print(x)
+        return x
+    end fn
+    return 0
+end func
+""")
+        assert message == (
+            "Type mismatch: field 'f' expects (Int) -> Int, got (Int) -> Int "
+            "with io. The lambda carries 'io' from calling 'print' at 7:9"
+        )
+
 
 # ---------------------------------------------------------------------------
 # Inferred effects cross module boundaries (spec 3.5)

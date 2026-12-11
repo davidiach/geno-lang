@@ -5503,7 +5503,8 @@ class TypeChecker(ExhaustivenessMixin):
         self._record_expected_runtime_type(stmt.value, var_type)
         if not self._types_strictly_compatible(var_type, value_type):
             self._error(
-                f"Type mismatch in assignment: expected {var_type}, got {value_type}",
+                f"Type mismatch in assignment: expected {var_type}, got {value_type}"
+                + self._lambda_effect_cause(var_type, value_type, stmt.value, env),
                 stmt.location,
             )
 
@@ -5670,7 +5671,10 @@ class TypeChecker(ExhaustivenessMixin):
         if not self._types_strictly_compatible(expected_field_type, value_type):
             self._error(
                 f"Type mismatch: field '{stmt.field_name}' expects "
-                f"{expected_field_type}, got {value_type}",
+                f"{expected_field_type}, got {value_type}"
+                + self._lambda_effect_cause(
+                    expected_field_type, value_type, stmt.value, env
+                ),
                 stmt.location,
             )
 
