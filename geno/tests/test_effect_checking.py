@@ -1810,6 +1810,92 @@ end func
             "at 2:5"
         )
 
+    @pytest.mark.parametrize(
+        "stage", ["apply(1)", "apply(_, 1)", "apply_any(1)", "apply_any(_, 1)"]
+    )
+    def test_a_piped_lambda(self, stage: str) -> None:
+        message = _e300(f"""func apply(f: (Int) -> Int, x: Int) -> Int
+    example fn(y: Int) -> y, 1 -> 1
+    return f(x)
+end func
+
+func apply_any[T](f: (T) -> T, x: T) -> T
+    example fn(y: Int) -> y, 1 -> 1
+    return f(x)
+end func
+
+func run() -> Int
+    example () -> 1
+    return fn(y: Int) do
+        print(y)
+        return y
+    end fn |> {stage}
+end func
+""")
+        assert message == (
+            "Pipeline type mismatch: function expects (Int) -> Int, got (Int) -> "
+            "Int with io. The lambda carries 'io' from calling 'print' at 14:9"
+        )
+
+    def test_a_lambda_piped_from_an_earlier_stage_gets_no_cause(self) -> None:
+        # The second stage receives what `make` returns, not a lambda written
+        # in the pipeline, so there is no lambda body to point into.
+        message = _e300("""func make(n: Int) -> (Int) -> Int with io
+    example 1 -> fn(y: Int) -> y
+    return fn(y: Int) do
+        print(y)
+        return y + n
+    end fn
+end func
+
+func apply(f: (Int) -> Int, x: Int) -> Int
+    example fn(y: Int) -> y, 1 -> 1
+    return f(x)
+end func
+
+func run() -> Int with io
+    example () -> 1
+    return 0 |> make() |> apply(1)
+end func
+""")
+        assert message == (
+            "Pipeline type mismatch: function expects (Int) -> Int, got "
+            "(Int) -> Int with io"
+        )
+
+    @pytest.mark.parametrize(
+        ("signature", "example", "mismatch"),
+        [
+            ("f: (Int) -> Int", "{lam}", "Example input type mismatch"),
+            ("f: (Int) -> Int, x: Int", "{lam}, 1", "Example input 1 type mismatch"),
+            ("f: (Int) -> Int, x: Int = 1", "{lam}", "Example input type mismatch"),
+        ],
+    )
+    def test_an_example_input(
+        self, signature: str, example: str, mismatch: str
+    ) -> None:
+        lam = "fn(y: Int) do print(y) return y end fn"
+        message = _e300(f"""func call({signature}) -> Int
+    example {example.format(lam=lam)} -> 1
+    return f(1)
+end func
+""")
+        assert message == (
+            f"{mismatch}: expected (Int) -> Int, got (Int) -> Int with io. "
+            "The lambda carries 'io' from calling 'print' at 2:27"
+        )
+
+    def test_an_example_output(self) -> None:
+        message = _e300("""func make() -> (Int) -> Int
+    example () -> fn(x: Int) do print(x) return x end fn
+    return fn(x: Int) -> x
+end func
+""")
+        assert message == (
+            "Example output type mismatch: expected (Int) -> Int, got (Int) -> "
+            "Int with io. The lambda carries 'io' from calling 'print' at 2:33"
+        )
+
 
 # ---------------------------------------------------------------------------
 # Inferred effects cross module boundaries (spec 3.5)
