@@ -129,8 +129,8 @@ multiplication or by builder loops:
   per-operation integer-bits guard because the bit lengths of its operands
   add, which is a genuine integer-bomb growth vector; the guard is the
   remaining overhead.
-- `75_pascal_row`: list building through the immutable `append` builtin
-  (copy + size check per element).
+- `75_pascal_row`: at the time of this snapshot, each `append` copied
+  the growing row. The compiler now builds each private row in place.
 - `28_harmonic_int`, `74_countdown_sum`: division by a loop variable plus
   a guarded accumulator; both sit at the threshold.
 
@@ -213,6 +213,15 @@ types:
 
 6. **PropagateReturn elision.** Functions that don't use the `?` operator
    skip the `try/except _PropagateReturn` wrapper entirely.
+
+7. **Private list construction.** Both compilers can lower
+   `xs = append(xs, item)` to Python `list.append` or JavaScript `push`
+   when `xs` starts as a local list literal and no other code can observe
+   the old value. Building a list of n items this way takes amortized O(n)
+   work for list growth. The compiler checks the size before each insertion.
+   In `75_pascal_row`, each `new_row` can be handed to `row` after the inner
+   loop finishes. Saving an intermediate row inside that loop would require
+   preserving earlier values and would keep the copying path.
 
 The doubling loop `x = x * 2` still trips the ceiling, the pinned
 boundary case `2**63 + 2**63` under a 64-bit limit still raises, and

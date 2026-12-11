@@ -885,10 +885,27 @@ class JSCompiler(BaseCompiler):
             self._emit_block_close()
 
     def _compile_assign_statement(self, stmt: AssignStatement) -> None:
+        item = self._copy_elision_plan.in_place_append_item(stmt)
+        if item is not None:
+            name = self._compiled_identifier_name(stmt.target)
+            temp = self._fresh_temp()
+            self._writeln(f"const {temp} = {self._compile_call_argument(item)};")
+            self._writeln(self._list_growth_guard(name))
+            self._writeln(f"{name}.push({temp});")
+            return
         value = self._compile_expr(stmt.value)
         if self._needs_deep_copy(stmt.value, None, mutable_binding=True):
             value = f"_deepCopy({value})"
         self._writeln(f"{self._compiled_identifier_name(stmt.target)} = {value};")
+
+    @staticmethod
+    def _list_growth_guard(name: str) -> str:
+        return (
+            f"if ({name}.length + 1 > _MAX_COLLECTION_SIZE) {{ "
+            f'throw new Error("List size exceeds limit (" + '
+            f"({name}.length + 1) + "
+            f'" > " + _MAX_COLLECTION_SIZE + ")"); }}'
+        )
 
     def _snapshot_value(self, value: str, expr: Expression | None = None) -> str:
         if self._needs_deep_copy(expr, None, mutable_binding=True):
@@ -4078,10 +4095,7 @@ class JSCompiler(BaseCompiler):
                     f"(({iter_temp}) => {{ const {result_temp} = []; "
                     f"for (const {var} of {iter_temp}) {{ "
                     f"if ({cond}) {{ const {item_temp} = {elem}; "
-                    f"if ({result_temp}.length + 1 > _MAX_COLLECTION_SIZE) {{ "
-                    f'throw new Error("List size exceeds limit (" + '
-                    f"({result_temp}.length + 1) + "
-                    f'" > " + _MAX_COLLECTION_SIZE + ")"); }} '
+                    f"{self._list_growth_guard(result_temp)} "
                     f"{result_temp}.push({item_temp}); }} }} "
                     f"return _checkCollectionSize({result_temp}); }})({iterable})"
                 )

@@ -134,11 +134,13 @@ from .builtin_registry import (
     FRESH_COLLECTION_BUILTINS,
 )
 from .parser_patterns import pattern_bound_names
+from .types import ListType
 
 __all__ = [
     "function_owned_names",
     "is_fresh_expression",
     "lambda_owned_names",
+    "owned_list_appends",
     "owned_names",
 ]
 
@@ -550,6 +552,101 @@ class _OwnershipWalker:
     def _sequence_pattern(self, pattern: ListPattern | TuplePattern) -> None:
         for element in pattern.elements:
             self.pattern(element)
+
+
+def owned_list_appends(defn: FunctionDef) -> dict[int, Expression]:
+    """Map assignment IDs to items that can be appended to a private list.
+
+    Unlike effect inference, this proof is about a particular statement, not
+    the whole lifetime of a name. A list can be handed off after building it.
+    No List becomes mutable in the language or in the effect checker.
+    """
+    walker = _ListAppendWalker()
+    for param in defn.params:
+        walker.disqualify(param.name)
+    walker.block(defn.body, returned=False)
+    return {} if walker._incomplete else walker.sites
+
+
+class _ListAppendWalker(_OwnershipWalker):
+    """Track fresh list literals until their first possible escape.
+
+    Disqualification is permanent across branches, including shadowing.
+    An escape later in a loop can expose the list to the next iteration,
+    so defer each site until the outermost loop *inside* its declaration
+    has been checked. A literal declared inside a loop starts fresh each
+    iteration, even if its completed value escapes at the end of the body.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.sites: dict[int, Expression] = {}
+        self._depth: dict[str, int] = {}
+        self._loops: list[list[tuple[AssignStatement, Expression]]] = []
+
+    def _declare_var(self, name: str, value: Expression) -> None:
+        if (
+            self._lambda_depth
+            or name in self._depth
+            or not isinstance(value, ListLiteral)
+        ):
+            self.disqualify(name)
+        else:
+            self._depth[name] = len(self._loops)
+
+    def block(self, statements: Sequence[Statement], returned: bool) -> None:
+        super().block(statements, returned)
+        for stmt in statements:
+            if isinstance(stmt, VarStatement):
+                self.disqualify(stmt.name)
+
+    def statement(self, stmt: Statement, returned: bool) -> None:
+        if isinstance(stmt, (WhileStatement, ForStatement)):
+            # A for iterator retains the original list throughout the loop.
+            if isinstance(stmt, ForStatement) and isinstance(stmt.iterable, Identifier):
+                self.disqualify(stmt.iterable.name)
+            self._loops.append([])
+            super().statement(stmt, returned)
+            for assignment, pending_item in self._loops.pop():
+                if assignment.target not in self._disqualified:
+                    self.sites[id(assignment)] = pending_item
+            return
+        if isinstance(stmt, AssignStatement):
+            name = stmt.target
+            item = self._append_item(stmt)
+            if item is not None and not self._lambda_depth and name in self._depth:
+                # The item itself can leak the list, e.g. via a callback.
+                self._value(item)
+                if name not in self._disqualified:
+                    depth = self._depth[name]
+                    if depth == len(self._loops):
+                        self.sites[id(stmt)] = item
+                    else:
+                        self._loops[depth].append((stmt, item))
+                return
+            self.disqualify(name)
+        super().statement(stmt, returned)
+
+    @staticmethod
+    def _append_item(stmt: AssignStatement) -> Expression | None:
+        call = stmt.value
+        if (
+            not isinstance(call, FunctionCall)
+            or _resolved_builtin(call) != "append"
+            or len(call.arguments) != 2
+            or call._float_promotion is not None
+        ):
+            return None
+        first, second = call.arguments
+        if (
+            first.name not in (None, "list")
+            or second.name not in (None, "element")
+            or not isinstance(first.value, Identifier)
+            or first.value.name != stmt.target
+            or not isinstance(first.value._resolved_type, ListType)
+        ):
+            return None
+        return second.value
 
 
 _NodeHandler = Callable[[_OwnershipWalker, Any, bool], None]
