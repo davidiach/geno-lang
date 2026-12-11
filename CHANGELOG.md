@@ -17,8 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   element of 'alias'`), and a call of a closure the function binds with `let`
   also names the write inside that closure. An E300 for a lambda whose effects
   the expected function type lacks, passed as an argument (positional, named,
-  pipeline, trait-method or constructor), bound by an annotated `let` or
-  `var`, returned, written as a list element or a map value, or assigned to a
+  pipeline, trait-method or constructor), given as a parameter default, bound
+  by an annotated `let` or `var`, returned, written as a list element, a map
+  value or a field of a record update (`h with (f: ...)`), or assigned to a
   variable, a field (`h.f = ...`) or an index (`xs[i] = ...`), names where
   each extra effect comes from, for example `The lambda carries 'mutation'
   from assigning captured variable 'sum' at 5:9`. Codes, locations and the

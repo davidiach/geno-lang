@@ -1778,6 +1778,38 @@ end func
             "with io. The lambda carries 'io' from calling 'print' at 7:9"
         )
 
+    def test_a_record_update(self) -> None:
+        message = _e300("""type Holder = Holder(f: (Int) -> Int)
+
+func run() -> Holder
+    example () -> Holder(fn(x: Int) -> x)
+    let h = Holder(fn(x: Int) -> x)
+    return h with (f: fn(x: Int) do
+        print(x)
+        return x
+    end fn)
+end func
+""")
+        assert message == (
+            "Field 'f' expects (Int) -> Int, got (Int) -> Int with io. The "
+            "lambda carries 'io' from calling 'print' at 7:9"
+        )
+
+    def test_a_parameter_default(self) -> None:
+        message = _e300("""func apply(x: Int, f: (Int) -> Int = fn(y: Int) do
+    print(y)
+    return y
+end fn) -> Int
+    example 1 -> 1
+    return f(x)
+end func
+""")
+        assert message == (
+            "Default value type mismatch for 'f': expected (Int) -> Int, got "
+            "(Int) -> Int with io. The lambda carries 'io' from calling 'print' "
+            "at 2:5"
+        )
+
 
 # ---------------------------------------------------------------------------
 # Inferred effects cross module boundaries (spec 3.5)

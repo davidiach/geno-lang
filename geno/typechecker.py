@@ -3643,7 +3643,13 @@ class TypeChecker(ExhaustivenessMixin):
                 if not self._types_strictly_compatible(expected_type, default_type):
                     self._error(
                         f"Default value type mismatch for '{param.name}': "
-                        f"expected {expected_type}, got {default_type}",
+                        f"expected {expected_type}, got {default_type}"
+                        + self._lambda_effect_cause(
+                            expected_type,
+                            default_type,
+                            param.default_value,
+                            self.global_env,
+                        ),
                         param.default_value.location,
                     )
 
@@ -8063,7 +8069,10 @@ class TypeChecker(ExhaustivenessMixin):
             self._record_expected_runtime_type(value_expr, expected_type)
             if not self._types_strictly_compatible(expected_type, value_type):
                 self._error(
-                    f"Field '{field_name}' expects {expected_type}, got {value_type}",
+                    f"Field '{field_name}' expects {expected_type}, got {value_type}"
+                    + self._lambda_effect_cause(
+                        expected_type, value_type, value_expr, env
+                    ),
                     value_expr.location,
                 )
 
