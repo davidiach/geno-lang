@@ -654,7 +654,8 @@ def _check_modules(
         )
         mod_checker.check_program(
             mod_ast,
-            modules=dict(summaries) or None,
+            # Even empty: the first module's own imports must still resolve.
+            modules=dict(summaries),
             is_entrypoint=False,
             module_name=mod_name,
         )

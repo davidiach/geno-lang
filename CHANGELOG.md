@@ -42,6 +42,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   E310; declare the effect on the caller. No program in this repository
   needed a change. The embedding API now checks imported modules
   dependencies first, as `geno check` does.
+- The embedding API reports an unknown import in a supplied module that is
+  checked before any other, such as the only one supplied. `geno.check` and
+  `geno.run` used to accept `modules={"Alpha": "import Missing"}`.
 - The LLM benchmark's Claude routes run on the current `anthropic` SDK. No
   Claude request carries `temperature`, which the SDK and current models
   reject. A reply is read by block type, so one that opens with a thinking

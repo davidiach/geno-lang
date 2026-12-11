@@ -446,8 +446,8 @@ def _let_bound_lambdas(defn: FunctionDef) -> dict[str, LambdaExpr]:
     """The lambdas *defn* binds with ``let``, by name, nested ones included.
 
     A name bound more than once, by any construct (a parameter, ``var``, a
-    loop variable, a destructure or a pattern), is left out: a call of it
-    does not say which binding it reaches.
+    loop or comprehension variable, a destructure or a pattern), is left out:
+    a call of it does not say which binding it reaches.
     """
     found: dict[str, LambdaExpr] = {}
     ambiguous: set[str] = {param.name for param in defn.params}
@@ -467,7 +467,7 @@ def _let_bound_lambdas(defn: FunctionDef) -> dict[str, LambdaExpr]:
             ambiguous.add(node.name)
         elif isinstance(node, LambdaExpr):
             ambiguous.update(param.name for param in node.params)
-        elif isinstance(node, ForStatement):
+        elif isinstance(node, (ForStatement, ListComprehension)):
             ambiguous.add(node.variable)
         elif isinstance(node, TupleDestructureStatement):
             ambiguous.update(node.names)
@@ -1166,6 +1166,9 @@ class TypeChecker(ExhaustivenessMixin):
         # `let`, by name, so a call of one names the write inside it.
         self._local_lambdas: dict[str, LambdaExpr] = {}
         self._lambdas_being_explained: set[int] = set()
+        # While an E310 is explained: the scope each closure in
+        # ``_local_lambdas`` is defined in, by ``id`` of its lambda.
+        self._local_lambda_scopes: dict[int, TypeEnv] = {}
         self.errors: list[TypeError] = []
         # Opt-in for tools (the language server): every local the checker
         # binds, as (location of its binding construct, name, type). When set,
@@ -4138,14 +4141,21 @@ class TypeChecker(ExhaustivenessMixin):
         the text to append to the E310 message, or "" when no site is known.
         """
         saved_lambdas = self._local_lambdas
+        saved_scopes = self._local_lambda_scopes
         self._local_lambdas = _let_bound_lambdas(defn)
+        self._local_lambda_scopes = {}
         self._effect_origins = {}
+        errors_before = len(self.errors)
         try:
             self._infer_function_effects(defn, self._effect_env_for_function(defn))
             origins = self._effect_origins
         finally:
+            # The explanation only decorates the E310; whatever its re-check
+            # reports is already reported, or an artifact of re-checking.
+            del self.errors[errors_before:]
             self._effect_origins = None
             self._local_lambdas = saved_lambdas
+            self._local_lambda_scopes = saved_scopes
         causes = [
             f"'{effect}' from {cause}"
             for effect, cause in _first_effect_causes(origins, undeclared)
@@ -4166,11 +4176,13 @@ class TypeChecker(ExhaustivenessMixin):
         saved_owned = self._owned_names
         self._effect_origins = {}
         self._owned_names = self._checked_unit_ownership(lam)
+        errors_before = len(self.errors)
         try:
             with self._effect_inference():
                 self._callback_expr_effects(lam, env)
             origins = self._effect_origins
         finally:
+            del self.errors[errors_before:]
             self._effect_origins = saved_origins
             self._owned_names = saved_owned
         return dict(_first_effect_causes(origins, effects))
@@ -4207,11 +4219,12 @@ class TypeChecker(ExhaustivenessMixin):
         if not effects:
             return
         lam = self._called_local_lambda(call, env)
+        scope = None if lam is None else self._local_lambda_scopes.get(id(lam))
         inner: dict[str, str] | None = None
-        if lam is not None:
+        if lam is not None and scope is not None:
             self._lambdas_being_explained.add(id(lam))
             try:
-                inner = self._local_lambda_causes(lam, env, effects)
+                inner = self._local_lambda_causes(lam, scope, effects)
             finally:
                 self._lambdas_being_explained.discard(id(lam))
         self._note_effect_origin(
@@ -4402,6 +4415,13 @@ class TypeChecker(ExhaustivenessMixin):
         if isinstance(stmt, ExpressionStatement):
             effects |= self._infer_expr_effects(stmt.expression, env)
         elif isinstance(stmt, LetStatement):
+            if (
+                self._effect_origins is not None
+                and self._local_lambdas.get(stmt.name) is stmt.value
+            ):
+                # Its body is explained, at a later call, in the scope it
+                # captures from, not the caller's (which may shadow a name).
+                self._local_lambda_scopes[id(stmt.value)] = env
             effects |= self._infer_expr_effects(stmt.value, env)
             binding_type = (
                 self._resolve_type(stmt.type_annotation)
