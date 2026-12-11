@@ -65,25 +65,20 @@ $ geno run score.geno
 ## Quickstart
 
 Geno requires Python 3.10-3.13. Install the published CLI, create a project,
-then test and run it:
+then check, test and run it.
 
 ```bash
 pip install geno-lang
 geno --version
 geno init hello --template cli
 cd hello
-geno test Main.geno
+geno check .
+geno test .
 geno run Main.geno
 ```
 
 To install this exact release, run `python -m pip install geno-lang==0.7.0`
 in a fresh virtual environment.
-
-The generated program finishes with:
-
-```text
->>> Hello, World! <<<
-```
 
 Continue with [Getting Started](docs/guide/getting-started.md), or jump to the
 [Language Tour](docs/guide/language-tour.md).
