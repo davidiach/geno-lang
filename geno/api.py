@@ -620,6 +620,51 @@ def _parse_modules(modules: dict[str, str]) -> dict[str, Program]:
     return parsed
 
 
+def _check_modules(
+    parsed_modules: dict[str, Program],
+    target_profile: Any,
+    example_policy: str,
+) -> Mapping[str, Any]:
+    """Check each imported module's body; return what the entry check imports.
+
+    Modules are checked dependencies first, each against the summaries of the
+    modules checked before it, as ``check_project_graph`` does for a project,
+    so a function without a `with` clause exports the effects it infers (spec
+    3.5). When the imports form a cycle, every module is checked against the
+    others' unchecked programs instead, which reports the cycle.
+    """
+    from .dependency_graph import _extract_imports, _topological_sort
+    from .typechecker import TypeChecker
+
+    order = _topological_sort(
+        {name: _extract_imports(module) for name, module in parsed_modules.items()}
+    )
+    if len(order) != len(parsed_modules):
+        for mod_name, mod_ast in parsed_modules.items():
+            other_mods = {k: v for k, v in parsed_modules.items() if k != mod_name}
+            TypeChecker(
+                target_profile=target_profile, example_policy=example_policy
+            ).check_program(mod_ast, modules=other_mods or None, is_entrypoint=False)
+        return parsed_modules
+    summaries: dict[str, Any] = {}
+    for mod_name in order:
+        mod_ast = parsed_modules[mod_name]
+        mod_checker = TypeChecker(
+            target_profile=target_profile, example_policy=example_policy
+        )
+        mod_checker.check_program(
+            mod_ast,
+            # Even empty: the first module's own imports must still resolve.
+            modules=dict(summaries),
+            is_entrypoint=False,
+            module_name=mod_name,
+        )
+        summaries[mod_name] = mod_checker._build_module_import_summary(
+            mod_ast, mod_name
+        )
+    return summaries
+
+
 def _finalize_timing(
     timing: Timing, phase_attr: str, t_phase: float, t0: float
 ) -> None:
@@ -870,16 +915,12 @@ def run(
         )
         # Check imported modules' bodies too (not just the entrypoint),
         # so type errors in them are caught before execution.
-        if parsed_modules:
-            for mod_name, mod_ast in parsed_modules.items():
-                other_mods = {k: v for k, v in parsed_modules.items() if k != mod_name}
-                mod_checker = TypeChecker(
-                    target_profile=target_profile, example_policy=cfg.example_policy
-                )
-                mod_checker.check_program(
-                    mod_ast, modules=other_mods or None, is_entrypoint=False
-                )
-        checker.check_program(program, modules=parsed_modules)
+        checked_modules = (
+            _check_modules(parsed_modules, target_profile, cfg.example_policy)
+            if parsed_modules
+            else parsed_modules
+        )
+        checker.check_program(program, modules=checked_modules)
     except (ValueError, RuntimeError) as e:
         _finalize_timing(timing, "typecheck_ms", t_tc, t0)
         diagnostics.append(_make_config_diagnostic(str(e)))
@@ -1273,16 +1314,12 @@ def check(
             target_profile=target_profile, example_policy=example_policy
         )
         # Check imported modules' bodies too (not just the entrypoint)
-        if parsed_modules:
-            for mod_name, mod_ast in parsed_modules.items():
-                other_mods = {k: v for k, v in parsed_modules.items() if k != mod_name}
-                mod_checker = TypeChecker(
-                    target_profile=target_profile, example_policy=example_policy
-                )
-                mod_checker.check_program(
-                    mod_ast, modules=other_mods or None, is_entrypoint=False
-                )
-        checker.check_program(program, modules=parsed_modules)
+        checked_modules = (
+            _check_modules(parsed_modules, target_profile, example_policy)
+            if parsed_modules
+            else parsed_modules
+        )
+        checker.check_program(program, modules=checked_modules)
         entrypoint_name = _module_name
         if entrypoint_name is None and filename and not filename.startswith("<"):
             entrypoint_name = Path(filename).stem or None

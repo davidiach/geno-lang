@@ -7,8 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Effect diagnostics name the site that causes the effect
+  ([#247](https://github.com/davidiach/geno-lang/issues/247), item 3). An E310
+  for undeclared effects names the first site that charges each one, for
+  example `First use: 'fs' from calling 'fs_read_text' at 3:13`. A charged
+  write names its variable (`assigning captured variable 'n'`, `writing an
+  element of 'alias'`), and a call of a closure the function binds with `let`
+  also names the write inside that closure. An E300 for a lambda whose effects
+  the expected function type lacks, passed as an argument (positional, named,
+  pipeline, trait-method or constructor), bound by an annotated `let` or
+  `var`, or returned, names where each extra effect comes from, for
+  example `The lambda carries 'mutation' from assigning captured variable
+  'sum' at 5:9`. Codes, locations and the existing message text are unchanged;
+  the cause is appended.
+- `geno doc` shows the effects the checker inferred for a function that
+  declares none, under its signature: `Inferred pure` or `Inferred with io`,
+  as editor hover does ([#247](https://github.com/davidiach/geno-lang/issues/247),
+  item 2). Signatures still show only declared effects. A project that does not
+  type-check, or that nests too deeply for the checker, is documented as
+  before, without the inferred line.
+
 ### Fixed
 
+- A function without a `with` clause now carries its inferred effects into
+  other modules, in projects and in the embedding API's `modules`. Before, an
+  importing module saw it as pure, so a caller there could print, read files
+  or mutate through it without declaring the effect, and an un-annotated
+  caller was inferred pure (spec 3.5: calling an effectful function
+  propagates its effects). A program that relied on this is now rejected with
+  E310; declare the effect on the caller. No program in this repository
+  needed a change. The embedding API now checks imported modules
+  dependencies first, as `geno check` does.
+- The embedding API reports an unknown import in a supplied module that is
+  checked before any other, such as the only one supplied. `geno.check` and
+  `geno.run` used to accept `modules={"Alpha": "import Missing"}`.
 - The LLM benchmark's Claude routes run on the current `anthropic` SDK. No
   Claude request carries `temperature`, which the SDK and current models
   reject. A reply is read by block type, so one that opens with a thinking

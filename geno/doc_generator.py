@@ -10,7 +10,7 @@ impl blocks, and /// doc comments.
 import html as _html
 import re
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Mapping
 
 from .ast_nodes import (
     SLICE_OPERATOR,
@@ -201,6 +201,7 @@ class FuncDoc:
         "ensures",
         "examples",
         "exported",
+        "inferred_effects",
         "is_async",
         "is_extern",
         "name",
@@ -210,12 +211,20 @@ class FuncDoc:
         "type_params",
     )
 
-    def __init__(self, fdef: FunctionDef, doc: str | None = None):
+    def __init__(
+        self,
+        fdef: FunctionDef,
+        doc: str | None = None,
+        inferred_effects: frozenset[str] | None = None,
+    ):
         self.name = fdef.name
         self.type_params = list(fdef.type_params)
         self.params = fdef.params
         self.return_type = fdef.return_type
         self.effects = fdef.effects
+        # The effects the checker settled on, for a function that declares
+        # none (proposal 0019, Unresolved Question 4); None when unknown.
+        self.inferred_effects = inferred_effects
         self.examples = fdef.specs.examples if fdef.specs else []
         self.requires = fdef.specs.requires if fdef.specs else []
         self.ensures = fdef.specs.ensures if fdef.specs else []
@@ -301,8 +310,18 @@ class ModuleDoc:
 # ---------------------------------------------------------------------------
 
 
-def parse_module(source: str, filename: str) -> ModuleDoc:
-    """Parse a Geno source file and extract documentation."""
+def parse_module(
+    source: str,
+    filename: str,
+    inferred_effects: Mapping[tuple[str, int], frozenset[str]] | None = None,
+) -> ModuleDoc:
+    """Parse a Geno source file and extract documentation.
+
+    *inferred_effects* maps a top-level function's name and line to the
+    effects the checker inferred for it. A function that declares no effects
+    and has an entry is documented with them; the signature still shows only
+    what it declares.
+    """
     doc_comments = _extract_doc_comments(source)
 
     lexer = Lexer(source, filename)
@@ -319,7 +338,12 @@ def parse_module(source: str, filename: str) -> ModuleDoc:
 
         if isinstance(defn, FunctionDef):
             if defn.name != "main":
-                mod.functions.append(FuncDoc(defn, doc))
+                inferred = (
+                    inferred_effects.get((defn.name, line))
+                    if inferred_effects is not None and not defn.effects
+                    else None
+                )
+                mod.functions.append(FuncDoc(defn, doc, inferred))
         elif isinstance(defn, TypeDef):
             mod.types.append(TypeDoc(defn, doc))
         elif isinstance(defn, TypeAlias):
@@ -360,6 +384,7 @@ h3 { font-size: 1.05rem; margin-top: 1.2rem; margin-bottom: 0.4rem; }
 .signature { background: var(--code-bg); padding: 0.6rem 1rem; border-radius: 6px;
              font-family: 'JetBrains Mono', 'Fira Code', monospace; font-size: 0.9rem;
              overflow-x: auto; margin-bottom: 0.5rem; border: 1px solid var(--border); }
+.inferred-effects { color: #aaa; font-size: 0.85rem; margin: -0.3rem 0 0.5rem; }
 .keyword { color: #c792ea; }
 .type-name { color: #82aaff; }
 .param-name { color: #f78c6c; }
@@ -433,6 +458,14 @@ def _render_func_html(func: FuncDoc) -> str:
 
     # Signature
     parts.append(f'<div class="signature">{_render_signature_html(func)}</div>')
+    if func.inferred_effects is not None:
+        if func.inferred_effects:
+            inferred = _esc(", ".join(sorted(func.inferred_effects)))
+            parts.append(
+                f'<p class="inferred-effects">Inferred <code>with {inferred}</code></p>'
+            )
+        else:
+            parts.append('<p class="inferred-effects">Inferred pure</p>')
 
     # Examples
     if func.examples:

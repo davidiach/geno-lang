@@ -12,9 +12,11 @@ import dataclasses
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
+    Any,
     Callable,
     Iterable,
     Iterator,
@@ -76,6 +78,7 @@ from .ast_nodes import (  # Types; Expressions; Patterns; Statements; Definition
     Pattern,
     PatternDestructureStatement,
     Pipeline,
+    PipelineStage,
     PlaceholderExpr,
     Program,
     PropagateExpr,
@@ -437,6 +440,75 @@ def _write_containers(target: Expression) -> list[Expression] | None:
     chain.append(node)
     chain.reverse()
     return chain
+
+
+def _let_bound_lambdas(defn: FunctionDef) -> dict[str, LambdaExpr]:
+    """The lambdas *defn* binds with ``let``, by name, nested ones included.
+
+    A name bound more than once, by any construct (a parameter, ``var``, a
+    loop or comprehension variable, a destructure or a pattern), is left out:
+    a call of it does not say which binding it reaches.
+    """
+    found: dict[str, LambdaExpr] = {}
+    ambiguous: set[str] = {param.name for param in defn.params}
+    stack: list[Any] = list(defn.body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (list, tuple)):
+            stack.extend(node)
+            continue
+        if not dataclasses.is_dataclass(node) or isinstance(node, type):
+            continue
+        if isinstance(node, LetStatement) and isinstance(node.value, LambdaExpr):
+            if node.name in found:
+                ambiguous.add(node.name)
+            found[node.name] = node.value
+        elif isinstance(node, (LetStatement, VarStatement)):
+            ambiguous.add(node.name)
+        elif isinstance(node, LambdaExpr):
+            ambiguous.update(param.name for param in node.params)
+        elif isinstance(node, (ForStatement, ListComprehension)):
+            ambiguous.add(node.variable)
+        elif isinstance(node, TupleDestructureStatement):
+            ambiguous.update(node.names)
+        elif isinstance(node, Pattern):
+            ambiguous.update(pattern_bound_names(node))
+        for field_name, value in vars(node).items():
+            if not field_name.startswith("_") and field_name != "location":
+                stack.append(value)
+    return {name: lam for name, lam in found.items() if name not in ambiguous}
+
+
+@dataclass(frozen=True)
+class _EffectSite:
+    """A site that charges an effect: what it does, where, and through what.
+
+    *inner* is the cause inside a local closure the site calls, if any.
+    """
+
+    location: SourceLocation
+    description: str
+    inner: str = ""
+
+    def __str__(self) -> str:
+        where = f"{self.description} at {self.location.line}:{self.location.column}"
+        return f"{where} ({self.inner})" if self.inner else where
+
+
+def _first_effect_causes(
+    origins: Mapping[str, list[_EffectSite]],
+    effects: Iterable[str],
+) -> list[tuple[str, str]]:
+    """Per effect, in name order, its earliest recorded site, described."""
+    causes: list[tuple[str, str]] = []
+    for effect in sorted(effects):
+        sites = origins.get(effect)
+        if sites:
+            first = min(
+                sites, key=lambda site: (site.location.line, site.location.column)
+            )
+            causes.append((effect, str(first)))
+    return causes
 
 
 def _block_returns(statements: list[Statement]) -> Iterator[ReturnStatement]:
@@ -1087,6 +1159,16 @@ class TypeChecker(ExhaustivenessMixin):
         # approximate environment; those re-checks record no ownership or
         # write facts, so the real check's stay authoritative.
         self._effect_inference_depth: int = 0
+        # While an E310 is explained, the sites that charged each effect;
+        # None the rest of the time.
+        self._effect_origins: dict[str, list[_EffectSite]] | None = None
+        # While an E310 is explained, the lambdas the function binds with
+        # `let`, by name, so a call of one names the write inside it.
+        self._local_lambdas: dict[str, LambdaExpr] = {}
+        self._lambdas_being_explained: set[int] = set()
+        # While an E310 is explained: the scope each closure in
+        # ``_local_lambdas`` is defined in, by ``id`` of its lambda.
+        self._local_lambda_scopes: dict[int, TypeEnv] = {}
         self.errors: list[TypeError] = []
         # Opt-in for tools (the language server): every local the checker
         # binds, as (location of its binding construct, name, type). When set,
@@ -2485,6 +2567,7 @@ class TypeChecker(ExhaustivenessMixin):
                     func_type, param_names, num_defaults = (
                         self._function_signature_from_def(defn)
                     )
+                    func_type = self._with_settled_effects(defn, func_type)
                     if binds_unqualified(program, defn.name):
                         functions[defn.name] = func_type
                     func_param_names[defn.name] = param_names
@@ -3071,6 +3154,21 @@ class TypeChecker(ExhaustivenessMixin):
                 )
             self._constructor_to_type[constructor_name] = info.name
 
+    def _with_settled_effects(self, defn: FunctionDef, func_type: FuncType) -> FuncType:
+        """*func_type* with the effects inferred for *defn*, if it declares none.
+
+        A function without a `with` clause has the effects its body infers
+        (spec 3.5), and a caller in another module must be charged them as a
+        caller in the same module is. Only a checked module has settled
+        effects; before that the signature is left as declared.
+        """
+        if defn.effects or not self.effects_settled:
+            return func_type
+        settled = self.global_env.lookup(defn.name)
+        if not isinstance(settled, FuncType) or settled.effects == func_type.effects:
+            return func_type
+        return dataclasses.replace(func_type, effects=settled.effects)
+
     def _function_signature_from_def(
         self, defn: FunctionDef
     ) -> tuple[FuncType, list[str], int]:
@@ -3601,7 +3699,8 @@ class TypeChecker(ExhaustivenessMixin):
                     self._error(
                         f"Function '{defn.name}' performs undeclared effects: "
                         f"{', '.join(sorted(undeclared))}. "
-                        f"Declared effects: {', '.join(sorted(declared)) if declared else '(pure)'}",
+                        f"Declared effects: {', '.join(sorted(declared)) if declared else '(pure)'}"
+                        f"{self._explain_undeclared_effects(defn, undeclared)}",
                         defn.location,
                         ErrorCode.EFFECT_VIOLATION,
                     )
@@ -3989,6 +4088,204 @@ class TypeChecker(ExhaustivenessMixin):
         finally:
             self._effect_inference_depth -= 1
 
+    @contextmanager
+    def _effect_origins_paused(self) -> Iterator[None]:
+        """Record no origins while a lambda's own type is computed.
+
+        Typing a lambda infers its body's effects, but those reach the
+        enclosing unit only where the lambda is called, so its body's sites
+        are origins only through that call.
+        """
+        saved = self._effect_origins
+        self._effect_origins = None
+        try:
+            yield
+        finally:
+            self._effect_origins = saved
+
+    def _note_effect_origin(
+        self,
+        effects: Iterable[str],
+        location: SourceLocation | None,
+        describe: Callable[[], str],
+        inner: Mapping[str, str] | None = None,
+    ) -> None:
+        """While an E310 is explained, record a site that charges *effects*.
+
+        *inner* gives, per effect, the cause inside the local closure the
+        site calls.
+        """
+        origins = self._effect_origins
+        if origins is None or location is None:
+            return
+        description: str | None = None
+        for effect in effects:
+            if description is None:
+                description = describe()
+            site = _EffectSite(location, description, (inner or {}).get(effect, ""))
+            origins.setdefault(effect, []).append(site)
+
+    def _explain_undeclared_effects(
+        self, defn: FunctionDef, undeclared: Iterable[str]
+    ) -> str:
+        """Name the first site in *defn* that charges each undeclared effect.
+
+        Re-runs *defn*'s effect inference with origin recording on, which
+        only happens for a function that is already being rejected. Returns
+        the text to append to the E310 message, or "" when no site is known.
+        """
+        saved_lambdas = self._local_lambdas
+        saved_scopes = self._local_lambda_scopes
+        self._local_lambdas = _let_bound_lambdas(defn)
+        self._local_lambda_scopes = {}
+        self._effect_origins = {}
+        errors_before = len(self.errors)
+        try:
+            self._infer_function_effects(defn, self._effect_env_for_function(defn))
+            origins = self._effect_origins
+        finally:
+            # The explanation only decorates the E310; whatever its re-check
+            # reports is already reported, or an artifact of re-checking.
+            del self.errors[errors_before:]
+            self._effect_origins = None
+            self._local_lambdas = saved_lambdas
+            self._local_lambda_scopes = saved_scopes
+        causes = [
+            f"'{effect}' from {cause}"
+            for effect, cause in _first_effect_causes(origins, undeclared)
+        ]
+        if not causes:
+            return ""
+        return ". First use: " + "; ".join(causes)
+
+    def _local_lambda_causes(
+        self, lam: LambdaExpr, env: TypeEnv, effects: Iterable[str]
+    ) -> dict[str, str]:
+        """The first site in *lam*'s body that charges each of *effects*.
+
+        Runs the lambda's own effect inference, with its own owned names
+        (rule L5 of proposal 0019), with origin recording on.
+        """
+        saved_origins = self._effect_origins
+        saved_owned = self._owned_names
+        self._effect_origins = {}
+        self._owned_names = self._checked_unit_ownership(lam)
+        errors_before = len(self.errors)
+        try:
+            with self._effect_inference():
+                self._callback_expr_effects(lam, env)
+            origins = self._effect_origins
+        finally:
+            del self.errors[errors_before:]
+            self._effect_origins = saved_origins
+            self._owned_names = saved_owned
+        return dict(_first_effect_causes(origins, effects))
+
+    def _lambda_effect_cause(
+        self, expected: Type, actual: Type, value: Expression, env: TypeEnv
+    ) -> str:
+        """Why a lambda carries effects the function type it must match lacks.
+
+        For an E300 where *value*, a lambda, has type *actual* and the context
+        expects *expected*: the first site in the lambda's body that charges
+        each extra effect, as text to append, or "".
+        """
+        if not (
+            isinstance(value, LambdaExpr)
+            and isinstance(expected, FuncType)
+            and isinstance(actual, FuncType)
+        ):
+            return ""
+        extra = actual.effects - expected.effects
+        if not extra:
+            return ""
+        causes = self._local_lambda_causes(value, env, extra)
+        if not causes:
+            return ""
+        return ". The lambda carries " + "; ".join(
+            f"'{effect}' from {causes[effect]}" for effect in sorted(causes)
+        )
+
+    def _note_call_origin(
+        self, call: FunctionCall, effects: frozenset[str], env: TypeEnv
+    ) -> None:
+        """Record *call* as charging *effects*, through a local closure's body."""
+        if not effects:
+            return
+        lam = self._called_local_lambda(call, env)
+        scope = None if lam is None else self._local_lambda_scopes.get(id(lam))
+        inner: dict[str, str] | None = None
+        if lam is not None and scope is not None:
+            self._lambdas_being_explained.add(id(lam))
+            try:
+                inner = self._local_lambda_causes(lam, scope, effects)
+            finally:
+                self._lambdas_being_explained.discard(id(lam))
+        self._note_effect_origin(
+            effects, call.location, lambda: self._describe_call(call), inner
+        )
+
+    def _called_local_lambda(
+        self, call: FunctionCall, env: TypeEnv
+    ) -> LambdaExpr | None:
+        """The `let`-bound lambda *call* calls, when that is certain enough.
+
+        The name must be bound locally, by a `let` written before the call,
+        and the lambda must not already be explained further out (a lambda
+        whose body calls an outer function of its own name).
+        """
+        callee = call.function
+        if call._method_call or not isinstance(callee, Identifier):
+            return None
+        lam = self._local_lambdas.get(callee.name)
+        if (
+            lam is None
+            or id(lam) in self._lambdas_being_explained
+            or env.binding_scope(callee.name) in (None, self.global_env)
+        ):
+            return None
+        written_before = (lam.location.line, lam.location.column) < (
+            call.location.line,
+            call.location.column,
+        )
+        return lam if written_before else None
+
+    def _describe_call(self, call: FunctionCall) -> str:
+        """Name what *call* calls, as written, for an effect origin."""
+        if call._method_call:
+            return f"calling method '{call._method_call}'"
+        callee = call.function
+        if isinstance(callee, Identifier):
+            return f"calling '{callee.name}'"
+        if isinstance(callee, FieldAccess) and isinstance(
+            callee.target, (Identifier, TypeIdentifier)
+        ):
+            # A module-qualified call: `Util.shout(...)`.
+            return f"calling '{callee.target.name}.{callee.field_name}'"
+        return "calling a function value"
+
+    def _describe_write(
+        self, stmt: AssignStatement | FieldAssignStatement | IndexAssignStatement
+    ) -> str:
+        """Say what a charged write writes, for an effect origin."""
+        entry = self._write_classifications.get(id(stmt))
+        captured = (
+            entry is not None and entry[0] is stmt and entry[1].locality == "captured"
+        )
+        if isinstance(stmt, AssignStatement):
+            kind = "captured variable" if captured else "variable"
+            return f"assigning {kind} '{stmt.target}'"
+        chain = _write_containers(stmt.target)
+        root = cast(Identifier, chain[0]).name if chain else None
+        if isinstance(stmt, FieldAssignStatement):
+            what = f"field '{stmt.field_name}'"
+        else:
+            what = "an element"
+        if root is None:
+            return f"writing {what}"
+        owner = f"captured variable '{root}'" if captured else f"'{root}'"
+        return f"writing {what} of {owner}"
+
     def _record_unit_ownership(self, unit: FunctionDef | LambdaExpr) -> frozenset[str]:
         """Compute the names *unit* owns, after its statements were checked.
 
@@ -4112,6 +4409,13 @@ class TypeChecker(ExhaustivenessMixin):
         if isinstance(stmt, ExpressionStatement):
             effects |= self._infer_expr_effects(stmt.expression, env)
         elif isinstance(stmt, LetStatement):
+            if (
+                self._effect_origins is not None
+                and self._local_lambdas.get(stmt.name) is stmt.value
+            ):
+                # Its body is explained, at a later call, in the scope it
+                # captures from, not the caller's (which may shadow a name).
+                self._local_lambda_scopes[id(stmt.value)] = env
             effects |= self._infer_expr_effects(stmt.value, env)
             binding_type = (
                 self._resolve_type(stmt.type_annotation)
@@ -4127,6 +4431,12 @@ class TypeChecker(ExhaustivenessMixin):
             # of the same closure) can observe is a mutation.
             if self._write_is_observable(stmt):
                 effects.add("mutation")
+                if self._effect_origins is not None:
+                    self._note_effect_origin(
+                        ("mutation",),
+                        stmt.location,
+                        lambda: self._describe_write(stmt),
+                    )
             if isinstance(stmt, (FieldAssignStatement, IndexAssignStatement)):
                 effects |= self._infer_expr_effects(stmt.target, env)
             if isinstance(stmt, IndexAssignStatement):
@@ -4262,7 +4572,12 @@ class TypeChecker(ExhaustivenessMixin):
                 effects |= methods[method_name].effects
         return FuncType(param_types, return_type, effects)
 
-    def _callback_expr_effects(self, expr: Expression, env: TypeEnv) -> set[str]:
+    def _callback_expr_effects(
+        self,
+        expr: Expression,
+        env: TypeEnv,
+        caller: FunctionCall | PipelineStage | None = None,
+    ) -> set[str]:
         """Effects performed when an effect-polymorphic builtin calls *expr*."""
         if isinstance(expr, LambdaExpr):
             lambda_env = env.child()
@@ -4276,8 +4591,32 @@ class TypeChecker(ExhaustivenessMixin):
             return set()
         arg_type = self._check_expression(expr, env)
         if isinstance(arg_type, FuncType):
+            self._note_effect_origin(
+                arg_type.effects,
+                expr.location,
+                lambda: self._describe_callback(expr, caller),
+            )
             return set(arg_type.effects)
         return set()
+
+    def _describe_callback(
+        self, expr: Expression, caller: FunctionCall | PipelineStage | None
+    ) -> str:
+        """Say which function value a builtin calls back, for an effect origin."""
+        passed = f"'{expr.name}'" if isinstance(expr, Identifier) else "a function"
+        if isinstance(caller, FunctionCall):
+            callee = self._describe_call(caller).removeprefix("calling ")
+            return f"passing {passed} to {callee}"
+        if isinstance(caller, PipelineStage):
+            callee = self._describe_stage(caller).removeprefix("calling ")
+            return f"passing {passed} to {callee}"
+        return f"passing {passed}"
+
+    def _describe_stage(self, stage: PipelineStage) -> str:
+        """Name what a pipeline stage calls, for an effect origin."""
+        if isinstance(stage.function, Identifier):
+            return f"calling '{stage.function.name}'"
+        return "calling a pipeline stage"
 
     def _infer_expr_effects(self, expr: Expression, env: TypeEnv) -> set[str]:
         """Infer effects from an expression."""
@@ -4294,14 +4633,15 @@ class TypeChecker(ExhaustivenessMixin):
             callee = expr.function
             effects |= self._infer_expr_effects(callee, env)
             callee_type = self._check_expression(callee, env)
+            call_effects: frozenset[str] = frozenset()
             if isinstance(callee_type, FuncType):
-                effects |= callee_type.effects
+                call_effects = callee_type.effects
                 if callee_type.effect_polymorphic:
                     for arg in expr.arguments:
-                        effects |= self._callback_expr_effects(arg.value, env)
+                        effects |= self._callback_expr_effects(arg.value, env, expr)
 
             if isinstance(callee, Identifier):
-                effects |= self._trait_dispatch_effects(expr, env)
+                call_effects |= self._trait_dispatch_effects(expr, env)
             elif isinstance(callee, FieldAccess):
                 # Module-qualified call: mod.func(...)
                 if isinstance(callee.target, Identifier):
@@ -4309,7 +4649,10 @@ class TypeChecker(ExhaustivenessMixin):
                     if mod_exports:
                         module_callee_type = mod_exports.get(callee.field_name)
                         if isinstance(module_callee_type, FuncType):
-                            effects |= module_callee_type.effects
+                            call_effects |= module_callee_type.effects
+            effects |= call_effects
+            if self._effect_origins is not None:
+                self._note_call_origin(expr, call_effects, env)
         elif isinstance(expr, BinaryOp):
             effects |= self._infer_expr_effects(expr.left, env)
             effects |= self._infer_expr_effects(expr.right, env)
@@ -4341,10 +4684,17 @@ class TypeChecker(ExhaustivenessMixin):
                 callee_type = self._check_expression(stage.function, env)
                 if isinstance(callee_type, FuncType):
                     effects |= callee_type.effects
+                    self._note_effect_origin(
+                        callee_type.effects,
+                        stage.location,
+                        partial(self._describe_stage, stage),
+                    )
                     if callee_type.effect_polymorphic:
-                        effects |= self._callback_expr_effects(expr.initial, env)
+                        effects |= self._callback_expr_effects(expr.initial, env, stage)
                         for stage_arg in stage.arguments:
-                            effects |= self._callback_expr_effects(stage_arg, env)
+                            effects |= self._callback_expr_effects(
+                                stage_arg, env, stage
+                            )
                 for stage_arg in stage.arguments:
                     effects |= self._infer_expr_effects(stage_arg, env)
 
@@ -4822,7 +5172,10 @@ class TypeChecker(ExhaustivenessMixin):
             if not self._types_strictly_compatible(declared_type, actual_type):
                 self._error(
                     f"Type mismatch in 'let {stmt.name}': declared type {declared_type}, "
-                    f"but the value has type {actual_type}",
+                    f"but the value has type {actual_type}"
+                    + self._lambda_effect_cause(
+                        declared_type, actual_type, stmt.value, env
+                    ),
                     stmt.location,
                 )
             self._bind_local(stmt.name, declared_type, env, stmt.location)
@@ -4909,7 +5262,10 @@ class TypeChecker(ExhaustivenessMixin):
             if not self._types_strictly_compatible(declared_type, actual_type):
                 self._error(
                     f"Type mismatch in 'var {stmt.name}': declared type {declared_type}, "
-                    f"but the value has type {actual_type}",
+                    f"but the value has type {actual_type}"
+                    + self._lambda_effect_cause(
+                        declared_type, actual_type, stmt.value, env
+                    ),
                     stmt.location,
                 )
             self._bind_local(stmt.name, declared_type, env, stmt.location, mutable=True)
@@ -5450,7 +5806,10 @@ class TypeChecker(ExhaustivenessMixin):
         self._record_expected_runtime_type(stmt.value, self.current_return_type)
         if not self._types_strictly_compatible(self.current_return_type, value_type):
             self._error(
-                f"Return type mismatch: expected {self.current_return_type}, got {value_type}",
+                f"Return type mismatch: expected {self.current_return_type}, got {value_type}"
+                + self._lambda_effect_cause(
+                    self.current_return_type, value_type, stmt.value, env
+                ),
                 stmt.location,
             )
 
@@ -6767,7 +7126,11 @@ class TypeChecker(ExhaustivenessMixin):
                 self._record_expected_runtime_type(call_arg.value, expected_type)
                 if not self._types_compatible(expected_type, arg_type):
                     self._error(
-                        f"Argument {i + 1} type mismatch: expected {expected_type}, got {arg_type}",
+                        f"Argument {i + 1} type mismatch: expected {expected_type}, "
+                        f"got {arg_type}"
+                        + self._lambda_effect_cause(
+                            expected_type, arg_type, call_arg.value, env
+                        ),
                         call_arg.value.location,
                     )
             return impl_func_type.return_type
@@ -6964,13 +7327,19 @@ class TypeChecker(ExhaustivenessMixin):
                         ):
                             resolved = self._apply_substitutions(expected_type, subs)
                             self._error(
-                                f"Argument '{param_names[i]}' type mismatch: expected {resolved}, got {arg_type}",
+                                f"Argument '{param_names[i]}' type mismatch: expected {resolved}, got {arg_type}"
+                                + self._lambda_effect_cause(
+                                    resolved, arg_type, ca.value, env
+                                ),
                                 ca.value.location,
                             )
                     else:
                         if not self._types_compatible(expected_type, arg_type):
                             self._error(
-                                f"Argument '{param_names[i]}' type mismatch: expected {expected_type}, got {arg_type}",
+                                f"Argument '{param_names[i]}' type mismatch: expected {expected_type}, got {arg_type}"
+                                + self._lambda_effect_cause(
+                                    expected_type, arg_type, ca.value, env
+                                ),
                                 ca.value.location,
                             )
                     self._record_expected_runtime_type(
@@ -7024,7 +7393,8 @@ class TypeChecker(ExhaustivenessMixin):
                         else expected_type
                     )
                     self._error(
-                        f"{label} type mismatch: expected {resolved}, got {arg_type}",
+                        f"{label} type mismatch: expected {resolved}, got {arg_type}"
+                        + self._lambda_effect_cause(resolved, arg_type, arg.value, env),
                         arg.value.location,
                     )
                 self._record_expected_runtime_type(
@@ -7872,12 +8242,18 @@ class TypeChecker(ExhaustivenessMixin):
                     ):
                         resolved = self._apply_substitutions(expected_type, subs)
                         self._error(
-                            f"Pipeline argument type mismatch: expected {resolved}, got {arg_type}",
+                            f"Pipeline argument type mismatch: expected {resolved}, got {arg_type}"
+                            + self._lambda_effect_cause(
+                                resolved, arg_type, arg_expr, env
+                            ),
                             stage.location,
                         )
                 elif not self._types_compatible(expected_type, arg_type):
                     self._error(
-                        f"Pipeline argument type mismatch: expected {expected_type}, got {arg_type}",
+                        f"Pipeline argument type mismatch: expected {expected_type}, got {arg_type}"
+                        + self._lambda_effect_cause(
+                            expected_type, arg_type, arg_expr, env
+                        ),
                         stage.location,
                     )
                 self._record_expected_runtime_type(
@@ -8039,7 +8415,7 @@ class TypeChecker(ExhaustivenessMixin):
 
             # Proposal 0019, L5: the lambda is its own unit for masking.
             self._owned_names = self._record_unit_ownership(expr)
-            with self._effect_inference():
+            with self._effect_inference(), self._effect_origins_paused():
                 lambda_effects = self._infer_body_effects(expr.block_body, effect_env)
             function_type = FuncType(tuple(param_types), return_type, lambda_effects)
             # Inferred Float results must also widen each returning branch at
@@ -8050,7 +8426,7 @@ class TypeChecker(ExhaustivenessMixin):
         assert expr.body is not None
         body_type = self._check_expression(expr.body, lambda_env)
         self._owned_names = self._record_unit_ownership(expr)
-        with self._effect_inference():
+        with self._effect_inference(), self._effect_origins_paused():
             lambda_effects = frozenset(self._infer_expr_effects(expr.body, effect_env))
         return FuncType(tuple(param_types), body_type, lambda_effects)
 
@@ -8209,13 +8585,19 @@ class TypeChecker(ExhaustivenessMixin):
                         )
                         self._error(
                             f"Constructor argument {i + 1} type mismatch: "
-                            f"expected {expected_type}, got {arg_type}",
+                            f"expected {expected_type}, got {arg_type}"
+                            + self._lambda_effect_cause(
+                                expected_type, arg_type, field_arg, env
+                            ),
                             field_arg.location,
                         )
                 elif not self._types_strictly_compatible(field_type, arg_type):
                     self._error(
                         f"Constructor argument {i + 1} type mismatch: "
-                        f"expected {field_type}, got {arg_type}",
+                        f"expected {field_type}, got {arg_type}"
+                        + self._lambda_effect_cause(
+                            field_type, arg_type, field_arg, env
+                        ),
                         field_arg.location,
                     )
                 self._record_expected_runtime_type(
