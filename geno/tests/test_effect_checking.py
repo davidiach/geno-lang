@@ -1668,6 +1668,234 @@ end func
 """)
         assert message.endswith("The lambda carries 'io' from calling 'print' at 17:9")
 
+    def test_a_list_element(self) -> None:
+        # Effects that neither lambda's type covers: the list cannot widen to
+        # either, so the second element is the one that mismatches.
+        message = _e300("""func total(xs: List[Int]) -> Int
+    example [1, 2] -> 3
+    var sum = 0
+    let fs = [fn(x: Int) do
+        print(x)
+        return x
+    end fn, fn(x: Int) do
+        sum = sum + x
+        return x
+    end fn]
+    return sum + length(fs)
+end func
+""")
+        assert message == (
+            "List element type mismatch: expected (Int) -> Int with io, got "
+            "(Int) -> Int with mutation. The lambda carries 'mutation' from "
+            "assigning captured variable 'sum' at 8:9"
+        )
+
+    def test_a_map_value(self) -> None:
+        message = _e300("""func total(xs: List[Int]) -> Int
+    example [1, 2] -> 3
+    var sum = 0
+    let fs = {"show": fn(x: Int) do
+        print(x)
+        return x
+    end fn, "add": fn(x: Int) do
+        sum = sum + x
+        return x
+    end fn}
+    return sum + length(fs)
+end func
+""")
+        assert message == (
+            "Map value type mismatch: expected (Int) -> Int with io, got "
+            "(Int) -> Int with mutation. The lambda carries 'mutation' from "
+            "assigning captured variable 'sum' at 8:9"
+        )
+
+    @pytest.mark.parametrize(
+        ("declaration", "target", "mismatch"),
+        [
+            (
+                "Array[(Int) -> Int] = array_new(1, fn(x: Int) -> x)",
+                "fs[0]",
+                "Type mismatch",
+            ),
+            ("Vec[(Int) -> Int] = vec_new()", "fs[0]", "Type mismatch"),
+            (
+                "MutableMap[String, (Int) -> Int] = mutable_map_new()",
+                'fs["show"]',
+                "Map value type mismatch",
+            ),
+        ],
+    )
+    def test_an_indexed_assignment(
+        self, declaration: str, target: str, mismatch: str
+    ) -> None:
+        message = _e300(f"""func run() -> Int
+    example () -> 0
+    var fs: {declaration}
+    {target} = fn(x: Int) do
+        print(x)
+        return x
+    end fn
+    return 0
+end func
+""")
+        assert message == (
+            f"{mismatch}: expected (Int) -> Int, got (Int) -> Int with io. "
+            "The lambda carries 'io' from calling 'print' at 5:9"
+        )
+
+    def test_a_reassignment(self) -> None:
+        message = _e300("""func run() -> Int
+    example () -> 0
+    var f: (Int) -> Int = fn(x: Int) -> x
+    f = fn(x: Int) do
+        print(x)
+        return x
+    end fn
+    return f(0)
+end func
+""")
+        assert message == (
+            "Type mismatch in assignment: expected (Int) -> Int, got (Int) -> "
+            "Int with io. The lambda carries 'io' from calling 'print' at 5:9"
+        )
+
+    def test_a_field_assignment(self) -> None:
+        message = _e300("""type Holder = Holder(f: (Int) -> Int)
+
+func run() -> Int
+    example () -> 0
+    var h = Holder(fn(x: Int) -> x)
+    h.f = fn(x: Int) do
+        print(x)
+        return x
+    end fn
+    return 0
+end func
+""")
+        assert message == (
+            "Type mismatch: field 'f' expects (Int) -> Int, got (Int) -> Int "
+            "with io. The lambda carries 'io' from calling 'print' at 7:9"
+        )
+
+    def test_a_record_update(self) -> None:
+        message = _e300("""type Holder = Holder(f: (Int) -> Int)
+
+func run() -> Holder
+    example () -> Holder(fn(x: Int) -> x)
+    let h = Holder(fn(x: Int) -> x)
+    return h with (f: fn(x: Int) do
+        print(x)
+        return x
+    end fn)
+end func
+""")
+        assert message == (
+            "Field 'f' expects (Int) -> Int, got (Int) -> Int with io. The "
+            "lambda carries 'io' from calling 'print' at 7:9"
+        )
+
+    def test_a_parameter_default(self) -> None:
+        message = _e300("""func apply(x: Int, f: (Int) -> Int = fn(y: Int) do
+    print(y)
+    return y
+end fn) -> Int
+    example 1 -> 1
+    return f(x)
+end func
+""")
+        assert message == (
+            "Default value type mismatch for 'f': expected (Int) -> Int, got "
+            "(Int) -> Int with io. The lambda carries 'io' from calling 'print' "
+            "at 2:5"
+        )
+
+    @pytest.mark.parametrize(
+        "stage", ["apply(1)", "apply(_, 1)", "apply_any(1)", "apply_any(_, 1)"]
+    )
+    def test_a_piped_lambda(self, stage: str) -> None:
+        message = _e300(f"""func apply(f: (Int) -> Int, x: Int) -> Int
+    example fn(y: Int) -> y, 1 -> 1
+    return f(x)
+end func
+
+func apply_any[T](f: (T) -> T, x: T) -> T
+    example fn(y: Int) -> y, 1 -> 1
+    return f(x)
+end func
+
+func run() -> Int
+    example () -> 1
+    return fn(y: Int) do
+        print(y)
+        return y
+    end fn |> {stage}
+end func
+""")
+        assert message == (
+            "Pipeline type mismatch: function expects (Int) -> Int, got (Int) -> "
+            "Int with io. The lambda carries 'io' from calling 'print' at 14:9"
+        )
+
+    def test_a_lambda_piped_from_an_earlier_stage_gets_no_cause(self) -> None:
+        # The second stage receives what `make` returns, not a lambda written
+        # in the pipeline, so there is no lambda body to point into.
+        message = _e300("""func make(n: Int) -> (Int) -> Int with io
+    example 1 -> fn(y: Int) -> y
+    return fn(y: Int) do
+        print(y)
+        return y + n
+    end fn
+end func
+
+func apply(f: (Int) -> Int, x: Int) -> Int
+    example fn(y: Int) -> y, 1 -> 1
+    return f(x)
+end func
+
+func run() -> Int with io
+    example () -> 1
+    return 0 |> make() |> apply(1)
+end func
+""")
+        assert message == (
+            "Pipeline type mismatch: function expects (Int) -> Int, got "
+            "(Int) -> Int with io"
+        )
+
+    @pytest.mark.parametrize(
+        ("signature", "example", "mismatch"),
+        [
+            ("f: (Int) -> Int", "{lam}", "Example input type mismatch"),
+            ("f: (Int) -> Int, x: Int", "{lam}, 1", "Example input 1 type mismatch"),
+            ("f: (Int) -> Int, x: Int = 1", "{lam}", "Example input type mismatch"),
+        ],
+    )
+    def test_an_example_input(
+        self, signature: str, example: str, mismatch: str
+    ) -> None:
+        lam = "fn(y: Int) do print(y) return y end fn"
+        message = _e300(f"""func call({signature}) -> Int
+    example {example.format(lam=lam)} -> 1
+    return f(1)
+end func
+""")
+        assert message == (
+            f"{mismatch}: expected (Int) -> Int, got (Int) -> Int with io. "
+            "The lambda carries 'io' from calling 'print' at 2:27"
+        )
+
+    def test_an_example_output(self) -> None:
+        message = _e300("""func make() -> (Int) -> Int
+    example () -> fn(x: Int) do print(x) return x end fn
+    return fn(x: Int) -> x
+end func
+""")
+        assert message == (
+            "Example output type mismatch: expected (Int) -> Int, got (Int) -> "
+            "Int with io. The lambda carries 'io' from calling 'print' at 2:33"
+        )
+
 
 # ---------------------------------------------------------------------------
 # Inferred effects cross module boundaries (spec 3.5)

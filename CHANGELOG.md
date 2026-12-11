@@ -17,11 +17,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   element of 'alias'`), and a call of a closure the function binds with `let`
   also names the write inside that closure. An E300 for a lambda whose effects
   the expected function type lacks, passed as an argument (positional, named,
-  pipeline, trait-method or constructor), bound by an annotated `let` or
-  `var`, or returned, names where each extra effect comes from, for
-  example `The lambda carries 'mutation' from assigning captured variable
-  'sum' at 5:9`. Codes, locations and the existing message text are unchanged;
-  the cause is appended.
+  pipeline, trait-method or constructor), piped into a stage (`fn ... |>
+  apply(1)`), given as a parameter default, bound by an annotated `let` or
+  `var`, returned, written as a list element, a map value, a field of a record
+  update (`h with (f: ...)`) or an example's input or output, or assigned to
+  a variable, a field (`h.f = ...`) or an index (`xs[i] = ...`), names where
+  each extra effect comes from, for example `The lambda carries 'mutation'
+  from assigning captured variable 'sum' at 5:9`. Codes, locations and the
+  existing message text are unchanged; the cause is appended.
 - `geno doc` shows the effects the checker inferred for a function that
   declares none, under its signature: `Inferred pure` or `Inferred with io`,
   as editor hover does ([#247](https://github.com/davidiach/geno-lang/issues/247),

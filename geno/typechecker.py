@@ -3646,7 +3646,13 @@ class TypeChecker(ExhaustivenessMixin):
                 if not self._types_strictly_compatible(expected_type, default_type):
                     self._error(
                         f"Default value type mismatch for '{param.name}': "
-                        f"expected {expected_type}, got {default_type}",
+                        f"expected {expected_type}, got {default_type}"
+                        + self._lambda_effect_cause(
+                            expected_type,
+                            default_type,
+                            param.default_value,
+                            self.global_env,
+                        ),
                         param.default_value.location,
                     )
 
@@ -4182,13 +4188,15 @@ class TypeChecker(ExhaustivenessMixin):
         return dict(_first_effect_causes(origins, effects))
 
     def _lambda_effect_cause(
-        self, expected: Type, actual: Type, value: Expression, env: TypeEnv
+        self, expected: Type, actual: Type, value: Expression | None, env: TypeEnv
     ) -> str:
         """Why a lambda carries effects the function type it must match lacks.
 
         For an E300 where *value*, a lambda, has type *actual* and the context
         expects *expected*: the first site in the lambda's body that charges
-        each extra effect, as text to append, or "".
+        each extra effect, as text to append, or "". *value* is None where
+        the value was not written as an expression, as for a pipeline stage
+        that receives the previous stage's result.
         """
         if not (
             isinstance(value, LambdaExpr)
@@ -4837,6 +4845,15 @@ class TypeChecker(ExhaustivenessMixin):
                 return expected
             return self._apply_substitutions(expected, example_subs)
 
+        def lambda_cause(
+            expected: Type | None, actual: Type, value: Expression | None
+        ) -> str:
+            # Against the type the message shows, as for a call argument.
+            wanted = shown(expected)
+            if wanted is None:
+                return ""
+            return self._lambda_effect_cause(wanted, actual, value, self.global_env)
+
         for ex in defn.specs.examples:
             example_subs = {} if type_params else None
             # Check input expression type
@@ -4866,7 +4883,8 @@ class TypeChecker(ExhaustivenessMixin):
                     pass
                 elif not example_compatible(param_types[0], input_type):
                     self._error(
-                        f"Example input type mismatch: expected {shown(param_types[0])}, got {input_type}",
+                        f"Example input type mismatch: expected {shown(param_types[0])}, got {input_type}"
+                        + lambda_cause(param_types[0], input_type, ex.input_expr),
                         ex.input_expr.location,
                     )
             elif total_count > 1:
@@ -4887,7 +4905,14 @@ class TypeChecker(ExhaustivenessMixin):
                         ):
                             if not example_compatible(expected, actual):
                                 self._error(
-                                    f"Example input {i + 1} type mismatch: expected {shown(expected)}, got {actual}",
+                                    f"Example input {i + 1} type mismatch: expected {shown(expected)}, got {actual}"
+                                    + lambda_cause(
+                                        expected,
+                                        actual,
+                                        ex.input_expr.elements[i]
+                                        if isinstance(ex.input_expr, TupleExpr)
+                                        else None,
+                                    ),
                                     ex.input_expr.location,
                                 )
                 else:
@@ -4897,7 +4922,10 @@ class TypeChecker(ExhaustivenessMixin):
                     if required_count <= 1 <= total_count:
                         if not example_compatible(param_types[0], input_type):
                             self._error(
-                                f"Example input type mismatch: expected {shown(param_types[0])}, got {input_type}",
+                                f"Example input type mismatch: expected {shown(param_types[0])}, got {input_type}"
+                                + lambda_cause(
+                                    param_types[0], input_type, ex.input_expr
+                                ),
                                 ex.input_expr.location,
                             )
                     else:
@@ -4918,7 +4946,8 @@ class TypeChecker(ExhaustivenessMixin):
                 output_type = self._check_expression(ex.output_expr, self.global_env)
                 if not example_compatible(return_type, output_type):  # type: ignore[arg-type]
                     self._error(
-                        f"Example output type mismatch: expected {shown(return_type)}, got {output_type}",
+                        f"Example output type mismatch: expected {shown(return_type)}, got {output_type}"
+                        + lambda_cause(return_type, output_type, ex.output_expr),
                         ex.output_expr.location,
                     )
             generic = self._generic_signature(defn, None)
@@ -5523,7 +5552,8 @@ class TypeChecker(ExhaustivenessMixin):
         self._record_expected_runtime_type(stmt.value, var_type)
         if not self._types_strictly_compatible(var_type, value_type):
             self._error(
-                f"Type mismatch in assignment: expected {var_type}, got {value_type}",
+                f"Type mismatch in assignment: expected {var_type}, got {value_type}"
+                + self._lambda_effect_cause(var_type, value_type, stmt.value, env),
                 stmt.location,
             )
 
@@ -5572,7 +5602,10 @@ class TypeChecker(ExhaustivenessMixin):
                 target_type.element_type, value_type
             ):
                 self._error(
-                    f"Type mismatch: expected {target_type.element_type}, got {value_type}",
+                    f"Type mismatch: expected {target_type.element_type}, got {value_type}"
+                    + self._lambda_effect_cause(
+                        target_type.element_type, value_type, stmt.value, env
+                    ),
                     stmt.location,
                 )
         elif isinstance(target_type, VecType):
@@ -5583,7 +5616,10 @@ class TypeChecker(ExhaustivenessMixin):
                 target_type.element_type, value_type
             ):
                 self._error(
-                    f"Type mismatch: expected {target_type.element_type}, got {value_type}",
+                    f"Type mismatch: expected {target_type.element_type}, got {value_type}"
+                    + self._lambda_effect_cause(
+                        target_type.element_type, value_type, stmt.value, env
+                    ),
                     stmt.location,
                 )
         elif isinstance(target_type, MutableMapType):
@@ -5595,7 +5631,10 @@ class TypeChecker(ExhaustivenessMixin):
             self._record_expected_runtime_type(stmt.value, target_type.value_type)
             if not self._types_strictly_compatible(target_type.value_type, value_type):
                 self._error(
-                    f"Map value type mismatch: expected {target_type.value_type}, got {value_type}",
+                    f"Map value type mismatch: expected {target_type.value_type}, got {value_type}"
+                    + self._lambda_effect_cause(
+                        target_type.value_type, value_type, stmt.value, env
+                    ),
                     stmt.location,
                 )
         else:
@@ -5681,7 +5720,10 @@ class TypeChecker(ExhaustivenessMixin):
         if not self._types_strictly_compatible(expected_field_type, value_type):
             self._error(
                 f"Type mismatch: field '{stmt.field_name}' expects "
-                f"{expected_field_type}, got {value_type}",
+                f"{expected_field_type}, got {value_type}"
+                + self._lambda_effect_cause(
+                    expected_field_type, value_type, stmt.value, env
+                ),
                 stmt.location,
             )
 
@@ -6532,7 +6574,8 @@ class TypeChecker(ExhaustivenessMixin):
         for i, t in enumerate(elem_types):
             if not self._types_compatible(elem_type, t):
                 self._error(
-                    f"List element type mismatch: expected {elem_type}, got {t}",
+                    f"List element type mismatch: expected {elem_type}, got {t}"
+                    + self._lambda_effect_cause(elem_type, t, expr.elements[i], env),
                     expr.elements[i].location,
                 )
 
@@ -6605,7 +6648,8 @@ class TypeChecker(ExhaustivenessMixin):
                 )
             if not self._types_compatible(value_type, v_type):
                 self._error(
-                    f"Map value type mismatch: expected {value_type}, got {v_type}",
+                    f"Map value type mismatch: expected {value_type}, got {v_type}"
+                    + self._lambda_effect_cause(value_type, v_type, entry.value, env),
                     entry.value.location,
                 )
             literal = _literal_key(entry.key)
@@ -8068,7 +8112,10 @@ class TypeChecker(ExhaustivenessMixin):
             self._record_expected_runtime_type(value_expr, expected_type)
             if not self._types_strictly_compatible(expected_type, value_type):
                 self._error(
-                    f"Field '{field_name}' expects {expected_type}, got {value_type}",
+                    f"Field '{field_name}' expects {expected_type}, got {value_type}"
+                    + self._lambda_effect_cause(
+                        expected_type, value_type, value_expr, env
+                    ),
                     value_expr.location,
                 )
 
@@ -8136,6 +8183,9 @@ class TypeChecker(ExhaustivenessMixin):
     def _check_pipeline(self, expr: Pipeline, env: TypeEnv) -> Type:
         """Type check a pipeline expression."""
         current_type = self._check_expression(expr.initial, env)
+        # The expression the piped value is written as: only the first stage
+        # receives one; a later stage receives what the stage before returns.
+        piped_value: Expression | None = expr.initial
 
         for stage in expr.stages:
             func_type = self._check_expression(stage.function, env)
@@ -8176,6 +8226,7 @@ class TypeChecker(ExhaustivenessMixin):
                     ErrorCode.TYPE_WRONG_ARITY,
                 )
                 current_type = func_type.return_type
+                piped_value = None
                 continue
 
             if placeholder_positions:
@@ -8189,12 +8240,18 @@ class TypeChecker(ExhaustivenessMixin):
                                 expected_piped_type, subs
                             )
                             self._error(
-                                f"Pipeline type mismatch: function expects {resolved}, got {current_type}",
+                                f"Pipeline type mismatch: function expects {resolved}, got {current_type}"
+                                + self._lambda_effect_cause(
+                                    resolved, current_type, piped_value, env
+                                ),
                                 stage.location,
                             )
                     elif not self._types_compatible(expected_piped_type, current_type):
                         self._error(
-                            f"Pipeline type mismatch: function expects {expected_piped_type}, got {current_type}",
+                            f"Pipeline type mismatch: function expects {expected_piped_type}, got {current_type}"
+                            + self._lambda_effect_cause(
+                                expected_piped_type, current_type, piped_value, env
+                            ),
                             stage.location,
                         )
             else:
@@ -8205,12 +8262,18 @@ class TypeChecker(ExhaustivenessMixin):
                     ):
                         resolved = self._apply_substitutions(expected_piped_type, subs)
                         self._error(
-                            f"Pipeline type mismatch: function expects {resolved}, got {current_type}",
+                            f"Pipeline type mismatch: function expects {resolved}, got {current_type}"
+                            + self._lambda_effect_cause(
+                                resolved, current_type, piped_value, env
+                            ),
                             stage.location,
                         )
                 elif not self._types_compatible(expected_piped_type, current_type):
                     self._error(
-                        f"Pipeline type mismatch: function expects {expected_piped_type}, got {current_type}",
+                        f"Pipeline type mismatch: function expects {expected_piped_type}, got {current_type}"
+                        + self._lambda_effect_cause(
+                            expected_piped_type, current_type, piped_value, env
+                        ),
                         stage.location,
                     )
 
@@ -8278,6 +8341,7 @@ class TypeChecker(ExhaustivenessMixin):
                 if use_subs and subs
                 else func_type.return_type
             )
+            piped_value = None
 
         return current_type
 
