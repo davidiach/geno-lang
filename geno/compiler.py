@@ -2645,6 +2645,19 @@ class Compiler(BaseCompiler, ASTVisitor):
         self._writeln(f"if {name}.bit_length() > _MAX_INTEGER_BITS: _int_oob({name})")
 
     def _compile_assign_statement(self, stmt: AssignStatement) -> None:
+        item = self._copy_elision_plan.in_place_append_item(stmt)
+        if item is not None:
+            name = self._compiled_identifier_name(stmt.target)
+            # Evaluate the argument exactly once, even when the list is full.
+            temp = self._fresh_temp()
+            self._writeln(f"{temp} = {self._compile_call_argument(item)}")
+            self._trace_candidate("_list_size_exceeded", stmt.value.location)
+            self._writeln(
+                f"if len({name}) >= _MAX_COLLECTION_SIZE: "
+                f"_list_size_exceeded(len({name}) + 1)"
+            )
+            self._writeln(f"{name}.append({temp})")
+            return
         expected_type = getattr(stmt, "_expected_runtime_type", None)
         if not self._expected_runtime_type_is_float(expected_type):
             stmt_form = self._try_stmt_form_int_rhs(stmt.value)
@@ -3871,7 +3884,7 @@ class Compiler(BaseCompiler, ASTVisitor):
                 if not all_simple and self._in_comprehension_iterable:
                     return None
                 list_value = self._compile_expr(list_expr)
-                item_value = self._compile_expr(item_expr)
+                item_value = self._compile_call_argument(item_expr)
                 if all_simple:
                     return (
                         f"(({list_value} + [{item_value}])"

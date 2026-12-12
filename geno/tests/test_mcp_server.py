@@ -23,6 +23,7 @@ from geno.mcp_server import (
     GenoMcpServer,
     McpServerConfig,
 )
+from geno.workspace_boundary import project_ancestors, project_workspace
 
 VALID_SOURCE = """\
 /// Double an integer.
@@ -711,3 +712,18 @@ class TestStdioTransportAndCli:
         )
         assert proc.returncode == 1
         assert "does not exist" in proc.stderr
+
+
+def test_project_search_scopes_are_inclusive_and_restore_on_exit(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path.resolve()
+    project_dir = root / "example"
+    package_dir = project_dir / "nested"
+    assert list(project_ancestors(package_dir))[:3] == [package_dir, project_dir, root]
+    with project_workspace(root):
+        assert list(project_ancestors(package_dir)) == [package_dir, project_dir, root]
+        with project_workspace(project_dir):
+            assert list(project_ancestors(package_dir)) == [package_dir, project_dir]
+        assert list(project_ancestors(package_dir))[-1] == root
+    assert list(project_ancestors(package_dir))[-1] == Path(root.anchor)

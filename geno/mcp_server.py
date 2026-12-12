@@ -62,6 +62,7 @@ from .test_runner import (
     run_project_test_suite,
     run_test_suite,
 )
+from .workspace_boundary import project_workspace
 
 SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = (
     "2025-06-18",
@@ -860,7 +861,7 @@ class GenoMcpServer:
             candidate = self.root / candidate
         try:
             resolved = candidate.resolve(strict=False)
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             raise _ToolInputError(f"Cannot resolve path {raw_path!r}: {exc}") from exc
         if not resolved.is_relative_to(self.root):
             raise _ToolInputError(
@@ -869,6 +870,12 @@ class GenoMcpServer:
         if require_exists and not resolved.exists():
             raise _ToolInputError(f"Path not found: {raw_path}")
         return resolved
+
+    def _workspace_files(self, path: Path) -> list[Path]:
+        """Validate expanded directory inputs before the first read or write."""
+        return list(
+            dict.fromkeys(self._resolve_path(str(p)) for p in discover_files(path))
+        )
 
     def _display_path(self, path: Path) -> str:
         try:
@@ -1102,6 +1109,7 @@ class GenoMcpServer:
         sandbox_config: Any,
         property_config: PropertyConfig | None,
         backend: str,
+        isolated_source: bool = False,
     ) -> SuiteResult | BackendComparison:
         if backend == "all":
             suites = {
@@ -1112,6 +1120,7 @@ class GenoMcpServer:
                     sandbox_config=sandbox_config,
                     property_config=None,
                     backend=name,
+                    isolated_source=isolated_source,
                 )
                 for name in REAL_BACKENDS
             }
@@ -1139,7 +1148,11 @@ class GenoMcpServer:
                 backend=backend,
             )
 
-        files = discover_files(target_path)
+        files = (
+            discover_files(target_path)
+            if isolated_source
+            else self._workspace_files(target_path)
+        )
         if not files:
             raise _ToolInputError(
                 f"No .geno files found in '{self._display_path(target_path)}'"
@@ -1196,14 +1209,16 @@ class GenoMcpServer:
             with tempfile.TemporaryDirectory(prefix="geno-mcp-test-") as tmp_dir:
                 main_file = Path(tmp_dir) / "Main.geno"
                 main_file.write_text(source, encoding="utf-8")
-                outcome = self._run_tests_for_target(
-                    main_file,
-                    filter_pattern=filter_pattern,
-                    target_name=target_name,
-                    sandbox_config=sandbox_config,
-                    property_config=property_config,
-                    backend=backend,
-                )
+                with project_workspace(main_file.parent):
+                    outcome = self._run_tests_for_target(
+                        main_file,
+                        filter_pattern=filter_pattern,
+                        target_name=target_name,
+                        sandbox_config=sandbox_config,
+                        property_config=property_config,
+                        backend=backend,
+                        isolated_source=True,
+                    )
         else:
             assert raw_path is not None
             resolved = self._resolve_path(raw_path)
@@ -1246,7 +1261,7 @@ class GenoMcpServer:
         if write and self.read_only:
             raise _ToolInputError("Refusing to write files in read-only mode")
         resolved = self._resolve_path(raw_path)
-        files = [resolved] if resolved.is_file() else discover_files(resolved)
+        files = [resolved] if resolved.is_file() else self._workspace_files(resolved)
         if not files:
             raise _ToolInputError(f"No .geno files found in '{raw_path}'")
 
@@ -1416,7 +1431,10 @@ class GenoMcpServer:
         # corrupt the JSON-RPC framing on stdout.
         stdout_sink = io.StringIO()
         try:
-            with contextlib.redirect_stdout(stdout_sink):
+            with (
+                contextlib.redirect_stdout(stdout_sink),
+                project_workspace(self.root),
+            ):
                 payload = handler(raw_args)
         except _ToolInputError as exc:
             return _jsonrpc_result(

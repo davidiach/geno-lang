@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, List
 
+from .workspace_boundary import project_ancestors
+
 if TYPE_CHECKING:
     from .manifest import Manifest
 
@@ -352,7 +354,7 @@ def _find_project_root(start: Path) -> Path | None:
     current = start.resolve()
     if current.is_file():
         current = current.parent
-    for parent in [current, *current.parents]:
+    for parent in project_ancestors(current):
         if (parent / "geno.toml").exists():
             return parent
     return None

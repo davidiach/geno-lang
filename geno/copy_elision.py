@@ -35,9 +35,10 @@ holds:
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass, field, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 
 from .ast_nodes import (
+    AssignStatement,
     AwaitExpr,
     BooleanLiteral,
     ConstructorCall,
@@ -65,6 +66,7 @@ from .ast_nodes import (
     TypeDef,
     TypeIdentifier,
 )
+from .mutation_ownership import owned_list_appends
 from .types import (
     AnyType,
     ArrayType,
@@ -140,6 +142,7 @@ class CopyElisionPlan:
     type_aliases: dict[str, tuple[TypeAlias, ...]] = field(default_factory=dict)
     aliased_import_names: frozenset[str] = frozenset()
     pure_leaf_functions: frozenset[int] = frozenset()
+    owned_appends: dict[int, Expression] = field(default_factory=dict)
 
     @classmethod
     def conservative(cls) -> CopyElisionPlan:
@@ -168,6 +171,7 @@ class CopyElisionPlan:
         has_unknown_field_write = False
         has_untyped_index_writes = False
         mutated_user_types: set[str] = set()
+        owned_appends: dict[int, Expression] = {}
 
         for program in program_list:
             for defn in program.definitions:
@@ -187,7 +191,9 @@ class CopyElisionPlan:
             if isinstance(node, dict):
                 stack.extend(node.values())
                 continue
-            if isinstance(node, FieldAssignStatement):
+            if isinstance(node, FunctionDef):
+                owned_appends.update(owned_list_appends(node))
+            elif isinstance(node, FieldAssignStatement):
                 has_field_writes = True
                 target_type = getattr(node.target, "_resolved_type", None)
                 if isinstance(target_type, UserType):
@@ -218,6 +224,7 @@ class CopyElisionPlan:
             type_aliases={k: tuple(v) for k, v in type_aliases_map.items()},
             aliased_import_names=frozenset(aliased_import_names),
             pure_leaf_functions=frozenset(),
+            owned_appends=owned_appends,
         )
         if not has_field_writes and not has_untyped_index_writes:
             return plan
@@ -228,16 +235,14 @@ class CopyElisionPlan:
                 if isinstance(defn, FunctionDef) and _is_pure_leaf_function(defn, plan):
                     pure_leaves.add(id(defn))
 
-        return cls(
-            has_field_writes=plan.has_field_writes,
-            has_unknown_field_write=plan.has_unknown_field_write,
-            has_untyped_index_writes=plan.has_untyped_index_writes,
-            mutated_user_types=plan.mutated_user_types,
-            type_defs=plan.type_defs,
-            type_aliases=plan.type_aliases,
-            aliased_import_names=plan.aliased_import_names,
-            pure_leaf_functions=frozenset(pure_leaves),
-        )
+        return replace(plan, pure_leaf_functions=frozenset(pure_leaves))
+
+    def in_place_append_item(self, stmt: AssignStatement) -> Expression | None:
+        """A private list still needs its usual snapshot for mutable records."""
+        item = self.owned_appends.get(id(stmt))
+        if item is None or self.needs_copy(stmt.value, mutable_binding=True):
+            return None
+        return item
 
     @property
     def has_any_value_writes(self) -> bool:

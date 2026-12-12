@@ -12,22 +12,39 @@ geno mcp --root /path/to/project
 geno mcp --root /path/to/project --read-only
 ```
 
-### MCP Client Configuration
+### Codex CLI
 
-Add Geno to any stdio MCP client configuration (Claude Code, Codex, Cursor, or Antigravity):
+Install a Geno build that includes `geno mcp` (it is not in Geno 0.7.0).
+From the activated environment where you installed it:
+
+```bash
+geno init hello-geno
+cd hello-geno
+codex mcp add geno -- "$(command -v geno)" mcp --root "$PWD" --read-only
+codex mcp list
+```
+
+Open Codex in that project and ask it to use `geno_check` on `Main.geno` and
+`geno_test` on the project. Read-only mode still allows Codex to propose an
+edit; it does not let the Geno server apply file edits.
+
+### Other MCP clients
+
+For clients that use a JSON `mcpServers` configuration, set an absolute
+executable and project path:
 
 ```json
 {
   "mcpServers": {
     "geno": {
-      "command": "geno",
-      "args": ["mcp", "--root", "."]
+      "command": "/absolute/venv/bin/geno",
+      "args": ["mcp", "--root", "/absolute/project", "--read-only"]
     }
   }
 }
 ```
 
-Pass `"--read-only"` in `args` to guarantee the server never writes files on disk.
+The read-only flag prevents MCP formatting and fix requests from changing source files.
 
 ## Tools
 
@@ -52,7 +69,7 @@ The server exposes packaged Geno metadata via `resources/list` and `resources/re
 
 ## Security Boundaries
 
-- **Workspace confinement:** Every `path` argument is resolved against `--root` (default: current working directory). Relative traversals (`..`), external absolute paths, symlinks targeting outside `--root`, and NUL bytes are rejected.
+- **Workspace confinement:** Every `path` argument is resolved against `--root` (default: current working directory). Project discovery stops at that root, including for imports and package locks. Paths that resolve outside the root (including through symlinks) and NUL bytes are rejected.
 - **Explicit writes:** `geno_fix` and `geno_fmt` preview changes in memory by default (`write: false`). Passing `--read-only` refuses all disk writes.
 - **Sandboxed tests:** `geno_test` runs under Geno's sandboxed test defaults with capped timeouts (`<= 30s`) and step/trial ceilings, and never grants `ffi`.
 - **Stream isolation:** Tool execution redirects `sys.stdout` internally so program output cannot corrupt JSON-RPC framing. Both newline-delimited JSON-RPC 2.0 and `Content-Length`-framed stdio streams are supported, capped at 10 MiB per message.
