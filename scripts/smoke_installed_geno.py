@@ -18,10 +18,13 @@ under ``python -O`` / ``PYTHONOPTIMIZE=1``.
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+from smoke_clean_install import _smoke_mcp
 
 import geno
 import geno.package_index as package_index
@@ -138,6 +141,11 @@ def main() -> None:
     _assert_target_metadata_available()
     _assert_cli_entrypoint_runs()
     _assert_stdlib_import_compiles_to_js()
+    executable = shutil.which("geno", path=str(Path(sys.executable).parent))
+    if executable is None:
+        raise RuntimeError("The installed Geno console script was not found")
+    with tempfile.TemporaryDirectory(prefix="geno-installed-mcp-") as tmp:
+        _smoke_mcp([executable], Path(tmp))
     print(f"Installed Geno smoke passed: {geno.__version__}")
 
 

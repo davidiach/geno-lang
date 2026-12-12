@@ -83,7 +83,6 @@ jobs:
         python -m pip install --require-hashes -r requirements.lock
         python -m pip install --no-deps dist/*.whl
         python scripts/smoke_installed_geno.py
-        python -I scripts/smoke_clean_install.py --mcp
 
     - name: Smoke test sdist
       run: |
@@ -93,7 +92,6 @@ jobs:
         python -m pip install --require-hashes -r requirements-release.lock
         python -m pip install --no-deps --no-build-isolation dist/*.tar.gz
         python scripts/smoke_installed_geno.py
-        python -I scripts/smoke_clean_install.py --mcp
 
     - name: Upload tested distributions
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -158,4 +156,3 @@ jobs:
           exit 1
         fi
         python scripts/smoke_installed_geno.py
-        python -I scripts/smoke_clean_install.py --mcp
