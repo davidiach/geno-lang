@@ -106,7 +106,8 @@ code easier to constrain, validate, and ship.
 | Browser app | `geno build -o dist/` | Beta | Produces static HTML/JS artifacts with browser-specific capabilities |
 | Hosted runtime | `geno serve` | Beta | Provides an HTTP API with isolated execution, auth, rate limiting, and metrics |
 
-Package management, the LSP and VS Code extension, the formatter, and the
+The parser, typechecker, test runner, docs generator, formatter (`geno fmt`),
+and LSP server are stable. Package management, the VS Code extension, and the
 self-hosted frontend are experimental. See [Supported Targets](docs/SUPPORTED_TARGETS.md)
 and the [Maturity Matrix](docs/MATURITY.md) for the detailed contract.
 

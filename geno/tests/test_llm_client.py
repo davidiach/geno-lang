@@ -26,10 +26,28 @@ def _anthropic_response(text: str = "ok") -> SimpleNamespace:
     )
 
 
-def _openai_response(text: str = "ok") -> SimpleNamespace:
+def _openai_response(text: str = "ok", finish_reason: str = "stop") -> SimpleNamespace:
     return SimpleNamespace(
-        choices=[SimpleNamespace(message=SimpleNamespace(content=text))],
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(content=text),
+                finish_reason=finish_reason,
+            )
+        ],
         usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+    )
+
+
+def _gemini_response(
+    text: str = "ok", finish_reason: object = "STOP"
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        text=text,
+        candidates=[SimpleNamespace(finish_reason=finish_reason)],
+        usage_metadata=SimpleNamespace(
+            prompt_token_count=12,
+            candidates_token_count=7,
+        ),
     )
 
 
@@ -41,6 +59,18 @@ class _RecordingEndpoint:
         self.calls: list[dict] = []
 
     def create(self, **kwargs: object) -> SimpleNamespace:
+        self.calls.append(kwargs)
+        return self.response
+
+
+class _RecordingGeminiModels:
+    """Record keyword arguments passed to google-genai models.generate_content()."""
+
+    def __init__(self, response: SimpleNamespace) -> None:
+        self.response = response
+        self.calls: list[dict] = []
+
+    def generate_content(self, **kwargs: object) -> SimpleNamespace:
         self.calls.append(kwargs)
         return self.response
 
@@ -65,10 +95,14 @@ def _install_fake_openai(
     return endpoint
 
 
-def _install_fake_genai(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
-    module = SimpleNamespace(configure=lambda **kwargs: None)
+def _install_fake_genai(
+    monkeypatch: pytest.MonkeyPatch, response: SimpleNamespace | None = None
+) -> _RecordingGeminiModels:
+    endpoint = _RecordingGeminiModels(response or _gemini_response())
+    client = SimpleNamespace(models=endpoint)
+    module = SimpleNamespace(Client=lambda: client)
     monkeypatch.setattr(llm_client, "genai", module)
-    return module
+    return endpoint
 
 
 class TestCreateClient:
@@ -80,7 +114,8 @@ class TestCreateClient:
         assert isinstance(create_client("claude-sonnet-4-6"), AnthropicClient)
         assert isinstance(create_client("gpt-5.4"), OpenAIClient)
         assert isinstance(create_client("o3-mini"), OpenAIClient)
-        assert isinstance(create_client("gemini-2.5-pro"), GeminiClient)
+        assert isinstance(create_client("o4-mini"), OpenAIClient)
+        assert isinstance(create_client("gemini-3.1-pro"), GeminiClient)
 
     def test_unknown_model_raises(self) -> None:
         with pytest.raises(ValueError, match="Unknown model provider"):
@@ -92,6 +127,10 @@ class TestCreateClient:
         monkeypatch.setattr(llm_client, "anthropic", None)
         with pytest.raises(ImportError, match="anthropic package required"):
             create_client("claude-sonnet-4-6")
+
+        monkeypatch.setattr(llm_client, "genai", None)
+        with pytest.raises(ImportError, match="google-genai package required"):
+            create_client("gemini-3.1-pro")
 
 
 class TestAnthropicRequestParams:
@@ -234,7 +273,9 @@ class TestOpenAIRequestParams:
         assert call["max_completion_tokens"] == 2048
         assert "max_tokens" not in call
 
-    @pytest.mark.parametrize("model", ["gpt-5.4", "gpt-5.5", "o1-preview", "o3-mini"])
+    @pytest.mark.parametrize(
+        "model", ["gpt-5.4", "gpt-5.5", "o1-preview", "o3-mini", "o4-mini"]
+    )
     def test_temperature_omitted_for_reasoning_models(
         self, monkeypatch: pytest.MonkeyPatch, model: str
     ) -> None:
@@ -256,3 +297,93 @@ class TestOpenAIRequestParams:
 
         (call,) = endpoint.calls
         assert call["temperature"] == 0.0
+
+    def test_detailed_reply_reports_finish_reason_and_tokens(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _install_fake_openai(
+            monkeypatch, _openai_response(text="def f():", finish_reason="length")
+        )
+        client = OpenAIClient()
+
+        generation = client.generate_detailed("gpt-5.4", "prompt", "python")
+
+        assert generation == Generation(
+            text="def f():",
+            stop_reason="length",
+            input_tokens=10,
+            output_tokens=5,
+        )
+
+
+class TestGeminiRequestParams:
+    def test_uses_google_genai_models_generate_content(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        endpoint = _install_fake_genai(monkeypatch, _gemini_response("ok"))
+        client = GeminiClient()
+
+        assert client.generate("gemini-3.1-pro", "prompt", "geno") == "ok"
+
+        (call,) = endpoint.calls
+        assert call["model"] == "gemini-3.1-pro"
+        assert call["contents"] == "prompt"
+        assert call["config"]["max_output_tokens"] == 2048
+        assert call["config"]["temperature"] == 0.0
+        assert "Geno" in call["config"]["system_instruction"]
+
+    def test_detailed_reply_extracts_enum_finish_reason_and_tokens(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        enum_reason = SimpleNamespace(name="MAX_TOKENS")
+        _install_fake_genai(
+            monkeypatch,
+            _gemini_response(text="func f(", finish_reason=enum_reason),
+        )
+        client = GeminiClient()
+
+        generation = client.generate_detailed("gemini-3.1-pro", "prompt", "geno")
+
+        assert generation == Generation(
+            text="func f(",
+            stop_reason="MAX_TOKENS",
+            input_tokens=12,
+            output_tokens=7,
+        )
+        assert client.cache_stats.input_tokens == 12
+        assert client.cache_stats.output_tokens == 7
+        assert client.cache_stats.requests == 1
+
+
+class TestProviderOutcomeClassification:
+    @pytest.mark.parametrize(
+        ("stop_reason", "expected"),
+        [
+            ("refusal", "refused"),
+            ("content_filter", "refused"),
+            ("SAFETY", "refused"),
+            ("PROHIBITED_CONTENT", "refused"),
+            ("max_tokens", "truncated"),
+            ("length", "truncated"),
+            ("MAX_TOKENS", "truncated"),
+            ("stop", "ok"),
+            ("STOP", "ok"),
+        ],
+    )
+    def test_generation_outcome_maps_provider_stop_reasons(
+        self, stop_reason: str, expected: str
+    ) -> None:
+        from experiment.runner import GenerationResult, _generation_outcome
+
+        gen = GenerationResult(
+            model="test",
+            problem_id="PROB-001",
+            language="geno",
+            trial=1,
+            prompt="p",
+            raw_response="code",
+            extracted_code="func f() -> Int\nend func",
+            generation_time_ms=1.0,
+            stop_reason=stop_reason,
+        )
+        assert _generation_outcome(gen) == expected

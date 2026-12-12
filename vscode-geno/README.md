@@ -7,13 +7,14 @@ Syntax highlighting and error diagnostics for the [Geno](https://github.com/davi
 ## Features
 
 - **Syntax highlighting** for `.geno` files (keywords, types, strings, comments, operators)
-- **Error diagnostics** — runs `geno check` on save and shows errors inline
-- **Code snippets** for common patterns (func, if, match, type, trait, impl, for, while, try)
-- **Comment toggling** and bracket matching
+- **Language server integration (LSP)** — diagnostics with quick fixes, hover types, go-to-definition, receiver method/field completion, signature help, rename, references, and formatting when `geno-lang[lsp]` is installed
+- **Fallback diagnostics** — runs `geno check` on save when the LSP extra is unavailable
+- **Code snippets** for common patterns (`func`, `if`, `match`, `matchres`/`matchresult`, `matchoption`, `type`, `trait`, `impl`, `for`, `while`, `pipe`)
+- **Comment toggling**, bracket matching, and a **Run Geno File** command (`Ctrl+Shift+R` / `Cmd+Shift+R`)
 
 ## Requirements
 
-- [Geno](https://github.com/davidiach/geno-lang) must be installed and available on your PATH (`pip install geno-lang`)
+- [Geno](https://github.com/davidiach/geno-lang) must be installed and available on your PATH (`pip install geno-lang`, or `pip install "geno-lang[lsp]"` for full LSP features)
 
 ## Installation
 

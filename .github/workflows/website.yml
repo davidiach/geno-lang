@@ -1,16 +1,24 @@
 name: website
 
-# Builds website/ (playground bundle, examples, blog) and deploys it to
-# GitHub Pages. Manual only: enable Pages with "GitHub Actions" as the source
-# in the repository settings, then run this workflow.
+# Builds website/ (playground bundle, examples, blog, docs, llms.txt) and
+# deploys it to GitHub Pages on manual dispatch. Pull requests touching website
+# or docs inputs run the build and example verification without deploying.
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - "website/**"
+      - "docs/**"
+      - "CHANGELOG.md"
+      - "geno/_version.py"
+      - ".github/workflows/website.yml"
 
 permissions:
   contents: read
 
 concurrency:
-  group: pages
+  group: website-${{ github.event.pull_request.number || 'pages' }}
   cancel-in-progress: true
 
 jobs:
@@ -30,11 +38,13 @@ jobs:
         run: python website/build.py --verify
       - name: Leave build inputs out of the published site
         run: rm -rf website/README.md website/build.py website/md_render.py website/og-images.cjs website/.gitignore website/_templates website/shared/posts website/shared/examples
-      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+      - if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: website
 
   deploy:
+    if: github.event_name == 'workflow_dispatch'
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10

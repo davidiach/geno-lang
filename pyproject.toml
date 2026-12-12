@@ -16,6 +16,7 @@ authors = [
 keywords = ["programming-language", "llm", "code-generation", "compiler", "type-checker"]
 classifiers = [
     "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
@@ -52,7 +53,7 @@ lsp = [
 llm = [
     "openai>=1.0",
     "anthropic>=0.102.0",
-    "google-generativeai>=0.8",
+    "google-genai>=1.0",
 ]
 
 [project.scripts]
