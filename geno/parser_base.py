@@ -1426,8 +1426,11 @@ class ParserBase:
     def _synchronize_to_definition(self) -> None:
         """Synchronize to the start of the next top-level definition."""
         self._panic_mode = False
+        start = self.pos
 
         while not self._check(TokenType.EOF):
+            if self.pos > start and self._at_extern_keyword():
+                return  # A later `extern func` starts a definition.
             # `end func` closes the definition that failed; stopping at its
             # `func` would report "Expected function name" as a second error.
             if self._current().type in {
@@ -1440,8 +1443,37 @@ class ParserBase:
             } and (
                 self.pos == 0 or self.tokens[self.pos - 1].type is not TokenType.END
             ):
-                return
+                if not self._func_of_failed_extern():
+                    return
             self._advance()
+
+    def _at_extern_keyword(self) -> bool:
+        """At the contextual ``extern`` of ``extern func`` or ``extern async func``."""
+        current = self._current()
+        if current.type is not TokenType.IDENTIFIER or current.value != "extern":
+            return False
+        following = self._peek(1).type
+        return following is TokenType.FUNC or (
+            following is TokenType.ASYNC and self._peek(2).type is TokenType.FUNC
+        )
+
+    def _func_of_failed_extern(self) -> bool:
+        """``func`` of the ``extern func`` (or ``extern async func``) that failed.
+
+        Restarting there would read the extern's ``python "m:f"`` bindings as a
+        function body and report them as a second error. (A later extern is
+        restarted at its ``extern``, before this is reached.)
+        """
+        if not self._check(TokenType.FUNC):
+            return False
+        index = self.pos - 1
+        if index >= 0 and self.tokens[index].type is TokenType.ASYNC:
+            index -= 1
+        return (
+            index >= 0
+            and self.tokens[index].type is TokenType.IDENTIFIER
+            and self.tokens[index].value == "extern"
+        )
 
     # Cross-mixin parse hooks. Concrete implementations live in the parser
     # mixins / Parser class, but declaring them here keeps mypy aware that
