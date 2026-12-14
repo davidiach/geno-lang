@@ -1656,9 +1656,17 @@ class TestDiagnosticLabelPrintedOnce:
             (
                 _NON_EXHAUSTIVE_SOURCE,
                 "Type Error",
-                "Non-exhaustive patterns: missing Triangle(<float>, <float>)",
+                "Non-exhaustive patterns: missing Triangle(<float>, <float>). "
+                "Add an arm for each, as in '| Triangle(_, _) -> ...', "
+                "or a catch-all '| _ -> ...'",
             ),
-            ('let x = "abc\n', "Lexer Error", "Unterminated string literal"),
+            (
+                'let x = "abc\n',
+                "Lexer Error",
+                "Unterminated string literal: a string ends on its line. "
+                'Write \\n for a line break, or use a """triple-quoted""" '
+                "string for text over several lines",
+            ),
             ("func f( -> Int\n", "Parse Error", "Expected parameter name"),
         ],
         ids=["type", "lexer", "parse"],
