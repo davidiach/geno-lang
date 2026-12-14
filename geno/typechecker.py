@@ -760,6 +760,45 @@ _FOREIGN_HINTS = {
 
 
 # A conversion function another language names after its result type.
+# Other languages' type names: the Geno type (when the rewrite is certain)
+# and the hint.
+_FOREIGN_TYPE_HINTS: dict[str, tuple[str, str]] = {
+    "Integer": ("Int", "Geno's integer type is Int"),
+    "Long": ("Int", "Geno's integer type is Int, of any size"),
+    "Short": ("Int", "Geno's integer type is Int"),
+    "Boolean": ("Bool", "Geno's boolean type is Bool"),
+    "Void": ("Unit", "A function that returns nothing returns Unit"),
+    "Double": ("Float", "Geno's floating-point type is Float"),
+    "Decimal": ("", "Geno's floating-point type is Float; Int is exact"),
+    "Number": ("", "Write Int for whole numbers or Float for decimals"),
+    "Char": ("String", "Geno has no character type: a character is a String"),
+    "Str": ("String", "Geno's text type is String"),
+    "Text": ("String", "Geno's text type is String"),
+    "Dict": (
+        "Map",
+        "Geno's dictionary type is Map[K, V] (MutableMap[K, V] to change it in place)",
+    ),
+    "Dictionary": ("Map", "Geno's dictionary type is Map[K, V]"),
+    "HashMap": (
+        "Map",
+        "Geno's dictionary type is Map[K, V] (MutableMap[K, V] to change it in place)",
+    ),
+    "HashSet": ("Set", "Geno's set type is Set[T]"),
+    "Vector": ("Vec", "Geno's growable list is Vec[T]; List[T] is immutable"),
+    "ArrayList": ("Vec", "Geno's growable list is Vec[T]; List[T] is immutable"),
+    "Maybe": ("Option", "Geno's optional type is Option[T], with Some(value) and None"),
+    "Either": (
+        "",
+        "Geno writes Result[T, E], the success type first, with Ok(value) and Err(error)",
+    ),
+    "None": ("Unit", "A function that returns nothing returns Unit"),
+    "Any": ("", "Geno has no Any type: use a type parameter, as in func f[T](x: T)"),
+    "Object": (
+        "",
+        "Geno has no Object type: use a type parameter, as in func f[T](x: T)",
+    ),
+}
+
 _CONVERSION_NAMES = {
     "string": "string",
     "str": "string",
@@ -9854,7 +9893,17 @@ class TypeChecker(ExhaustivenessMixin):
             )
             for declared in self._declared_user_types:
                 known_types.update(declared)
-            hint, fixes = _rename_fixes(name, known_types, type_annot.location)
+            if name in _FOREIGN_TYPE_HINTS:
+                # `Integer`, `Boolean`, `HashMap` (Java, C#, Python, Rust).
+                replacement, hint = _FOREIGN_TYPE_HINTS[name]
+                fixes: tuple[Fix, ...] = (
+                    (replace_fix(type_annot.location, name, replacement),)
+                    if replacement and type_annot.location is not None
+                    else ()
+                )
+                hint = " " + hint
+            else:
+                hint, fixes = _rename_fixes(name, known_types, type_annot.location)
             raise TypeError(
                 f"Unknown type: '{name}'{'.' if hint else ''}{hint}",
                 type_annot.location,

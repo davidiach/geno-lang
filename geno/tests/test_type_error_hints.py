@@ -278,3 +278,54 @@ def test_an_option_compared_with_a_value_names_some() -> None:
     )
     message = geno.check(source).diagnostics[0].message
     assert message.endswith("Compare with Some(value), as in option == Some(5)")
+
+
+@pytest.mark.parametrize(
+    ("annotation", "replacement"),
+    [
+        ("Integer", "Int"),
+        ("Long", "Int"),
+        ("Boolean", "Bool"),
+        ("Double", "Float"),
+        ("Char", "String"),
+        ("Dict[String, Int]", "Map[String, Int]"),
+        ("HashMap[String, Int]", "Map[String, Int]"),
+        ("Vector[Int]", "Vec[Int]"),
+        ("Maybe[Int]", "Option[Int]"),
+    ],
+)
+def test_another_languages_type_name_is_renamed(
+    annotation: str, replacement: str
+) -> None:
+    source = f"func f(x: {annotation}) -> Int\n    example (1) -> 1\n    return 1\nend func\n"
+    diagnostic = geno.check(source).diagnostics[0]
+    assert diagnostic.message.startswith(
+        f"Unknown type: '{annotation.split('[')[0]}'. Geno"
+    )
+    assert len(diagnostic.fixes) == 1
+    assert f"x: {replacement})" in apply_fix(source, diagnostic.fixes[0])
+
+
+@pytest.mark.parametrize(
+    ("annotation", "phrase"),
+    [
+        ("Number", "Int for whole numbers or Float for decimals"),
+        ("Either[String, Int]", "Result[T, E], the success type first"),
+        ("Any", "use a type parameter, as in func f[T](x: T)"),
+        ("Object", "use a type parameter"),
+    ],
+)
+def test_a_type_name_with_no_single_rewrite_names_the_choice(
+    annotation: str, phrase: str
+) -> None:
+    source = f"func f(x: {annotation}) -> Int\n    example (1) -> 1\n    return 1\nend func\n"
+    diagnostic = geno.check(source).diagnostics[0]
+    assert phrase in diagnostic.message
+    assert diagnostic.fixes == ()
+
+
+def test_void_and_none_returns_become_unit() -> None:
+    for name in ("Void", "None"):
+        source = f'func f(x: Int) -> {name} with io\n    example (1) -> ()\n    print("a")\nend func\n'
+        fixed = geno.fix(source)
+        assert "-> Unit with io" in fixed.source

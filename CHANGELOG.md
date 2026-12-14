@@ -54,6 +54,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - W303 warns about a statement after `return`, `break` or `continue` in the
   same block, which never runs. Comparing an Option or a Result with a plain
   value (`o == 5`) suggests `Some(5)` or `Ok(5)`.
+- Other languages' type names name the Geno type. `Integer`, `Long`,
+  `Boolean`, `Double`, `Char`, `Str`, `Void`, `Dict`, `HashMap`, `HashSet`,
+  `Vector`, `ArrayList` and `Maybe` carry a fix to `Int`, `Bool`, `Float`,
+  `String`, `Unit`, `Map`, `Set`, `Vec` or `Option`; `Number`, `Either`,
+  `Any` and `Object` explain the choice instead (`Dict` no longer suggests
+  `List`).
 - An E310 for undeclared effects carries a fix that adds them to the
   function's `with` list (`with io` becomes `with io, fs, http`).
 - Type mismatches name the usual cure. A value where an Option or Result is
