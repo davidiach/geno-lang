@@ -171,8 +171,10 @@ class CheckResult:
 ```
 
 `ok` is true when the program type-checks. `diagnostics` can still hold
-warnings with `Severity.WARNING`, such as W300 for a `let` or `var` that
-redeclares a mutable variable. Warnings are reported only for programs that
+warnings with `Severity.WARNING`: W300 for a `let` or `var` that redeclares a
+mutable variable, W301 for a plain string that interpolates nothing because it
+lacks the `f` prefix, and W302 for `a // b` written as division. W301 and W302
+carry a fix. Warnings are reported only for programs that
 pass, and `check_path()` reports them for the project's own modules, not the
 standard library or installed dependencies.
 

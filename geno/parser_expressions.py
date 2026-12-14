@@ -268,8 +268,10 @@ class ExpressionParserMixin(ParserBase):
                 return left
 
             location = left.location
-            self._advance()
+            operator_token = self._advance()
             operator = operator_text[current_type]
+            if current_type is TokenType.LT:
+                self._reject_diamond_operator(operator_token)
 
             if current_type in comparison_tokens:
                 right = self._parse_nested_infix_expr(precedence + 1)
@@ -820,6 +822,8 @@ class ExpressionParserMixin(ParserBase):
         if current_type is TokenType.IDENTIFIER:
             if current.value == "lambda":
                 self._reject_python_lambda()
+            if current.value == "new":
+                self._reject_new_keyword(current)
             return Identifier(location=location, name=self._advance().value)
 
         if current_type is TokenType.TYPE_IDENTIFIER:

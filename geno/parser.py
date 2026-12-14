@@ -16,6 +16,7 @@ from .ast_nodes import (
     EnsuresClause,
     ExampleClause,
     Expression,
+    FunctionCall,
     FunctionDef,
     Identifier,
     ImplDef,
@@ -739,14 +740,35 @@ class Parser(
 
         if self._check(TokenType.LBRACE):
             # `-> Int {` (C, JavaScript, Rust): Geno blocks have no braces.
-            raise self._error(
+            brace = self._current().location
+            previous = self._token_end(self.tokens[self.pos - 1])
+            fixes: tuple[Fix, ...] = ()
+            if previous.line == brace.line and previous.column <= brace.column:
+                fixes = (
+                    Fix(
+                        "Remove '{'",
+                        (
+                            TextEdit(
+                                previous.line,
+                                previous.column,
+                                brace.line,
+                                brace.column + 1,
+                                "",
+                            ),
+                        ),
+                    ),
+                )
+            raise ParseError(
                 "Geno blocks have no braces: the body follows the signature "
                 "on its own lines and ends with 'end func'",
+                brace,
                 ErrorCode.PARSE_INVALID_SYNTAX,
+                fixes,
             )
 
         # Specification block
         specs = self._parse_spec_block()
+        self._reject_examples_that_call(name, specs)
 
         # Body
         body = self._parse_statement_list()
@@ -1003,6 +1025,43 @@ class Parser(
             location=location,
             default_value=default_value,
         )
+
+    def _reject_examples_that_call(self, name: str, specs: SpecBlock) -> None:
+        """Report `example f(1, 2) -> 3` in `f` (fix: `example (1, 2) -> 3`).
+
+        An example's input is the arguments alone. Written as a call of the
+        function, it would pass the call's result to the function again, and
+        the example would fail with a value nobody expects.
+        """
+        for example in specs.examples:
+            call = example.input_expr
+            if not (
+                isinstance(call, FunctionCall)
+                and isinstance(call.function, Identifier)
+                and call.function.name == name
+                and call.function.location is not None
+            ):
+                continue
+            fixes: tuple[Fix, ...] = ()
+            if all(arg.name is None for arg in call.arguments):
+                fixes = (
+                    replace_fix(
+                        call.function.location,
+                        name,
+                        "",
+                        f"Remove '{name}' before the inputs",
+                    ),
+                )
+            self._record_error(
+                ParseError(
+                    f"An example lists the inputs alone, without the function name: "
+                    f"write example (...) -> output. As written, the example passes "
+                    f"the result of {name}(...) to {name} again",
+                    call.function.location,
+                    ErrorCode.PARSE_INVALID_SYNTAX,
+                    fixes,
+                )
+            )
 
     def _parse_spec_block(self) -> SpecBlock:
         """Parse specification clauses (requires, ensures, example)."""

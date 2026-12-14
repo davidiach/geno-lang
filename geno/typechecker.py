@@ -9,6 +9,7 @@ Verifies type annotations and catches type errors before runtime.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -315,6 +316,19 @@ def _fill_fresh_placeholder_fields(
 def _display_type(type_: Type) -> str:
     """Render a type for a diagnostic, hiding inference placeholder names."""
     return _FRESH_TYPE_VAR_NAME.sub("_", str(type_))
+
+
+def _annotation_example(keyword: str, name: str, inferred: Type) -> str:
+    """``, as in var v: Vec[Int] = ...`` for a value whose elements are unknown.
+
+    Each unknown part of ``inferred`` is shown as Int: the example shows where
+    the annotation goes, not which element type the program needs.
+    """
+    text = _display_type(inferred)
+    example = re.sub(r"\b(?:[A-Z]|_|__\w+)\b", "Int", text)
+    if example == text or "Int" not in example:
+        return ""
+    return f", as in {keyword} {name}: {example} = ..."
 
 
 def _is_numeric(type_: Type) -> bool:
@@ -626,6 +640,18 @@ def _transposition_distance(a: str, b: str, substitution: int = 1) -> int:
 # same arguments: the fix for using the foreign name. Where the Geno name
 # depends on the receiver, the first one the receiver has is used.
 _FOREIGN_NAMES: dict[str, tuple[str, ...]] = {
+    "padStart": ("pad_left",),
+    "padEnd": ("pad_right",),
+    "ljust": ("pad_right",),
+    "rjust": ("pad_left",),
+    "isPresent": ("is_some",),
+    "is_present": ("is_some",),
+    "isDefined": ("is_some",),
+    "get": ("unwrap",),
+    "orElse": ("unwrap_or",),
+    "getOrElse": ("unwrap_or",),
+    "toInt": ("parse_int",),
+    "toFloat": ("parse_float",),
     "len": ("length",),
     "size": ("length",),
     "str": ("to_string",),
@@ -700,6 +726,27 @@ _FOREIGN_NAMES: dict[str, tuple[str, ...]] = {
     "to_int": ("float_to_int", "parse_int"),
     "int": ("float_to_int", "parse_int"),
     "println": ("print",),
+    "index": ("index_of",),
+    "substr": ("substring",),
+    "charAt": ("char_at",),
+    "replaceAll": ("replace",),
+    "replace_all": ("replace",),
+    "isnumeric": ("is_digit",),
+    "isdecimal": ("is_digit",),
+    "sortBy": ("sort_by",),
+    "sort_by_key": ("sort_by",),
+    "groupBy": ("group_by",),
+    "flat": ("flatten",),
+    "flatMap": ("flat_map",),
+    "every": ("all",),
+    "some": ("any",),
+    "foldl": ("fold",),
+    "fold_left": ("fold",),
+    "foldLeft": ("fold",),
+    "unwrapOr": ("unwrap_or",),
+    "isSome": ("is_some",),
+    "isNone": ("is_none",),
+    "toList": ("to_list",),
 }
 
 # Spellings of an absent value in other languages; Geno's is `None`.
@@ -710,6 +757,104 @@ _FOREIGN_HINTS = {
     "pow": "Geno writes powers with '**': a ** b",
     "math_pow": "Geno writes powers with '**': a ** b",
 }
+
+
+# A conversion function another language names after its result type.
+_CONVERSION_NAMES = {
+    "string": "string",
+    "str": "string",
+    "int": "int",
+    "to_int": "int",
+    "integer": "int",
+    "float": "float",
+    "to_float": "float",
+    "double": "float",
+}
+
+
+def _count_noun(count: int, noun: str) -> str:
+    """``1 argument`` or ``2 arguments``."""
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
+
+
+def _iteration_hint(iterable_type: Type) -> str:
+    """How to loop over a value a ``for`` loop cannot iterate directly."""
+    if isinstance(iterable_type, MapType):
+        return (
+            ". Loop over its entries, as in for (key, value) in m.entries() do, "
+            "or over m.keys()"
+        )
+    if isinstance(iterable_type, MutableMapType):
+        return ". Loop over its keys, as in for key in m.keys() do"
+    if isinstance(iterable_type, VecType):
+        return ". Loop over a copy of its elements: for x in v.to_list() do"
+    if isinstance(iterable_type, SetType):
+        return ". Loop over its elements as a list: for x in s.to_list() do"
+    if isinstance(iterable_type, StringType):
+        return ". Loop over its characters: for c in s.to_chars() do"
+    if isinstance(iterable_type, IntType):
+        return ". Loop over a range of numbers: for i in range(0, n) do"
+    return ""
+
+
+# Methods other languages call on a list that Geno spells another way, or
+# not at all: the hint for each.
+_LIST_METHOD_HABITS = {
+    "push": (
+        "A List is immutable: xs.append(value) returns a new list. To grow a "
+        "collection in place, use a Vec (vec_new(), v.push(value))"
+    ),
+    "push_back": (
+        "A List is immutable: xs.append(value) returns a new list. To grow a "
+        "collection in place, use a Vec (vec_new(), v.push(value))"
+    ),
+    "add": (
+        "A List is immutable: xs.append(value) returns a new list. To grow a "
+        "collection in place, use a Vec (vec_new(), v.push(value))"
+    ),
+    "extend": "Join two lists with xs.concat(ys) or xs + ys, which return a new list",
+    "pop": (
+        "A List is immutable: xs.last() reads the last element and "
+        "xs.slice(start: 0, stop: xs.length() - 1) drops it. A Vec has pop"
+    ),
+    "reduce": (
+        "Geno folds with a starting value: "
+        "xs.fold(initial: ..., reducer: fn(acc, x) -> ...)"
+    ),
+    "inject": (
+        "Geno folds with a starting value: "
+        "xs.fold(initial: ..., reducer: fn(acc, x) -> ...)"
+    ),
+    "iter": "A List needs no iterator: call map, filter or fold on it directly",
+    "into_iter": "A List needs no iterator: call map, filter or fold on it directly",
+    "collect": "map and filter already return a List: remove .collect()",
+    "to_list": "It is already a List: remove .to_list()",
+    "forEach": "Loop with for x in xs do ... end for",
+    "for_each": "Loop with for x in xs do ... end for",
+    "each": "Loop with for x in xs do ... end for",
+}
+
+
+def _method_habit_hint(method_name: str, receiver_type: Type) -> str | None:
+    """A hint for a method another language has and this receiver lacks."""
+    if isinstance(receiver_type, ListType):
+        if method_name == "join" and not isinstance(
+            receiver_type.element_type, (StringType, AnyType, TypeVar)
+        ):
+            return (
+                " join needs a List[String]: convert the elements first, as "
+                'in xs.map(to_string).join(", ")'
+            )
+        habit = _LIST_METHOD_HABITS.get(method_name)
+        if habit is not None:
+            return f" {habit}"
+    if isinstance(receiver_type, StringType) and method_name in (
+        "append",
+        "push_str",
+        "concat",
+    ):
+        return ' Strings join with +, as in s + "more", or an f-string'
+    return None
 
 
 def _index_read_hint(target_type: Type, compound_operator: str | None) -> str:
@@ -923,6 +1068,50 @@ def _importable_function_names(source: str) -> list[str]:
         for defn in program.definitions
         if isinstance(defn, FunctionDef) and (not has_exports or defn.exported)
     ]
+
+
+@functools.cache
+def _stdlib_module_names() -> frozenset[str]:
+    """The names of the shipped standard modules (``Math``, ``List``, ...)."""
+    try:
+        return frozenset(
+            path.stem for path in (Path(__file__).parent / "std").glob("*.geno")
+        )
+    except OSError:  # pragma: no cover - unreadable install tree
+        return frozenset()
+
+
+def _suggested_parameter(name: str, param_names: list[str]) -> str | None:
+    """The parameter a misspelled argument name (``fill``) most likely means."""
+    return _closest_name(name, set(param_names)) or next(
+        (
+            param
+            for param in param_names
+            if param.startswith(name) or name.startswith(param)
+        ),
+        None,
+    )
+
+
+def _unknown_parameter(name: str, param_names: list[str]) -> str:
+    """``Unknown parameter name: fill. Did you mean 'fill_char'? ...``."""
+    message = f"Unknown parameter name: {name}."
+    best = _suggested_parameter(name, param_names)
+    if best is not None:
+        message += f" Did you mean '{best}'?"
+    if param_names:
+        message += f" The parameters are {', '.join(param_names)}"
+    return message
+
+
+def _capitalized_module(name: str) -> str | None:
+    """``Math`` for ``math``: a standard module written in lower case."""
+    if not name.islower():
+        return None
+    for module in _stdlib_module_names():
+        if module.lower() == name:
+            return module
+    return None
 
 
 def _stdlib_function_modules() -> dict[str, tuple[str, ...]]:
@@ -5215,7 +5404,8 @@ class TypeChecker(ExhaustivenessMixin):
             ):
                 self._error(
                     f"Cannot infer a concrete type for 'let {stmt.name}' from "
-                    f"{_display_type(actual_type)}; add an explicit type annotation",
+                    f"{_display_type(actual_type)}; add an explicit type annotation"
+                    + _annotation_example("let", stmt.name, actual_type),
                     stmt.location,
                 )
             # Type inference: use the type of the RHS expression
@@ -5264,7 +5454,8 @@ class TypeChecker(ExhaustivenessMixin):
             ):
                 self._error(
                     f"Cannot infer a concrete type for 'let {defn.name}' from "
-                    f"{_display_type(actual_type)}; add an explicit type annotation",
+                    f"{_display_type(actual_type)}; add an explicit type annotation"
+                    + _annotation_example("let", defn.name, actual_type),
                     defn.location,
                 )
             constant_type = actual_type
@@ -5304,7 +5495,8 @@ class TypeChecker(ExhaustivenessMixin):
             ):
                 self._error(
                     f"Cannot infer a concrete type for 'var {stmt.name}' from "
-                    f"{_display_type(actual_type)}; add an explicit type annotation",
+                    f"{_display_type(actual_type)}; add an explicit type annotation"
+                    + _annotation_example("var", stmt.name, actual_type),
                     stmt.location,
                 )
             # Type inference: use the type of the RHS expression
@@ -5531,11 +5723,20 @@ class TypeChecker(ExhaustivenessMixin):
             return
 
         if not env.is_mutable(stmt.target):
+            fixes = self._declare_with_var_fixes(stmt.target, env)
+            # A parameter, loop variable or pattern binding has no `let` to
+            # change: say how to get a variable that can change.
+            hint = (
+                ""
+                if fixes
+                else f". Only a 'var' can be assigned; copy the value into one "
+                f"first, as in var current = {stmt.target}"
+            )
             self._error(
-                f"Cannot assign to immutable variable: {stmt.target}",
+                f"Cannot assign to immutable variable: {stmt.target}{hint}",
                 stmt.location,
                 ErrorCode.TYPE_IMMUTABLE_ASSIGN,
-                self._declare_with_var_fixes(stmt.target, env),
+                fixes,
             )
             return
 
@@ -5556,6 +5757,51 @@ class TypeChecker(ExhaustivenessMixin):
                 + self._lambda_effect_cause(var_type, value_type, stmt.value, env),
                 stmt.location,
             )
+
+    def _conversion_hint(
+        self,
+        name: str,
+        argument: Expression,
+        location: SourceLocation | None,
+        env: TypeEnv,
+    ) -> tuple[str, tuple[Fix, ...]]:
+        """The Geno conversion for ``int(x)``, ``float(x)`` or ``str(x)``.
+
+        Which one depends on what is converted: ``int("42")`` parses and
+        returns an Option, ``int(2.5)`` truncates. Checked quietly, so an
+        error in the argument is reported once, by the caller.
+        """
+        errors_before = len(self.errors)
+        argument_type = self._check_expression(argument, env)
+        del self.errors[errors_before:]
+        target = _CONVERSION_NAMES[name.lower()]
+        if target == "string":
+            replacement = "to_string"
+            fixes = (
+                () if location is None else (replace_fix(location, name, replacement),)
+            )
+            return f" Did you mean '{replacement}'?", fixes
+        if target == "int":
+            if isinstance(argument_type, StringType):
+                return (
+                    " Parse text with parse_int, which returns an Option[Int]: "
+                    "parse_int(s).unwrap_or(0), or match on Some/None",
+                    (),
+                )
+            replacement = "float_to_int" if isinstance(argument_type, FloatType) else ""
+        else:
+            if isinstance(argument_type, StringType):
+                return (
+                    " Parse text with parse_float, which returns an "
+                    "Option[Float]: parse_float(s).unwrap_or(0.0), or match on "
+                    "Some/None",
+                    (),
+                )
+            replacement = "int_to_float" if isinstance(argument_type, IntType) else ""
+        if not replacement:
+            return "", ()
+        fixes = () if location is None else (replace_fix(location, name, replacement),)
+        return f" Did you mean '{replacement}'?", fixes
 
     @staticmethod
     def _declare_with_var_fixes(name: str, env: TypeEnv) -> tuple[Fix, ...]:
@@ -5582,11 +5828,33 @@ class TypeChecker(ExhaustivenessMixin):
             and env.lookup(root_name) is not None
             and not env.is_mutable(root_name)
         ):
+            fixes = self._declare_with_var_fixes(root_name, env)
+            if isinstance(target_type, (ListType, MapType)):
+                # A `var` would not help: these are immutable values.
+                kind = "List" if isinstance(target_type, ListType) else "Map"
+                rebuild = (
+                    "xs.set_at(index: i, value: v)"
+                    if kind == "List"
+                    else "m.insert(key, value)"
+                )
+                hint = (
+                    f". A {kind} is immutable: build a new one with {rebuild}, "
+                    "or keep the elements in a collection that changes in place "
+                    f"({'Array or Vec' if kind == 'List' else 'MutableMap'})"
+                )
+                fixes = ()
+            elif not fixes:
+                hint = (
+                    ". Only a 'var' can be assigned; copy the value into one "
+                    f"first, as in var current = {root_name}"
+                )
+            else:
+                hint = ""
             self._error(
-                f"Cannot assign index on immutable variable: {root_name}",
+                f"Cannot assign index on immutable variable: {root_name}{hint}",
                 stmt.location,
                 ErrorCode.TYPE_IMMUTABLE_ASSIGN,
-                self._declare_with_var_fixes(root_name, env),
+                fixes,
             )
             return
 
@@ -5638,12 +5906,19 @@ class TypeChecker(ExhaustivenessMixin):
                     stmt.location,
                 )
         else:
-            hint = (
-                ": a Map is immutable, so build a new one, as in "
-                "m = m.insert(key, value)"
-                if isinstance(target_type, MapType)
-                else ""
-            )
+            if isinstance(target_type, MapType):
+                hint = (
+                    ": a Map is immutable, so build a new one, as in "
+                    "m = m.insert(key, value)"
+                )
+            elif isinstance(target_type, ListType):
+                hint = (
+                    ": a List is immutable, so build a new one, as in "
+                    "xs = xs.set_at(index: i, value: v), or keep the elements in "
+                    "an Array (array_from_list) or a Vec to change them in place"
+                )
+            else:
+                hint = ""
             self._error(
                 f"Cannot use index assignment on {target_type} "
                 f"(only Array, Vec, MutableMap){hint}",
@@ -5769,7 +6044,9 @@ class TypeChecker(ExhaustivenessMixin):
 
         if not isinstance(iterable_type, (ListType, ArrayType)):
             self._error(
-                f"For loop requires List or Array, got {iterable_type}", stmt.location
+                f"For loop requires List or Array, got {iterable_type}"
+                f"{_iteration_hint(iterable_type)}",
+                stmt.location,
             )
             elem_type: Type = AnyType()
         else:
@@ -6422,6 +6699,20 @@ class TypeChecker(ExhaustivenessMixin):
                 fixes = (replace_fix(expr.location, expr.name, "None"),)
             elif removed:
                 message = f"Undefined variable: {expr.name}.{removed}"
+            elif expr.name == "this":
+                message = (
+                    "Geno has no 'this': a method names its receiver as its first "
+                    "parameter, as in func area(self: Shape) -> Float, and reads "
+                    "its fields as self.width"
+                )
+                if env.lookup("self") is not None:
+                    fixes = (replace_fix(expr.location, "this", "self"),)
+            elif (module := _capitalized_module(expr.name)) is not None:
+                message = (
+                    f"Undefined variable: {expr.name}. Standard modules are "
+                    f"capitalized: import {module}, then write {module}.name(...)"
+                )
+                fixes = (replace_fix(expr.location, expr.name, module),)
             else:
                 hint, fixes = _rename_fixes(
                     expr.name, self._env_names(env), expr.location
@@ -6540,6 +6831,26 @@ class TypeChecker(ExhaustivenessMixin):
                 (replace_fix(expr.location, expr.name, lowercase),),
             )
             return BoolType()
+        if expr.name in _stdlib_module_names() and expr.location is not None:
+            # `Math.sqrt(x)` without `import Math`.
+            self._error(
+                f"Unknown constructor: {expr.name}. {expr.name} is a standard "
+                f"module: add 'import {expr.name}' at the top of the file",
+                expr.location,
+                ErrorCode.TYPE_MISMATCH,
+                (
+                    insert_fix(
+                        f"Add 'import {expr.name}'",
+                        [
+                            (
+                                SourceLocation(1, 1, expr.location.filename),
+                                f"import {expr.name}\n",
+                            )
+                        ],
+                    ),
+                ),
+            )
+            return _ANY_TYPE
         hint, fixes = _rename_fixes(expr.name, self._all_constructors(), expr.location)
         self._error(
             f"Unknown constructor: {expr.name}{'.' if hint else ''}{hint}",
@@ -6920,6 +7231,15 @@ class TypeChecker(ExhaustivenessMixin):
                     and isinstance(right_type, IntType)
                 ):
                     hint = ". To repeat a string, write s.repeat(n)"
+                elif expr.operator == "+" and (
+                    isinstance(left_type, StringType)
+                    or isinstance(right_type, StringType)
+                ):
+                    # `"total: " + n` (JavaScript, Java): Geno converts explicitly.
+                    hint = (
+                        ". Convert the other value with to_string(...), or write "
+                        'an f-string, as in f"total: {n}"'
+                    )
                 self._error(
                     f"Cannot apply '{expr.operator}' to {left_type} and {right_type}: "
                     f"both operands must be numeric (Int or Float)"
@@ -7153,7 +7473,10 @@ class TypeChecker(ExhaustivenessMixin):
 
             if len(arguments) != len(impl_func_type.param_types):
                 self._error(
-                    f"'{method_name}' expects {len(impl_func_type.param_types)} argument(s), but {len(arguments)} were provided",
+                    f"'{method_name}' expects "
+                    f"{_count_noun(len(impl_func_type.param_types), 'argument')}, "
+                    f"but {len(arguments)} {'was' if len(arguments) == 1 else 'were'} "
+                    "given",
                     expr.location,
                     ErrorCode.TYPE_WRONG_ARITY,
                 )
@@ -7204,7 +7527,11 @@ class TypeChecker(ExhaustivenessMixin):
             renamed = _REMOVED_BUILTIN_RENAMES.get(name)
             if renamed is not None and identifier_func.location is not None:
                 fixes = (replace_fix(identifier_func.location, name, renamed),)
-            elif not hint:
+            elif not hint and name in _CONVERSION_NAMES and len(arguments) == 1:
+                hint, fixes = self._conversion_hint(
+                    name, arguments[0].value, identifier_func.location, env
+                )
+            if not hint and not fixes:
                 hint, fixes = _rename_fixes(
                     name, self._env_names(env), identifier_func.location
                 )
@@ -7260,17 +7587,33 @@ class TypeChecker(ExhaustivenessMixin):
             callee_desc = (
                 f"'{func_name_for_defaults}'" if func_name_for_defaults else "function"
             )
+            given = len(arguments)
+            if expr._method_call is not None:
+                # The receiver is written before the dot: count what follows.
+                callee_desc = f"Method '{expr._method_call}'"
+                min_args, max_args, given = min_args - 1, max_args - 1, given - 1
+                after = " after the receiver"
+            else:
+                after = ""
+            hint = ""
+            if func_name_for_defaults == "print" and given > max_args:
+                hint = (
+                    ". print takes one value: build the text with an f-string, "
+                    'as in print(f"{a} {b}")'
+                )
             if min_args == max_args:
                 self._error(
-                    f"{callee_desc} expects {max_args} argument(s), "
-                    f"but {len(arguments)} were provided",
+                    f"{callee_desc} expects {_count_noun(max_args, 'argument')}"
+                    f"{after}, but {given} {'was' if given == 1 else 'were'} "
+                    f"given{hint}",
                     expr.location,
                     ErrorCode.TYPE_WRONG_ARITY,
                 )
             else:
                 self._error(
-                    f"{callee_desc} expects {min_args} to {max_args} arguments, "
-                    f"but {len(arguments)} were provided",
+                    f"{callee_desc} expects {min_args} to {max_args} arguments"
+                    f"{after}, but {given} {'was' if given == 1 else 'were'} "
+                    f"given{hint}",
                     expr.location,
                     ErrorCode.TYPE_WRONG_ARITY,
                 )
@@ -7536,6 +7879,9 @@ class TypeChecker(ExhaustivenessMixin):
                         " Geno joins from the list: write parts.join(separator), "
                         'as in words.join(", ")'
                     )
+                special = _method_habit_hint(method_name, receiver_type)
+                if special is not None:
+                    hint, fixes = special, ()
                 self._error(
                     f"Type {_display_type(receiver_type)} has no method "
                     f"'{method_name}'{'.' if hint else ''}{hint}",
@@ -7544,8 +7890,18 @@ class TypeChecker(ExhaustivenessMixin):
                     fixes,
                 )
                 callee._method_error_reported = True
+            errors_before_args = len(self.errors)
             for arg in expr.arguments:
                 self._check_expression(arg.value, env)
+            # With no method there is no parameter type to give a lambda
+            # argument: an error that says so only repeats this one.
+            self.errors[errors_before_args:] = [
+                error
+                for error in self.errors[errors_before_args:]
+                if not str(getattr(error, "message", "")).startswith(
+                    "Cannot infer the type of lambda parameter"
+                )
+            ]
             return _ANY_TYPE
 
         receiver_param = self._first_param_name(chosen)
@@ -7706,6 +8062,11 @@ class TypeChecker(ExhaustivenessMixin):
         for method_name in self.trait_methods:
             if self._receiver_implements(method_name, receiver_type):
                 names.add(method_name)
+        if isinstance(receiver_type, (ListType, StringType, BytesType, ArrayType)) or (
+            type(receiver_type) in _LENGTH_METHODS
+        ):
+            # `length` is resolved specially for these (`_method_target`).
+            names.add("length")
         return sorted(names)
 
     def _validate_special_builtin_named_args(
@@ -7721,7 +8082,7 @@ class TypeChecker(ExhaustivenessMixin):
         for arg in call_args:
             if arg.name is not None:
                 if arg.name not in param_names:
-                    self._error(f"Unknown parameter name: {arg.name}", location)
+                    self._error(_unknown_parameter(arg.name, param_names), location)
                     continue
                 pos = param_names.index(arg.name)
                 if pos in used_positions:
@@ -7755,7 +8116,17 @@ class TypeChecker(ExhaustivenessMixin):
             if arg.name is not None:
                 # Named argument
                 if arg.name not in param_names:
-                    self._error(f"Unknown parameter name: {arg.name}", location)
+                    self._error(_unknown_parameter(arg.name, param_names), location)
+                    # Check the value as the suggested parameter's, so the call
+                    # does not also report that parameter as missing.
+                    suggested = _suggested_parameter(arg.name, param_names)
+                    if suggested is not None and (
+                        param_names.index(suggested) not in used_positions
+                        and not any(other.name == suggested for other in call_args)
+                    ):
+                        pos = param_names.index(suggested)
+                        result[pos] = arg
+                        used_positions.add(pos)
                     continue
                 pos = param_names.index(arg.name)
                 if pos in used_positions:
@@ -7934,6 +8305,46 @@ class TypeChecker(ExhaustivenessMixin):
                 for variant_fields in info.variants.values():
                     known_fields.update(name for name, _type in variant_fields)
         hint, fixes = _rename_fixes(expr.field_name, known_fields, expr.name_location)
+        if (
+            not hint
+            and expr.field_name not in known_fields
+            and self._method_target(expr.field_name, target_type, env) is not None
+        ):
+            # `xs.length` (JavaScript, Java): a method is called with ().
+            hint = f" '{expr.field_name}' is a method: call it with ()"
+            after_name = expr.name_location
+            fixes = (
+                ()
+                if after_name is None
+                else (
+                    insert_fix(
+                        "Add ()",
+                        [(_shifted(after_name, len(expr.field_name)), "()")],
+                    ),
+                )
+            )
+        elif not hint and expr.field_name not in known_fields:
+            # `xs.len`, `s.size` (Python, Go, Java): another language's name
+            # for a method.
+            method = next(
+                (
+                    name
+                    for name in _FOREIGN_NAMES.get(expr.field_name, ())
+                    if self._method_target(name, target_type, env) is not None
+                ),
+                None,
+            )
+            if method is not None:
+                hint = f" Geno calls it as a method: {method}()"
+                if expr.name_location is not None:
+                    fixes = (
+                        replace_fix(
+                            expr.name_location,
+                            expr.field_name,
+                            f"{method}()",
+                            f"Write {method}()",
+                        ),
+                    )
         self._error(
             f"Unknown field '{expr.field_name}' on type {target_type}"
             f"{'.' if hint else ''}{hint}",
@@ -8027,18 +8438,32 @@ class TypeChecker(ExhaustivenessMixin):
 
         if isinstance(operand_type, OptionType):
             if not isinstance(self.current_return_type, OptionType):
+                hint = (
+                    ". Turn the Option into a Result first, naming the error for "
+                    'None: value.to_result("missing ...")?'
+                    if isinstance(self.current_return_type, ResultType)
+                    else ""
+                )
                 self._error(
                     f"'?' on {operand_type} requires enclosing function "
-                    f"to return Option type, but it returns {self.current_return_type}",
+                    f"to return Option type, but it returns {self.current_return_type}"
+                    f"{hint}",
                     expr.location,
                 )
             return operand_type.value_type
 
         elif isinstance(operand_type, ResultType):
             if not isinstance(self.current_return_type, ResultType):
+                hint = (
+                    ". Turn the Result into an Option first, dropping the error: "
+                    "value.to_option()?"
+                    if isinstance(self.current_return_type, OptionType)
+                    else ""
+                )
                 self._error(
                     f"'?' on {operand_type} requires enclosing function "
-                    f"to return Result type, but it returns {self.current_return_type}",
+                    f"to return Result type, but it returns {self.current_return_type}"
+                    f"{hint}",
                     expr.location,
                 )
             elif not self._types_strictly_compatible(
@@ -8047,7 +8472,8 @@ class TypeChecker(ExhaustivenessMixin):
                 self._error(
                     f"Error type mismatch in '?': function returns "
                     f"Result[_, {self.current_return_type.err_type}] "
-                    f"but '?' propagates {operand_type.err_type}",
+                    f"but '?' propagates {operand_type.err_type}. Convert the "
+                    "error first: value.map_err(fn(e) -> ...)?",
                     expr.location,
                 )
             return operand_type.ok_type
@@ -8708,9 +9134,21 @@ class TypeChecker(ExhaustivenessMixin):
                 type_name, definition_scope=type_info.json_constructor_scope
             )
 
-        hint, fixes = _rename_fixes(
-            expr.constructor, self._all_constructors(), expr.location
-        )
+        hint = ""
+        fixes: tuple[Fix, ...] = ()
+        if (
+            expr.constructor.lower() in _CONVERSION_NAMES
+            and len(expr.arguments) == 1
+            and not any(expr.argument_names or ())
+        ):
+            # `String(x)`, `Int(s)`, `Float(n)` (JavaScript, Kotlin, Swift).
+            hint, fixes = self._conversion_hint(
+                expr.constructor, expr.arguments[0], expr.location, env
+            )
+        if not hint:
+            hint, fixes = _rename_fixes(
+                expr.constructor, self._all_constructors(), expr.location
+            )
         self._error(
             f"Unknown constructor: {expr.constructor}{'.' if hint else ''}{hint}",
             expr.location,

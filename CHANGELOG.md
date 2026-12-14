@@ -21,8 +21,71 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   parameter written `x Int`, and `import math` (`import Math`). `class`,
   `interface`, `c ? a : b`, a braced function body, `assert` outside a test
   block and `let x: Int` with no value are explained without a fix.
+- Two warnings for programs that check but do not say what they look like:
+  W301 for a plain string that names a local or parameter as an f-string
+  would (`"Hello {name}"`), and W302 for Python's floor division
+  `total // count`, which Geno reads as `total` and a comment. Each carries a
+  fix (insert `f`, write `/`); the language server offers it as a quick fix.
+  Text passed to `replace`, `contains`, `split` and other searches, comments
+  in words (`// seconds`, `// 1-based`) and examples do not warn.
+- A C-style braced block converts with `geno check --fix`: `if c {` and
+  `while c {` take `then`/`do`, a `}` on its own line becomes `end if`,
+  `end for` and so on, `} else {` becomes `else`, and a function body's `{`
+  is removed. `elsif`/`elseif` (`else if`), `a <> b` (`!=`), `switch`
+  (`match`) and `new Point(...)` (`Point(...)`) also carry a fix; a C-style
+  `for (i = 0; ...)`, `x as Float` and `this` are explained (`this` is fixed
+  to `self` in a method that has one).
+- A statement that starts on the line where the previous one ended is an
+  error. `print x` used to check and print nothing (the function value
+  `print`, then a second statement `x`), and `return x y` returned `x`. A
+  name followed by one value gets the fix `print(x)`, as do constructors
+  (`Some x`, `Ok 1`).
+- More names from other languages are recognized: `xs.len` and `s.size`
+  as fields (`length()`), `String(x)`/`str(x)`/`string(x)` (`to_string`),
+  `Int(s)`/`Float(x)` as constructors (as `int(...)` and `float(...)`),
+  `math.sqrt` (`Math`, then the import), `padStart`/`padEnd`
+  (`pad_left`/`pad_right`), and on an Option `isPresent` (`is_some`), `get`
+  (`unwrap`) and `orElse`/`getOrElse` (`unwrap_or`).
+- An unknown named argument suggests the parameter it most likely means and
+  lists the parameters (`Unknown parameter name: gama. Did you mean 'gamma'?
+  The parameters are alpha, beta, gamma`), and its value is checked as that
+  parameter's instead of also reporting the parameter as missing.
+- `example greet("Ann") -> ...` in `greet` is an error with a fix
+  (`example ("Ann") -> ...`). It used to check and run, passing the result of
+  `greet("Ann")` to `greet` again, so the example failed with a value nobody
+  wrote.
+- Type errors from other languages' habits say what to write in Geno: `?` on
+  an Option in a function that returns a Result (`to_result(...)?`) and the
+  reverse (`to_option()?`), `String + Int` (`to_string` or an f-string), a
+  `for` loop over a Map, String, Set, Vec or Int (`entries()`, `to_chars()`,
+  `range`), an index assignment on a List (`set_at`, or Array/Vec), an
+  assignment to a `let` or parameter, `print("a", x)` (an f-string),
+  `int(text)`/`float(text)` (`parse_int`/`parse_float`), `xs.push`,
+  `xs.reduce`, `xs.iter()`/`collect()`, `xs.forEach`, `s.append`,
+  `xs.join` on a non-String list and `Math.abs(x)` without `import Math`.
+  `int(x)` and `float(x)` between numbers (`float_to_int`, `int_to_float`),
+  `xs.length` without `()`, the missing `import Math`, and JavaScript and
+  Python names such as `substr`, `charAt`, `index`, `flatMap`, `every`,
+  `some`, `foldLeft` and `unwrapOr` carry a fix.
 
 ### Changed
+
+- Compiled Python and JavaScript word an index outside its collection as the
+  interpreter does, `Index 5 out of bounds for list of length 2` (and
+  `array`, `vec`, `string` or `bytes`), where they said `Index 5 out of
+  bounds` and, for an assignment, `out of bounds for assignment`; compiled
+  Python's `vec_get` and `vec_set` add the length, as JavaScript's did
+  ([#246](https://github.com/davidiach/geno-lang/issues/246), item 3). Each
+  message now matches the pattern that classifies a message as
+  `RUNTIME_INDEX_OUT_OF_BOUNDS`, which the shorter one did not. Division by
+  zero keeps its compiled wording.
+- A `let` or `var` whose type cannot be inferred (`var v = vec_new()`,
+  `let xs = []`) shows where the annotation goes: `as in var v: Vec[Int] =
+  ...`.
+- Arity errors count in words: `'length' expects 1 argument, but 2 were
+  given`, and a method call counts the arguments after its receiver (`Method
+  'count' expects 1 argument after the receiver, but 0 were given`) instead
+  of reporting the receiver as one of them.
 
 - `geno test` prints each failure's reason without `-v`: the function, what
   was expected and what came back, or the runtime error and its stack. `-v`
