@@ -7,7 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- More habits from other languages get a diagnostic that names Geno's form,
+  most with a fix that `geno check --fix` applies: a trailing `;`, `'text'`
+  (double quotes), a backtick template (an f-string), `const` (`let`),
+  `raise "m"` (`panic("m")`), `def`/`function`/`fun`/`fn` (`func`),
+  `struct P { x: Int }` and `enum C { A, B }` (`type`), lowercase type names
+  such as `int`, `str` and `bool`, `List<Int>` (`List[Int]`), `0..n`,
+  `1..=n` and `0..<n` in a `for` loop (`range`), a lambda written `x -> e`,
+  `(a, b) -> e`, `fn x -> e` or `|x| e` (`fn(x) -> e`), `case` match arms
+  (`|`), an `end for` that closes a `while`, `func f(): Int` (`->`), a
+  parameter written `x Int`, and `import math` (`import Math`). `class`,
+  `interface`, `c ? a : b`, a braced function body, `assert` outside a test
+  block and `let x: Int` with no value are explained without a fix.
+
 ### Changed
+
+- `geno test` prints each failure's reason without `-v`: the function, what
+  was expected and what came back, or the runtime error and its stack. `-v`
+  still adds the `@untested` list. An example that returns the wrong value,
+  or a panics example that does not panic, names its `example` clause (`at
+  file:line:col`, and `location` in `--json`) on every backend. The summary
+  counts a file that could not load (`0 passed, 0 failed, 1 error`), and a
+  file that fails to lex is labelled `Lexer Error` rather than `Parse Error`.
 
 - Effect diagnostics name the site that causes the effect
   ([#247](https://github.com/davidiach/geno-lang/issues/247), item 3). An E310
@@ -34,6 +57,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `geno check --fix` applies a lexer error's fix. It printed the fix for
+  `&&`, `||`, `!`, `=>` and `#` but never applied it, so the file was left
+  unchanged; only the embedding API's `geno.fix` applied them.
 - A function without a `with` clause now carries its inferred effects into
   other modules, in projects and in the embedding API's `modules`. Before, an
   importing module saw it as pure, so a caller there could print, read files

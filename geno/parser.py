@@ -37,7 +37,7 @@ from .ast_nodes import (
     TypeDef,
     constant_initializer_error,
 )
-from .diagnostics import ErrorCode, Fix, TextEdit, insert_fix
+from .diagnostics import ErrorCode, Fix, TextEdit, insert_fix, replace_fix
 from .extern import EXTERN_TARGETS, FFI, binding_error, binding_form
 from .json_shape import VALID_JSON_RENAME_ALL, VALID_JSON_UNKNOWN
 from .parser_base import (
@@ -299,6 +299,8 @@ class Parser(
                 "Module-level bindings must be immutable; use 'let' instead of 'var'"
             )
         else:
+            self._reject_semicolon()
+            self._reject_foreign_declaration()
             raise self._error(
                 f"Expected 'func', 'type', 'trait', 'impl', 'test', 'let', 'export', or 'import', got {token_type_to_str(self._current().type)}"
             )
@@ -423,6 +425,17 @@ class Parser(
         """
         location = self._current().location
         self._expect(TokenType.IMPORT)
+        if self._check(TokenType.IDENTIFIER):
+            # `import math` (Python): module names are PascalCase, like files.
+            written = self._current()
+            module = written.value[:1].upper() + written.value[1:]
+            raise ParseError(
+                f"Module names are PascalCase: write 'import {module}', "
+                f"not 'import {written.value}'",
+                written.location,
+                ErrorCode.PARSE_INVALID_SYNTAX,
+                (replace_fix(written.location, written.value, module),),
+            )
         name = self._expect(
             TokenType.TYPE_IDENTIFIER, "Expected module name (PascalCase)"
         )
@@ -706,6 +719,16 @@ class Parser(
             return_type = InferredType(location=after_params)
             self._missing_return_types.append((error, return_type))
         else:
+            if self._check(TokenType.COLON):
+                # `func f(x: Int): Int` (TypeScript, Kotlin, Python's hints).
+                colon = self._current().location
+                raise ParseError(
+                    f"Geno writes a return type after '->', as in "
+                    f"func {name}(...) -> Type",
+                    colon,
+                    ErrorCode.PARSE_EXPECTED_TOKEN,
+                    (replace_fix(colon, ":", " ->", "Change ':' to '->'"),),
+                )
             self._expect(TokenType.ARROW)
             return_type = self._parse_type()
 
@@ -713,6 +736,14 @@ class Parser(
         effects: list[str] = []
         if self._match(TokenType.WITH):
             effects = self._parse_effect_list()
+
+        if self._check(TokenType.LBRACE):
+            # `-> Int {` (C, JavaScript, Rust): Geno blocks have no braces.
+            raise self._error(
+                "Geno blocks have no braces: the body follows the signature "
+                "on its own lines and ends with 'end func'",
+                ErrorCode.PARSE_INVALID_SYNTAX,
+            )
 
         # Specification block
         specs = self._parse_spec_block()
@@ -948,6 +979,19 @@ class Parser(
         if allow_inferred_type and not self._check(TokenType.COLON):
             param_type = InferredType(location=location)
         else:
+            if (
+                self._check(TokenType.TYPE_IDENTIFIER)
+                and self._current().location.line == name_token.location.line
+            ):
+                # `x Int` (Go): the name and its type are separated by ':'.
+                end = self._token_end(name_token)
+                raise ParseError(
+                    f"Write a ':' between parameter '{name_token.value}' and its "
+                    "type, as in x: Int",
+                    self._current().location,
+                    ErrorCode.PARSE_EXPECTED_TOKEN,
+                    (insert_fix("Insert ':'", [(end, ":")]),),
+                )
             self._expect(TokenType.COLON)
             param_type = self._parse_type()
         default_value = None

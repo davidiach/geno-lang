@@ -1128,7 +1128,8 @@ class TestRuntimeFailureReports:
             ("List.chunk", "std/List.geno"),
         ]
 
-    def test_other_violations_are_unchanged(self, tmp_path):
+    def test_a_mismatch_is_located_at_its_example(self, tmp_path):
+        """A wrong result names the example clause that expected otherwise."""
         path = tmp_path / "case.geno"
         path.write_text(
             "func f(n: Int) -> Int\n    example 1 -> 3\n    return n\nend func\n",
@@ -1138,7 +1139,51 @@ class TestRuntimeFailureReports:
         payload = run_test_suite([path]).to_dict()
 
         (violation,) = payload["files"][0]["violations"]
-        assert set(violation) == {"kind", "function", "message"}
+        assert set(violation) == {"kind", "function", "message", "location"}
+        assert violation["location"] == {
+            "line": 2,
+            "column": 5,
+            "filename": str(path),
+        }
+
+    def test_a_file_that_cannot_load_is_counted_and_labelled(self, tmp_path):
+        """The summary counts a file that did not load; a lexer error says so."""
+        path = tmp_path / "case.geno"
+        path.write_text(
+            "func f(n: Int) -> Bool\n    example 1 -> true\n"
+            "    return n > 0 && n < 3\nend func\n",
+            encoding="utf-8",
+        )
+
+        result = subprocess.run(
+            [sys.executable, "-m", "geno", "test", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+        assert result.returncode == 1
+        assert "(Lexer Error: " in result.stdout
+        assert "0 passed, 0 failed, 1 error, in " in result.stdout
+
+    def test_text_shows_failures_without_verbose(self, tmp_path):
+        """A failure prints its reason and example by default, not only with -v."""
+        path = tmp_path / "case.geno"
+        path.write_text(
+            "func f(n: Int) -> Int\n    example 1 -> 3\n    return n\nend func\n",
+            encoding="utf-8",
+        )
+
+        result = subprocess.run(
+            [sys.executable, "-m", "geno", "test", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+        assert result.returncode == 1
+        assert "f: expected 3, got 1" in result.stdout
+        assert f"at {path}:2:5" in result.stdout
 
     def test_a_contract_failure_keeps_its_kind(self, tmp_path):
         path = tmp_path / "case.geno"

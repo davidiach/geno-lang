@@ -284,8 +284,16 @@ class TypeParserMixin(ParserBase):
 
         # Simple type: Name or Name[T1, T2]
         if self._check(TokenType.TYPE_IDENTIFIER):
-            name = self._advance().value
+            name_token = self._advance()
+            name = name_token.value
             type_params: list[TypeAnnotation] = []
+            if (
+                self._check(TokenType.LT)
+                and self._current().location.line == name_token.location.line
+                and self._current().location.column
+                == name_token.location.column + len(name)
+            ):
+                self._reject_angle_type_arguments(name_token)
 
             if self._match(TokenType.LBRACKET):
                 type_params.append(self._parse_type())
@@ -295,6 +303,7 @@ class TypeParserMixin(ParserBase):
 
             return SimpleType(location=location, name=name, type_params=type_params)
 
+        self._reject_lowercase_type()
         raise self._error(
             f"Expected type annotation (e.g., Int, String, List[T], or a user-defined type), "
             f"got {token_type_to_str(self._current().type)}"

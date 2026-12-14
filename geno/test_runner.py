@@ -271,6 +271,7 @@ def _run_examples(
                                 kind="example",
                                 function=harness.name,
                                 message=reason,
+                                location=example.location,
                             )
                         )
                     result.outcomes.append(
@@ -333,6 +334,7 @@ def _run_examples(
                             message=message,
                             expected=expected,
                             actual=actual,
+                            location=example.location,
                         )
                     )
                     result.outcomes.append(
@@ -1163,9 +1165,10 @@ def _test_file(
         )
 
     except (LexerError, ParseError, ParseErrors) as e:
+        label = "Lexer Error" if isinstance(e, LexerError) else "Parse Error"
         return FileTestResult(
             path=str(filepath),
-            error=f"Parse Error: {e}",
+            error=f"{label}: {e}",
             elapsed_ms=(time.monotonic() - file_start) * 1000,
         )
     except TargetValidationError as e:

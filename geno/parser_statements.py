@@ -64,6 +64,8 @@ class StatementParserMixin(ParserBase):
 
     def _parse_statement(self) -> Statement:
         """Parse a single statement."""
+        self._reject_semicolon()
+        self._reject_foreign_statement_keyword()
         current = self._current()
         if (
             current.type is TokenType.IDENTIFIER
@@ -142,6 +144,7 @@ class StatementParserMixin(ParserBase):
         type_annotation = None
         if self._match(TokenType.COLON):
             type_annotation = self._parse_type()
+        self._reject_missing_initializer("let", name, location)
         self._expect(TokenType.ASSIGN)
         value = self._parse_expression()
         return LetStatement(
@@ -163,6 +166,7 @@ class StatementParserMixin(ParserBase):
         type_annotation = None
         if self._match(TokenType.COLON):
             type_annotation = self._parse_type()
+        self._reject_missing_initializer("var", name, location)
         self._expect(TokenType.ASSIGN)
         value = self._parse_expression()
         return VarStatement(
@@ -428,6 +432,7 @@ class StatementParserMixin(ParserBase):
         self._expect(TokenType.FOR)
         variable, var_type, pattern = self._parse_loop_binding()
         self._expect(TokenType.IN)
+        self._reject_range_operator()
         iterable = self._parse_expression()
         self._expect(TokenType.DO)
         body = self._parse_statement_list()
@@ -470,6 +475,7 @@ class StatementParserMixin(ParserBase):
             arms.extend(self._or_pattern_arms(patterns, guard, body, arm_location))
 
         if not arms:
+            self._reject_case_arm()
             raise self._error(
                 "Match must have at least one arm (each arm starts with '|')"
             )
