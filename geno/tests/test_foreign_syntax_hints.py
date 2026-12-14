@@ -461,3 +461,34 @@ def test_module_and_signature_habits_are_fixed(
     result = geno.fix(source)
     assert result.check.ok, [d.message for d in result.check.diagnostics]
     assert result.source.splitlines()[0] == first_line
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "func f() -> Unit\n    for x in (",
+        "func f() -> Unit\n    for x in [1, (",
+        "func f() -> Unit\n    for x in 0..(n",
+    ],
+)
+def test_an_unfinished_for_loop_at_the_end_of_the_file_is_an_error(source: str) -> None:
+    """The range-operator lookahead stops at the end of the file, open brackets or not."""
+    result = geno.check(source)
+    assert not result.ok
+    assert result.diagnostics[0].code.value.startswith("E2")
+
+
+def test_a_function_named_switch_can_be_called() -> None:
+    source = (
+        "func switch(x: Int) -> Int\n    example (1) -> 1\n    return x\nend func\n\n"
+        "func main() -> Unit with io\n    switch(1)\n"
+        "    print(to_string(switch(2)))\nend func\n"
+    )
+    assert geno.check(source).ok
+
+
+@pytest.mark.parametrize("opening", ["switch (x) {", "switch (x):"])
+def test_a_c_style_switch_block_is_named(opening: str) -> None:
+    source = f"func f(x: Int) -> Int\n    example (1) -> 1\n    {opening}\n    return x\nend func\n"
+    diagnostic = geno.check(source).diagnostics[0]
+    assert diagnostic.message.startswith("Geno has no 'switch'")

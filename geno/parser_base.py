@@ -862,8 +862,10 @@ class ParserBase:
             current.type is TokenType.IDENTIFIER
             and current.value == "switch"
             and same_line
-            and following.type
-            in (TokenType.IDENTIFIER, TokenType.LPAREN, TokenType.TYPE_IDENTIFIER)
+            and (
+                following.type in (TokenType.IDENTIFIER, TokenType.TYPE_IDENTIFIER)
+                or (following.type is TokenType.LPAREN and self._switch_block_follows())
+            )
         ):
             raise ParseError(
                 "Geno has no 'switch': write 'match value', an arm per case as "
@@ -880,6 +882,31 @@ class ParserBase:
                 current.location,
                 ErrorCode.PARSE_INVALID_SYNTAX,
             )
+
+    def _switch_block_follows(self) -> bool:
+        """``switch (x) {`` or ``switch (x):``, not a call ``switch(x)``.
+
+        At ``switch`` with ``(`` next: the token after the matching ``)``, on
+        the same line, opens a block. A function may be named ``switch``.
+        """
+        line = self._current().location.line
+        depth = 0
+        offset = 1
+        while True:
+            token = self._peek(offset)
+            if token.type is TokenType.EOF or token.location.line != line:
+                return False
+            if token.type is TokenType.LPAREN:
+                depth += 1
+            elif token.type is TokenType.RPAREN:
+                depth -= 1
+                if depth == 0:
+                    after = self._peek(offset + 1)
+                    return after.location.line == line and after.type in (
+                        TokenType.LBRACE,
+                        TokenType.COLON,
+                    )
+            offset += 1
 
     def _reject_diamond_operator(self, less: Token) -> None:
         """``a <> b`` (SQL, Pascal, BASIC): Geno writes ``a != b``."""
@@ -1222,7 +1249,9 @@ class ParserBase:
         dots = -1
         while True:
             token = self._peek(offset)
-            if token.type in (TokenType.EOF, TokenType.DO) and depth == 0:
+            if token.type is TokenType.EOF or (
+                token.type is TokenType.DO and depth == 0
+            ):
                 break
             if token.location.line != start.location.line:
                 return
