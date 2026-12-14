@@ -1104,6 +1104,20 @@ def _unknown_parameter(name: str, param_names: list[str]) -> str:
     return message
 
 
+def _condition_hint(condition: Type) -> str:
+    """How to test a value that is not a Bool (``if xs``, ``if count``)."""
+    if isinstance(condition, OptionType):
+        return (
+            ". Test it with value.is_some(), or bind its value with "
+            "'if let Some(v) = value then'"
+        )
+    if isinstance(condition, (IntType, FloatType)):
+        return ". Compare it, as in value != 0"
+    if isinstance(condition, (ListType, StringType, MapType, SetType)):
+        return ". Test it with value.is_empty() or not value.is_empty()"
+    return ""
+
+
 def _capitalized_module(name: str) -> str | None:
     """``Math`` for ``math``: a standard module written in lower case."""
     if not name.islower():
@@ -3891,13 +3905,22 @@ class TypeChecker(ExhaustivenessMixin):
                 # Check that body doesn't exceed declared effects
                 undeclared = inferred - declared
                 if undeclared:
+                    added = ", ".join(sorted(undeclared))
+                    fixes: tuple[Fix, ...] = ()
+                    if defn._effects_end is not None:
+                        fixes = (
+                            insert_fix(
+                                f"Declare {added}", [(defn._effects_end, f", {added}")]
+                            ),
+                        )
                     self._error(
                         f"Function '{defn.name}' performs undeclared effects: "
-                        f"{', '.join(sorted(undeclared))}. "
+                        f"{added}. "
                         f"Declared effects: {', '.join(sorted(declared)) if declared else '(pure)'}"
                         f"{self._explain_undeclared_effects(defn, undeclared)}",
                         defn.location,
                         ErrorCode.EFFECT_VIOLATION,
+                        fixes,
                     )
                 # Use declared effects as the function's signature effects
                 final_effects = declared
@@ -5307,7 +5330,8 @@ class TypeChecker(ExhaustivenessMixin):
             )
             return
         self._error(
-            f"Function '{defn.name}' may not return a value on all paths",
+            f"Function '{defn.name}' may not return a value on all paths: "
+            "end it with a return, or give the last 'if' an 'else' that returns",
             defn.location,
         )
 
@@ -5393,7 +5417,8 @@ class TypeChecker(ExhaustivenessMixin):
                     f"but the value has type {actual_type}"
                     + self._lambda_effect_cause(
                         declared_type, actual_type, stmt.value, env
-                    ),
+                    )
+                    + self._mismatch_hint(declared_type, actual_type),
                     stmt.location,
                 )
             self._bind_local(stmt.name, declared_type, env, stmt.location)
@@ -5485,7 +5510,8 @@ class TypeChecker(ExhaustivenessMixin):
                     f"but the value has type {actual_type}"
                     + self._lambda_effect_cause(
                         declared_type, actual_type, stmt.value, env
-                    ),
+                    )
+                    + self._mismatch_hint(declared_type, actual_type),
                     stmt.location,
                 )
             self._bind_local(stmt.name, declared_type, env, stmt.location, mutable=True)
@@ -5946,11 +5972,15 @@ class TypeChecker(ExhaustivenessMixin):
             and env.lookup(root_name) is not None
             and not env.is_mutable(root_name)
         ):
+            var_fixes = self._declare_with_var_fixes(root_name, env)
+            first = "Declare it with 'var', or build" if var_fixes else "Build"
             self._error(
-                f"Cannot assign field on immutable variable: {root_name}",
+                f"Cannot assign field on immutable variable: {root_name}. "
+                f"{first} an updated copy, as in "
+                f"{root_name} with ({stmt.field_name}: ...)",
                 stmt.location,
                 ErrorCode.TYPE_IMMUTABLE_ASSIGN,
-                self._declare_with_var_fixes(root_name, env),
+                var_fixes,
             )
             return
 
@@ -6016,7 +6046,11 @@ class TypeChecker(ExhaustivenessMixin):
         """Type check an if statement."""
         cond_type = self._check_expression(stmt.condition, env)
         if not isinstance(cond_type, BoolType):
-            self._error(f"If condition must be Bool, got {cond_type}", stmt.location)
+            self._error(
+                f"If condition must be Bool, got {cond_type}"
+                + _condition_hint(cond_type),
+                stmt.location,
+            )
 
         then_env = env.child()
         for s in stmt.then_body:
@@ -6030,7 +6064,11 @@ class TypeChecker(ExhaustivenessMixin):
         """Type check a while statement."""
         cond_type = self._check_expression(stmt.condition, env)
         if not isinstance(cond_type, BoolType):
-            self._error(f"While condition must be Bool, got {cond_type}", stmt.location)
+            self._error(
+                f"While condition must be Bool, got {cond_type}"
+                + _condition_hint(cond_type),
+                stmt.location,
+            )
 
         body_env = env.child()
         self._loop_depth += 1
@@ -6107,6 +6145,59 @@ class TypeChecker(ExhaustivenessMixin):
             for error in self.errors[errors_before:]
         )
 
+    def _comparison_hint(self, left: Type, right: Type) -> str:
+        """``o == 5``: an Option compares with ``Some(5)``."""
+        for option, other in ((left, right), (right, left)):
+            if isinstance(option, OptionType) and self._types_compatible(
+                option.value_type, other
+            ):
+                return ". Compare with Some(value), as in option == Some(5)"
+            if isinstance(option, ResultType) and self._types_compatible(
+                option.ok_type, other
+            ):
+                return ". Compare with Ok(value), as in result == Ok(5)"
+        if isinstance(left, StringType) or isinstance(right, StringType):
+            return ". Convert the other value with to_string(...) to compare text"
+        return ""
+
+    def _mismatch_hint(self, expected: Type, actual: Type) -> str:
+        """What turns a value of type ``actual`` into the ``expected`` one.
+
+        Only for the mismatches that have one usual cure: wrapping a value in
+        ``Some``/``Ok``, returning ``Err``, taking the value out of an Option
+        or a Result, or converting to text.
+        """
+        if isinstance(actual, AnyType) or isinstance(expected, AnyType):
+            return ""
+        if isinstance(expected, OptionType) and self._types_compatible(
+            expected.value_type, actual
+        ):
+            return ". Wrap the value in Some(...), as in Some(value)"
+        if isinstance(expected, ResultType):
+            if self._types_compatible(expected.ok_type, actual):
+                return ". Wrap the value in Ok(...), as in Ok(value)"
+            if self._types_compatible(expected.err_type, actual):
+                return ". Return an error as Err(...), as in Err(message)"
+        if isinstance(actual, OptionType) and self._types_compatible(
+            expected, actual.value_type
+        ):
+            return (
+                ". The Option may be None: take its value with "
+                "value.unwrap_or(default) or a match on Some/None"
+            )
+        if isinstance(actual, ResultType) and self._types_compatible(
+            expected, actual.ok_type
+        ):
+            return (
+                ". The Result may be an Err: take its value with "
+                "value.unwrap_or(default) or a match on Ok/Err"
+            )
+        if isinstance(expected, StringType) and isinstance(
+            actual, (IntType, FloatType, BoolType)
+        ):
+            return ". Convert it with to_string(value), or write an f-string"
+        return ""
+
     def _check_return_statement(self, stmt: ReturnStatement, env: TypeEnv) -> None:
         """Type check a return statement."""
         if self.current_return_type is None:
@@ -6124,11 +6215,18 @@ class TypeChecker(ExhaustivenessMixin):
         stmt._expected_runtime_type = self.current_return_type
         self._record_expected_runtime_type(stmt.value, self.current_return_type)
         if not self._types_strictly_compatible(self.current_return_type, value_type):
+            hint = self._mismatch_hint(self.current_return_type, value_type)
+            if not hint and isinstance(self.current_return_type, UnitType):
+                hint = (
+                    ". This function declares no result: write 'return' alone, "
+                    f"or declare one, as in -> {_display_type(value_type)}"
+                )
             self._error(
                 f"Return type mismatch: expected {self.current_return_type}, got {value_type}"
                 + self._lambda_effect_cause(
                     self.current_return_type, value_type, stmt.value, env
-                ),
+                )
+                + hint,
                 stmt.location,
             )
 
@@ -7240,6 +7338,20 @@ class TypeChecker(ExhaustivenessMixin):
                         ". Convert the other value with to_string(...), or write "
                         'an f-string, as in f"total: {n}"'
                     )
+                elif isinstance(left_type, (OptionType, ResultType)) or isinstance(
+                    right_type, (OptionType, ResultType)
+                ):
+                    # `parse_int(s) + 1`, `m.get(k) + 1`, `xs.find(p) + 1`.
+                    wrapper = (
+                        left_type
+                        if isinstance(left_type, (OptionType, ResultType))
+                        else right_type
+                    )
+                    missing = "None" if isinstance(wrapper, OptionType) else "an Err"
+                    hint = (
+                        f". The {_display_type(wrapper)} may be {missing}: take its "
+                        "value first, with value.unwrap_or(default) or a match"
+                    )
                 self._error(
                     f"Cannot apply '{expr.operator}' to {left_type} and {right_type}: "
                     f"both operands must be numeric (Int or Float)"
@@ -7256,7 +7368,9 @@ class TypeChecker(ExhaustivenessMixin):
                 or self._types_compatible(right_type, left_type)
             ):
                 self._error(
-                    f"Cannot compare {left_type} with {right_type}", expr.location
+                    f"Cannot compare {left_type} with {right_type}"
+                    + self._comparison_hint(left_type, right_type),
+                    expr.location,
                 )
             return _BOOL_TYPE
 
@@ -7781,7 +7895,8 @@ class TypeChecker(ExhaustivenessMixin):
                     )
                     self._error(
                         f"{label} type mismatch: expected {resolved}, got {arg_type}"
-                        + self._lambda_effect_cause(resolved, arg_type, arg.value, env),
+                        + self._lambda_effect_cause(resolved, arg_type, arg.value, env)
+                        + self._mismatch_hint(resolved, arg_type),
                         arg.value.location,
                     )
                 self._record_expected_runtime_type(

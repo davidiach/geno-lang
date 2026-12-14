@@ -89,6 +89,7 @@ class ErrorCode(Enum):
     WARN_REDECLARED_VAR = "W300"  # let/var redeclares a mutable var in scope
     WARN_STRING_NOT_FSTRING = "W301"  # "{name}" without f interpolates nothing
     WARN_DIVISION_COMMENT = "W302"  # a // b: // starts a comment in Geno
+    WARN_UNREACHABLE = "W303"  # a statement after return/break/continue
 
     # Runtime errors (4xx)
     RUNTIME_DIVISION_BY_ZERO = "E400"

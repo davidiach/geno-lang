@@ -9,6 +9,8 @@ about why:
   braces are printed as written.
 - **W302**: Python's floor division ``total // count``. ``//`` starts a
   comment in Geno, so the line computes ``total`` and ignores the rest.
+- **W303**: a statement after ``return``, ``break`` or ``continue`` in the
+  same block, which never runs.
 
 The warnings are reported once a program passes the type checker, as W300
 is, and only for a project's own modules.
@@ -16,11 +18,14 @@ is, and only for a project's own modules.
 
 from __future__ import annotations
 
+import dataclasses
 import re
 from collections.abc import Iterator
 from typing import Any
 
 from .ast_nodes import (
+    BreakStatement,
+    ContinueStatement,
     ExampleClause,
     FieldAccess,
     ForStatement,
@@ -33,6 +38,8 @@ from .ast_nodes import (
     Parameter,
     PatternDestructureStatement,
     Program,
+    ReturnStatement,
+    Statement,
     StringLiteral,
     TestBlock,
     TupleDestructureStatement,
@@ -340,9 +347,60 @@ def _without_strings(code: str) -> str:
     return "".join(out)
 
 
+_TERMINATORS: dict[type, str] = {
+    ReturnStatement: "return",
+    BreakStatement: "break",
+    ContinueStatement: "continue",
+}
+
+
+def find_unreachable_statements(program: Program) -> list[Diagnostic]:
+    """W303: a statement after ``return``, ``break`` or ``continue`` in its block."""
+    diagnostics: list[Diagnostic] = []
+    seen: set[int] = set()
+    for _params, body in _function_bodies(program):
+        blocks: list[list[Any]] = [body]
+        for statement in body:
+            for node in _walk(statement):
+                if not dataclasses.is_dataclass(node):
+                    continue
+                for item in dataclasses.fields(node):
+                    value = getattr(node, item.name, None)
+                    if (
+                        isinstance(value, list)
+                        and value
+                        and all(isinstance(entry, Statement) for entry in value)
+                    ):
+                        blocks.append(value)
+        for block in blocks:
+            if id(block) in seen:
+                continue
+            seen.add(id(block))
+            for index, statement in enumerate(block[:-1]):
+                word = _TERMINATORS.get(type(statement))
+                if word is None:
+                    continue
+                following = block[index + 1]
+                if following.location is not None:
+                    diagnostics.append(
+                        Diagnostic(
+                            code=ErrorCode.WARN_UNREACHABLE,
+                            message=(
+                                f"This statement never runs: it follows a '{word}' "
+                                "in the same block"
+                            ),
+                            severity=Severity.WARNING,
+                            location=following.location,
+                        )
+                    )
+                break
+    return diagnostics
+
+
 def source_lint_warnings(program: Program, source: str | None) -> list[Diagnostic]:
-    """W301 and, when the source text is known, W302 for one module."""
+    """W301, W303 and, when the source text is known, W302 for one module."""
     found = find_missing_fstring_prefixes(program, source)
+    found.extend(find_unreachable_statements(program))
     if source is not None:
         filename = program.location.filename if program.location else "<unknown>"
         found.extend(find_division_comments(source, filename))

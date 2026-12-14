@@ -145,3 +145,37 @@ def test_a_javascript_template_loses_its_dollar_signs() -> None:
     (warning,) = _warnings(source, ErrorCode.WARN_STRING_NOT_FSTRING)
     fixed = apply_fix(source, warning.fixes[0])
     assert 'return f"Hi {name}, {count}"' in fixed
+
+
+# --- W303 -------------------------------------------------------------------
+
+
+def test_a_statement_after_return_or_break_warns() -> None:
+    source = (
+        "func f(xs: List[Int]) -> Int\n"
+        "    example ([1]) -> 1\n"
+        "    for x in xs do\n"
+        "        if x > 0 then\n"
+        "            break\n"
+        '            print("never")\n'
+        "        end if\n"
+        "    end for\n"
+        "    return 1\n"
+        '    print("never either")\n'
+        "end func\n"
+    )
+    found = _warnings(source, ErrorCode.WARN_UNREACHABLE)
+    assert sorted((w.location.line, w.message) for w in found) == [
+        (6, "This statement never runs: it follows a 'break' in the same block"),
+        (10, "This statement never runs: it follows a 'return' in the same block"),
+    ]
+
+
+def test_a_return_at_the_end_of_each_branch_does_not_warn() -> None:
+    source = (
+        "func f(x: Int) -> Int\n"
+        "    example (1) -> 1\n"
+        "    if x > 0 then\n        return 1\n    else\n        return 2\n    end if\n"
+        "end func\n"
+    )
+    assert _warnings(source, ErrorCode.WARN_UNREACHABLE) == []

@@ -27,7 +27,8 @@ Writing `var total = ...` again rebinds it in the same block, or declares a
 separate variable in a nested block. `geno check` warns about either
 redeclaration (W300). It also warns about a plain string that names a local as
 an f-string would (`"Hello {name}"`, W301) and about Python's floor division
-`a // b`, which Geno reads as `a` and a comment (W302).
+`a // b`, which Geno reads as `a` and a comment (W302), and about a statement
+that follows `return`, `break` or `continue` in its block (W303).
 
 ### Module Constants
 

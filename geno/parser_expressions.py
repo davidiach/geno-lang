@@ -972,6 +972,8 @@ class ExpressionParserMixin(ParserBase):
             params = self._parse_parameter_list(allow_inferred_types=True)
             self._expect(TokenType.RPAREN)
             return_type = None
+            if self._current_type is TokenType.COLON:
+                self._reject_lambda_result_type()
 
             if self._current_type is TokenType.DO:
                 self._advance()

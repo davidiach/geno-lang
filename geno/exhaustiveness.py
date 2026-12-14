@@ -7,7 +7,8 @@ broader typechecker while preserving TypeChecker as the caller-facing API.
 
 from __future__ import annotations
 
-from typing import cast
+import re
+from typing import Any, cast
 
 from .ast_nodes import (
     ConstructorPattern,
@@ -68,7 +69,7 @@ class ExhaustivenessMixin:
                 return
             self._error(
                 f"Non-exhaustive patterns: match on {scrutinee_type} "
-                "requires a default arm",
+                "requires a default arm: add '| _ -> ...' as the last arm",
                 location,
             )
             return
@@ -84,7 +85,11 @@ class ExhaustivenessMixin:
                 rendered = ", ".join(
                     self._render_pattern_vector(vector) for vector in tuple_missing
                 )
-                self._error(f"Non-exhaustive patterns: missing {rendered}", location)
+                self._error(
+                    f"Non-exhaustive patterns: missing {rendered}"
+                    + _missing_arm_hint(tuple_missing[0], self._render_pattern_vector),
+                    location,
+                )
             return
 
         # Finite types (Bool, Option, Result, ADTs) get full case analysis below.
@@ -97,7 +102,7 @@ class ExhaustivenessMixin:
             ):
                 self._error(
                     f"Non-exhaustive patterns: match on {scrutinee_type} "
-                    "requires a default arm",
+                    "requires a default arm: add '| _ -> ...' as the last arm",
                     location,
                 )
             return
@@ -109,7 +114,11 @@ class ExhaustivenessMixin:
             rendered = ", ".join(
                 self._render_pattern_vector(vector) for vector in missing
             )
-            self._error(f"Non-exhaustive patterns: missing {rendered}", location)
+            self._error(
+                f"Non-exhaustive patterns: missing {rendered}"
+                + _missing_arm_hint(missing[0], self._render_pattern_vector),
+                location,
+            )
 
     def _supports_exhaustiveness(self, t: Type) -> bool:
         """Return whether this type has a finite set of statically-known cases."""
@@ -496,3 +505,15 @@ class ExhaustivenessMixin:
         if len(vector) == 1:
             return vector[0]
         return f"({', '.join(vector)})"
+
+
+def _missing_arm_hint(vector: Any, render: Any) -> str:
+    """``. Add an arm for it, as in | Tri(_) -> ...`` for a missing case.
+
+    The rendered case names each unknown part as ``<type>``; an arm binds it
+    with ``_``.
+    """
+    arm = re.sub(r"<[^<>]*>", "_", render(vector))
+    while re.search(r"<[^<>]*>", arm):
+        arm = re.sub(r"<[^<>]*>", "_", arm)
+    return f". Add an arm for each, as in '| {arm} -> ...', or a catch-all '| _ -> ...'"

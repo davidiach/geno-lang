@@ -413,7 +413,12 @@ class Lexer:
         while True:
             char = self._peek()
             if char == "\0" or char == "\n":
-                raise LexerError("Unterminated string literal", start_loc)
+                raise LexerError(
+                    "Unterminated string literal: a string ends on its line. "
+                    'Write \\n for a line break, or use a """triple-quoted""" '
+                    "string for text over several lines",
+                    start_loc,
+                )
             if char == '"':
                 self._advance()
                 break

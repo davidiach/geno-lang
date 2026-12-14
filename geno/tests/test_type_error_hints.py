@@ -175,3 +175,106 @@ def test_an_uninferrable_binding_shows_where_the_annotation_goes() -> None:
     source = "func main() -> Unit\n    var v = vec_new()\nend func\n"
     message = geno.check(source).diagnostics[0].message
     assert message.endswith("as in var v: Vec[Int] = ...")
+
+
+@pytest.mark.parametrize(
+    ("return_type", "example", "body", "phrase"),
+    [
+        ("Option[Int]", "Some(5)", "return 5", "Wrap the value in Some(...)"),
+        ("Result[Int, String]", "Ok(5)", "return 5", "Wrap the value in Ok(...)"),
+        ("Result[Int, String]", "Ok(5)", 'return "bad"', "Return an error as Err(...)"),
+        ("Int", "5", 'return parse_int("5")', "The Option may be None"),
+        (
+            "Unit",
+            "()",
+            "return 5",
+            "write 'return' alone, or declare one, as in -> Int",
+        ),
+        ("String", '"5"', "return 5", "Convert it with to_string(value)"),
+    ],
+)
+def test_a_return_mismatch_names_the_usual_cure(
+    return_type: str, example: str, body: str, phrase: str
+) -> None:
+    source = f"func f() -> {return_type}\n    example () -> {example}\n    {body}\nend func\n"
+    assert phrase in geno.check(source).diagnostics[0].message
+
+
+@pytest.mark.parametrize(
+    ("line", "phrase"),
+    [
+        ("let y = o + 1", "The Option[Int] may be None"),
+        ("let y = parse_int(s) + 1", "value.unwrap_or(default)"),
+        ("let y: Int = o", "The Option may be None"),
+        ("let q: Option[Int] = 5", "Wrap the value in Some(...)"),
+        ("if o then\n    end if", "if let Some(v) = value then"),
+        ("if x then\n    end if", "Compare it, as in value != 0"),
+        ("while xs do\n    end while", "value.is_empty()"),
+    ],
+)
+def test_option_and_condition_mismatches_name_the_cure(line: str, phrase: str) -> None:
+    assert phrase in _first(line).message
+
+
+def test_an_undeclared_effect_is_added_to_the_signature() -> None:
+    source = (
+        "func main() -> Unit with io\n"
+        '    let t = fs_read_text("x.txt")\n'
+        '    let u = http_fetch("http://x")\n'
+        "end func\n"
+    )
+    diagnostic = geno.check(source).diagnostics[0]
+    assert [fix.title for fix in diagnostic.fixes] == ["Declare fs, http"]
+    fixed = geno.fix(source)
+    assert fixed.source.startswith("func main() -> Unit with io, fs, http\n")
+    assert fixed.check.ok
+
+
+_SHAPES = "type Shape = Circle(r: Float) | Square(s: Float) | Tri(a: Float)\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "phrase"),
+    [
+        (
+            _SHAPES + "func area(sh: Shape) -> Float\n"
+            "    example (Circle(r: 1.0)) -> 3.0\n"
+            "    match sh with\n"
+            "    | Circle(r) -> return 3.0 * r * r\n"
+            "    | Square(s) -> return s * s\n"
+            "    end match\n"
+            "end func\n",
+            "Add an arm for each, as in '| Tri(_) -> ...', or a catch-all '| _ -> ...'",
+        ),
+        (
+            'func f(x: Int) -> String\n    example (1) -> "one"\n'
+            '    match x with\n    | 1 -> return "one"\n    end match\nend func\n',
+            "requires a default arm: add '| _ -> ...' as the last arm",
+        ),
+        (
+            "type Point = Point(x: Int, y: Int)\n"
+            "func f(p: Point) -> Point\n"
+            "    example (Point(x: 1, y: 2)) -> Point(x: 2, y: 2)\n"
+            "    p.x = 2\n    return p\nend func\n",
+            "Build an updated copy, as in p with (x: ...)",
+        ),
+        (
+            "func f(x: Int) -> Int\n    example (1) -> 1\n"
+            "    if x > 0 then\n        return 1\n    end if\nend func\n",
+            "end it with a return, or give the last 'if' an 'else' that returns",
+        ),
+    ],
+)
+def test_structural_errors_name_what_to_add(source: str, phrase: str) -> None:
+    assert phrase in geno.check(source).diagnostics[0].message
+
+
+def test_an_option_compared_with_a_value_names_some() -> None:
+    source = (
+        "func f(o: Option[Int]) -> Bool\n"
+        "    example (None) -> false\n"
+        "    return o == 5\n"
+        "end func\n"
+    )
+    message = geno.check(source).diagnostics[0].message
+    assert message.endswith("Compare with Some(value), as in option == Some(5)")

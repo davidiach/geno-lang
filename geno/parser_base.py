@@ -959,6 +959,88 @@ class ParserBase:
             return None
         return SourceLocation(location.line, end + 1, location.filename)
 
+    def _reject_lambda_result_type(self) -> None:
+        """``fn(x: Int): Int -> x + 1``: a lambda's result type is inferred."""
+        colon = self._advance()
+        self._parse_type()
+        following = self._current()
+        fixes: tuple[Fix, ...] = ()
+        if following.type in (TokenType.ARROW, TokenType.DO) and (
+            following.location.line == colon.location.line
+        ):
+            fixes = (
+                Fix(
+                    "Remove the result type",
+                    (
+                        TextEdit(
+                            colon.location.line,
+                            colon.location.column,
+                            following.location.line,
+                            following.location.column,
+                            " ",
+                        ),
+                    ),
+                ),
+            )
+        raise ParseError(
+            "A lambda's result type is inferred from its body: write "
+            "fn(x: Int) -> x + 1, without ': Type'",
+            colon.location,
+            ErrorCode.PARSE_INVALID_SYNTAX,
+            fixes,
+        )
+
+    def _reject_from_import(self, from_token: Token, module_token: Token) -> None:
+        """``from Math import sqrt, abs`` (Python): ``import Math (sqrt, abs)``."""
+        module = module_token.value[:1].upper() + module_token.value[1:]
+        line = from_token.location.line
+        index = self.pos + 2
+        names: list[str] = []
+        last = module_token
+        star = False
+        if index < len(self.tokens) and self.tokens[index].type is TokenType.IMPORT:
+            index += 1
+            while index < len(self.tokens) and self.tokens[index].location.line == line:
+                token = self.tokens[index]
+                if token.type is TokenType.STAR:
+                    star = True
+                    last = token
+                elif token.type in (TokenType.IDENTIFIER, TokenType.TYPE_IDENTIFIER):
+                    names.append(token.value)
+                    last = token
+                elif token.type is not TokenType.COMMA:
+                    names = []
+                    break
+                index += 1
+        fixes: tuple[Fix, ...] = ()
+        text = (
+            f"import {module}"
+            if star or not names
+            else (f"import {module} ({', '.join(names)})")
+        )
+        if star or names:
+            end = (
+                SourceLocation(line, last.location.column + 1, last.location.filename)
+                if last.type is TokenType.STAR
+                else self._token_end(last)
+            )
+            fixes = (
+                Fix(
+                    f"Write '{text}'",
+                    (
+                        TextEdit(
+                            line, from_token.location.column, end.line, end.column, text
+                        ),
+                    ),
+                ),
+            )
+        raise ParseError(
+            f"Geno writes 'import Module' or 'import Module (name, ...)': {text}",
+            from_token.location,
+            ErrorCode.PARSE_INVALID_SYNTAX,
+            fixes,
+        )
+
     def _reject_foreign_declaration(self) -> None:
         """A top-level declaration in another language's words.
 
@@ -976,6 +1058,47 @@ class ParserBase:
         if word is None:
             return
         location = current.location
+        if word in ("pub", "public") and following.type in (
+            TokenType.FUNC,
+            TokenType.TYPE,
+            TokenType.LET,
+        ):
+            raise ParseError(
+                f"Geno marks a public definition with 'export', not '{word}'",
+                location,
+                ErrorCode.PARSE_INVALID_SYNTAX,
+                (replace_fix(location, word, "export"),),
+            )
+        if word in ("use", "using", "include") and following.type in (
+            TokenType.TYPE_IDENTIFIER,
+            TokenType.IDENTIFIER,
+        ):
+            module = following.value[:1].upper() + following.value[1:]
+            end = self._token_end(following)
+            raise ParseError(
+                f"Geno imports a module with 'import', as in import {module}",
+                location,
+                ErrorCode.PARSE_INVALID_SYNTAX,
+                (
+                    Fix(
+                        f"Write 'import {module}'",
+                        (
+                            TextEdit(
+                                location.line,
+                                location.column,
+                                end.line,
+                                end.column,
+                                f"import {module}",
+                            ),
+                        ),
+                    ),
+                ),
+            )
+        if word == "from" and following.type in (
+            TokenType.TYPE_IDENTIFIER,
+            TokenType.IDENTIFIER,
+        ):
+            self._reject_from_import(current, following)
         if word in _FOREIGN_FUNCTION_WORDS and following.type is TokenType.IDENTIFIER:
             raise ParseError(
                 f"Geno declares a function with 'func', not '{word}'",

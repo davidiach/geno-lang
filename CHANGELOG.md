@@ -36,7 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `for (i = 0; ...)`, `x as Float` and `this` are explained (`this` is fixed
   to `self` in a method that has one).
 - A statement that starts on the line where the previous one ended is an
-  error. `print x` used to check and print nothing (the function value
+  error, except inside a block opened on that line
+  (`fn(y: Int) do print(y) return y end fn`). `print x` used to check and print nothing (the function value
   `print`, then a second statement `x`), and `return x y` returned `x`. A
   name followed by one value gets the fix `print(x)`, as do constructors
   (`Some x`, `Ok 1`).
@@ -50,6 +51,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lists the parameters (`Unknown parameter name: gama. Did you mean 'gamma'?
   The parameters are alpha, beta, gamma`), and its value is checked as that
   parameter's instead of also reporting the parameter as missing.
+- W303 warns about a statement after `return`, `break` or `continue` in the
+  same block, which never runs. Comparing an Option or a Result with a plain
+  value (`o == 5`) suggests `Some(5)` or `Ok(5)`.
+- An E310 for undeclared effects carries a fix that adds them to the
+  function's `with` list (`with io` becomes `with io, fs, http`).
+- Type mismatches name the usual cure. A value where an Option or Result is
+  expected suggests `Some(value)`, `Ok(value)` or `Err(message)`; an Option
+  or Result where its value is expected, including in arithmetic
+  (`parse_int(s) + 1`, `m.get(k) + 1`), suggests `unwrap_or(default)` or a
+  match; a number where a String is expected suggests `to_string`; and a
+  value returned from a function without a result type says to write
+  `return` alone or declare one. An `if` or `while` condition that is an
+  Option, a number or a collection names the test to write (`is_some()`,
+  `if let Some(v) = value`, `!= 0`, `is_empty()`).
+- A non-exhaustive match names an arm to add (`| Tri(_) -> ...`) or the
+  catch-all; a field assignment on a `let` or parameter suggests a `with`
+  copy (`p with (x: ...)`); a function that may not return names what to
+  add.
+- More module and signature habits get a fix: `from Math import sqrt`
+  (`import Math (sqrt)`), `import Math.*`, `import Math.sqrt`, `use Math`,
+  `pub func` (`export func`), `func f() Int` (`-> Int`), `func first<T>`
+  (`first[T]`) and a lambda result type `fn(x: Int): Int -> ...`. An
+  unterminated string says how to write a line break or a multi-line
+  string.
 - `example greet("Ann") -> ...` in `greet` is an error with a fix
   (`example ("Ann") -> ...`). It used to check and run, passing the result of
   `greet("Ann")` to `greet` again, so the example failed with a value nobody

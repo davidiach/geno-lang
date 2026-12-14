@@ -69,10 +69,13 @@ class StatementParserMixin(ParserBase):
         """Parse statements until we hit a block terminator."""
         statements: list[Statement] = []
         start = self.pos
+        # A block opened on this line (`do print(y) return y end fn`) may hold
+        # several statements on it.
+        opener_line = self.tokens[self.pos - 1].location.line if self.pos else 0
         while not self._check(
             TokenType.END, TokenType.ELSE, TokenType.BAR, TokenType.EOF
         ) and not (self._check(TokenType.RBRACE) and self._brace_closes_block()):
-            if statements:
+            if statements and self._current().location.line != opener_line:
                 self._reject_second_statement_on_line(start)
             start = self.pos
             statements.append(self._parse_statement())

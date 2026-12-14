@@ -440,6 +440,8 @@ class Parser(
         name = self._expect(
             TokenType.TYPE_IDENTIFIER, "Expected module name (PascalCase)"
         )
+        if self._check(TokenType.DOT):
+            self._reject_dotted_import(name)
         alias: str | None = None
         items: list[ImportItem] | None = None
         if self._check(TokenType.IDENTIFIER) and self._current().value == "as":
@@ -678,6 +680,8 @@ class Parser(
         # Optional type parameters: func name[T, U: Ord + Hash](...)
         type_params: list[str] = []
         type_param_bounds: dict[str, list[str]] = {}
+        if self._check(TokenType.LT):
+            self._reject_angle_type_parameters(name)
         if self._match(TokenType.LBRACKET):
             while True:
                 param = self._expect_type_parameter_name().value
@@ -730,13 +734,28 @@ class Parser(
                     ErrorCode.PARSE_EXPECTED_TOKEN,
                     (replace_fix(colon, ":", " ->", "Change ':' to '->'"),),
                 )
+            current = self._current()
+            if (
+                current.type is TokenType.TYPE_IDENTIFIER
+                and current.location.line == close.location.line
+            ):
+                # `func f() Int` (Go): the return type follows '->'.
+                raise ParseError(
+                    f"Geno writes a return type after '->', as in "
+                    f"func {name}(...) -> {current.value}",
+                    current.location,
+                    ErrorCode.PARSE_EXPECTED_TOKEN,
+                    (insert_fix("Insert '->'", [(current.location, "-> ")]),),
+                )
             self._expect(TokenType.ARROW)
             return_type = self._parse_type()
 
         # Optional effect annotations: with fs, io, http
         effects: list[str] = []
+        effects_end: SourceLocation | None = None
         if self._match(TokenType.WITH):
             effects = self._parse_effect_list()
+            effects_end = self._token_end(self.tokens[self.pos - 1])
 
         if self._check(TokenType.LBRACE):
             # `-> Int {` (C, JavaScript, Rust): Geno blocks have no braces.
@@ -783,7 +802,7 @@ class Parser(
                     f"Function closing name '{closing_name}' doesn't match '{name}'"
                 )
 
-        return FunctionDef(
+        function = FunctionDef(
             location=location,
             name=name,
             params=params,
@@ -796,6 +815,8 @@ class Parser(
             type_params=type_params,
             type_param_bounds=type_param_bounds,
         )
+        function._effects_end = effects_end
+        return function
 
     def _at_extern_def(self) -> bool:
         """Whether an extern declaration starts here (``extern func``).
@@ -1024,6 +1045,82 @@ class Parser(
             param_type=param_type,
             location=location,
             default_value=default_value,
+        )
+
+    def _reject_dotted_import(self, module: Token) -> None:
+        """``import Math.*`` (Java) or ``import Math.sqrt``."""
+        dot = self._current()
+        member = self._peek(1)
+        end = self._token_end(module)
+        if member.type is TokenType.STAR:
+            text = f"import {module.value}"
+            edit = TextEdit(
+                end.line,
+                end.column,
+                member.location.line,
+                member.location.column + 1,
+                "",
+            )
+        elif member.type is TokenType.IDENTIFIER:
+            text = f"import {module.value} ({member.value})"
+            stop = self._token_end(member)
+            edit = TextEdit(
+                end.line, end.column, stop.line, stop.column, f" ({member.value})"
+            )
+        else:
+            return
+        raise ParseError(
+            "Geno imports a whole module, or names from it in parentheses: "
+            f"write '{text}'",
+            dot.location,
+            ErrorCode.PARSE_INVALID_SYNTAX,
+            (Fix(f"Write '{text}'", (edit,)),),
+        )
+
+    def _reject_angle_type_parameters(self, name: str) -> None:
+        """``func first<T>(...)`` (Java, TypeScript, Rust): brackets, not angles."""
+        less = self._current()
+        index = self.pos + 1
+        while index < len(self.tokens) and self.tokens[index].type in (
+            TokenType.TYPE_IDENTIFIER,
+            TokenType.COMMA,
+            TokenType.COLON,
+            TokenType.PLUS,
+        ):
+            index += 1
+        greater = self.tokens[index] if index < len(self.tokens) else None
+        fixes: tuple[Fix, ...] = ()
+        if (
+            greater is not None
+            and greater.type is TokenType.GT
+            and index > self.pos + 1
+        ):
+            fixes = (
+                Fix(
+                    "Write type parameters in brackets",
+                    (
+                        TextEdit(
+                            less.location.line,
+                            less.location.column,
+                            less.location.line,
+                            less.location.column + 1,
+                            "[",
+                        ),
+                        TextEdit(
+                            greater.location.line,
+                            greater.location.column,
+                            greater.location.line,
+                            greater.location.column + 1,
+                            "]",
+                        ),
+                    ),
+                ),
+            )
+        raise ParseError(
+            f"Geno writes type parameters in brackets, as in func {name}[T](...)",
+            less.location,
+            ErrorCode.PARSE_INVALID_SYNTAX,
+            fixes,
         )
 
     def _reject_examples_that_call(self, name: str, specs: SpecBlock) -> None:

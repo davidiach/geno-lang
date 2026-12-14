@@ -401,3 +401,63 @@ def test_one_line_blocks_still_parse() -> None:
         "end func\n"
     )
     assert geno.check(source).ok
+
+
+def test_a_one_line_block_may_hold_several_statements() -> None:
+    source = (
+        "func call(f: (Int) -> Int) -> Int\n"
+        "    example (fn(y: Int) do let z = y return z end fn) -> 1\n"
+        "    if f(1) > 0 then let a = 1 return a end if\n"
+        "    return f(1)\n"
+        "end func\n"
+    )
+    assert geno.check(source).ok, [d.message for d in geno.check(source).diagnostics]
+
+
+_USES_SQRT = "\nfunc main() -> Unit\n    print(sqrt(4.0))\nend func\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "message", "first_line"),
+    [
+        (
+            "from Math import sqrt, abs" + _USES_SQRT,
+            "import Math (sqrt, abs)",
+            "import Math (sqrt, abs)",
+        ),
+        ("import Math.sqrt" + _USES_SQRT, "import Math (sqrt)", "import Math (sqrt)"),
+        (
+            "import Math.*\nfunc main() -> Unit\n    print(Math.sqrt(4.0))\nend func\n",
+            "write 'import Math'",
+            "import Math",
+        ),
+        (
+            "use Math\nfunc main() -> Unit\n    print(Math.sqrt(4.0))\nend func\n",
+            "with 'import'",
+            "import Math",
+        ),
+        (
+            "pub func f() -> Int\n    example () -> 1\n    return 1\nend func\n",
+            "'export', not 'pub'",
+            "export func f() -> Int",
+        ),
+        (
+            "func f() Int\n    example () -> 1\n    return 1\nend func\n",
+            "return type after '->'",
+            "func f() -> Int",
+        ),
+        (
+            "func first<T>(xs: List[T]) -> Option[T]\n"
+            "    example ([1]) -> Some(1)\n    return xs.first()\nend func\n",
+            "type parameters in brackets",
+            "func first[T](xs: List[T]) -> Option[T]",
+        ),
+    ],
+)
+def test_module_and_signature_habits_are_fixed(
+    source: str, message: str, first_line: str
+) -> None:
+    assert message in _first(source).message
+    result = geno.fix(source)
+    assert result.check.ok, [d.message for d in result.check.diagnostics]
+    assert result.source.splitlines()[0] == first_line
