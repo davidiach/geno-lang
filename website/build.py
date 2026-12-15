@@ -468,6 +468,58 @@ def build_docs() -> list[str]:
     ]
 
 
+def build_llms_txt() -> str:
+    """Build ``website/llms.txt`` from ``geno/_version.py`` and ``docs/llm-prompting.md``."""
+    version_src = (REPO / "geno" / "_version.py").read_text(encoding="utf-8")
+    version_match = re.search(r'__version__\s*=\s*"([^"]+)"', version_src)
+    if not version_match:
+        raise SystemExit("geno/_version.py: could not locate __version__")
+    version = version_match.group(1)
+    minor = ".".join(version.split(".")[:2])
+
+    guide = (REPO / "docs" / "llm-prompting.md").read_text(encoding="utf-8")
+    marker = "## System Prompt Essentials"
+    if marker not in guide:
+        raise SystemExit(
+            "docs/llm-prompting.md: missing System Prompt Essentials section"
+        )
+    section = guide[guide.index(marker) :]
+    rules_match = re.search(r"```\n(.*?)```", section, re.S)
+    if not rules_match:
+        raise SystemExit(
+            "docs/llm-prompting.md: missing fenced rules block under System Prompt Essentials"
+        )
+    rules = rules_match.group(1).strip()
+
+    return (
+        "# Geno\n\n"
+        f"> Geno {version} is a statically typed, functional-first programming language "
+        "for reliable small programs written with LLMs. It features executable "
+        "`example` clauses, `requires`/`ensures` contracts, explicit `end` block "
+        "boundaries, algebraic data types, capability-gated effects, and compilation "
+        "to Python and JavaScript.\n\n"
+        "## Documentation\n\n"
+        f"- [Getting Started]({SITE_URL}/docs/guide/getting-started.html): Install Geno and build a first project\n"
+        f"- [Language Tour]({SITE_URL}/docs/guide/language-tour.html): Core syntax, types, ADTs, traits, and error handling\n"
+        f"- [Language Specification v{minor}]({SITE_URL}/docs/spec/v{minor}.html): Normative language contract\n"
+        f"- [Machine-Readable Spec (spec.json)]({GITHUB}/blob/main/spec.json): Grammar, builtins, diagnostics, and targets in JSON\n"
+        f"- [LLM Prompting Guide]({SITE_URL}/docs/llm-prompting.html): Detailed prompting patterns and repair guidance\n"
+        f"- [Capabilities Reference]({SITE_URL}/docs/reference/capabilities.html): Capability flags, isolation, and security boundaries\n"
+        f"- [Common Pitfalls]({SITE_URL}/docs/reference/common-pitfalls.html): Frequent mistakes and how Geno diagnostics fix them\n"
+        f"- [Supported Targets]({SITE_URL}/docs/SUPPORTED_TARGETS.html): Builtin availability across python-cli, node-cli, browser, and python-hosted\n"
+        f"- [Interactive Playground]({SITE_URL}/playground.html): Run the real Geno {version} CLI in the browser via WebAssembly\n\n"
+        "## CLI Quick Reference\n\n"
+        "- `geno check <file>` — Type-check and report diagnostics with fixes (`--fix` applies machine fixes)\n"
+        "- `geno test <file>` — Run every `example` clause and `test` block (`--backend python|js|all`, `--properties`)\n"
+        "- `geno run <file>` — Run in an isolated process (`--cap fs,http,...` grants explicit capabilities)\n"
+        "- `geno compile <file> -o app.py` / `--target js -o app.js` — Compile to standalone Python or JavaScript\n"
+        "- `geno build <file> -o dist/` — Build a static browser app (`--single-file` for one HTML file)\n"
+        "- `geno fmt <file>` — Format source code canonically\n\n"
+        "## Essential Syntax Rules\n\n"
+        f"{rules}\n"
+    )
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument(
@@ -484,6 +536,7 @@ def main() -> None:
     build_examples(args.verify)
     posts = build_blog()
     docs = build_docs()
+    (SITE / "llms.txt").write_text(build_llms_txt(), encoding="utf-8")
     (SITE / "sitemap.xml").write_text(sitemap(posts, docs))
     (SITE / "robots.txt").write_text(
         f"User-agent: *\nAllow: /\n\nSitemap: {SITE_URL}/sitemap.xml\n"

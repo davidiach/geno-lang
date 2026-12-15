@@ -25,7 +25,7 @@ models:
     model_family: "GPT-5-class"
     capability_tier: "frontier"
     model_snapshot: "record exact provider model ID before run"
-  - name: "gemini-3.1-pro"
+  - name: "gemini-3.1-pro-preview"
     provider: "google"
     model_family: "Gemini Pro"
     capability_tier: "frontier"

@@ -6,9 +6,9 @@ benchmark.
 ## Current Status
 
 No live frontier-model result is committed yet: a run needs provider API keys
-for at least three frontier models. The harness is ready for Geno 0.6:
+for at least three frontier models. The harness is ready for Geno 0.7:
 
-- the Geno prompt carries the documented 0.6 rules (kept identical to
+- the Geno prompt carries the documented 0.7 rules (kept identical to
   `docs/llm-prompting.md` by a test) and a reference program that type-checks
   and passes its examples;
 - repair prompts list Geno errors as `geno check` reports them: stable code,

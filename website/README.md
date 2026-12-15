@@ -10,6 +10,7 @@ JavaScript with no build-time dependencies beyond Python's standard library.
 | `playground.html` | Full-size playground (the same component as the landing page's section). |
 | `docs/` | Rendered from the repository's `docs/**/*.md` and `CHANGELOG.md` by `build.py`; not committed. |
 | `blog/` | Generated from `shared/posts/` by `build.py`, with an RSS feed. `blog/og/` holds each post's social card. |
+| `llms.txt` | Generated from `geno/_version.py` and `docs/llm-prompting.md` by `build.py` for coding agents and LLM tools. |
 | `404.html` | Not-found page for GitHub Pages. |
 | `assets/` | Site stylesheet, page scripts and the self-hosted fonts (`assets/fonts/`, SIL OFL 1.1). |
 | `shared/` | Playground runtime, demos, highlighter, examples, posts, brand marks. |
