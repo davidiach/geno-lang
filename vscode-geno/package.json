@@ -102,7 +102,7 @@
     "package": "npx @vscode/vsce package --dependencies"
   },
   "dependencies": {
-    "vscode-languageclient": "^11.0.1"
+    "vscode-languageclient": "^12.0.0"
   },
   "devDependencies": {
     "@types/node": "^22.20.7",

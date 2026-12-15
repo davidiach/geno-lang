@@ -363,6 +363,12 @@ These shapes also keep `mutation`, although they can look local:
   (`counts |> array_to_list`), and the container of `in` do not count as
   escapes.
 
+The diagnostic names the shape to change. An E310 for an undeclared effect
+ends with the first site that charges it (`First use: 'mutation' from writing
+an element of 'alias' at 5:5`). An E300 for a lambda whose effects the expected
+function type lacks names the site inside the lambda (`The lambda carries
+'mutation' from assigning captured variable 'total' at 4:9`).
+
 The current checker infers no effect for mutating builtins (`vec_push`,
 `array_set`, `set_add`, `mutable_map_set`), even on a parameter. That is a
 known limitation, not the rule, so declare `with mutation` on a function that
@@ -370,3 +376,62 @@ changes a caller's collection through them. This matters more in 0.7: a
 function such as `fill(grid: Array[Int]) -> Unit` that loops with a local
 `var i` and calls `array_set(array: grid, ...)` was charged in 0.6 because of
 the counter, and is now inferred pure unless it declares the effect.
+
+## 14. A String That Was Meant to Be an F-String
+
+```
+// Warning [W301]: This string is not an f-string, so '{name}' is kept as written
+func greet(name: String) -> String
+    example "Ann" -> "Hello Ann"
+    return "Hello {name}"     // returns "Hello {name}"
+end func
+```
+
+```
+// Fix: put f before the quote
+    return f"Hello {name}"
+```
+
+Only an f-string interpolates. `geno check` reports W301 when a plain string
+contains `{name}`, `{name.field}` or `{name.method()}` and `name` is a
+parameter or a local of the function. The fix inserts the `f`. Strings passed
+to a text search such as `replace("{name}", name)` do not warn, nor do `{}`,
+doubled braces or examples.
+
+## 15. `//` Starts a Comment, Not a Floor Division
+
+```
+// Warning [W302]: '//' starts a comment in Geno, so '// count' is ignored
+func average(total: Int, count: Int) -> Int
+    example 10, 2 -> 5
+    return total // count     // returns total
+end func
+```
+
+```
+// Fix: Int / Int already rounds toward zero
+    return total / count
+```
+
+`geno check` reports W302 when the code before a `//` ends with an operand
+and the comment is only a divisor: a number, a parenthesized expression, or a
+name the file uses as code. A comment in words, such as `// seconds` or
+`// 1-based`, does not warn.
+
+## 16. Writing the Function Name in an Example
+
+```
+// Error: An example lists the inputs alone, without the function name
+func greet(name: String) -> String
+    example greet("Ann") -> "Hello Ann"
+    return f"Hello {name}"
+end func
+```
+
+```
+// Fix: the inputs alone
+    example "Ann" -> "Hello Ann"
+```
+
+An example's input is the arguments, so `greet("Ann")` would pass the result
+of `greet("Ann")` to `greet` again. `geno check --fix` removes the name.

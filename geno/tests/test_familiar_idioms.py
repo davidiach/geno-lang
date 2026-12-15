@@ -536,8 +536,8 @@ print(["1", "1", "2"].unique())
 @pytest.mark.parametrize(
     ("call", "message"),
     [
-        ('substring("a")', "'substring' expects 3 argument(s), but 1 were provided"),
-        ("max([1], 2, 3)", "'max' expects 2 argument(s), but 3 were provided"),
+        ('substring("a")', "'substring' expects 3 arguments, but 1 was given"),
+        ("max([1], 2, 3)", "'max' expects 2 arguments, but 3 were given"),
     ],
 )
 def test_a_rejected_call_resolves_as_a_method_only_with_matching_arity(

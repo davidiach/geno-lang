@@ -1,0 +1,494 @@
+"""Other languages' spellings get a diagnostic that names Geno's form.
+
+Each case is a habit a model or a person carries over from another language.
+Where the rewrite is certain the diagnostic carries a fix, and applying the
+fixes (``geno.fix``, as ``geno check --fix`` does) yields a program that
+checks.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+import geno
+from geno.diagnostics import apply_fix
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _program(body: str) -> str:
+    return (
+        "func main() -> Unit\n"
+        "    let x = 2\n"
+        "    let xs = [1, 2]\n"
+        f"    {body}\n"
+        "end func\n"
+    )
+
+
+def _first(source: str):
+    result = geno.check(source)
+    assert not result.ok
+    return result.diagnostics[0]
+
+
+@pytest.mark.parametrize(
+    ("body", "message", "title"),
+    [
+        ("print(x);", "remove the ';'", "Remove ';'"),
+        ("let y = x;\n    print(y)", "remove the ';'", "Remove ';'"),
+        ("const y = 1\n    print(y)", "Geno has no 'const'", "Change 'const'"),
+        ('if x < 0 then\n        raise "bad"\n    end if', "no 'raise'", "Call panic"),
+        ("print('one')", "double quotes", "Use double quotes"),
+        ("print('say \"hi\"')", "double quotes", "Use double quotes"),
+        ("print(`x is ${x}`)", "f-string", "Write an f-string"),
+        ("let y: int = 1\n    print(y)", "write 'Int', not 'int'", "Change 'int'"),
+        ('let y: str = ""\n    print(y)', "write 'String'", "Change 'str'"),
+        ("let y: List<Int> = xs\n    print(y)", "List[Int]", "Write type arguments"),
+        (
+            "for i in 0..x do\n        print(i)\n    end for",
+            "no range operator",
+            "Write 'range(0, x)'",
+        ),
+        (
+            "for i in 1..=x do\n        print(i)\n    end for",
+            "no range operator",
+            "Write 'range(1, x + 1)'",
+        ),
+        (
+            "for i in 0..<length(xs) do\n        print(i)\n    end for",
+            "no range operator",
+            "Write 'range(0, length(xs))'",
+        ),
+        ("for i in 0...x do\n        print(i)\n    end for", "no range operator", None),
+        ("print(xs.map(v -> v * 2))", "fn(x) -> body", "Write fn(...)"),
+        (
+            "print(xs.fold(initial: 0, reducer: (a, b) -> a + b))",
+            "fn(x) -> body",
+            "Write fn(...)",
+        ),
+        ("print(xs.map(fn v -> v * 2))", "in parentheses", "Add parentheses"),
+        ("print(xs.map(|v| v * 2))", "not |x| body", "Write 'fn(v) ->'"),
+        ("print(x > 0 ? 1 : 2)", "no '? :' operator", None),
+        ("var y: Int\n    y = 1", "'var y' needs a value", None),
+        (
+            "match x with\n        case 1 -> print(1)\n        case _ -> print(2)\n"
+            "    end match",
+            "with '|', not 'case'",
+            "Change 'case' to '|'",
+        ),
+        (
+            "var i = 0\n    while i < 2 do\n        i = i + 1\n    end for",
+            "closes with 'end while', not 'end for'",
+            "Change 'for' to 'while'",
+        ),
+        (
+            "assert x > 0",
+            "'assert' is only allowed in a test block",
+            None,
+        ),
+    ],
+)
+def test_a_statement_habit_gets_a_hint(body: str, message: str, title) -> None:
+    source = _program(body)
+    diagnostic = _first(source)
+    assert message in diagnostic.message
+    if title is None:
+        assert diagnostic.fixes == ()
+        return
+    assert diagnostic.fixes[0].title.startswith(title)
+    fixed = geno.fix(source)
+    assert fixed.check.ok, [d.message for d in fixed.check.diagnostics]
+    # The first fix alone resolves the diagnostic it belongs to.
+    after = geno.check(apply_fix(source, diagnostic.fixes[0]))
+    assert all(
+        not (message in d.message and d.location == diagnostic.location)
+        for d in after.diagnostics
+    )
+
+
+_MAIN = "\nfunc main() -> Int\n    return 1\nend func\n"
+
+
+@pytest.mark.parametrize(
+    ("declaration", "message", "title"),
+    [
+        (
+            "def twice(n: Int) -> Int\n    example 1 -> 2\n    return n * 2\nend func",
+            "with 'func', not 'def'",
+            "Change 'def' to 'func'",
+        ),
+        (
+            "function twice(n: Int) -> Int\n    example 1 -> 2\n"
+            "    return n * 2\nend func",
+            "not 'function'",
+            "Change 'function'",
+        ),
+        (
+            "fn twice(n: Int) -> Int\n    example 1 -> 2\n    return n * 2\nend func",
+            "not 'fn'",
+            "Change 'fn' to 'func'",
+        ),
+        (
+            "fun twice(n: Int) -> Int\n    example 1 -> 2\n    return n * 2\nend func",
+            "not 'fun'",
+            "Change 'fun' to 'func'",
+        ),
+        ("struct Point { x: Int, y: Int }", "type with one constructor", "Write 'type"),
+        ("enum Color { Red, Green, }", "type Color = First | Second", "Write 'type"),
+        ("enum Color {\n    Red,\n    Green\n}", "enumeration", "Write 'type"),
+        ("enum Shape { Dot(Int) }", "enumeration", None),
+        ("class Point { }", "Geno has no classes", None),
+        ("interface Shape { }", "as a trait", None),
+        ("const limit = 3", "module constant with 'let'", "Change 'const'"),
+        ("import math", "write 'import Math'", "Change 'math' to 'Math'"),
+        (
+            "func twice(n: Int): Int\n    example 1 -> 2\n    return n * 2\nend func",
+            "after '->'",
+            "Change ':' to '->'",
+        ),
+        (
+            "func twice(n Int) -> Int\n    example 1 -> 2\n    return n * 2\nend func",
+            "Write a ':' between parameter 'n'",
+            "Insert ':'",
+        ),
+        (
+            "func twice(n: Int) -> Int {\n    example 1 -> 2\n    return n * 2\n}",
+            "no braces",
+            "Remove '{'",
+        ),
+        (
+            "func twice(n: Int) -> Int\n    example 1 -> 2\n    return n * 2\nend func;",
+            "remove the ';'",
+            "Remove ';'",
+        ),
+    ],
+)
+def test_a_declaration_habit_gets_a_hint(declaration: str, message: str, title) -> None:
+    source = declaration + "\n" + _MAIN
+    diagnostic = _first(source)
+    assert message in diagnostic.message
+    if title is None:
+        assert diagnostic.fixes == ()
+        return
+    assert diagnostic.fixes[0].title.startswith(title)
+    fixed = geno.fix(source)
+    assert fixed.check.ok, [d.message for d in fixed.check.diagnostics]
+
+
+def test_struct_and_enum_fixes_write_geno_types() -> None:
+    fixed = geno.fix(
+        "struct Point { x: Int, y: Int }\n"
+        "enum Color { Red, Green }\n"
+        "func main() -> Int\n"
+        "    return Point(1, 2).x\n"
+        "end func\n"
+    )
+    assert fixed.check.ok
+    assert fixed.source.startswith(
+        "type Point = Point(x: Int, y: Int)\ntype Color = Red | Green\n"
+    )
+
+
+def test_nested_angle_brackets_and_lowercase_names_are_all_rewritten() -> None:
+    fixed = geno.fix(
+        "func f(ys: List<List<str>>) -> bool\n"
+        "    example [] -> true\n"
+        "    return length(ys) == 0\n"
+        "end func\n" + _MAIN
+    )
+    assert fixed.check.ok
+    assert fixed.source.startswith("func f(ys: List[List[String]]) -> Bool\n")
+
+
+def test_a_valid_propagation_is_not_read_as_a_ternary() -> None:
+    result = geno.check(
+        "func f(x: Option[Int]) -> Option[Int]\n"
+        "    example Some(1) -> Some(2)\n"
+        "    let y = x?\n"
+        "    let z = x? + 1\n"
+        "    return Some(y + z - 1)\n"
+        "end func\n"
+    )
+    assert result.ok, [d.message for d in result.diagnostics]
+
+
+def test_names_that_are_only_spellings_elsewhere_stay_usable() -> None:
+    """``case``, ``const`` and ``raise`` remain ordinary variable names."""
+    result = geno.check(
+        "func f(case: Int, raise: Int) -> Int\n"
+        "    example 1, 2 -> 3\n"
+        "    let const = case + raise\n"
+        "    return const\n"
+        "end func\n"
+    )
+    assert result.ok, [d.message for d in result.diagnostics]
+
+
+def test_a_missing_initializer_is_reported_on_its_own_line() -> None:
+    diagnostic = _first(_program("let y: Int\n    print(1)"))
+    assert diagnostic.location is not None
+    assert diagnostic.location.line == 4
+
+
+def test_geno_check_fix_applies_lexer_fixes(tmp_path: Path) -> None:
+    """The CLI applies a lexer error's fix (``&&``), not only the API."""
+    path = tmp_path / "lexer.geno"
+    path.write_text(
+        "func ok(x: Int) -> Bool\n"
+        "    example 1 -> true\n"
+        "    return x > 0 && x < 5\n"
+        "end func\n"
+        "func name() -> String\n"
+        '    example () -> "geno"\n'
+        "    return 'geno'\n"
+        "end func\n",
+        encoding="utf-8",
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-m", "geno", "check", "--fix", str(path)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+        cwd=_REPO_ROOT,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "Applied 2 fixes" in result.stdout
+    text = path.read_text(encoding="utf-8")
+    assert "x > 0 and x < 5" in text
+    assert 'return "geno"' in text
+
+
+@pytest.mark.parametrize(
+    ("example", "fixed"),
+    [
+        ('example greet("Ann") -> "Hello Ann"', 'example ("Ann") -> "Hello Ann"'),
+        ('example greet("A", 2) -> "Hello A"', 'example ("A", 2) -> "Hello A"'),
+    ],
+)
+def test_an_example_written_as_a_call_drops_the_name(example: str, fixed: str) -> None:
+    params = "name: String" if "2)" not in example else "name: String, n: Int = 1"
+    source = (
+        f"func greet({params}) -> String\n"
+        f"    {example}\n"
+        '    return f"Hello {name}"\n'
+        "end func\n"
+    )
+    diagnostic = _first(source)
+    assert "inputs alone, without the function name" in diagnostic.message
+    assert (diagnostic.location.line, diagnostic.location.column) == (2, 13)
+    repaired = apply_fix(source, diagnostic.fixes[0])
+    assert fixed in repaired
+    assert geno.check(repaired).ok
+
+
+def test_an_example_calling_another_function_is_an_input() -> None:
+    source = (
+        "func double(n: Int) -> Int\n"
+        "    example (2) -> 4\n"
+        "    return n * 2\n"
+        "end func\n"
+        "func twice(n: Int) -> Int\n"
+        "    example double(1) -> 4\n"
+        "    return double(n)\n"
+        "end func\n"
+    )
+    assert geno.check(source).ok
+
+
+_BRACED = """\
+func sign(x: Int) -> Int {
+    example (1) -> 1
+    if x > 0 {
+        return 1
+    } else if x < 0 {
+        return -1
+    } else {
+        return 0
+    }
+}
+
+func total(xs: List[Int]) -> Int {
+    example ([1, 2]) -> 3
+    var t = 0
+    for x in xs {
+        t = t + x
+    }
+    while t > 100 {
+        t = t - 1
+    }
+    return t
+}
+"""
+
+
+def test_braced_blocks_are_rewritten_to_end_keywords() -> None:
+    result = geno.fix(_BRACED)
+    assert geno.check(result.source).ok, result.source
+    assert "if x > 0 then" in result.source
+    assert "    else if x < 0 then\n" in result.source
+    assert "    else\n        return 0\n    end if\n" in result.source
+    assert "for x in xs do" in result.source
+    assert "    end while\n" in result.source
+    assert result.source.rstrip().endswith("end func")
+
+
+@pytest.mark.parametrize(
+    ("body", "message", "title"),
+    [
+        (
+            "print x",
+            "Arguments go in parentheses: write print(...)",
+            "Write print(...)",
+        ),
+        ('print "hi"', "Arguments go in parentheses", "Write print(...)"),
+        ("let y = Some x\n    print(y)", "write Some(...)", "Write Some(...)"),
+        ("let a = 1 let b = 2", "Each statement goes on its own line", None),
+        ("return x x", "two statements on one line", None),
+        (
+            "if x == 1 then\n        print(x)\n    elsif x == 2 then\n"
+            "        print(x)\n    end if",
+            "Geno writes 'else if', not 'elsif'",
+            "Change 'elsif' to 'else if'",
+        ),
+        (
+            "if x <> 1 then\n        print(x)\n    end if",
+            "'!=' for 'not equal'",
+            "Change '<>' to '!='",
+        ),
+        ("for (i = 0; i < x; i++) do\n    end for", "no C-style for loop", None),
+        ("let y = x as Float", "no 'as' conversion", None),
+        (
+            "switch x\n    end switch",
+            "Geno has no 'switch'",
+            "Change 'switch' to 'match'",
+        ),
+        ("let y = new Point(x: 1)", "Geno has no 'new'", "Remove 'new'"),
+    ],
+)
+def test_more_statement_habits(body: str, message: str, title) -> None:
+    source = (
+        "type Point = Point(x: Int)\n"
+        "func main() -> Unit\n"
+        "    let x = 2\n"
+        f"    {body}\n"
+        "end func\n"
+    )
+    diagnostic = _first(source)
+    assert message in diagnostic.message
+    assert [fix.title for fix in diagnostic.fixes] == ([title] if title else [])
+
+
+def test_a_call_without_parentheses_is_fixed() -> None:
+    result = geno.fix("func main() -> Unit\n    let x = 2\n    print x\nend func\n")
+    assert "    print(x)\n" in result.source
+
+
+def test_one_line_blocks_still_parse() -> None:
+    source = (
+        "func f(x: Int) -> Int\n"
+        "    example (1) -> 1\n"
+        "    if x > 0 then return 1 end if\n"
+        "    for (a, b) in [(1, 2)] do print(a) end for\n"
+        "    return 0\n"
+        "end func\n"
+    )
+    assert geno.check(source).ok
+
+
+def test_a_one_line_block_may_hold_several_statements() -> None:
+    source = (
+        "func call(f: (Int) -> Int) -> Int\n"
+        "    example (fn(y: Int) do let z = y return z end fn) -> 1\n"
+        "    if f(1) > 0 then let a = 1 return a end if\n"
+        "    return f(1)\n"
+        "end func\n"
+    )
+    assert geno.check(source).ok, [d.message for d in geno.check(source).diagnostics]
+
+
+_USES_SQRT = "\nfunc main() -> Unit\n    print(sqrt(4.0))\nend func\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "message", "first_line"),
+    [
+        (
+            "from Math import sqrt, abs" + _USES_SQRT,
+            "import Math (sqrt, abs)",
+            "import Math (sqrt, abs)",
+        ),
+        ("import Math.sqrt" + _USES_SQRT, "import Math (sqrt)", "import Math (sqrt)"),
+        (
+            "import Math.*\nfunc main() -> Unit\n    print(Math.sqrt(4.0))\nend func\n",
+            "write 'import Math'",
+            "import Math",
+        ),
+        (
+            "use Math\nfunc main() -> Unit\n    print(Math.sqrt(4.0))\nend func\n",
+            "with 'import'",
+            "import Math",
+        ),
+        (
+            "pub func f() -> Int\n    example () -> 1\n    return 1\nend func\n",
+            "'export', not 'pub'",
+            "export func f() -> Int",
+        ),
+        (
+            "func f() Int\n    example () -> 1\n    return 1\nend func\n",
+            "return type after '->'",
+            "func f() -> Int",
+        ),
+        (
+            "func first<T>(xs: List[T]) -> Option[T]\n"
+            "    example ([1]) -> Some(1)\n    return xs.first()\nend func\n",
+            "type parameters in brackets",
+            "func first[T](xs: List[T]) -> Option[T]",
+        ),
+    ],
+)
+def test_module_and_signature_habits_are_fixed(
+    source: str, message: str, first_line: str
+) -> None:
+    assert message in _first(source).message
+    result = geno.fix(source)
+    assert result.check.ok, [d.message for d in result.check.diagnostics]
+    assert result.source.splitlines()[0] == first_line
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "func f() -> Unit\n    for x in (",
+        "func f() -> Unit\n    for x in [1, (",
+        "func f() -> Unit\n    for x in 0..(n",
+    ],
+)
+def test_an_unfinished_for_loop_at_the_end_of_the_file_is_an_error(source: str) -> None:
+    """The range-operator lookahead stops at the end of the file, open brackets or not."""
+    result = geno.check(source)
+    assert not result.ok
+    assert result.diagnostics[0].code.value.startswith("E2")
+
+
+def test_a_function_named_switch_can_be_called() -> None:
+    source = (
+        "func switch(x: Int) -> Int\n    example (1) -> 1\n    return x\nend func\n\n"
+        "func main() -> Unit with io\n    switch(1)\n"
+        "    print(to_string(switch(2)))\nend func\n"
+    )
+    assert geno.check(source).ok
+
+
+@pytest.mark.parametrize("opening", ["switch (x) {", "switch (x):"])
+def test_a_c_style_switch_block_is_named(opening: str) -> None:
+    source = f"func f(x: Int) -> Int\n    example (1) -> 1\n    {opening}\n    return x\nend func\n"
+    diagnostic = geno.check(source).diagnostics[0]
+    assert diagnostic.message.startswith("Geno has no 'switch'")

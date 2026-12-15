@@ -58,7 +58,7 @@ def test_json_envelope_keeps_output_before_runtime_error(tmp_path: Path):
 
 
 SPIN_PROGRAM = """func spin(n: Int) -> Int
-    example spin(-1) -> -1
+    example (-1) -> -1
     var i = n
     while i >= 0 do
         i = i + 1
@@ -90,7 +90,7 @@ def test_output_before_process_timeout_is_printed(tmp_path: Path):
 
 
 FAILING_EXAMPLE_PROGRAM = """func noisy(n: Int) -> Int
-    example noisy(1) -> 99
+    example (1) -> 99
     print("from example")
     return n
 end func

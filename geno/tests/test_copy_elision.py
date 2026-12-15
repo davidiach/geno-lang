@@ -5,6 +5,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+
 from geno.api import run as geno_run
 from geno.compiler import Compiler, compile_to_python
 from geno.copy_elision import CopyElisionPlan
@@ -110,6 +112,195 @@ class TestZeroWriteElision:
         py_code, js_code = _assert_three_backend_parity(source, "a:1")
         assert "_geno_deepcopy(" not in _py_function_body(py_code, "main")
         assert "_deepCopy(" not in _js_function_body(js_code, "main")
+
+
+class TestOwnedListAppend:
+    def test_nested_loops_can_hand_off_each_completed_list(self) -> None:
+        source = """
+        func main() -> String
+            var rows: List[List[Int]] = []
+            for i: Int in [0, 1] do
+                var row: List[Int] = [i]
+                while length(row) < 3 do
+                    row = append(row, row[0] + length(row))
+                end while
+                row = append(list: row, element: 0)
+                rows = append(rows, row)
+            end for
+            return to_string(rows)
+        end func
+        """
+        py, js = _assert_three_backend_parity(source, "[[0, 1, 2, 0], [1, 2, 3, 0]]")
+        py_body = _py_function_body(py, "main")
+        js_body = _js_function_body(js, "main")
+        assert py_body.count("row.append(") == js_body.count("row.push(") == 2
+        assert "rows.append(" in py_body and "rows.push(" in js_body
+
+    def test_escape_only_stops_subsequent_appends(self) -> None:
+        source = """
+        func main() -> String
+            var xs: List[Float] = []
+            let n = 0
+            xs = append(xs, n)
+            let saved = xs
+            xs = append(xs, n + 2)
+            return to_string(saved) + ":" + to_string(xs)
+        end func
+        """
+        py, js = _assert_three_backend_parity(source, "[0.0]:[0.0, 2.0]")
+        assert _py_function_body(py, "main").count("xs.append(") == 1
+        assert _js_function_body(js, "main").count("xs.push(") == 1
+
+    def test_escape_after_inner_loop_reaches_next_outer_iteration(self) -> None:
+        source = """
+        func main() -> String
+            var xs: List[Int] = []
+            var history: List[List[Int]] = []
+            for i: Int in [1, 2] do
+                for j: Int in [0, 1] do
+                    xs = append(xs, i + j)
+                end for
+                history = append(history, xs)
+            end for
+            return to_string(history)
+        end func
+        """
+        py, js = _assert_three_backend_parity(source, "[[1, 2], [1, 2, 2, 3]]")
+        assert "xs.append(" not in _py_function_body(py, "main")
+        assert "xs.push(" not in _js_function_body(js, "main")
+
+    @pytest.mark.parametrize(
+        ("body", "expected"),
+        [
+            (
+                """
+                let original = [1]
+                var xs = original
+                xs = append(xs, 2)
+                return to_string(original)
+                """,
+                "[1]",
+            ),
+            (
+                """
+                var xs = [1]
+                let read = fn() -> xs
+                let original = read()
+                xs = append(xs, 2)
+                return to_string(original)
+                """,
+                "[1]",
+            ),
+            (
+                """
+                var xs = [1]
+                for x: Int in xs do
+                    xs = append(xs, x + 1)
+                    if length(xs) > 2 then break end if
+                end for
+                return to_string(xs)
+                """,
+                "[1, 2]",
+            ),
+            (
+                """
+                var xs = [1]
+                let original = [9]
+                if true then xs = original end if
+                xs = append(xs, 2)
+                return to_string(original)
+                """,
+                "[9]",
+            ),
+            (
+                """
+                var xs = [1]
+                let append: (List[Int], Int) -> List[Int] = fn(a: List[Int], b: Int) -> [b]
+                xs = append(xs, 2)
+                return to_string(xs)
+                """,
+                "[2]",
+            ),
+        ],
+        ids=["borrowed", "captured", "iterating", "reassigned", "shadowed-builtin"],
+    )
+    def test_preserve_shared_values_and_call_semantics(
+        self, body: str, expected: str
+    ) -> None:
+        source = f"func main() -> String\n{body}\nend func"
+        py, js = _assert_three_backend_parity(source, expected)
+        assert "xs.append(" not in _py_function_body(py, "main")
+        assert "xs.push(" not in _js_function_body(js, "main")
+
+    def test_evaluating_item_can_save_the_old_list(self) -> None:
+        source = """
+        func remember(xs: List[Int], storage: Array[List[Int]]) -> Int with mutation
+            example [3], array_from_list([[0]]) -> 1
+            var slot = storage
+            slot[0] = xs
+            return length(xs)
+        end func
+
+        func main() -> String with mutation
+            var xs = [4]
+            let saved = array_from_list([[0]])
+            xs = append(xs, remember(xs, saved))
+            return to_string(saved[0]) + ":" + to_string(xs)
+        end func
+        """
+        _assert_three_backend_parity(source, "[4]:[4, 1]")
+
+    def test_append_still_snapshots_mutable_records(self) -> None:
+        source = """
+        type Point = Point(x: Int)
+        func main() -> String
+            var p = Point(1)
+            var xs: List[Point] = []
+            xs = append(xs, p)
+            p.x = 2
+            return to_string(xs[0].x)
+        end func
+        """
+        py, js = _assert_three_backend_parity(source, "1")
+        assert "xs.append(" not in _py_function_body(py, "main")
+        assert "xs.push(" not in _js_function_body(js, "main")
+
+    def test_unchecked_append_stays_conservative(self) -> None:
+        program = parse("""
+        func main() -> List[Int]
+            var xs = [1]
+            xs = append(xs, 2)
+            return xs
+        end func
+        """)
+        assert not CopyElisionPlan.analyze([program]).owned_appends
+
+    @pytest.mark.parametrize(
+        ("item", "message"),
+        [("2", "List size exceeds limit (2 > 1)"), ("1 / 0", "Division by zero")],
+    )
+    def test_item_evaluated_before_size_check(self, item: str, message: str) -> None:
+        source = f"""
+        func main() -> List[Int]
+            var xs = [1]
+            xs = append(xs, {item})
+            return xs
+        end func
+        """
+        py = compile_to_python(source)
+        js = compile_to_js(source)
+        assert isinstance(js, str)
+        assert "xs.append(" in _py_function_body(py, "main")
+        assert "xs.push(" in _js_function_body(js, "main")
+        results = (
+            run_python_code(
+                "_GENO_MAX_COLLECTION_SIZE = 1\n" + py, python_executable=sys.executable
+            ),
+            run_node_code("globalThis.__GENO_MAX_COLLECTION_SIZE = 1;\n" + js),
+        )
+        for result in results:
+            assert result.returncode != 0
+            assert message in result.stderr
 
 
 class TestTypeScopedElision:

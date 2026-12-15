@@ -1296,26 +1296,26 @@ function _safe_index(target, index) {
     if (Array.isArray(target)) {
         if (!_GENO_NUMBER.isInteger(index)) throw new Error("List index must be integer");
         const position = index < 0 ? index + target.length : index;
-        if (position < 0 || position >= target.length) throw new Error("Index " + index + " out of bounds");
+        if (position < 0 || position >= target.length) throw new Error("Index " + index + " out of bounds for list of length " + target.length);
         return target[position];
     }
     if (target instanceof GenoArray) {
         if (!_GENO_NUMBER.isInteger(index)) throw new Error("Array index must be integer");
         const position = index < 0 ? index + target.length : index;
-        if (position < 0 || position >= target.length) throw new Error("Index " + index + " out of bounds");
+        if (position < 0 || position >= target.length) throw new Error("Index " + index + " out of bounds for array of length " + target.length);
         return target._elements[position];
     }
     if (typeof target === 'string') {
         if (!_GENO_NUMBER.isInteger(index)) throw new Error("String index must be integer");
         const chars = _stringCodePoints(target);
         const position = index < 0 ? index + chars.length : index;
-        if (position < 0 || position >= chars.length) throw new Error("Index " + index + " out of bounds");
+        if (position < 0 || position >= chars.length) throw new Error("Index " + index + " out of bounds for string of length " + chars.length);
         return chars[position];
     }
     if (target instanceof globalThis.Uint8Array) {
         if (!_GENO_NUMBER.isInteger(index)) throw new Error("Bytes index must be integer");
         const position = index < 0 ? index + target.length : index;
-        if (position < 0 || position >= target.length) throw new Error("Index " + index + " out of bounds");
+        if (position < 0 || position >= target.length) throw new Error("Index " + index + " out of bounds for bytes of length " + target.length);
         return target[position];
     }
     if (target instanceof _GENO_MAP) {
@@ -1467,13 +1467,13 @@ function _safe_index_set(target, index, value) {
     _checkCollectionSize(value);
     if (target instanceof GenoArray) {
         if (!_GENO_NUMBER.isInteger(index)) throw new Error("Array index must be integer");
-        if (index < 0 || index >= target.length) throw new Error("Index " + index + " out of bounds for assignment");
+        if (index < 0 || index >= target.length) throw new Error("Index " + index + " out of bounds for array of length " + target.length);
         target._elements[index] = value;
         return;
     }
     if (target instanceof GenoVec) {
         if (!_GENO_NUMBER.isInteger(index)) throw new Error("Vec index must be integer");
-        if (index < 0 || index >= target.length) throw new Error("Index " + index + " out of bounds for assignment");
+        if (index < 0 || index >= target.length) throw new Error("Index " + index + " out of bounds for vec of length " + target.length);
         target._elements[index] = value;
         return;
     }

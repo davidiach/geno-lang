@@ -9,12 +9,15 @@ Verifies type annotations and catches type errors before runtime.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
+    Any,
     Callable,
     Iterable,
     Iterator,
@@ -76,6 +79,7 @@ from .ast_nodes import (  # Types; Expressions; Patterns; Statements; Definition
     Pattern,
     PatternDestructureStatement,
     Pipeline,
+    PipelineStage,
     PlaceholderExpr,
     Program,
     PropagateExpr,
@@ -314,6 +318,19 @@ def _display_type(type_: Type) -> str:
     return _FRESH_TYPE_VAR_NAME.sub("_", str(type_))
 
 
+def _annotation_example(keyword: str, name: str, inferred: Type) -> str:
+    """``, as in var v: Vec[Int] = ...`` for a value whose elements are unknown.
+
+    Each unknown part of ``inferred`` is shown as Int: the example shows where
+    the annotation goes, not which element type the program needs.
+    """
+    text = _display_type(inferred)
+    example = re.sub(r"\b(?:[A-Z]|_|__\w+)\b", "Int", text)
+    if example == text or "Int" not in example:
+        return ""
+    return f", as in {keyword} {name}: {example} = ..."
+
+
 def _is_numeric(type_: Type) -> bool:
     """Int, Float, or a type parameter bounded by `Num`."""
     if isinstance(type_, (IntType, FloatType)):
@@ -439,6 +456,75 @@ def _write_containers(target: Expression) -> list[Expression] | None:
     return chain
 
 
+def _let_bound_lambdas(defn: FunctionDef) -> dict[str, LambdaExpr]:
+    """The lambdas *defn* binds with ``let``, by name, nested ones included.
+
+    A name bound more than once, by any construct (a parameter, ``var``, a
+    loop or comprehension variable, a destructure or a pattern), is left out:
+    a call of it does not say which binding it reaches.
+    """
+    found: dict[str, LambdaExpr] = {}
+    ambiguous: set[str] = {param.name for param in defn.params}
+    stack: list[Any] = list(defn.body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (list, tuple)):
+            stack.extend(node)
+            continue
+        if not dataclasses.is_dataclass(node) or isinstance(node, type):
+            continue
+        if isinstance(node, LetStatement) and isinstance(node.value, LambdaExpr):
+            if node.name in found:
+                ambiguous.add(node.name)
+            found[node.name] = node.value
+        elif isinstance(node, (LetStatement, VarStatement)):
+            ambiguous.add(node.name)
+        elif isinstance(node, LambdaExpr):
+            ambiguous.update(param.name for param in node.params)
+        elif isinstance(node, (ForStatement, ListComprehension)):
+            ambiguous.add(node.variable)
+        elif isinstance(node, TupleDestructureStatement):
+            ambiguous.update(node.names)
+        elif isinstance(node, Pattern):
+            ambiguous.update(pattern_bound_names(node))
+        for field_name, value in vars(node).items():
+            if not field_name.startswith("_") and field_name != "location":
+                stack.append(value)
+    return {name: lam for name, lam in found.items() if name not in ambiguous}
+
+
+@dataclass(frozen=True)
+class _EffectSite:
+    """A site that charges an effect: what it does, where, and through what.
+
+    *inner* is the cause inside a local closure the site calls, if any.
+    """
+
+    location: SourceLocation
+    description: str
+    inner: str = ""
+
+    def __str__(self) -> str:
+        where = f"{self.description} at {self.location.line}:{self.location.column}"
+        return f"{where} ({self.inner})" if self.inner else where
+
+
+def _first_effect_causes(
+    origins: Mapping[str, list[_EffectSite]],
+    effects: Iterable[str],
+) -> list[tuple[str, str]]:
+    """Per effect, in name order, its earliest recorded site, described."""
+    causes: list[tuple[str, str]] = []
+    for effect in sorted(effects):
+        sites = origins.get(effect)
+        if sites:
+            first = min(
+                sites, key=lambda site: (site.location.line, site.location.column)
+            )
+            causes.append((effect, str(first)))
+    return causes
+
+
 def _block_returns(statements: list[Statement]) -> Iterator[ReturnStatement]:
     """Yield the returns of a statement block, not those of nested lambdas."""
     for stmt in statements:
@@ -554,6 +640,18 @@ def _transposition_distance(a: str, b: str, substitution: int = 1) -> int:
 # same arguments: the fix for using the foreign name. Where the Geno name
 # depends on the receiver, the first one the receiver has is used.
 _FOREIGN_NAMES: dict[str, tuple[str, ...]] = {
+    "padStart": ("pad_left",),
+    "padEnd": ("pad_right",),
+    "ljust": ("pad_right",),
+    "rjust": ("pad_left",),
+    "isPresent": ("is_some",),
+    "is_present": ("is_some",),
+    "isDefined": ("is_some",),
+    "get": ("unwrap",),
+    "orElse": ("unwrap_or",),
+    "getOrElse": ("unwrap_or",),
+    "toInt": ("parse_int",),
+    "toFloat": ("parse_float",),
     "len": ("length",),
     "size": ("length",),
     "str": ("to_string",),
@@ -628,6 +726,27 @@ _FOREIGN_NAMES: dict[str, tuple[str, ...]] = {
     "to_int": ("float_to_int", "parse_int"),
     "int": ("float_to_int", "parse_int"),
     "println": ("print",),
+    "index": ("index_of",),
+    "substr": ("substring",),
+    "charAt": ("char_at",),
+    "replaceAll": ("replace",),
+    "replace_all": ("replace",),
+    "isnumeric": ("is_digit",),
+    "isdecimal": ("is_digit",),
+    "sortBy": ("sort_by",),
+    "sort_by_key": ("sort_by",),
+    "groupBy": ("group_by",),
+    "flat": ("flatten",),
+    "flatMap": ("flat_map",),
+    "every": ("all",),
+    "some": ("any",),
+    "foldl": ("fold",),
+    "fold_left": ("fold",),
+    "foldLeft": ("fold",),
+    "unwrapOr": ("unwrap_or",),
+    "isSome": ("is_some",),
+    "isNone": ("is_none",),
+    "toList": ("to_list",),
 }
 
 # Spellings of an absent value in other languages; Geno's is `None`.
@@ -638,6 +757,143 @@ _FOREIGN_HINTS = {
     "pow": "Geno writes powers with '**': a ** b",
     "math_pow": "Geno writes powers with '**': a ** b",
 }
+
+
+# A conversion function another language names after its result type.
+# Other languages' type names: the Geno type (when the rewrite is certain)
+# and the hint.
+_FOREIGN_TYPE_HINTS: dict[str, tuple[str, str]] = {
+    "Integer": ("Int", "Geno's integer type is Int"),
+    "Long": ("Int", "Geno's integer type is Int, of any size"),
+    "Short": ("Int", "Geno's integer type is Int"),
+    "Boolean": ("Bool", "Geno's boolean type is Bool"),
+    "Void": ("Unit", "A function that returns nothing returns Unit"),
+    "Double": ("Float", "Geno's floating-point type is Float"),
+    "Decimal": ("", "Geno's floating-point type is Float; Int is exact"),
+    "Number": ("", "Write Int for whole numbers or Float for decimals"),
+    "Char": ("String", "Geno has no character type: a character is a String"),
+    "Str": ("String", "Geno's text type is String"),
+    "Text": ("String", "Geno's text type is String"),
+    "Dict": (
+        "Map",
+        "Geno's dictionary type is Map[K, V] (MutableMap[K, V] to change it in place)",
+    ),
+    "Dictionary": ("Map", "Geno's dictionary type is Map[K, V]"),
+    "HashMap": (
+        "Map",
+        "Geno's dictionary type is Map[K, V] (MutableMap[K, V] to change it in place)",
+    ),
+    "HashSet": ("Set", "Geno's set type is Set[T]"),
+    "Vector": ("Vec", "Geno's growable list is Vec[T]; List[T] is immutable"),
+    "ArrayList": ("Vec", "Geno's growable list is Vec[T]; List[T] is immutable"),
+    "Maybe": ("Option", "Geno's optional type is Option[T], with Some(value) and None"),
+    "Either": (
+        "",
+        "Geno writes Result[T, E], the success type first, with Ok(value) and Err(error)",
+    ),
+    "None": ("Unit", "A function that returns nothing returns Unit"),
+    "Any": ("", "Geno has no Any type: use a type parameter, as in func f[T](x: T)"),
+    "Object": (
+        "",
+        "Geno has no Object type: use a type parameter, as in func f[T](x: T)",
+    ),
+}
+
+_CONVERSION_NAMES = {
+    "string": "string",
+    "str": "string",
+    "int": "int",
+    "to_int": "int",
+    "integer": "int",
+    "float": "float",
+    "to_float": "float",
+    "double": "float",
+}
+
+
+def _count_noun(count: int, noun: str) -> str:
+    """``1 argument`` or ``2 arguments``."""
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
+
+
+def _iteration_hint(iterable_type: Type) -> str:
+    """How to loop over a value a ``for`` loop cannot iterate directly."""
+    if isinstance(iterable_type, MapType):
+        return (
+            ". Loop over its entries, as in for (key, value) in m.entries() do, "
+            "or over m.keys()"
+        )
+    if isinstance(iterable_type, MutableMapType):
+        return ". Loop over its keys, as in for key in m.keys() do"
+    if isinstance(iterable_type, VecType):
+        return ". Loop over a copy of its elements: for x in v.to_list() do"
+    if isinstance(iterable_type, SetType):
+        return ". Loop over its elements as a list: for x in s.to_list() do"
+    if isinstance(iterable_type, StringType):
+        return ". Loop over its characters: for c in s.to_chars() do"
+    if isinstance(iterable_type, IntType):
+        return ". Loop over a range of numbers: for i in range(0, n) do"
+    return ""
+
+
+# Methods other languages call on a list that Geno spells another way, or
+# not at all: the hint for each.
+_LIST_METHOD_HABITS = {
+    "push": (
+        "A List is immutable: xs.append(value) returns a new list. To grow a "
+        "collection in place, use a Vec (vec_new(), v.push(value))"
+    ),
+    "push_back": (
+        "A List is immutable: xs.append(value) returns a new list. To grow a "
+        "collection in place, use a Vec (vec_new(), v.push(value))"
+    ),
+    "add": (
+        "A List is immutable: xs.append(value) returns a new list. To grow a "
+        "collection in place, use a Vec (vec_new(), v.push(value))"
+    ),
+    "extend": "Join two lists with xs.concat(ys) or xs + ys, which return a new list",
+    "pop": (
+        "A List is immutable: xs.last() reads the last element and "
+        "xs.slice(start: 0, stop: xs.length() - 1) drops it. A Vec has pop"
+    ),
+    "reduce": (
+        "Geno folds with a starting value: "
+        "xs.fold(initial: ..., reducer: fn(acc, x) -> ...)"
+    ),
+    "inject": (
+        "Geno folds with a starting value: "
+        "xs.fold(initial: ..., reducer: fn(acc, x) -> ...)"
+    ),
+    "iter": "A List needs no iterator: call map, filter or fold on it directly",
+    "into_iter": "A List needs no iterator: call map, filter or fold on it directly",
+    "collect": "map and filter already return a List: remove .collect()",
+    "to_list": "It is already a List: remove .to_list()",
+    "forEach": "Loop with for x in xs do ... end for",
+    "for_each": "Loop with for x in xs do ... end for",
+    "each": "Loop with for x in xs do ... end for",
+}
+
+
+def _method_habit_hint(method_name: str, receiver_type: Type) -> str | None:
+    """A hint for a method another language has and this receiver lacks."""
+    if isinstance(receiver_type, ListType):
+        if method_name == "join" and not isinstance(
+            receiver_type.element_type, (StringType, AnyType, TypeVar)
+        ):
+            return (
+                " join needs a List[String]: convert the elements first, as "
+                'in xs.map(to_string).join(", ")'
+            )
+        habit = _LIST_METHOD_HABITS.get(method_name)
+        if habit is not None:
+            return f" {habit}"
+    if isinstance(receiver_type, StringType) and method_name in (
+        "append",
+        "push_str",
+        "concat",
+    ):
+        return ' Strings join with +, as in s + "more", or an f-string'
+    return None
 
 
 def _index_read_hint(target_type: Type, compound_operator: str | None) -> str:
@@ -851,6 +1107,64 @@ def _importable_function_names(source: str) -> list[str]:
         for defn in program.definitions
         if isinstance(defn, FunctionDef) and (not has_exports or defn.exported)
     ]
+
+
+@functools.cache
+def _stdlib_module_names() -> frozenset[str]:
+    """The names of the shipped standard modules (``Math``, ``List``, ...)."""
+    try:
+        return frozenset(
+            path.stem for path in (Path(__file__).parent / "std").glob("*.geno")
+        )
+    except OSError:  # pragma: no cover - unreadable install tree
+        return frozenset()
+
+
+def _suggested_parameter(name: str, param_names: list[str]) -> str | None:
+    """The parameter a misspelled argument name (``fill``) most likely means."""
+    return _closest_name(name, set(param_names)) or next(
+        (
+            param
+            for param in param_names
+            if param.startswith(name) or name.startswith(param)
+        ),
+        None,
+    )
+
+
+def _unknown_parameter(name: str, param_names: list[str]) -> str:
+    """``Unknown parameter name: fill. Did you mean 'fill_char'? ...``."""
+    message = f"Unknown parameter name: {name}."
+    best = _suggested_parameter(name, param_names)
+    if best is not None:
+        message += f" Did you mean '{best}'?"
+    if param_names:
+        message += f" The parameters are {', '.join(param_names)}"
+    return message
+
+
+def _condition_hint(condition: Type) -> str:
+    """How to test a value that is not a Bool (``if xs``, ``if count``)."""
+    if isinstance(condition, OptionType):
+        return (
+            ". Test it with value.is_some(), or bind its value with "
+            "'if let Some(v) = value then'"
+        )
+    if isinstance(condition, (IntType, FloatType)):
+        return ". Compare it, as in value != 0"
+    if isinstance(condition, (ListType, StringType, MapType, SetType)):
+        return ". Test it with value.is_empty() or not value.is_empty()"
+    return ""
+
+
+def _capitalized_module(name: str) -> str | None:
+    """``Math`` for ``math``: a standard module written in lower case."""
+    if not name.islower():
+        return None
+    for module in _stdlib_module_names():
+        if module.lower() == name:
+            return module
+    return None
 
 
 def _stdlib_function_modules() -> dict[str, tuple[str, ...]]:
@@ -1087,6 +1401,16 @@ class TypeChecker(ExhaustivenessMixin):
         # approximate environment; those re-checks record no ownership or
         # write facts, so the real check's stay authoritative.
         self._effect_inference_depth: int = 0
+        # While an E310 is explained, the sites that charged each effect;
+        # None the rest of the time.
+        self._effect_origins: dict[str, list[_EffectSite]] | None = None
+        # While an E310 is explained, the lambdas the function binds with
+        # `let`, by name, so a call of one names the write inside it.
+        self._local_lambdas: dict[str, LambdaExpr] = {}
+        self._lambdas_being_explained: set[int] = set()
+        # While an E310 is explained: the scope each closure in
+        # ``_local_lambdas`` is defined in, by ``id`` of its lambda.
+        self._local_lambda_scopes: dict[int, TypeEnv] = {}
         self.errors: list[TypeError] = []
         # Opt-in for tools (the language server): every local the checker
         # binds, as (location of its binding construct, name, type). When set,
@@ -2485,6 +2809,7 @@ class TypeChecker(ExhaustivenessMixin):
                     func_type, param_names, num_defaults = (
                         self._function_signature_from_def(defn)
                     )
+                    func_type = self._with_settled_effects(defn, func_type)
                     if binds_unqualified(program, defn.name):
                         functions[defn.name] = func_type
                     func_param_names[defn.name] = param_names
@@ -3071,6 +3396,21 @@ class TypeChecker(ExhaustivenessMixin):
                 )
             self._constructor_to_type[constructor_name] = info.name
 
+    def _with_settled_effects(self, defn: FunctionDef, func_type: FuncType) -> FuncType:
+        """*func_type* with the effects inferred for *defn*, if it declares none.
+
+        A function without a `with` clause has the effects its body infers
+        (spec 3.5), and a caller in another module must be charged them as a
+        caller in the same module is. Only a checked module has settled
+        effects; before that the signature is left as declared.
+        """
+        if defn.effects or not self.effects_settled:
+            return func_type
+        settled = self.global_env.lookup(defn.name)
+        if not isinstance(settled, FuncType) or settled.effects == func_type.effects:
+            return func_type
+        return dataclasses.replace(func_type, effects=settled.effects)
+
     def _function_signature_from_def(
         self, defn: FunctionDef
     ) -> tuple[FuncType, list[str], int]:
@@ -3548,7 +3888,13 @@ class TypeChecker(ExhaustivenessMixin):
                 if not self._types_strictly_compatible(expected_type, default_type):
                     self._error(
                         f"Default value type mismatch for '{param.name}': "
-                        f"expected {expected_type}, got {default_type}",
+                        f"expected {expected_type}, got {default_type}"
+                        + self._lambda_effect_cause(
+                            expected_type,
+                            default_type,
+                            param.default_value,
+                            self.global_env,
+                        ),
                         param.default_value.location,
                     )
 
@@ -3598,12 +3944,22 @@ class TypeChecker(ExhaustivenessMixin):
                 # Check that body doesn't exceed declared effects
                 undeclared = inferred - declared
                 if undeclared:
+                    added = ", ".join(sorted(undeclared))
+                    fixes: tuple[Fix, ...] = ()
+                    if defn._effects_end is not None:
+                        fixes = (
+                            insert_fix(
+                                f"Declare {added}", [(defn._effects_end, f", {added}")]
+                            ),
+                        )
                     self._error(
                         f"Function '{defn.name}' performs undeclared effects: "
-                        f"{', '.join(sorted(undeclared))}. "
-                        f"Declared effects: {', '.join(sorted(declared)) if declared else '(pure)'}",
+                        f"{added}. "
+                        f"Declared effects: {', '.join(sorted(declared)) if declared else '(pure)'}"
+                        f"{self._explain_undeclared_effects(defn, undeclared)}",
                         defn.location,
                         ErrorCode.EFFECT_VIOLATION,
+                        fixes,
                     )
                 # Use declared effects as the function's signature effects
                 final_effects = declared
@@ -3989,6 +4345,206 @@ class TypeChecker(ExhaustivenessMixin):
         finally:
             self._effect_inference_depth -= 1
 
+    @contextmanager
+    def _effect_origins_paused(self) -> Iterator[None]:
+        """Record no origins while a lambda's own type is computed.
+
+        Typing a lambda infers its body's effects, but those reach the
+        enclosing unit only where the lambda is called, so its body's sites
+        are origins only through that call.
+        """
+        saved = self._effect_origins
+        self._effect_origins = None
+        try:
+            yield
+        finally:
+            self._effect_origins = saved
+
+    def _note_effect_origin(
+        self,
+        effects: Iterable[str],
+        location: SourceLocation | None,
+        describe: Callable[[], str],
+        inner: Mapping[str, str] | None = None,
+    ) -> None:
+        """While an E310 is explained, record a site that charges *effects*.
+
+        *inner* gives, per effect, the cause inside the local closure the
+        site calls.
+        """
+        origins = self._effect_origins
+        if origins is None or location is None:
+            return
+        description: str | None = None
+        for effect in effects:
+            if description is None:
+                description = describe()
+            site = _EffectSite(location, description, (inner or {}).get(effect, ""))
+            origins.setdefault(effect, []).append(site)
+
+    def _explain_undeclared_effects(
+        self, defn: FunctionDef, undeclared: Iterable[str]
+    ) -> str:
+        """Name the first site in *defn* that charges each undeclared effect.
+
+        Re-runs *defn*'s effect inference with origin recording on, which
+        only happens for a function that is already being rejected. Returns
+        the text to append to the E310 message, or "" when no site is known.
+        """
+        saved_lambdas = self._local_lambdas
+        saved_scopes = self._local_lambda_scopes
+        self._local_lambdas = _let_bound_lambdas(defn)
+        self._local_lambda_scopes = {}
+        self._effect_origins = {}
+        errors_before = len(self.errors)
+        try:
+            self._infer_function_effects(defn, self._effect_env_for_function(defn))
+            origins = self._effect_origins
+        finally:
+            # The explanation only decorates the E310; whatever its re-check
+            # reports is already reported, or an artifact of re-checking.
+            del self.errors[errors_before:]
+            self._effect_origins = None
+            self._local_lambdas = saved_lambdas
+            self._local_lambda_scopes = saved_scopes
+        causes = [
+            f"'{effect}' from {cause}"
+            for effect, cause in _first_effect_causes(origins, undeclared)
+        ]
+        if not causes:
+            return ""
+        return ". First use: " + "; ".join(causes)
+
+    def _local_lambda_causes(
+        self, lam: LambdaExpr, env: TypeEnv, effects: Iterable[str]
+    ) -> dict[str, str]:
+        """The first site in *lam*'s body that charges each of *effects*.
+
+        Runs the lambda's own effect inference, with its own owned names
+        (rule L5 of proposal 0019), with origin recording on.
+        """
+        saved_origins = self._effect_origins
+        saved_owned = self._owned_names
+        self._effect_origins = {}
+        self._owned_names = self._checked_unit_ownership(lam)
+        errors_before = len(self.errors)
+        try:
+            with self._effect_inference():
+                self._callback_expr_effects(lam, env)
+            origins = self._effect_origins
+        finally:
+            del self.errors[errors_before:]
+            self._effect_origins = saved_origins
+            self._owned_names = saved_owned
+        return dict(_first_effect_causes(origins, effects))
+
+    def _lambda_effect_cause(
+        self, expected: Type, actual: Type, value: Expression | None, env: TypeEnv
+    ) -> str:
+        """Why a lambda carries effects the function type it must match lacks.
+
+        For an E300 where *value*, a lambda, has type *actual* and the context
+        expects *expected*: the first site in the lambda's body that charges
+        each extra effect, as text to append, or "". *value* is None where
+        the value was not written as an expression, as for a pipeline stage
+        that receives the previous stage's result.
+        """
+        if not (
+            isinstance(value, LambdaExpr)
+            and isinstance(expected, FuncType)
+            and isinstance(actual, FuncType)
+        ):
+            return ""
+        extra = actual.effects - expected.effects
+        if not extra:
+            return ""
+        causes = self._local_lambda_causes(value, env, extra)
+        if not causes:
+            return ""
+        return ". The lambda carries " + "; ".join(
+            f"'{effect}' from {causes[effect]}" for effect in sorted(causes)
+        )
+
+    def _note_call_origin(
+        self, call: FunctionCall, effects: frozenset[str], env: TypeEnv
+    ) -> None:
+        """Record *call* as charging *effects*, through a local closure's body."""
+        if not effects:
+            return
+        lam = self._called_local_lambda(call, env)
+        scope = None if lam is None else self._local_lambda_scopes.get(id(lam))
+        inner: dict[str, str] | None = None
+        if lam is not None and scope is not None:
+            self._lambdas_being_explained.add(id(lam))
+            try:
+                inner = self._local_lambda_causes(lam, scope, effects)
+            finally:
+                self._lambdas_being_explained.discard(id(lam))
+        self._note_effect_origin(
+            effects, call.location, lambda: self._describe_call(call), inner
+        )
+
+    def _called_local_lambda(
+        self, call: FunctionCall, env: TypeEnv
+    ) -> LambdaExpr | None:
+        """The `let`-bound lambda *call* calls, when that is certain enough.
+
+        The name must be bound locally, by a `let` written before the call,
+        and the lambda must not already be explained further out (a lambda
+        whose body calls an outer function of its own name).
+        """
+        callee = call.function
+        if call._method_call or not isinstance(callee, Identifier):
+            return None
+        lam = self._local_lambdas.get(callee.name)
+        if (
+            lam is None
+            or id(lam) in self._lambdas_being_explained
+            or env.binding_scope(callee.name) in (None, self.global_env)
+        ):
+            return None
+        written_before = (lam.location.line, lam.location.column) < (
+            call.location.line,
+            call.location.column,
+        )
+        return lam if written_before else None
+
+    def _describe_call(self, call: FunctionCall) -> str:
+        """Name what *call* calls, as written, for an effect origin."""
+        if call._method_call:
+            return f"calling method '{call._method_call}'"
+        callee = call.function
+        if isinstance(callee, Identifier):
+            return f"calling '{callee.name}'"
+        if isinstance(callee, FieldAccess) and isinstance(
+            callee.target, (Identifier, TypeIdentifier)
+        ):
+            # A module-qualified call: `Util.shout(...)`.
+            return f"calling '{callee.target.name}.{callee.field_name}'"
+        return "calling a function value"
+
+    def _describe_write(
+        self, stmt: AssignStatement | FieldAssignStatement | IndexAssignStatement
+    ) -> str:
+        """Say what a charged write writes, for an effect origin."""
+        entry = self._write_classifications.get(id(stmt))
+        captured = (
+            entry is not None and entry[0] is stmt and entry[1].locality == "captured"
+        )
+        if isinstance(stmt, AssignStatement):
+            kind = "captured variable" if captured else "variable"
+            return f"assigning {kind} '{stmt.target}'"
+        chain = _write_containers(stmt.target)
+        root = cast(Identifier, chain[0]).name if chain else None
+        if isinstance(stmt, FieldAssignStatement):
+            what = f"field '{stmt.field_name}'"
+        else:
+            what = "an element"
+        if root is None:
+            return f"writing {what}"
+        owner = f"captured variable '{root}'" if captured else f"'{root}'"
+        return f"writing {what} of {owner}"
+
     def _record_unit_ownership(self, unit: FunctionDef | LambdaExpr) -> frozenset[str]:
         """Compute the names *unit* owns, after its statements were checked.
 
@@ -4112,6 +4668,13 @@ class TypeChecker(ExhaustivenessMixin):
         if isinstance(stmt, ExpressionStatement):
             effects |= self._infer_expr_effects(stmt.expression, env)
         elif isinstance(stmt, LetStatement):
+            if (
+                self._effect_origins is not None
+                and self._local_lambdas.get(stmt.name) is stmt.value
+            ):
+                # Its body is explained, at a later call, in the scope it
+                # captures from, not the caller's (which may shadow a name).
+                self._local_lambda_scopes[id(stmt.value)] = env
             effects |= self._infer_expr_effects(stmt.value, env)
             binding_type = (
                 self._resolve_type(stmt.type_annotation)
@@ -4127,6 +4690,12 @@ class TypeChecker(ExhaustivenessMixin):
             # of the same closure) can observe is a mutation.
             if self._write_is_observable(stmt):
                 effects.add("mutation")
+                if self._effect_origins is not None:
+                    self._note_effect_origin(
+                        ("mutation",),
+                        stmt.location,
+                        lambda: self._describe_write(stmt),
+                    )
             if isinstance(stmt, (FieldAssignStatement, IndexAssignStatement)):
                 effects |= self._infer_expr_effects(stmt.target, env)
             if isinstance(stmt, IndexAssignStatement):
@@ -4262,7 +4831,12 @@ class TypeChecker(ExhaustivenessMixin):
                 effects |= methods[method_name].effects
         return FuncType(param_types, return_type, effects)
 
-    def _callback_expr_effects(self, expr: Expression, env: TypeEnv) -> set[str]:
+    def _callback_expr_effects(
+        self,
+        expr: Expression,
+        env: TypeEnv,
+        caller: FunctionCall | PipelineStage | None = None,
+    ) -> set[str]:
         """Effects performed when an effect-polymorphic builtin calls *expr*."""
         if isinstance(expr, LambdaExpr):
             lambda_env = env.child()
@@ -4276,8 +4850,32 @@ class TypeChecker(ExhaustivenessMixin):
             return set()
         arg_type = self._check_expression(expr, env)
         if isinstance(arg_type, FuncType):
+            self._note_effect_origin(
+                arg_type.effects,
+                expr.location,
+                lambda: self._describe_callback(expr, caller),
+            )
             return set(arg_type.effects)
         return set()
+
+    def _describe_callback(
+        self, expr: Expression, caller: FunctionCall | PipelineStage | None
+    ) -> str:
+        """Say which function value a builtin calls back, for an effect origin."""
+        passed = f"'{expr.name}'" if isinstance(expr, Identifier) else "a function"
+        if isinstance(caller, FunctionCall):
+            callee = self._describe_call(caller).removeprefix("calling ")
+            return f"passing {passed} to {callee}"
+        if isinstance(caller, PipelineStage):
+            callee = self._describe_stage(caller).removeprefix("calling ")
+            return f"passing {passed} to {callee}"
+        return f"passing {passed}"
+
+    def _describe_stage(self, stage: PipelineStage) -> str:
+        """Name what a pipeline stage calls, for an effect origin."""
+        if isinstance(stage.function, Identifier):
+            return f"calling '{stage.function.name}'"
+        return "calling a pipeline stage"
 
     def _infer_expr_effects(self, expr: Expression, env: TypeEnv) -> set[str]:
         """Infer effects from an expression."""
@@ -4294,14 +4892,15 @@ class TypeChecker(ExhaustivenessMixin):
             callee = expr.function
             effects |= self._infer_expr_effects(callee, env)
             callee_type = self._check_expression(callee, env)
+            call_effects: frozenset[str] = frozenset()
             if isinstance(callee_type, FuncType):
-                effects |= callee_type.effects
+                call_effects = callee_type.effects
                 if callee_type.effect_polymorphic:
                     for arg in expr.arguments:
-                        effects |= self._callback_expr_effects(arg.value, env)
+                        effects |= self._callback_expr_effects(arg.value, env, expr)
 
             if isinstance(callee, Identifier):
-                effects |= self._trait_dispatch_effects(expr, env)
+                call_effects |= self._trait_dispatch_effects(expr, env)
             elif isinstance(callee, FieldAccess):
                 # Module-qualified call: mod.func(...)
                 if isinstance(callee.target, Identifier):
@@ -4309,7 +4908,10 @@ class TypeChecker(ExhaustivenessMixin):
                     if mod_exports:
                         module_callee_type = mod_exports.get(callee.field_name)
                         if isinstance(module_callee_type, FuncType):
-                            effects |= module_callee_type.effects
+                            call_effects |= module_callee_type.effects
+            effects |= call_effects
+            if self._effect_origins is not None:
+                self._note_call_origin(expr, call_effects, env)
         elif isinstance(expr, BinaryOp):
             effects |= self._infer_expr_effects(expr.left, env)
             effects |= self._infer_expr_effects(expr.right, env)
@@ -4341,10 +4943,17 @@ class TypeChecker(ExhaustivenessMixin):
                 callee_type = self._check_expression(stage.function, env)
                 if isinstance(callee_type, FuncType):
                     effects |= callee_type.effects
+                    self._note_effect_origin(
+                        callee_type.effects,
+                        stage.location,
+                        partial(self._describe_stage, stage),
+                    )
                     if callee_type.effect_polymorphic:
-                        effects |= self._callback_expr_effects(expr.initial, env)
+                        effects |= self._callback_expr_effects(expr.initial, env, stage)
                         for stage_arg in stage.arguments:
-                            effects |= self._callback_expr_effects(stage_arg, env)
+                            effects |= self._callback_expr_effects(
+                                stage_arg, env, stage
+                            )
                 for stage_arg in stage.arguments:
                     effects |= self._infer_expr_effects(stage_arg, env)
 
@@ -4487,6 +5096,15 @@ class TypeChecker(ExhaustivenessMixin):
                 return expected
             return self._apply_substitutions(expected, example_subs)
 
+        def lambda_cause(
+            expected: Type | None, actual: Type, value: Expression | None
+        ) -> str:
+            # Against the type the message shows, as for a call argument.
+            wanted = shown(expected)
+            if wanted is None:
+                return ""
+            return self._lambda_effect_cause(wanted, actual, value, self.global_env)
+
         for ex in defn.specs.examples:
             example_subs = {} if type_params else None
             # Check input expression type
@@ -4516,7 +5134,8 @@ class TypeChecker(ExhaustivenessMixin):
                     pass
                 elif not example_compatible(param_types[0], input_type):
                     self._error(
-                        f"Example input type mismatch: expected {shown(param_types[0])}, got {input_type}",
+                        f"Example input type mismatch: expected {shown(param_types[0])}, got {input_type}"
+                        + lambda_cause(param_types[0], input_type, ex.input_expr),
                         ex.input_expr.location,
                     )
             elif total_count > 1:
@@ -4537,7 +5156,14 @@ class TypeChecker(ExhaustivenessMixin):
                         ):
                             if not example_compatible(expected, actual):
                                 self._error(
-                                    f"Example input {i + 1} type mismatch: expected {shown(expected)}, got {actual}",
+                                    f"Example input {i + 1} type mismatch: expected {shown(expected)}, got {actual}"
+                                    + lambda_cause(
+                                        expected,
+                                        actual,
+                                        ex.input_expr.elements[i]
+                                        if isinstance(ex.input_expr, TupleExpr)
+                                        else None,
+                                    ),
                                     ex.input_expr.location,
                                 )
                 else:
@@ -4547,7 +5173,10 @@ class TypeChecker(ExhaustivenessMixin):
                     if required_count <= 1 <= total_count:
                         if not example_compatible(param_types[0], input_type):
                             self._error(
-                                f"Example input type mismatch: expected {shown(param_types[0])}, got {input_type}",
+                                f"Example input type mismatch: expected {shown(param_types[0])}, got {input_type}"
+                                + lambda_cause(
+                                    param_types[0], input_type, ex.input_expr
+                                ),
                                 ex.input_expr.location,
                             )
                     else:
@@ -4568,7 +5197,8 @@ class TypeChecker(ExhaustivenessMixin):
                 output_type = self._check_expression(ex.output_expr, self.global_env)
                 if not example_compatible(return_type, output_type):  # type: ignore[arg-type]
                     self._error(
-                        f"Example output type mismatch: expected {shown(return_type)}, got {output_type}",
+                        f"Example output type mismatch: expected {shown(return_type)}, got {output_type}"
+                        + lambda_cause(return_type, output_type, ex.output_expr),
                         ex.output_expr.location,
                     )
             generic = self._generic_signature(defn, None)
@@ -4739,7 +5369,8 @@ class TypeChecker(ExhaustivenessMixin):
             )
             return
         self._error(
-            f"Function '{defn.name}' may not return a value on all paths",
+            f"Function '{defn.name}' may not return a value on all paths: "
+            "end it with a return, or give the last 'if' an 'else' that returns",
             defn.location,
         )
 
@@ -4822,7 +5453,11 @@ class TypeChecker(ExhaustivenessMixin):
             if not self._types_strictly_compatible(declared_type, actual_type):
                 self._error(
                     f"Type mismatch in 'let {stmt.name}': declared type {declared_type}, "
-                    f"but the value has type {actual_type}",
+                    f"but the value has type {actual_type}"
+                    + self._lambda_effect_cause(
+                        declared_type, actual_type, stmt.value, env
+                    )
+                    + self._mismatch_hint(declared_type, actual_type),
                     stmt.location,
                 )
             self._bind_local(stmt.name, declared_type, env, stmt.location)
@@ -4833,7 +5468,8 @@ class TypeChecker(ExhaustivenessMixin):
             ):
                 self._error(
                     f"Cannot infer a concrete type for 'let {stmt.name}' from "
-                    f"{_display_type(actual_type)}; add an explicit type annotation",
+                    f"{_display_type(actual_type)}; add an explicit type annotation"
+                    + _annotation_example("let", stmt.name, actual_type),
                     stmt.location,
                 )
             # Type inference: use the type of the RHS expression
@@ -4882,7 +5518,8 @@ class TypeChecker(ExhaustivenessMixin):
             ):
                 self._error(
                     f"Cannot infer a concrete type for 'let {defn.name}' from "
-                    f"{_display_type(actual_type)}; add an explicit type annotation",
+                    f"{_display_type(actual_type)}; add an explicit type annotation"
+                    + _annotation_example("let", defn.name, actual_type),
                     defn.location,
                 )
             constant_type = actual_type
@@ -4909,7 +5546,11 @@ class TypeChecker(ExhaustivenessMixin):
             if not self._types_strictly_compatible(declared_type, actual_type):
                 self._error(
                     f"Type mismatch in 'var {stmt.name}': declared type {declared_type}, "
-                    f"but the value has type {actual_type}",
+                    f"but the value has type {actual_type}"
+                    + self._lambda_effect_cause(
+                        declared_type, actual_type, stmt.value, env
+                    )
+                    + self._mismatch_hint(declared_type, actual_type),
                     stmt.location,
                 )
             self._bind_local(stmt.name, declared_type, env, stmt.location, mutable=True)
@@ -4919,7 +5560,8 @@ class TypeChecker(ExhaustivenessMixin):
             ):
                 self._error(
                     f"Cannot infer a concrete type for 'var {stmt.name}' from "
-                    f"{_display_type(actual_type)}; add an explicit type annotation",
+                    f"{_display_type(actual_type)}; add an explicit type annotation"
+                    + _annotation_example("var", stmt.name, actual_type),
                     stmt.location,
                 )
             # Type inference: use the type of the RHS expression
@@ -5146,11 +5788,20 @@ class TypeChecker(ExhaustivenessMixin):
             return
 
         if not env.is_mutable(stmt.target):
+            fixes = self._declare_with_var_fixes(stmt.target, env)
+            # A parameter, loop variable or pattern binding has no `let` to
+            # change: say how to get a variable that can change.
+            hint = (
+                ""
+                if fixes
+                else f". Only a 'var' can be assigned; copy the value into one "
+                f"first, as in var current = {stmt.target}"
+            )
             self._error(
-                f"Cannot assign to immutable variable: {stmt.target}",
+                f"Cannot assign to immutable variable: {stmt.target}{hint}",
                 stmt.location,
                 ErrorCode.TYPE_IMMUTABLE_ASSIGN,
-                self._declare_with_var_fixes(stmt.target, env),
+                fixes,
             )
             return
 
@@ -5167,9 +5818,55 @@ class TypeChecker(ExhaustivenessMixin):
         self._record_expected_runtime_type(stmt.value, var_type)
         if not self._types_strictly_compatible(var_type, value_type):
             self._error(
-                f"Type mismatch in assignment: expected {var_type}, got {value_type}",
+                f"Type mismatch in assignment: expected {var_type}, got {value_type}"
+                + self._lambda_effect_cause(var_type, value_type, stmt.value, env),
                 stmt.location,
             )
+
+    def _conversion_hint(
+        self,
+        name: str,
+        argument: Expression,
+        location: SourceLocation | None,
+        env: TypeEnv,
+    ) -> tuple[str, tuple[Fix, ...]]:
+        """The Geno conversion for ``int(x)``, ``float(x)`` or ``str(x)``.
+
+        Which one depends on what is converted: ``int("42")`` parses and
+        returns an Option, ``int(2.5)`` truncates. Checked quietly, so an
+        error in the argument is reported once, by the caller.
+        """
+        errors_before = len(self.errors)
+        argument_type = self._check_expression(argument, env)
+        del self.errors[errors_before:]
+        target = _CONVERSION_NAMES[name.lower()]
+        if target == "string":
+            replacement = "to_string"
+            fixes = (
+                () if location is None else (replace_fix(location, name, replacement),)
+            )
+            return f" Did you mean '{replacement}'?", fixes
+        if target == "int":
+            if isinstance(argument_type, StringType):
+                return (
+                    " Parse text with parse_int, which returns an Option[Int]: "
+                    "parse_int(s).unwrap_or(0), or match on Some/None",
+                    (),
+                )
+            replacement = "float_to_int" if isinstance(argument_type, FloatType) else ""
+        else:
+            if isinstance(argument_type, StringType):
+                return (
+                    " Parse text with parse_float, which returns an "
+                    "Option[Float]: parse_float(s).unwrap_or(0.0), or match on "
+                    "Some/None",
+                    (),
+                )
+            replacement = "int_to_float" if isinstance(argument_type, IntType) else ""
+        if not replacement:
+            return "", ()
+        fixes = () if location is None else (replace_fix(location, name, replacement),)
+        return f" Did you mean '{replacement}'?", fixes
 
     @staticmethod
     def _declare_with_var_fixes(name: str, env: TypeEnv) -> tuple[Fix, ...]:
@@ -5196,11 +5893,33 @@ class TypeChecker(ExhaustivenessMixin):
             and env.lookup(root_name) is not None
             and not env.is_mutable(root_name)
         ):
+            fixes = self._declare_with_var_fixes(root_name, env)
+            if isinstance(target_type, (ListType, MapType)):
+                # A `var` would not help: these are immutable values.
+                kind = "List" if isinstance(target_type, ListType) else "Map"
+                rebuild = (
+                    "xs.set_at(index: i, value: v)"
+                    if kind == "List"
+                    else "m.insert(key, value)"
+                )
+                hint = (
+                    f". A {kind} is immutable: build a new one with {rebuild}, "
+                    "or keep the elements in a collection that changes in place "
+                    f"({'Array or Vec' if kind == 'List' else 'MutableMap'})"
+                )
+                fixes = ()
+            elif not fixes:
+                hint = (
+                    ". Only a 'var' can be assigned; copy the value into one "
+                    f"first, as in var current = {root_name}"
+                )
+            else:
+                hint = ""
             self._error(
-                f"Cannot assign index on immutable variable: {root_name}",
+                f"Cannot assign index on immutable variable: {root_name}{hint}",
                 stmt.location,
                 ErrorCode.TYPE_IMMUTABLE_ASSIGN,
-                self._declare_with_var_fixes(root_name, env),
+                fixes,
             )
             return
 
@@ -5216,7 +5935,10 @@ class TypeChecker(ExhaustivenessMixin):
                 target_type.element_type, value_type
             ):
                 self._error(
-                    f"Type mismatch: expected {target_type.element_type}, got {value_type}",
+                    f"Type mismatch: expected {target_type.element_type}, got {value_type}"
+                    + self._lambda_effect_cause(
+                        target_type.element_type, value_type, stmt.value, env
+                    ),
                     stmt.location,
                 )
         elif isinstance(target_type, VecType):
@@ -5227,7 +5949,10 @@ class TypeChecker(ExhaustivenessMixin):
                 target_type.element_type, value_type
             ):
                 self._error(
-                    f"Type mismatch: expected {target_type.element_type}, got {value_type}",
+                    f"Type mismatch: expected {target_type.element_type}, got {value_type}"
+                    + self._lambda_effect_cause(
+                        target_type.element_type, value_type, stmt.value, env
+                    ),
                     stmt.location,
                 )
         elif isinstance(target_type, MutableMapType):
@@ -5239,16 +5964,26 @@ class TypeChecker(ExhaustivenessMixin):
             self._record_expected_runtime_type(stmt.value, target_type.value_type)
             if not self._types_strictly_compatible(target_type.value_type, value_type):
                 self._error(
-                    f"Map value type mismatch: expected {target_type.value_type}, got {value_type}",
+                    f"Map value type mismatch: expected {target_type.value_type}, got {value_type}"
+                    + self._lambda_effect_cause(
+                        target_type.value_type, value_type, stmt.value, env
+                    ),
                     stmt.location,
                 )
         else:
-            hint = (
-                ": a Map is immutable, so build a new one, as in "
-                "m = m.insert(key, value)"
-                if isinstance(target_type, MapType)
-                else ""
-            )
+            if isinstance(target_type, MapType):
+                hint = (
+                    ": a Map is immutable, so build a new one, as in "
+                    "m = m.insert(key, value)"
+                )
+            elif isinstance(target_type, ListType):
+                hint = (
+                    ": a List is immutable, so build a new one, as in "
+                    "xs = xs.set_at(index: i, value: v), or keep the elements in "
+                    "an Array (array_from_list) or a Vec to change them in place"
+                )
+            else:
+                hint = ""
             self._error(
                 f"Cannot use index assignment on {target_type} "
                 f"(only Array, Vec, MutableMap){hint}",
@@ -5276,11 +6011,15 @@ class TypeChecker(ExhaustivenessMixin):
             and env.lookup(root_name) is not None
             and not env.is_mutable(root_name)
         ):
+            var_fixes = self._declare_with_var_fixes(root_name, env)
+            first = "Declare it with 'var', or build" if var_fixes else "Build"
             self._error(
-                f"Cannot assign field on immutable variable: {root_name}",
+                f"Cannot assign field on immutable variable: {root_name}. "
+                f"{first} an updated copy, as in "
+                f"{root_name} with ({stmt.field_name}: ...)",
                 stmt.location,
                 ErrorCode.TYPE_IMMUTABLE_ASSIGN,
-                self._declare_with_var_fixes(root_name, env),
+                var_fixes,
             )
             return
 
@@ -5325,7 +6064,10 @@ class TypeChecker(ExhaustivenessMixin):
         if not self._types_strictly_compatible(expected_field_type, value_type):
             self._error(
                 f"Type mismatch: field '{stmt.field_name}' expects "
-                f"{expected_field_type}, got {value_type}",
+                f"{expected_field_type}, got {value_type}"
+                + self._lambda_effect_cause(
+                    expected_field_type, value_type, stmt.value, env
+                ),
                 stmt.location,
             )
 
@@ -5343,7 +6085,11 @@ class TypeChecker(ExhaustivenessMixin):
         """Type check an if statement."""
         cond_type = self._check_expression(stmt.condition, env)
         if not isinstance(cond_type, BoolType):
-            self._error(f"If condition must be Bool, got {cond_type}", stmt.location)
+            self._error(
+                f"If condition must be Bool, got {cond_type}"
+                + _condition_hint(cond_type),
+                stmt.location,
+            )
 
         then_env = env.child()
         for s in stmt.then_body:
@@ -5357,7 +6103,11 @@ class TypeChecker(ExhaustivenessMixin):
         """Type check a while statement."""
         cond_type = self._check_expression(stmt.condition, env)
         if not isinstance(cond_type, BoolType):
-            self._error(f"While condition must be Bool, got {cond_type}", stmt.location)
+            self._error(
+                f"While condition must be Bool, got {cond_type}"
+                + _condition_hint(cond_type),
+                stmt.location,
+            )
 
         body_env = env.child()
         self._loop_depth += 1
@@ -5371,7 +6121,9 @@ class TypeChecker(ExhaustivenessMixin):
 
         if not isinstance(iterable_type, (ListType, ArrayType)):
             self._error(
-                f"For loop requires List or Array, got {iterable_type}", stmt.location
+                f"For loop requires List or Array, got {iterable_type}"
+                f"{_iteration_hint(iterable_type)}",
+                stmt.location,
             )
             elem_type: Type = AnyType()
         else:
@@ -5432,6 +6184,59 @@ class TypeChecker(ExhaustivenessMixin):
             for error in self.errors[errors_before:]
         )
 
+    def _comparison_hint(self, left: Type, right: Type) -> str:
+        """``o == 5``: an Option compares with ``Some(5)``."""
+        for option, other in ((left, right), (right, left)):
+            if isinstance(option, OptionType) and self._types_compatible(
+                option.value_type, other
+            ):
+                return ". Compare with Some(value), as in option == Some(5)"
+            if isinstance(option, ResultType) and self._types_compatible(
+                option.ok_type, other
+            ):
+                return ". Compare with Ok(value), as in result == Ok(5)"
+        if isinstance(left, StringType) or isinstance(right, StringType):
+            return ". Convert the other value with to_string(...) to compare text"
+        return ""
+
+    def _mismatch_hint(self, expected: Type, actual: Type) -> str:
+        """What turns a value of type ``actual`` into the ``expected`` one.
+
+        Only for the mismatches that have one usual cure: wrapping a value in
+        ``Some``/``Ok``, returning ``Err``, taking the value out of an Option
+        or a Result, or converting to text.
+        """
+        if isinstance(actual, AnyType) or isinstance(expected, AnyType):
+            return ""
+        if isinstance(expected, OptionType) and self._types_compatible(
+            expected.value_type, actual
+        ):
+            return ". Wrap the value in Some(...), as in Some(value)"
+        if isinstance(expected, ResultType):
+            if self._types_compatible(expected.ok_type, actual):
+                return ". Wrap the value in Ok(...), as in Ok(value)"
+            if self._types_compatible(expected.err_type, actual):
+                return ". Return an error as Err(...), as in Err(message)"
+        if isinstance(actual, OptionType) and self._types_compatible(
+            expected, actual.value_type
+        ):
+            return (
+                ". The Option may be None: take its value with "
+                "value.unwrap_or(default) or a match on Some/None"
+            )
+        if isinstance(actual, ResultType) and self._types_compatible(
+            expected, actual.ok_type
+        ):
+            return (
+                ". The Result may be an Err: take its value with "
+                "value.unwrap_or(default) or a match on Ok/Err"
+            )
+        if isinstance(expected, StringType) and isinstance(
+            actual, (IntType, FloatType, BoolType)
+        ):
+            return ". Convert it with to_string(value), or write an f-string"
+        return ""
+
     def _check_return_statement(self, stmt: ReturnStatement, env: TypeEnv) -> None:
         """Type check a return statement."""
         if self.current_return_type is None:
@@ -5449,8 +6254,18 @@ class TypeChecker(ExhaustivenessMixin):
         stmt._expected_runtime_type = self.current_return_type
         self._record_expected_runtime_type(stmt.value, self.current_return_type)
         if not self._types_strictly_compatible(self.current_return_type, value_type):
+            hint = self._mismatch_hint(self.current_return_type, value_type)
+            if not hint and isinstance(self.current_return_type, UnitType):
+                hint = (
+                    ". This function declares no result: write 'return' alone, "
+                    f"or declare one, as in -> {_display_type(value_type)}"
+                )
             self._error(
-                f"Return type mismatch: expected {self.current_return_type}, got {value_type}",
+                f"Return type mismatch: expected {self.current_return_type}, got {value_type}"
+                + self._lambda_effect_cause(
+                    self.current_return_type, value_type, stmt.value, env
+                )
+                + hint,
                 stmt.location,
             )
 
@@ -6021,6 +6836,20 @@ class TypeChecker(ExhaustivenessMixin):
                 fixes = (replace_fix(expr.location, expr.name, "None"),)
             elif removed:
                 message = f"Undefined variable: {expr.name}.{removed}"
+            elif expr.name == "this":
+                message = (
+                    "Geno has no 'this': a method names its receiver as its first "
+                    "parameter, as in func area(self: Shape) -> Float, and reads "
+                    "its fields as self.width"
+                )
+                if env.lookup("self") is not None:
+                    fixes = (replace_fix(expr.location, "this", "self"),)
+            elif (module := _capitalized_module(expr.name)) is not None:
+                message = (
+                    f"Undefined variable: {expr.name}. Standard modules are "
+                    f"capitalized: import {module}, then write {module}.name(...)"
+                )
+                fixes = (replace_fix(expr.location, expr.name, module),)
             else:
                 hint, fixes = _rename_fixes(
                     expr.name, self._env_names(env), expr.location
@@ -6139,6 +6968,26 @@ class TypeChecker(ExhaustivenessMixin):
                 (replace_fix(expr.location, expr.name, lowercase),),
             )
             return BoolType()
+        if expr.name in _stdlib_module_names() and expr.location is not None:
+            # `Math.sqrt(x)` without `import Math`.
+            self._error(
+                f"Unknown constructor: {expr.name}. {expr.name} is a standard "
+                f"module: add 'import {expr.name}' at the top of the file",
+                expr.location,
+                ErrorCode.TYPE_MISMATCH,
+                (
+                    insert_fix(
+                        f"Add 'import {expr.name}'",
+                        [
+                            (
+                                SourceLocation(1, 1, expr.location.filename),
+                                f"import {expr.name}\n",
+                            )
+                        ],
+                    ),
+                ),
+            )
+            return _ANY_TYPE
         hint, fixes = _rename_fixes(expr.name, self._all_constructors(), expr.location)
         self._error(
             f"Unknown constructor: {expr.name}{'.' if hint else ''}{hint}",
@@ -6173,7 +7022,8 @@ class TypeChecker(ExhaustivenessMixin):
         for i, t in enumerate(elem_types):
             if not self._types_compatible(elem_type, t):
                 self._error(
-                    f"List element type mismatch: expected {elem_type}, got {t}",
+                    f"List element type mismatch: expected {elem_type}, got {t}"
+                    + self._lambda_effect_cause(elem_type, t, expr.elements[i], env),
                     expr.elements[i].location,
                 )
 
@@ -6246,7 +7096,8 @@ class TypeChecker(ExhaustivenessMixin):
                 )
             if not self._types_compatible(value_type, v_type):
                 self._error(
-                    f"Map value type mismatch: expected {value_type}, got {v_type}",
+                    f"Map value type mismatch: expected {value_type}, got {v_type}"
+                    + self._lambda_effect_cause(value_type, v_type, entry.value, env),
                     entry.value.location,
                 )
             literal = _literal_key(entry.key)
@@ -6517,6 +7368,29 @@ class TypeChecker(ExhaustivenessMixin):
                     and isinstance(right_type, IntType)
                 ):
                     hint = ". To repeat a string, write s.repeat(n)"
+                elif expr.operator == "+" and (
+                    isinstance(left_type, StringType)
+                    or isinstance(right_type, StringType)
+                ):
+                    # `"total: " + n` (JavaScript, Java): Geno converts explicitly.
+                    hint = (
+                        ". Convert the other value with to_string(...), or write "
+                        'an f-string, as in f"total: {n}"'
+                    )
+                elif isinstance(left_type, (OptionType, ResultType)) or isinstance(
+                    right_type, (OptionType, ResultType)
+                ):
+                    # `parse_int(s) + 1`, `m.get(k) + 1`, `xs.find(p) + 1`.
+                    wrapper = (
+                        left_type
+                        if isinstance(left_type, (OptionType, ResultType))
+                        else right_type
+                    )
+                    missing = "None" if isinstance(wrapper, OptionType) else "an Err"
+                    hint = (
+                        f". The {_display_type(wrapper)} may be {missing}: take its "
+                        "value first, with value.unwrap_or(default) or a match"
+                    )
                 self._error(
                     f"Cannot apply '{expr.operator}' to {left_type} and {right_type}: "
                     f"both operands must be numeric (Int or Float)"
@@ -6533,7 +7407,9 @@ class TypeChecker(ExhaustivenessMixin):
                 or self._types_compatible(right_type, left_type)
             ):
                 self._error(
-                    f"Cannot compare {left_type} with {right_type}", expr.location
+                    f"Cannot compare {left_type} with {right_type}"
+                    + self._comparison_hint(left_type, right_type),
+                    expr.location,
                 )
             return _BOOL_TYPE
 
@@ -6750,7 +7626,10 @@ class TypeChecker(ExhaustivenessMixin):
 
             if len(arguments) != len(impl_func_type.param_types):
                 self._error(
-                    f"'{method_name}' expects {len(impl_func_type.param_types)} argument(s), but {len(arguments)} were provided",
+                    f"'{method_name}' expects "
+                    f"{_count_noun(len(impl_func_type.param_types), 'argument')}, "
+                    f"but {len(arguments)} {'was' if len(arguments) == 1 else 'were'} "
+                    "given",
                     expr.location,
                     ErrorCode.TYPE_WRONG_ARITY,
                 )
@@ -6767,7 +7646,11 @@ class TypeChecker(ExhaustivenessMixin):
                 self._record_expected_runtime_type(call_arg.value, expected_type)
                 if not self._types_compatible(expected_type, arg_type):
                     self._error(
-                        f"Argument {i + 1} type mismatch: expected {expected_type}, got {arg_type}",
+                        f"Argument {i + 1} type mismatch: expected {expected_type}, "
+                        f"got {arg_type}"
+                        + self._lambda_effect_cause(
+                            expected_type, arg_type, call_arg.value, env
+                        ),
                         call_arg.value.location,
                     )
             return impl_func_type.return_type
@@ -6797,7 +7680,11 @@ class TypeChecker(ExhaustivenessMixin):
             renamed = _REMOVED_BUILTIN_RENAMES.get(name)
             if renamed is not None and identifier_func.location is not None:
                 fixes = (replace_fix(identifier_func.location, name, renamed),)
-            elif not hint:
+            elif not hint and name in _CONVERSION_NAMES and len(arguments) == 1:
+                hint, fixes = self._conversion_hint(
+                    name, arguments[0].value, identifier_func.location, env
+                )
+            if not hint and not fixes:
                 hint, fixes = _rename_fixes(
                     name, self._env_names(env), identifier_func.location
                 )
@@ -6853,17 +7740,33 @@ class TypeChecker(ExhaustivenessMixin):
             callee_desc = (
                 f"'{func_name_for_defaults}'" if func_name_for_defaults else "function"
             )
+            given = len(arguments)
+            if expr._method_call is not None:
+                # The receiver is written before the dot: count what follows.
+                callee_desc = f"Method '{expr._method_call}'"
+                min_args, max_args, given = min_args - 1, max_args - 1, given - 1
+                after = " after the receiver"
+            else:
+                after = ""
+            hint = ""
+            if func_name_for_defaults == "print" and given > max_args:
+                hint = (
+                    ". print takes one value: build the text with an f-string, "
+                    'as in print(f"{a} {b}")'
+                )
             if min_args == max_args:
                 self._error(
-                    f"{callee_desc} expects {max_args} argument(s), "
-                    f"but {len(arguments)} were provided",
+                    f"{callee_desc} expects {_count_noun(max_args, 'argument')}"
+                    f"{after}, but {given} {'was' if given == 1 else 'were'} "
+                    f"given{hint}",
                     expr.location,
                     ErrorCode.TYPE_WRONG_ARITY,
                 )
             else:
                 self._error(
-                    f"{callee_desc} expects {min_args} to {max_args} arguments, "
-                    f"but {len(arguments)} were provided",
+                    f"{callee_desc} expects {min_args} to {max_args} arguments"
+                    f"{after}, but {given} {'was' if given == 1 else 'were'} "
+                    f"given{hint}",
                     expr.location,
                     ErrorCode.TYPE_WRONG_ARITY,
                 )
@@ -6964,13 +7867,19 @@ class TypeChecker(ExhaustivenessMixin):
                         ):
                             resolved = self._apply_substitutions(expected_type, subs)
                             self._error(
-                                f"Argument '{param_names[i]}' type mismatch: expected {resolved}, got {arg_type}",
+                                f"Argument '{param_names[i]}' type mismatch: expected {resolved}, got {arg_type}"
+                                + self._lambda_effect_cause(
+                                    resolved, arg_type, ca.value, env
+                                ),
                                 ca.value.location,
                             )
                     else:
                         if not self._types_compatible(expected_type, arg_type):
                             self._error(
-                                f"Argument '{param_names[i]}' type mismatch: expected {expected_type}, got {arg_type}",
+                                f"Argument '{param_names[i]}' type mismatch: expected {expected_type}, got {arg_type}"
+                                + self._lambda_effect_cause(
+                                    expected_type, arg_type, ca.value, env
+                                ),
                                 ca.value.location,
                             )
                     self._record_expected_runtime_type(
@@ -7024,7 +7933,9 @@ class TypeChecker(ExhaustivenessMixin):
                         else expected_type
                     )
                     self._error(
-                        f"{label} type mismatch: expected {resolved}, got {arg_type}",
+                        f"{label} type mismatch: expected {resolved}, got {arg_type}"
+                        + self._lambda_effect_cause(resolved, arg_type, arg.value, env)
+                        + self._mismatch_hint(resolved, arg_type),
                         arg.value.location,
                     )
                 self._record_expected_runtime_type(
@@ -7122,6 +8033,9 @@ class TypeChecker(ExhaustivenessMixin):
                         " Geno joins from the list: write parts.join(separator), "
                         'as in words.join(", ")'
                     )
+                special = _method_habit_hint(method_name, receiver_type)
+                if special is not None:
+                    hint, fixes = special, ()
                 self._error(
                     f"Type {_display_type(receiver_type)} has no method "
                     f"'{method_name}'{'.' if hint else ''}{hint}",
@@ -7130,8 +8044,18 @@ class TypeChecker(ExhaustivenessMixin):
                     fixes,
                 )
                 callee._method_error_reported = True
+            errors_before_args = len(self.errors)
             for arg in expr.arguments:
                 self._check_expression(arg.value, env)
+            # With no method there is no parameter type to give a lambda
+            # argument: an error that says so only repeats this one.
+            self.errors[errors_before_args:] = [
+                error
+                for error in self.errors[errors_before_args:]
+                if not str(getattr(error, "message", "")).startswith(
+                    "Cannot infer the type of lambda parameter"
+                )
+            ]
             return _ANY_TYPE
 
         receiver_param = self._first_param_name(chosen)
@@ -7292,6 +8216,11 @@ class TypeChecker(ExhaustivenessMixin):
         for method_name in self.trait_methods:
             if self._receiver_implements(method_name, receiver_type):
                 names.add(method_name)
+        if isinstance(receiver_type, (ListType, StringType, BytesType, ArrayType)) or (
+            type(receiver_type) in _LENGTH_METHODS
+        ):
+            # `length` is resolved specially for these (`_method_target`).
+            names.add("length")
         return sorted(names)
 
     def _validate_special_builtin_named_args(
@@ -7307,7 +8236,7 @@ class TypeChecker(ExhaustivenessMixin):
         for arg in call_args:
             if arg.name is not None:
                 if arg.name not in param_names:
-                    self._error(f"Unknown parameter name: {arg.name}", location)
+                    self._error(_unknown_parameter(arg.name, param_names), location)
                     continue
                 pos = param_names.index(arg.name)
                 if pos in used_positions:
@@ -7341,7 +8270,17 @@ class TypeChecker(ExhaustivenessMixin):
             if arg.name is not None:
                 # Named argument
                 if arg.name not in param_names:
-                    self._error(f"Unknown parameter name: {arg.name}", location)
+                    self._error(_unknown_parameter(arg.name, param_names), location)
+                    # Check the value as the suggested parameter's, so the call
+                    # does not also report that parameter as missing.
+                    suggested = _suggested_parameter(arg.name, param_names)
+                    if suggested is not None and (
+                        param_names.index(suggested) not in used_positions
+                        and not any(other.name == suggested for other in call_args)
+                    ):
+                        pos = param_names.index(suggested)
+                        result[pos] = arg
+                        used_positions.add(pos)
                     continue
                 pos = param_names.index(arg.name)
                 if pos in used_positions:
@@ -7520,6 +8459,46 @@ class TypeChecker(ExhaustivenessMixin):
                 for variant_fields in info.variants.values():
                     known_fields.update(name for name, _type in variant_fields)
         hint, fixes = _rename_fixes(expr.field_name, known_fields, expr.name_location)
+        if (
+            not hint
+            and expr.field_name not in known_fields
+            and self._method_target(expr.field_name, target_type, env) is not None
+        ):
+            # `xs.length` (JavaScript, Java): a method is called with ().
+            hint = f" '{expr.field_name}' is a method: call it with ()"
+            after_name = expr.name_location
+            fixes = (
+                ()
+                if after_name is None
+                else (
+                    insert_fix(
+                        "Add ()",
+                        [(_shifted(after_name, len(expr.field_name)), "()")],
+                    ),
+                )
+            )
+        elif not hint and expr.field_name not in known_fields:
+            # `xs.len`, `s.size` (Python, Go, Java): another language's name
+            # for a method.
+            method = next(
+                (
+                    name
+                    for name in _FOREIGN_NAMES.get(expr.field_name, ())
+                    if self._method_target(name, target_type, env) is not None
+                ),
+                None,
+            )
+            if method is not None:
+                hint = f" Geno calls it as a method: {method}()"
+                if expr.name_location is not None:
+                    fixes = (
+                        replace_fix(
+                            expr.name_location,
+                            expr.field_name,
+                            f"{method}()",
+                            f"Write {method}()",
+                        ),
+                    )
         self._error(
             f"Unknown field '{expr.field_name}' on type {target_type}"
             f"{'.' if hint else ''}{hint}",
@@ -7613,18 +8592,32 @@ class TypeChecker(ExhaustivenessMixin):
 
         if isinstance(operand_type, OptionType):
             if not isinstance(self.current_return_type, OptionType):
+                hint = (
+                    ". Turn the Option into a Result first, naming the error for "
+                    'None: value.to_result("missing ...")?'
+                    if isinstance(self.current_return_type, ResultType)
+                    else ""
+                )
                 self._error(
                     f"'?' on {operand_type} requires enclosing function "
-                    f"to return Option type, but it returns {self.current_return_type}",
+                    f"to return Option type, but it returns {self.current_return_type}"
+                    f"{hint}",
                     expr.location,
                 )
             return operand_type.value_type
 
         elif isinstance(operand_type, ResultType):
             if not isinstance(self.current_return_type, ResultType):
+                hint = (
+                    ". Turn the Result into an Option first, dropping the error: "
+                    "value.to_option()?"
+                    if isinstance(self.current_return_type, OptionType)
+                    else ""
+                )
                 self._error(
                     f"'?' on {operand_type} requires enclosing function "
-                    f"to return Result type, but it returns {self.current_return_type}",
+                    f"to return Result type, but it returns {self.current_return_type}"
+                    f"{hint}",
                     expr.location,
                 )
             elif not self._types_strictly_compatible(
@@ -7633,7 +8626,8 @@ class TypeChecker(ExhaustivenessMixin):
                 self._error(
                     f"Error type mismatch in '?': function returns "
                     f"Result[_, {self.current_return_type.err_type}] "
-                    f"but '?' propagates {operand_type.err_type}",
+                    f"but '?' propagates {operand_type.err_type}. Convert the "
+                    "error first: value.map_err(fn(e) -> ...)?",
                     expr.location,
                 )
             return operand_type.ok_type
@@ -7698,7 +8692,10 @@ class TypeChecker(ExhaustivenessMixin):
             self._record_expected_runtime_type(value_expr, expected_type)
             if not self._types_strictly_compatible(expected_type, value_type):
                 self._error(
-                    f"Field '{field_name}' expects {expected_type}, got {value_type}",
+                    f"Field '{field_name}' expects {expected_type}, got {value_type}"
+                    + self._lambda_effect_cause(
+                        expected_type, value_type, value_expr, env
+                    ),
                     value_expr.location,
                 )
 
@@ -7766,6 +8763,9 @@ class TypeChecker(ExhaustivenessMixin):
     def _check_pipeline(self, expr: Pipeline, env: TypeEnv) -> Type:
         """Type check a pipeline expression."""
         current_type = self._check_expression(expr.initial, env)
+        # The expression the piped value is written as: only the first stage
+        # receives one; a later stage receives what the stage before returns.
+        piped_value: Expression | None = expr.initial
 
         for stage in expr.stages:
             func_type = self._check_expression(stage.function, env)
@@ -7806,6 +8806,7 @@ class TypeChecker(ExhaustivenessMixin):
                     ErrorCode.TYPE_WRONG_ARITY,
                 )
                 current_type = func_type.return_type
+                piped_value = None
                 continue
 
             if placeholder_positions:
@@ -7819,12 +8820,18 @@ class TypeChecker(ExhaustivenessMixin):
                                 expected_piped_type, subs
                             )
                             self._error(
-                                f"Pipeline type mismatch: function expects {resolved}, got {current_type}",
+                                f"Pipeline type mismatch: function expects {resolved}, got {current_type}"
+                                + self._lambda_effect_cause(
+                                    resolved, current_type, piped_value, env
+                                ),
                                 stage.location,
                             )
                     elif not self._types_compatible(expected_piped_type, current_type):
                         self._error(
-                            f"Pipeline type mismatch: function expects {expected_piped_type}, got {current_type}",
+                            f"Pipeline type mismatch: function expects {expected_piped_type}, got {current_type}"
+                            + self._lambda_effect_cause(
+                                expected_piped_type, current_type, piped_value, env
+                            ),
                             stage.location,
                         )
             else:
@@ -7835,12 +8842,18 @@ class TypeChecker(ExhaustivenessMixin):
                     ):
                         resolved = self._apply_substitutions(expected_piped_type, subs)
                         self._error(
-                            f"Pipeline type mismatch: function expects {resolved}, got {current_type}",
+                            f"Pipeline type mismatch: function expects {resolved}, got {current_type}"
+                            + self._lambda_effect_cause(
+                                resolved, current_type, piped_value, env
+                            ),
                             stage.location,
                         )
                 elif not self._types_compatible(expected_piped_type, current_type):
                     self._error(
-                        f"Pipeline type mismatch: function expects {expected_piped_type}, got {current_type}",
+                        f"Pipeline type mismatch: function expects {expected_piped_type}, got {current_type}"
+                        + self._lambda_effect_cause(
+                            expected_piped_type, current_type, piped_value, env
+                        ),
                         stage.location,
                     )
 
@@ -7872,12 +8885,18 @@ class TypeChecker(ExhaustivenessMixin):
                     ):
                         resolved = self._apply_substitutions(expected_type, subs)
                         self._error(
-                            f"Pipeline argument type mismatch: expected {resolved}, got {arg_type}",
+                            f"Pipeline argument type mismatch: expected {resolved}, got {arg_type}"
+                            + self._lambda_effect_cause(
+                                resolved, arg_type, arg_expr, env
+                            ),
                             stage.location,
                         )
                 elif not self._types_compatible(expected_type, arg_type):
                     self._error(
-                        f"Pipeline argument type mismatch: expected {expected_type}, got {arg_type}",
+                        f"Pipeline argument type mismatch: expected {expected_type}, got {arg_type}"
+                        + self._lambda_effect_cause(
+                            expected_type, arg_type, arg_expr, env
+                        ),
                         stage.location,
                     )
                 self._record_expected_runtime_type(
@@ -7902,6 +8921,7 @@ class TypeChecker(ExhaustivenessMixin):
                 if use_subs and subs
                 else func_type.return_type
             )
+            piped_value = None
 
         return current_type
 
@@ -8039,7 +9059,7 @@ class TypeChecker(ExhaustivenessMixin):
 
             # Proposal 0019, L5: the lambda is its own unit for masking.
             self._owned_names = self._record_unit_ownership(expr)
-            with self._effect_inference():
+            with self._effect_inference(), self._effect_origins_paused():
                 lambda_effects = self._infer_body_effects(expr.block_body, effect_env)
             function_type = FuncType(tuple(param_types), return_type, lambda_effects)
             # Inferred Float results must also widen each returning branch at
@@ -8050,7 +9070,7 @@ class TypeChecker(ExhaustivenessMixin):
         assert expr.body is not None
         body_type = self._check_expression(expr.body, lambda_env)
         self._owned_names = self._record_unit_ownership(expr)
-        with self._effect_inference():
+        with self._effect_inference(), self._effect_origins_paused():
             lambda_effects = frozenset(self._infer_expr_effects(expr.body, effect_env))
         return FuncType(tuple(param_types), body_type, lambda_effects)
 
@@ -8209,13 +9229,19 @@ class TypeChecker(ExhaustivenessMixin):
                         )
                         self._error(
                             f"Constructor argument {i + 1} type mismatch: "
-                            f"expected {expected_type}, got {arg_type}",
+                            f"expected {expected_type}, got {arg_type}"
+                            + self._lambda_effect_cause(
+                                expected_type, arg_type, field_arg, env
+                            ),
                             field_arg.location,
                         )
                 elif not self._types_strictly_compatible(field_type, arg_type):
                     self._error(
                         f"Constructor argument {i + 1} type mismatch: "
-                        f"expected {field_type}, got {arg_type}",
+                        f"expected {field_type}, got {arg_type}"
+                        + self._lambda_effect_cause(
+                            field_type, arg_type, field_arg, env
+                        ),
                         field_arg.location,
                     )
                 self._record_expected_runtime_type(
@@ -8262,9 +9288,21 @@ class TypeChecker(ExhaustivenessMixin):
                 type_name, definition_scope=type_info.json_constructor_scope
             )
 
-        hint, fixes = _rename_fixes(
-            expr.constructor, self._all_constructors(), expr.location
-        )
+        hint = ""
+        fixes: tuple[Fix, ...] = ()
+        if (
+            expr.constructor.lower() in _CONVERSION_NAMES
+            and len(expr.arguments) == 1
+            and not any(expr.argument_names or ())
+        ):
+            # `String(x)`, `Int(s)`, `Float(n)` (JavaScript, Kotlin, Swift).
+            hint, fixes = self._conversion_hint(
+                expr.constructor, expr.arguments[0], expr.location, env
+            )
+        if not hint:
+            hint, fixes = _rename_fixes(
+                expr.constructor, self._all_constructors(), expr.location
+            )
         self._error(
             f"Unknown constructor: {expr.constructor}{'.' if hint else ''}{hint}",
             expr.location,
@@ -8855,7 +9893,17 @@ class TypeChecker(ExhaustivenessMixin):
             )
             for declared in self._declared_user_types:
                 known_types.update(declared)
-            hint, fixes = _rename_fixes(name, known_types, type_annot.location)
+            if name in _FOREIGN_TYPE_HINTS:
+                # `Integer`, `Boolean`, `HashMap` (Java, C#, Python, Rust).
+                replacement, hint = _FOREIGN_TYPE_HINTS[name]
+                fixes: tuple[Fix, ...] = (
+                    (replace_fix(type_annot.location, name, replacement),)
+                    if replacement and type_annot.location is not None
+                    else ()
+                )
+                hint = " " + hint
+            else:
+                hint, fixes = _rename_fixes(name, known_types, type_annot.location)
             raise TypeError(
                 f"Unknown type: '{name}'{'.' if hint else ''}{hint}",
                 type_annot.location,

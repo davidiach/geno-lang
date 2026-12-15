@@ -405,6 +405,7 @@ class HarnessRunner:
                     inputs={"args": args},
                     expected=expected,
                     actual=actual,
+                    location=getattr(example, "location", None),
                 )
 
             return None
@@ -437,6 +438,7 @@ class HarnessRunner:
             function=harness.name,
             message=f"Example failed: {reason}",
             inputs={"args": str(example.input_expr)},
+            location=getattr(example, "location", None),
         )
 
     def _eval_example_input(self, example: ExampleClause) -> Any:

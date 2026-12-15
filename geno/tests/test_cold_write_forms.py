@@ -488,7 +488,8 @@ end for
             ),
             (
                 "for (a, b) in 5 do\n    print(a + b)\nend for",
-                "For loop requires List or Array, got Int",
+                "For loop requires List or Array, got Int. "
+                "Loop over a range of numbers: for i in range(0, n) do",
             ),
         ],
     )

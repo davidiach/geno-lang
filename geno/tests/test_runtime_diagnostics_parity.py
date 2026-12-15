@@ -898,16 +898,16 @@ class TestParity:
         assert report.frames[-1] == ("deep.geno:4:9", "count_down")
 
     def test_an_index_error(self, tmp_path: Path) -> None:
-        report = _assert_parity(
-            _lanes(_write(tmp_path, "index.geno", INDEX), tmp_path), same_message=False
-        )
+        report = _assert_parity(_lanes(_write(tmp_path, "index.geno", INDEX), tmp_path))
         assert report.frames == (
             ("index.geno:13:12", "main"),
             ("index.geno:8:12", "b"),
             ("index.geno:3:12", "c"),
         )
-        # Compiled index messages keep their shorter 0.6 wording.
-        assert report.message.startswith("Runtime Error: Index 7 out of bounds")
+        # Every backend words it as the interpreter does.
+        assert report.message.startswith(
+            "Runtime Error: Index 7 out of bounds for list of length "
+        )
 
     def test_a_capability_denial(self, tmp_path: Path) -> None:
         program = _write(tmp_path, "denial.geno", DENIAL)

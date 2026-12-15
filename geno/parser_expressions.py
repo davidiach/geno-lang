@@ -49,7 +49,7 @@ from .ast_nodes import (
     WildcardPattern,
     WithExpr,
 )
-from .diagnostics import ErrorCode, Fix, TextEdit, replace_fix
+from .diagnostics import ErrorCode, Fix, TextEdit, insert_fix, replace_fix
 from .lexer import Lexer, LexerError, string_literal_end
 from .parser_base import REMOVED_THROW, ParseError, ParserBase
 from .parser_patterns import first_await
@@ -268,8 +268,10 @@ class ExpressionParserMixin(ParserBase):
                 return left
 
             location = left.location
-            self._advance()
+            operator_token = self._advance()
             operator = operator_text[current_type]
+            if current_type is TokenType.LT:
+                self._reject_diamond_operator(operator_token)
 
             if current_type in comparison_tokens:
                 right = self._parse_nested_infix_expr(precedence + 1)
@@ -398,6 +400,13 @@ class ExpressionParserMixin(ParserBase):
                 expr = IndexAccess(location=expr.location, target=expr, index=index)
             elif current_type is TokenType.DOT:
                 self._advance()
+                if self._check(TokenType.DOT):
+                    raise ParseError(
+                        "Geno has no range operator: write range(start, stop), "
+                        "which counts from start up to stop - 1",
+                        self.tokens[self.pos - 1].location,
+                        ErrorCode.PARSE_INVALID_SYNTAX,
+                    )
                 if self._check(TokenType.INTEGER):
                     # Tuple field: pair.0 is the index access pair[0].
                     index_token = self._advance()
@@ -422,7 +431,7 @@ class ExpressionParserMixin(ParserBase):
                     name_location=name.location,
                 )
             elif current_type is TokenType.QUESTION:
-                self._advance()
+                self._reject_ternary(self._advance())
                 # Propagation operator: expr?
                 expr = PropagateExpr(location=expr.location, operand=expr)
             else:
@@ -448,10 +457,20 @@ class ExpressionParserMixin(ParserBase):
                             location=name_tok.location, name=name
                         )
                     else:
+                        if self._current_type is TokenType.BAR:
+                            self._reject_closure_bars()
+                        value_start = self.pos
                         value = self._parse_expression()
+                        if self._current_type is TokenType.ARROW:
+                            self._reject_arrow_lambda(value_start)
                     args.append(CallArg(value=value, name=name))
                 else:
+                    if self._current_type is TokenType.BAR:
+                        self._reject_closure_bars()
+                    argument_start = self.pos
                     args.append(CallArg(value=self._parse_expression()))
+                    if self._current_type is TokenType.ARROW:
+                        self._reject_arrow_lambda(argument_start)
                 if self._current_type is not TokenType.COMMA:
                     break
                 self._advance()
@@ -641,6 +660,115 @@ class ExpressionParserMixin(ParserBase):
             )
         return expr
 
+    def _reject_bare_lambda_parameters(self) -> None:
+        """``fn x -> body``: the parameters of a Geno lambda are in parentheses."""
+        current = self._current()
+        if current.type is not TokenType.IDENTIFIER:
+            return
+        names = [current]
+        offset = 1
+        while self._peek(offset).type is TokenType.COMMA:
+            name = self._peek(offset + 1)
+            if name.type is not TokenType.IDENTIFIER:
+                return
+            names.append(name)
+            offset += 2
+        if self._peek(offset).type is not TokenType.ARROW:
+            return
+        start = current.location
+        end = self._token_end(names[-1])
+        fn_token = self.tokens[self.pos - 1]
+        after_fn = SourceLocation(
+            fn_token.location.line, fn_token.location.column + 2, start.filename
+        )
+        opening = (
+            TextEdit(after_fn.line, after_fn.column, start.line, start.column, "(")
+            if after_fn.line == start.line
+            else TextEdit(start.line, start.column, start.line, start.column, "(")
+        )
+        raise ParseError(
+            "Write a lambda's parameters in parentheses, as in fn(x) -> body",
+            start,
+            ErrorCode.PARSE_INVALID_SYNTAX,
+            (
+                Fix(
+                    "Add parentheses",
+                    (
+                        opening,
+                        TextEdit(end.line, end.column, end.line, end.column, ")"),
+                    ),
+                ),
+            ),
+        )
+
+    def _reject_arrow_lambda(self, argument_start: int) -> None:
+        """``xs.map(x -> x * 2)`` (Java, Kotlin) or ``(a, b) -> a + b``.
+
+        Called when ``->`` follows a call argument, where it can only mean a
+        lambda written without ``fn``.
+        """
+        first = self.tokens[argument_start]
+        last = self.tokens[self.pos - 1]
+        arrow = self._current().location
+        fixes: tuple[Fix, ...] = ()
+        if argument_start == self.pos - 1 and first.type is TokenType.IDENTIFIER:
+            fixes = (
+                insert_fix(
+                    "Write fn(...)",
+                    [(first.location, "fn("), (self._token_end(first), ")")],
+                ),
+            )
+        elif (
+            first.type is TokenType.LPAREN
+            and last.type is TokenType.RPAREN
+            and all(
+                token.type in (TokenType.IDENTIFIER, TokenType.COMMA)
+                for token in self.tokens[argument_start + 1 : self.pos - 1]
+            )
+        ):
+            fixes = (insert_fix("Write fn(...)", [(first.location, "fn")]),)
+        raise ParseError(
+            "Geno writes a lambda as fn(x) -> body",
+            arrow,
+            ErrorCode.PARSE_INVALID_SYNTAX,
+            fixes,
+        )
+
+    def _reject_closure_bars(self) -> None:
+        """``|a, b| a + b`` (Rust, Ruby): Geno writes ``fn(a, b) -> a + b``."""
+        start = self._current().location
+        names: list[str] = []
+        offset = 1
+        while self._peek(offset).type is TokenType.IDENTIFIER:
+            names.append(self._peek(offset).value)
+            offset += 1
+            if self._peek(offset).type is TokenType.COMMA:
+                offset += 1
+        closing = self._peek(offset)
+        fixes: tuple[Fix, ...] = ()
+        if closing.type is TokenType.BAR and closing.location.line == start.line:
+            text = f"fn({', '.join(names)}) ->"
+            fixes = (
+                Fix(
+                    f"Write '{text}'",
+                    (
+                        TextEdit(
+                            start.line,
+                            start.column,
+                            closing.location.line,
+                            closing.location.column + 1,
+                            text,
+                        ),
+                    ),
+                ),
+            )
+        raise ParseError(
+            "Geno writes a lambda as fn(x) -> body, not |x| body",
+            start,
+            ErrorCode.PARSE_INVALID_SYNTAX,
+            fixes,
+        )
+
     def _reject_python_lambda(self) -> None:
         """``lambda x, y: body`` is Python; Geno writes ``fn(x, y) -> body``.
 
@@ -694,6 +822,8 @@ class ExpressionParserMixin(ParserBase):
         if current_type is TokenType.IDENTIFIER:
             if current.value == "lambda":
                 self._reject_python_lambda()
+            if current.value == "new":
+                self._reject_new_keyword(current)
             return Identifier(location=location, name=self._advance().value)
 
         if current_type is TokenType.TYPE_IDENTIFIER:
@@ -837,10 +967,13 @@ class ExpressionParserMixin(ParserBase):
         # Lambda: fn(params) -> expr  OR  fn(params) do ... end fn
         if current_type is TokenType.FN:
             self._advance()
+            self._reject_bare_lambda_parameters()
             self._expect(TokenType.LPAREN)
             params = self._parse_parameter_list(allow_inferred_types=True)
             self._expect(TokenType.RPAREN)
             return_type = None
+            if self._current_type is TokenType.COLON:
+                self._reject_lambda_result_type()
 
             if self._current_type is TokenType.DO:
                 self._advance()
@@ -1124,6 +1257,7 @@ class ExpressionParserMixin(ParserBase):
             arms.extend(self._or_pattern_arms(patterns, guard, body, arm_location))
 
         if not arms:
+            self._reject_case_arm()
             raise self._error(
                 "Match must have at least one arm (each arm starts with '|')"
             )

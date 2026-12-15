@@ -429,7 +429,9 @@
       });
       var text = "$ geno check shapes.geno\n";
       if (!missing.length) text += "Type check passed: shapes.geno\n  2 definitions, 1 module";
-      else text += "Type Error: shapes.geno:7:5: Non-exhaustive patterns: missing " + missing.join(", ") + "\n      match s with\n      ^";
+      else text += "Type Error: shapes.geno:7:5: Non-exhaustive patterns: missing " + missing.join(", ") +
+        ". Add an arm for each, as in '| " + missing[0].replace(/<[^<>]*>/g, "_") +
+        " -> ...', or a catch-all '| _ -> ...'\n      match s with\n      ^";
       out.innerHTML = H.highlight(text, "sh");
       root.classList.toggle("is-failing", missing.length > 0);
       var matchLn = $(code, '[data-ln="7"]');
