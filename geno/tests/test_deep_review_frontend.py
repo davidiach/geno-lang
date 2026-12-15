@@ -356,7 +356,7 @@ func main() -> Int
     return f()
 end func
 """,
-        "expects 1 argument(s), but 0 were provided",
+        "expects 1 argument, but 0 were given",
     )
 
 
@@ -375,7 +375,7 @@ func main() -> Int
     return apply(fn(x: Int) -> x)
 end func
 """,
-        "expects 1 argument(s), but 0 were provided",
+        "expects 1 argument, but 0 were given",
     )
 
 

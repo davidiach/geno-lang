@@ -1353,7 +1353,15 @@ def check(
         return CheckResult(ok=False, diagnostics=diagnostics, timing=timing)
     timing.typecheck_ms = (time.perf_counter() - t_tc) * 1000
 
-    diagnostics.extend(_redeclared_var_warnings(program, parsed_modules, _lint_modules))
+    diagnostics.extend(
+        _redeclared_var_warnings(
+            program,
+            parsed_modules,
+            _lint_modules,
+            source=source,
+            module_sources=module_sources,
+        )
+    )
     timing.total_ms = (time.perf_counter() - t0) * 1000
     return CheckResult(ok=True, diagnostics=diagnostics, timing=timing)
 
@@ -1362,16 +1370,21 @@ def _redeclared_var_warnings(
     program: Program,
     parsed_modules: Mapping[str, Program] | None,
     lint_modules: Collection[str] | None,
+    *,
+    source: str | None = None,
+    module_sources: Mapping[str, str] | None = None,
 ) -> list[Diagnostic]:
-    """W300 warnings for the entrypoint and the caller's own modules.
+    """W300-W302 warnings for the entrypoint and the caller's own modules.
 
     ``lint_modules`` names the modules to report on. When it is None, every
     supplied module is reported except an unmodified shipped standard-library
     module, which ``_module_filename`` gives its real path.
     """
+    from .source_lints import source_lint_warnings
     from .var_shadowing import find_redeclared_vars, is_std_module_path
 
     found = find_redeclared_vars(program)
+    found.extend(source_lint_warnings(program, source))
     for name, module in (parsed_modules or {}).items():
         if lint_modules is not None:
             if name not in lint_modules:
@@ -1379,6 +1392,7 @@ def _redeclared_var_warnings(
         elif is_std_module_path(module.location.filename):
             continue
         found.extend(find_redeclared_vars(module))
+        found.extend(source_lint_warnings(module, (module_sources or {}).get(name)))
     return found
 
 
