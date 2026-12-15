@@ -490,8 +490,103 @@ end func
         assert from_path["structuredContent"]["module_count"] == 1
         assert from_path["structuredContent"]["modules"][0]["path"] == "Rich.geno"
 
+    @pytest.mark.parametrize("from_file", [False, True])
+    def test_docs_distinguish_inferred_and_declared_effects(
+        self, tmp_path: Path, from_file: bool
+    ) -> None:
+        source = (
+            VALID_SOURCE
+            + PRINTING_TEST_SOURCE
+            + """
+func bump(counter: Array[Int]) -> Int
+    example array_new(1, 0) -> 1
+    var alias = counter
+    alias[0] = alias[0] + 1
+    return alias[0]
+end func
+"""
+        )
+        server = GenoMcpServer(McpServerConfig(root=tmp_path, read_only=True))
+        if from_file:
+            (tmp_path / "Main.geno").write_text(source, encoding="utf-8")
+            args = {"path": "Main.geno"}
+        else:
+            args = {"source": source, "filename": "Counter.geno"}
+
+        def doc(fmt: str) -> dict[str, Any]:
+            result = _call_tool(server, "geno_doc", {**args, "format": fmt})
+            assert not result["isError"], result
+            return result["structuredContent"]
+
+        module = doc("json")["modules"][0]
+        assert module["name"] == ("Main" if from_file else "Counter")
+        pure, noisy, bump = module["functions"]
+        assert pure["inferred_effects"] == []
+        assert noisy["effects"] == ["io"]
+        assert noisy["inferred_effects"] is None
+        assert bump["effects"] == []
+        assert bump["inferred_effects"] == ["mutation"]
+        assert "with mutation" not in bump["signature"]
+        markdown = doc("markdown")["markdown"]
+        assert "Inferred pure" in markdown
+        assert "Inferred `with mutation`" in markdown
+        html = doc("html")["html"]
+        assert "Inferred <code>with mutation</code>" in html
+        assert str(tmp_path) not in html
+
+    def test_doc_preserves_signatures_when_inference_fails(
+        self, tmp_path: Path
+    ) -> None:
+        server = GenoMcpServer(McpServerConfig(root=tmp_path))
+        result = _call_tool(
+            server,
+            "geno_doc",
+            {
+                "source": VALID_SOURCE.replace("return x * 2", 'return "wrong"'),
+            },
+        )
+        assert not result["isError"]
+        func = result["structuredContent"]["modules"][0]["functions"][0]
+        assert func["name"] == "double"
+        assert func["inferred_effects"] is None
+
 
 class TestSecurityAndResources:
+    @pytest.mark.parametrize("write", [False, True])
+    def test_directory_format_validates_all_files_before_editing(
+        self, tmp_path: Path, write: bool
+    ) -> None:
+        root = tmp_path / "workspace"
+        root.mkdir()
+        local = root / "A.geno"
+        outside = tmp_path / "Other.geno"
+        for path in (local, outside):
+            path.write_text(UNFORMATTED_SOURCE, encoding="utf-8")
+        (root / "Z.geno").symlink_to(outside)
+        server = GenoMcpServer(McpServerConfig(root=root))
+        result = _call_tool(server, "geno_fmt", {"path": ".", "write": write})
+        assert result["isError"]
+        assert "escapes workspace" in result["structuredContent"]["error"]
+        assert "formatted" not in result["structuredContent"]
+        for path in (local, outside):
+            assert path.read_text(encoding="utf-8") == UNFORMATTED_SOURCE
+
+    def test_doc_ignores_manifest_above_workspace(self, tmp_path: Path) -> None:
+        (tmp_path / "geno.toml").write_text(
+            '[project]\nname = "outer"\nversion = "0.1.0"\nentrypoint = "Outside"\n',
+            encoding="utf-8",
+        )
+        (tmp_path / "Outside.geno").write_text(PRINTING_TEST_SOURCE, encoding="utf-8")
+        root = tmp_path / "workspace"
+        root.mkdir()
+        (root / "Main.geno").write_text(VALID_SOURCE, encoding="utf-8")
+        server = GenoMcpServer(McpServerConfig(root=root, read_only=True))
+        result = _call_tool(server, "geno_doc", {"path": "."})
+        assert not result["isError"]
+        assert [m["path"] for m in result["structuredContent"]["modules"]] == [
+            "Main.geno"
+        ]
+
     def test_path_confinement_blocks_traversal_external_and_symlinks(
         self, tmp_path: Path
     ) -> None:

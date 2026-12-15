@@ -24,8 +24,6 @@ import sys
 import tempfile
 from pathlib import Path
 
-from smoke_clean_install import _smoke_mcp
-
 import geno
 import geno.package_index as package_index
 from geno.js_runtime_prelude import JS_RUNTIME_PRELUDE
@@ -136,6 +134,8 @@ def _assert_stdlib_import_compiles_to_js() -> None:
 
 
 def main() -> None:
+    from smoke_clean_install import _smoke_mcp
+
     _assert_imported_installed_package()
     _assert_runtime_assets_available()
     _assert_target_metadata_available()

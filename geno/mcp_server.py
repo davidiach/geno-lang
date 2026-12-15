@@ -38,8 +38,10 @@ from .doc_generator import (
     _render_expr,
     _render_param,
     _render_type,
+    document_inline_source,
     generate_html,
     parse_module,
+    resolve_doc_modules,
 )
 from .execution_limits import (
     DEFAULT_PROPERTY_SEED,
@@ -587,6 +589,9 @@ def _func_doc_to_dict(func: FuncDoc) -> dict[str, Any]:
         ],
         "return_type": _render_type(func.return_type),
         "effects": sorted(func.effects),
+        "inferred_effects": (
+            sorted(func.inferred_effects) if func.inferred_effects is not None else None
+        ),
         "doc": func.doc_comment,
         "requires": [_render_expr(req.condition) for req in func.requires],
         "ensures": [_render_expr(ens.condition) for ens in func.ensures],
@@ -651,10 +656,10 @@ def _impl_doc_to_dict(idef: ImplDoc) -> dict[str, Any]:
     }
 
 
-def _module_doc_to_dict(module: ModuleDoc, display_path: str) -> dict[str, Any]:
+def _module_doc_to_dict(module: ModuleDoc) -> dict[str, Any]:
     return {
         "name": module.name,
-        "path": display_path,
+        "path": module.path,
         "types": [_type_doc_to_dict(t) for t in module.types],
         "type_aliases": [_type_alias_doc_to_dict(a) for a in module.type_aliases],
         "traits": [_trait_doc_to_dict(t) for t in module.traits],
@@ -711,6 +716,13 @@ def _render_modules_markdown(modules: list[ModuleDoc], title: str) -> str:
             lines.append("### Functions")
             for func in module.functions:
                 lines.append(f"- `{_func_signature_text(func)}`")
+                if func.inferred_effects is not None:
+                    effects = ", ".join(sorted(func.inferred_effects))
+                    lines.append(
+                        f"  - Inferred `with {effects}`"
+                        if effects
+                        else "  - Inferred pure"
+                    )
                 if func.doc_comment:
                     lines.append(f"  {func.doc_comment}")
                 for req in func.requires:
@@ -944,7 +956,7 @@ class GenoMcpServer:
             for module_name, path in self._stdlib_files().items():
                 source = path.read_text(encoding="utf-8")
                 mod_doc = parse_module(source, f"std/{module_name}.geno")
-                modules.append(_module_doc_to_dict(mod_doc, f"std/{module_name}.geno"))
+                modules.append(_module_doc_to_dict(mod_doc))
             return {
                 "contents": [
                     {
@@ -1324,25 +1336,20 @@ class GenoMcpServer:
         title = _optional_str(args, "title", default="Geno Documentation")
         assert title is not None
 
-        modules: list[tuple[ModuleDoc, str]] = []
         if source is not None:
             filename = _optional_str(args, "filename", default="Main.geno")
             assert filename is not None
             try:
-                modules.append((parse_module(source, filename), filename))
+                modules = [document_inline_source(source, filename)]
             except (LexerError, ParseError, ParseErrors, RecursionError) as exc:
                 raise _ToolInputError(f"Cannot parse source for docs: {exc}") from exc
         else:
             assert raw_path is not None
             resolved = self._resolve_path(raw_path)
             try:
-                ctx = resolve_project_context(str(resolved))
-                for resolved_file in ctx.project.files:
-                    mod_source = ctx.dependency_graph.original_sources[
-                        resolved_file.graph_key
-                    ]
-                    mod_doc = parse_module(mod_source, str(resolved_file.path))
-                    modules.append((mod_doc, self._display_path(resolved_file.path)))
+                modules = resolve_doc_modules(str(resolved))
+                for module in modules:
+                    module.path = self._display_path(Path(module.path))
             except (
                 FileNotFoundError,
                 ProjectResolutionError,
@@ -1362,25 +1369,22 @@ class GenoMcpServer:
         if not modules:
             raise _ToolInputError("No Geno files found")
 
-        module_docs = [mod for mod, _ in modules]
         if fmt == "json":
             return {
                 "format": "json",
                 "module_count": len(modules),
-                "modules": [
-                    _module_doc_to_dict(mod, display) for mod, display in modules
-                ],
+                "modules": [_module_doc_to_dict(mod) for mod in modules],
             }
         if fmt == "markdown":
             return {
                 "format": "markdown",
                 "module_count": len(modules),
-                "markdown": _render_modules_markdown(module_docs, title),
+                "markdown": _render_modules_markdown(modules, title),
             }
         return {
             "format": "html",
             "module_count": len(modules),
-            "html": generate_html(module_docs, title=title),
+            "html": generate_html(modules, title=title),
         }
 
     # --- JSON-RPC / MCP request dispatch ------------------------------------

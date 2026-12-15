@@ -59,6 +59,15 @@ Every tool returns both human-readable JSON text (`content`) and structured JSON
 | `geno_constrain` | `prefix` | Returns next-token constraints, prefix validity, and open block endings (`unclosed_blocks`) for guided generation. |
 | `geno_doc` | `source` or `path`, optional `filename`, `format` (`json` \| `markdown` \| `html`), `title` | Extracts module signatures, types, traits, contracts, examples, and doc comments. |
 
+### Inferred effects in `geno_doc`
+
+Function signatures and the JSON `effects` field show declared effects.
+For a top-level function without a `with` clause, `inferred_effects` lists
+the effects the checker inferred. An empty list means the function is pure.
+The value is `null` if the function declares effects or the checker could
+not infer them. Markdown and HTML show inferred effects below the signature.
+Inline source is checked independently of workspace files.
+
 ## Built-In Resources
 
 The server exposes packaged Geno metadata via `resources/list` and `resources/read` (available from both source checkouts and installed wheels):

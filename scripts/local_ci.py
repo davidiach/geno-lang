@@ -245,6 +245,7 @@ SUBSYSTEMS: tuple[Subsystem, ...] = (
         ),
         tests=(
             "geno/tests/test_cli.py",
+            "geno/tests/test_doc_generator.py",
             "geno/tests/test_formatter.py",
             "geno/tests/test_tooling.py",
             "geno/tests/test_test_runner.py",
