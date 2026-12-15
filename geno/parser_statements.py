@@ -45,9 +45,21 @@ from .ast_nodes import (
     WhileStatement,
     WildcardPattern,
 )
-from .diagnostics import ErrorCode, replace_fix
+from .diagnostics import ErrorCode, Fix, TextEdit, replace_fix
 from .parser_base import REMOVED_TRY, ParseError, ParserBase
-from .tokens import SourceLocation, TokenType
+from .tokens import SourceLocation, Token, TokenType
+
+# A value written as one token: `print x` becomes `print(x)`.
+_ONE_WORD_VALUES = frozenset(
+    {
+        TokenType.IDENTIFIER,
+        TokenType.TYPE_IDENTIFIER,
+        TokenType.INTEGER,
+        TokenType.FLOAT,
+        TokenType.TRUE,
+        TokenType.FALSE,
+    }
+)
 
 
 class StatementParserMixin(ParserBase):
@@ -56,18 +68,127 @@ class StatementParserMixin(ParserBase):
     def _parse_statement_list(self) -> list[Statement]:
         """Parse statements until we hit a block terminator."""
         statements: list[Statement] = []
+        start = self.pos
+        # A block opened on this line (`do print(y) return y end fn`) may hold
+        # several statements on it.
+        opener_line = self.tokens[self.pos - 1].location.line if self.pos else 0
         while not self._check(
             TokenType.END, TokenType.ELSE, TokenType.BAR, TokenType.EOF
-        ):
+        ) and not (self._check(TokenType.RBRACE) and self._brace_closes_block()):
+            if statements and self._current().location.line != opener_line:
+                self._reject_second_statement_on_line(start)
+            start = self.pos
             statements.append(self._parse_statement())
         return statements
 
+    def _brace_closes_block(self) -> bool:
+        """A ``}`` at a statement's start, on a line of its own or before ``else``.
+
+        The caller then reports it where ``end`` belongs, with a fix.
+        """
+        brace = self._current()
+        previous = self.tokens[self.pos - 1]
+        following = self._peek(1)
+        return previous.location.line < brace.location.line and (
+            following.type in (TokenType.EOF, TokenType.ELSE)
+            or following.location.line > brace.location.line
+        )
+
+    def _parenthesize_fix(self, name: Token, value: Token) -> tuple[Fix, ...]:
+        """``print x`` -> ``print(x)`` when one token ends the line after the name."""
+        following = self._peek(1)
+        if following.type is not TokenType.EOF and (
+            following.location.line == value.location.line
+        ):
+            return ()
+        if value.type is TokenType.STRING:
+            end = self._token_source_end(value)
+        elif value.type in _ONE_WORD_VALUES:
+            end = self._word_end(value)
+        else:
+            return ()
+        name_end = self._token_end(name)
+        if end is None or name_end.column >= value.location.column:
+            return ()
+        return (
+            Fix(
+                f"Write {name.value}(...)",
+                (
+                    TextEdit(
+                        name_end.line,
+                        name_end.column,
+                        value.location.line,
+                        value.location.column,
+                        "(",
+                    ),
+                    TextEdit(end.line, end.column, end.line, end.column, ")"),
+                ),
+            ),
+        )
+
+    def _word_end(self, token: Token) -> SourceLocation | None:
+        """Where a name or number token's text ends in the source."""
+        lines = self._source_lines
+        location = token.location
+        if lines is None or not 0 < location.line <= len(lines):
+            return None
+        text = lines[location.line - 1]
+        index = location.column - 1
+        while index < len(text) and (text[index].isalnum() or text[index] in "._"):
+            index += 1
+        if index == location.column - 1:
+            return None
+        return SourceLocation(location.line, index + 1, location.filename)
+
+    def _reject_second_statement_on_line(self, start: int) -> None:
+        """Report a statement that starts on the line where the last one ended.
+
+        ``print x`` parses as the function value ``print`` followed by a second
+        statement ``x``, and ``return x y`` as ``return x`` and ``y``: both
+        would check and do nothing visible. A name followed by one value is
+        a call written without parentheses. It gets a fix when the name is
+        a constructor (``Some x``) or the whole previous statement (``print x``).
+        """
+        previous = self.tokens[self.pos - 1]
+        current = self._current()
+        if current.location.line != previous.location.line:
+            return
+        if current.type is TokenType.SEMICOLON:
+            return  # `_reject_semicolon` names it.
+        if current.type is TokenType.IDENTIFIER and current.value == "as":
+            # `x as Float` (Rust, TypeScript, Kotlin).
+            raise ParseError(
+                "Geno has no 'as' conversion: call a function, such as "
+                "int_to_float(x), float_to_int(x), to_string(x) or parse_int(s)",
+                current.location,
+                ErrorCode.PARSE_INVALID_SYNTAX,
+            )
+        if previous.type in (TokenType.IDENTIFIER, TokenType.TYPE_IDENTIFIER):
+            name = previous.value
+            raise ParseError(
+                f"Arguments go in parentheses: write {name}(...). Without them "
+                f"'{name}' and what follows are two statements on one line",
+                current.location,
+                ErrorCode.PARSE_INVALID_SYNTAX,
+                self._parenthesize_fix(previous, current)
+                if previous.type is TokenType.TYPE_IDENTIFIER or start == self.pos - 1
+                else (),
+            )
+        raise ParseError(
+            "Each statement goes on its own line: this one starts on the line "
+            "where the previous statement ended",
+            current.location,
+            ErrorCode.PARSE_INVALID_SYNTAX,
+        )
+
     def _parse_statement(self) -> Statement:
         """Parse a single statement."""
+        self._reject_semicolon()
+        self._reject_foreign_statement_keyword()
         current = self._current()
         if (
             current.type is TokenType.IDENTIFIER
-            and current.value == "elif"
+            and current.value in ("elif", "elsif", "elseif")
             and self._peek(1).type
             not in (
                 TokenType.ASSIGN,
@@ -77,10 +198,10 @@ class StatementParserMixin(ParserBase):
             )
         ):
             raise ParseError(
-                "Geno writes 'else if', not 'elif'",
+                f"Geno writes 'else if', not '{current.value}'",
                 current.location,
                 ErrorCode.PARSE_INVALID_SYNTAX,
-                (replace_fix(current.location, "elif", "else if"),),
+                (replace_fix(current.location, current.value, "else if"),),
             )
         if self._check(TokenType.LET):
             return self._parse_let_statement()
@@ -142,6 +263,7 @@ class StatementParserMixin(ParserBase):
         type_annotation = None
         if self._match(TokenType.COLON):
             type_annotation = self._parse_type()
+        self._reject_missing_initializer("let", name, location)
         self._expect(TokenType.ASSIGN)
         value = self._parse_expression()
         return LetStatement(
@@ -163,6 +285,7 @@ class StatementParserMixin(ParserBase):
         type_annotation = None
         if self._match(TokenType.COLON):
             type_annotation = self._parse_type()
+        self._reject_missing_initializer("var", name, location)
         self._expect(TokenType.ASSIGN)
         value = self._parse_expression()
         return VarStatement(
@@ -343,12 +466,14 @@ class StatementParserMixin(ParserBase):
             condition = self._parse_expression()
         self._expect(TokenType.THEN)
         then_body = self._parse_statement_list()
+        self._reject_brace_around_else()
 
         else_location = self._current().location
         else_body: list[Statement] = []
         if self._check(TokenType.ELSE):
             else_token = self._advance()
             self._reject_trailing_colon("else")
+            self._reject_brace_after_else(else_token)
             # A chain may be written as ``else if`` or wrapped with ``if`` at
             # the same indentation.  A more-indented ``if`` remains an
             # ordinary nested statement with its own ``end if``.
@@ -426,8 +551,10 @@ class StatementParserMixin(ParserBase):
         """
         location = self._current().location
         self._expect(TokenType.FOR)
+        self._reject_c_style_for()
         variable, var_type, pattern = self._parse_loop_binding()
         self._expect(TokenType.IN)
+        self._reject_range_operator()
         iterable = self._parse_expression()
         self._expect(TokenType.DO)
         body = self._parse_statement_list()
@@ -470,6 +597,7 @@ class StatementParserMixin(ParserBase):
             arms.extend(self._or_pattern_arms(patterns, guard, body, arm_location))
 
         if not arms:
+            self._reject_case_arm()
             raise self._error(
                 "Match must have at least one arm (each arm starts with '|')"
             )

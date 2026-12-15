@@ -173,13 +173,16 @@ def _print_file_results(suite_result, verbose: bool = False) -> int:
 
         print(f"  {status}  {file_result.path} ({counts}){untested_suffix}{timing}")
 
-        if verbose and hr:
+        if hr:
+            # A failure is always shown with its reason: a count alone sends
+            # the reader (or a model's repair loop) back for a second run.
             for v in hr.violations:
                 print(f"        {_red('x')} {v.function}: {v.message}")
                 for line in _violation_trace_lines(v):
                     print(f"          {line}")
-            for name, reason in hr.untested:
-                print(f"        {_yellow('o')} {name}: @untested({reason!r})")
+            if verbose:
+                for name, reason in hr.untested:
+                    print(f"        {_yellow('o')} {name}: @untested({reason!r})")
     return total_untested
 
 
@@ -204,6 +207,11 @@ def _print_test_results(suite_result, elapsed: float, verbose: bool = False):
             else f"{suite_result.failed} failed"
         ),
     ]
+    if suite_result.errors > 0:
+        # A file that could not load ran nothing: say so next to the counts,
+        # so "0 passed, 0 failed" is never the whole story.
+        noun = "error" if suite_result.errors == 1 else "errors"
+        parts.append(_red(f"{suite_result.errors} {noun}"))
     if total_untested > 0:
         parts.append(_yellow(f"{total_untested} untested"))
     parts.append(_dim(f"in {elapsed:.2f}s"))

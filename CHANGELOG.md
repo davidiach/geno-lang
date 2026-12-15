@@ -14,8 +14,122 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `geno_doc` tools alongside `geno://targets` and `geno://stdlib` resources
   over stdio JSON-RPC 2.0, with workspace root confinement, opt-in file writes,
   and sandboxed test limits ([MCP reference](docs/reference/mcp.md)).
+- More habits from other languages get a diagnostic that names Geno's form,
+  most with a fix that `geno check --fix` applies: a trailing `;`, `'text'`
+  (double quotes), a backtick template (an f-string), `const` (`let`),
+  `raise "m"` (`panic("m")`), `def`/`function`/`fun`/`fn` (`func`),
+  `struct P { x: Int }` and `enum C { A, B }` (`type`), lowercase type names
+  such as `int`, `str` and `bool`, `List<Int>` (`List[Int]`), `0..n`,
+  `1..=n` and `0..<n` in a `for` loop (`range`), a lambda written `x -> e`,
+  `(a, b) -> e`, `fn x -> e` or `|x| e` (`fn(x) -> e`), `case` match arms
+  (`|`), an `end for` that closes a `while`, `func f(): Int` (`->`), a
+  parameter written `x Int`, and `import math` (`import Math`). `class`,
+  `interface`, `c ? a : b`, a braced function body, `assert` outside a test
+  block and `let x: Int` with no value are explained without a fix.
+- Two warnings for programs that check but do not say what they look like:
+  W301 for a plain string that names a local or parameter as an f-string
+  would (`"Hello {name}"`), and W302 for Python's floor division
+  `total // count`, which Geno reads as `total` and a comment. Each carries a
+  fix (insert `f`, write `/`); the language server offers it as a quick fix.
+  Text passed to `replace`, `contains`, `split` and other searches, comments
+  in words (`// seconds`, `// 1-based`) and examples do not warn.
+- A C-style braced block converts with `geno check --fix`: `if c {` and
+  `while c {` take `then`/`do`, a `}` on its own line becomes `end if`,
+  `end for` and so on, `} else {` becomes `else`, and a function body's `{`
+  is removed. `elsif`/`elseif` (`else if`), `a <> b` (`!=`), `switch`
+  (`match`) and `new Point(...)` (`Point(...)`) also carry a fix; a C-style
+  `for (i = 0; ...)`, `x as Float` and `this` are explained (`this` is fixed
+  to `self` in a method that has one).
+- A statement that starts on the line where the previous one ended is an
+  error, except inside a block opened on that line
+  (`fn(y: Int) do print(y) return y end fn`). `print x` used to check and print nothing (the function value
+  `print`, then a second statement `x`), and `return x y` returned `x`. A
+  name followed by one value gets the fix `print(x)`, as do constructors
+  (`Some x`, `Ok 1`).
+- More names from other languages are recognized: `xs.len` and `s.size`
+  as fields (`length()`), `String(x)`/`str(x)`/`string(x)` (`to_string`),
+  `Int(s)`/`Float(x)` as constructors (as `int(...)` and `float(...)`),
+  `math.sqrt` (`Math`, then the import), `padStart`/`padEnd`
+  (`pad_left`/`pad_right`), and on an Option `isPresent` (`is_some`), `get`
+  (`unwrap`) and `orElse`/`getOrElse` (`unwrap_or`).
+- An unknown named argument suggests the parameter it most likely means and
+  lists the parameters (`Unknown parameter name: gama. Did you mean 'gamma'?
+  The parameters are alpha, beta, gamma`), and its value is checked as that
+  parameter's instead of also reporting the parameter as missing.
+- W303 warns about a statement after `return`, `break` or `continue` in the
+  same block, which never runs. Comparing an Option or a Result with a plain
+  value (`o == 5`) suggests `Some(5)` or `Ok(5)`.
+- Other languages' type names name the Geno type. `Integer`, `Long`,
+  `Boolean`, `Double`, `Char`, `Str`, `Void`, `Dict`, `HashMap`, `HashSet`,
+  `Vector`, `ArrayList` and `Maybe` carry a fix to `Int`, `Bool`, `Float`,
+  `String`, `Unit`, `Map`, `Set`, `Vec` or `Option`; `Number`, `Either`,
+  `Any` and `Object` explain the choice instead (`Dict` no longer suggests
+  `List`).
+- An E310 for undeclared effects carries a fix that adds them to the
+  function's `with` list (`with io` becomes `with io, fs, http`).
+- Type mismatches name the usual cure. A value where an Option or Result is
+  expected suggests `Some(value)`, `Ok(value)` or `Err(message)`; an Option
+  or Result where its value is expected, including in arithmetic
+  (`parse_int(s) + 1`, `m.get(k) + 1`), suggests `unwrap_or(default)` or a
+  match; a number where a String is expected suggests `to_string`; and a
+  value returned from a function without a result type says to write
+  `return` alone or declare one. An `if` or `while` condition that is an
+  Option, a number or a collection names the test to write (`is_some()`,
+  `if let Some(v) = value`, `!= 0`, `is_empty()`).
+- A non-exhaustive match names an arm to add (`| Tri(_) -> ...`) or the
+  catch-all; a field assignment on a `let` or parameter suggests a `with`
+  copy (`p with (x: ...)`); a function that may not return names what to
+  add.
+- More module and signature habits get a fix: `from Math import sqrt`
+  (`import Math (sqrt)`), `import Math.*`, `import Math.sqrt`, `use Math`,
+  `pub func` (`export func`), `func f() Int` (`-> Int`), `func first<T>`
+  (`first[T]`) and a lambda result type `fn(x: Int): Int -> ...`. An
+  unterminated string says how to write a line break or a multi-line
+  string.
+- `example greet("Ann") -> ...` in `greet` is an error with a fix
+  (`example ("Ann") -> ...`). It used to check and run, passing the result of
+  `greet("Ann")` to `greet` again, so the example failed with a value nobody
+  wrote.
+- Type errors from other languages' habits say what to write in Geno: `?` on
+  an Option in a function that returns a Result (`to_result(...)?`) and the
+  reverse (`to_option()?`), `String + Int` (`to_string` or an f-string), a
+  `for` loop over a Map, String, Set, Vec or Int (`entries()`, `to_chars()`,
+  `range`), an index assignment on a List (`set_at`, or Array/Vec), an
+  assignment to a `let` or parameter, `print("a", x)` (an f-string),
+  `int(text)`/`float(text)` (`parse_int`/`parse_float`), `xs.push`,
+  `xs.reduce`, `xs.iter()`/`collect()`, `xs.forEach`, `s.append`,
+  `xs.join` on a non-String list and `Math.abs(x)` without `import Math`.
+  `int(x)` and `float(x)` between numbers (`float_to_int`, `int_to_float`),
+  `xs.length` without `()`, the missing `import Math`, and JavaScript and
+  Python names such as `substr`, `charAt`, `index`, `flatMap`, `every`,
+  `some`, `foldLeft` and `unwrapOr` carry a fix.
 
 ### Changed
+
+- Compiled Python and JavaScript word an index outside its collection as the
+  interpreter does, `Index 5 out of bounds for list of length 2` (and
+  `array`, `vec`, `string` or `bytes`), where they said `Index 5 out of
+  bounds` and, for an assignment, `out of bounds for assignment`; compiled
+  Python's `vec_get` and `vec_set` add the length, as JavaScript's did
+  ([#246](https://github.com/davidiach/geno-lang/issues/246), item 3). Each
+  message now matches the pattern that classifies a message as
+  `RUNTIME_INDEX_OUT_OF_BOUNDS`, which the shorter one did not. Division by
+  zero keeps its compiled wording.
+- A `let` or `var` whose type cannot be inferred (`var v = vec_new()`,
+  `let xs = []`) shows where the annotation goes: `as in var v: Vec[Int] =
+  ...`.
+- Arity errors count in words: `'length' expects 1 argument, but 2 were
+  given`, and a method call counts the arguments after its receiver (`Method
+  'count' expects 1 argument after the receiver, but 0 were given`) instead
+  of reporting the receiver as one of them.
+
+- `geno test` prints each failure's reason without `-v`: the function, what
+  was expected and what came back, or the runtime error and its stack. `-v`
+  still adds the `@untested` list. An example that returns the wrong value,
+  or a panics example that does not panic, names its `example` clause (`at
+  file:line:col`, and `location` in `--json`) on every backend. The summary
+  counts a file that could not load (`0 passed, 0 failed, 1 error`), and a
+  file that fails to lex is labelled `Lexer Error` rather than `Parse Error`.
 
 - Effect diagnostics name the site that causes the effect
   ([#247](https://github.com/davidiach/geno-lang/issues/247), item 3). An E310
@@ -42,6 +156,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `geno check --fix` applies a lexer error's fix. It printed the fix for
+  `&&`, `||`, `!`, `=>` and `#` but never applied it, so the file was left
+  unchanged; only the embedding API's `geno.fix` applied them.
 - A function without a `with` clause now carries its inferred effects into
   other modules, in projects and in the embedding API's `modules`. Before, an
   importing module saw it as pure, so a caller there could print, read files
