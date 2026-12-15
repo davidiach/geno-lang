@@ -1454,8 +1454,8 @@ class TestRecursionLimitThreadSafety:
                 for _ in range(5):
                     run_program(
                         "func fib(n: Int) -> Int\n"
-                        "  example fib(0) -> 0\n"
-                        "  example fib(1) -> 1\n"
+                        "  example (0) -> 0\n"
+                        "  example (1) -> 1\n"
                         "  if n < 2 then\n    return n\n  end if\n"
                         "  return fib(n - 1) + fib(n - 2)\n"
                         "end func\n"

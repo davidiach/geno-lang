@@ -9,7 +9,7 @@ import re
 from collections.abc import Sequence
 from typing import Iterator
 
-from .diagnostics import ErrorCode, Fix, replace_fix
+from .diagnostics import ErrorCode, Fix, TextEdit, replace_fix
 from .tokens import KEYWORDS, SourceLocation, Token, TokenType
 
 _WHITESPACE = " \t\r\n"
@@ -281,6 +281,66 @@ _FOREIGN_OPERATORS = {
 }
 
 
+def _foreign_quote_error(source: str, pos: int, location: SourceLocation) -> LexerError:
+    """``'text'`` (Python, JavaScript) or a JavaScript backtick template.
+
+    Geno strings use double quotes and interpolate in f-strings. The fix
+    rewrites a literal closed on the same line; its inner ``"`` are escaped.
+    """
+    quote = source[pos]
+    line_end = source.find("\n", pos)
+    if line_end == -1:
+        line_end = len(source)
+    close = pos + 1
+    while close < line_end and source[close] != quote:
+        close += 2 if source[close] == "\\" else 1
+    closed = close < line_end
+    body = source[pos + 1 : close] if closed else ""
+    if quote == "'":
+        message = "Geno strings use double quotes, as in \"text\", not 'text'"
+        replacement = '"' + _escape_bare_double_quotes(body) + '"'
+        title = "Use double quotes"
+    else:
+        message = (
+            'Geno interpolates with an f-string, as in f"total: {n}", '
+            "not a backtick template"
+        )
+        replacement = 'f"' + _escape_bare_double_quotes(body.replace("${", "{")) + '"'
+        title = "Write an f-string"
+    fixes: tuple[Fix, ...] = ()
+    if closed and "\\'" not in body:
+        fixes = (
+            Fix(
+                title,
+                (
+                    TextEdit(
+                        location.line,
+                        location.column,
+                        location.line,
+                        location.column + (close - pos) + 1,
+                        replacement,
+                    ),
+                ),
+            ),
+        )
+    return LexerError(message, location, ErrorCode.LEX_UNEXPECTED_CHAR, fixes)
+
+
+def _escape_bare_double_quotes(text: str) -> str:
+    """Escape each ``"`` in *text* that is not already escaped."""
+    out: list[str] = []
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == "\\" and index + 1 < len(text):
+            out.append(text[index : index + 2])
+            index += 2
+            continue
+        out.append('\\"' if char == '"' else char)
+        index += 1
+    return "".join(out)
+
+
 class Lexer:
     """
     Lexical analyzer for Geno source code.
@@ -353,7 +413,12 @@ class Lexer:
         while True:
             char = self._peek()
             if char == "\0" or char == "\n":
-                raise LexerError("Unterminated string literal", start_loc)
+                raise LexerError(
+                    "Unterminated string literal: a string ends on its line. "
+                    'Write \\n for a line break, or use a """triple-quoted""" '
+                    "string for text over several lines",
+                    start_loc,
+                )
             if char == '"':
                 self._advance()
                 break
@@ -729,6 +794,8 @@ class Lexer:
                 append_token(token_cls(token_type, char, start_loc))
                 continue
 
+            if char == "'" or char == "`":
+                raise _foreign_quote_error(source, pos, start_loc)
             raise LexerError(f"Unexpected character: {char!r}", start_loc)
 
         self.pos = pos

@@ -985,6 +985,11 @@ class FunctionDef(Definition):
     # Set by the checker on an extern: the shapes its arguments and result
     # cross the host boundary with (``geno/extern.py``).
     _extern_shapes: Any = field(default=None, init=False, repr=False, compare=False)
+    # Set by the parser: where the ``with`` effect list ends, so a diagnostic
+    # can add an effect to it.
+    _effects_end: SourceLocation | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_function_def(self)

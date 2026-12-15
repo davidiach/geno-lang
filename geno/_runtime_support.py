@@ -2385,7 +2385,9 @@ def vec_get(v, index):
     if not isinstance(index, int):
         raise RuntimeError("vec_get index must be integer")
     if index < 0 or index >= len(v):
-        raise RuntimeError(f"vec_get index {_geno_scalar_text(index)} out of bounds")
+        raise RuntimeError(
+            f"vec_get index {_geno_scalar_text(index)} out of bounds (length {len(v)})"
+        )
     return v._elements[index]
 
 
@@ -2395,7 +2397,9 @@ def vec_set(v, index, value):
     if not isinstance(index, int):
         raise RuntimeError("vec_set index must be integer")
     if index < 0 or index >= len(v):
-        raise RuntimeError(f"vec_set index {_geno_scalar_text(index)} out of bounds")
+        raise RuntimeError(
+            f"vec_set index {_geno_scalar_text(index)} out of bounds (length {len(v)})"
+        )
     v._elements[index] = _geno_deepcopy(value)
     return None
 
@@ -2682,6 +2686,20 @@ def random_float():
     return _runtime_random.random()  # noqa: S311
 
 
+def _index_out_of_bounds(target: Any, index: Any) -> str:
+    """The interpreter's message for an index outside ``target``."""
+    # By class name: a compiled program keeps only the runtime classes it
+    # uses, so `_GenoArray` may not be defined here.
+    kind = {
+        "str": "string",
+        "bytes": "bytes",
+        "bytearray": "bytes",
+        "_GenoArray": "array",
+        "_GenoVec": "vec",
+    }.get(type(target).__name__, "list")
+    return f"Index {_geno_scalar_text(index)} out of bounds for {kind} of length {len(target)}"
+
+
 def _safe_index(target, index):
     """Index into a list/string/array/dict with bounds checking.
 
@@ -2691,7 +2709,7 @@ def _safe_index(target, index):
     try:
         return target[index]
     except IndexError:
-        raise RuntimeError(f"Index {_geno_scalar_text(index)} out of bounds") from None
+        raise RuntimeError(_index_out_of_bounds(target, index)) from None
     except KeyError:
         raise RuntimeError(f"Key not found: {_geno_scalar_text(index)}") from None
     except TypeError:
@@ -2709,9 +2727,7 @@ def _safe_index_set(target, index, value):
         if not isinstance(index, int):
             raise RuntimeError("Array index must be integer")
         if index < 0 or index >= len(target):
-            raise RuntimeError(
-                f"Index {_geno_scalar_text(index)} out of bounds for assignment"
-            )
+            raise RuntimeError(_index_out_of_bounds(target, index))
         target._elements[index] = value
         return None
 
@@ -2719,9 +2735,7 @@ def _safe_index_set(target, index, value):
         if not isinstance(index, int):
             raise RuntimeError("Vec index must be integer")
         if index < 0 or index >= len(target):
-            raise RuntimeError(
-                f"Index {_geno_scalar_text(index)} out of bounds for assignment"
-            )
+            raise RuntimeError(_index_out_of_bounds(target, index))
         target._elements[index] = value
         return None
 
