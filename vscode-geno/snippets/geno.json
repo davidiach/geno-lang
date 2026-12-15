@@ -118,14 +118,17 @@
     "description": "While loop"
   },
   "Match Result": {
-    "prefix": "matchres",
+    "prefix": [
+      "matchresult",
+      "matchres"
+    ],
     "body": [
       "match ${1:result} with",
       "    | Ok(${2:value}) -> ${3}",
       "    | Err(${4:error}) -> ${0}",
       "end match"
     ],
-    "description": "Handle a Result (Geno has no try/catch)"
+    "description": "Pattern match on a Result (Geno has no try/catch)"
   },
   "Let binding": {
     "prefix": "let",
@@ -203,16 +206,6 @@
       "${1:value} |> ${2:func1} |> ${0:func2}"
     ],
     "description": "Pipeline expression"
-  },
-  "Match Result": {
-    "prefix": "matchresult",
-    "body": [
-      "match ${1:result} with",
-      "    | Ok(${2:val}) -> ${3}",
-      "    | Err(${4:e}) -> ${0}",
-      "end match"
-    ],
-    "description": "Pattern match on Result type"
   },
   "Match Option": {
     "prefix": "matchoption",

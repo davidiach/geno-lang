@@ -367,3 +367,11 @@ class TestCommittedOutputsAreCurrent:
         monkeypatch.setattr(build, "SITE", tmp_path)
         expected = build.sitemap(build.load_posts(), build.build_docs())
         assert (SITE / "sitemap.xml").read_text() == expected
+
+    def test_llms_txt_matches_generator(self) -> None:
+        expected = build.build_llms_txt()
+        assert (SITE / "llms.txt").read_text(encoding="utf-8") == expected
+        assert expected.startswith("# Geno\n\n> Geno ")
+        assert "## Documentation\n" in expected
+        assert "## Essential Syntax Rules\n" in expected
+        assert f"{build.SITE_URL}/playground.html" in expected

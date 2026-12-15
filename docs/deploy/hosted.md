@@ -196,23 +196,18 @@ Response:
 
 ## Docker
 
-```dockerfile
-FROM python:3.11-slim
-RUN pip install geno-lang
-ENV GENO_API_KEY=""
-ENV GENO_ALLOWED_HOSTS="localhost:8000"
-EXPOSE 8000
-CMD ["geno", "serve", "--host", "0.0.0.0", "--port", "8000"]
-```
-
-Build and run:
+The repository Dockerfile builds and runs Geno on the same digest-pinned
+Python 3.13 slim image. The runtime installs the checked wheel and runs as
+the unprivileged `geno` user. From the repository root, build and run the
+image with a local port binding.
 
 ```bash
 docker build -t geno-server .
-docker run \
-  -e GENO_API_KEY="$(openssl rand -hex 32)" \
+export GENO_API_KEY="$(openssl rand -hex 32)"
+docker run --rm \
+  -e GENO_API_KEY \
   -e GENO_ALLOWED_HOSTS="localhost:8000" \
-  -p 8000:8000 geno-server
+  -p 127.0.0.1:8000:8000 geno-server
 ```
 
 ## Kubernetes

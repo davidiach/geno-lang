@@ -2,11 +2,6 @@
 # correctness experiment. Public frontier-model publication is currently
 # deferred, but this config preserves the auditable run shape.
 #
-# Model availability last verified 2026-06-12: gpt-4o (the previous OpenAI
-# entry) was retired by the provider and is replaced with gpt-5.4;
-# gemini-2.5-pro was replaced with gemini-3.1-pro (GA since 2026-02);
-# claude-sonnet-4-6 remains generally available.
-#
 # Before running, replace each model `name` / `model_snapshot` with the exact
 # provider IDs available on the run date (check each provider's model-list
 # endpoint). The extra metadata fields are copied into results/config.json so
@@ -30,7 +25,7 @@ models:
     provider: "openai"
     model_family: "GPT-5-class"
     model_snapshot: "record exact provider model ID before run"
-  - name: "gemini-3.1-pro"
+  - name: "gemini-3.1-pro-preview"
     provider: "google"
     model_family: "Gemini Pro"
     model_snapshot: "record exact provider model ID before run"
