@@ -115,7 +115,7 @@ class TestCreateClient:
         assert isinstance(create_client("gpt-5.4"), OpenAIClient)
         assert isinstance(create_client("o3-mini"), OpenAIClient)
         assert isinstance(create_client("o4-mini"), OpenAIClient)
-        assert isinstance(create_client("gemini-3.1-pro"), GeminiClient)
+        assert isinstance(create_client("gemini-3.1-pro-preview"), GeminiClient)
 
     def test_unknown_model_raises(self) -> None:
         with pytest.raises(ValueError, match="Unknown model provider"):
@@ -130,7 +130,7 @@ class TestCreateClient:
 
         monkeypatch.setattr(llm_client, "genai", None)
         with pytest.raises(ImportError, match="google-genai package required"):
-            create_client("gemini-3.1-pro")
+            create_client("gemini-3.1-pro-preview")
 
 
 class TestAnthropicRequestParams:
@@ -323,10 +323,10 @@ class TestGeminiRequestParams:
         endpoint = _install_fake_genai(monkeypatch, _gemini_response("ok"))
         client = GeminiClient()
 
-        assert client.generate("gemini-3.1-pro", "prompt", "geno") == "ok"
+        assert client.generate(client.model, "prompt", "geno") == "ok"
 
         (call,) = endpoint.calls
-        assert call["model"] == "gemini-3.1-pro"
+        assert call["model"] == "gemini-3.1-pro-preview"
         assert call["contents"] == "prompt"
         assert call["config"]["max_output_tokens"] == 2048
         assert call["config"]["temperature"] == 0.0
@@ -342,7 +342,7 @@ class TestGeminiRequestParams:
         )
         client = GeminiClient()
 
-        generation = client.generate_detailed("gemini-3.1-pro", "prompt", "geno")
+        generation = client.generate_detailed(client.model, "prompt", "geno")
 
         assert generation == Generation(
             text="func f(",
@@ -356,6 +356,64 @@ class TestGeminiRequestParams:
 
 
 class TestProviderOutcomeClassification:
+    @pytest.mark.parametrize(
+        ("provider", "block", "expected"),
+        [
+            ("openai", "refused by model", "refused"),
+            ("openai", None, "empty"),
+            ("gemini", SimpleNamespace(name="SAFETY"), "refused"),
+            ("gemini", "OTHER", "refused"),
+            ("gemini", "BLOCK_REASON_UNSPECIFIED", "empty"),
+            ("gemini", None, "empty"),
+        ],
+    )
+    def test_empty_reply_uses_provider_refusal_signals(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        provider: str,
+        block: object,
+        expected: str,
+    ) -> None:
+        from experiment.runner import (
+            ExperimentConfig,
+            ExperimentRunner,
+            GenerationResult,
+        )
+
+        client: OpenAIClient | GeminiClient
+        if provider == "openai":
+            response = _openai_response(finish_reason="stop")
+            response.choices[0].message = SimpleNamespace(content=None, refusal=block)
+            _install_fake_openai(monkeypatch, response)
+            client = OpenAIClient()
+        else:
+            response = _gemini_response()
+            response.text = None
+            response.candidates = []
+            response.prompt_feedback = (
+                SimpleNamespace(block_reason=block) if block else None
+            )
+            _install_fake_genai(monkeypatch, response)
+            client = GeminiClient()
+
+        runner = ExperimentRunner(
+            ExperimentConfig(experiment_id="test", models=[client.model], problems=[])
+        )
+        runner.set_generator(client.generate_detailed)
+        result = GenerationResult(
+            model=client.model,
+            problem_id="PROB-001",
+            language="geno",
+            trial=1,
+            prompt="p",
+            raw_response="",
+            extracted_code="",
+            generation_time_ms=0.0,
+        )
+        runner._generate_into(result, client.model, "p", "geno")
+        assert result.outcome == expected
+        assert result.input_tokens > 0
+
     @pytest.mark.parametrize(
         ("stop_reason", "expected"),
         [

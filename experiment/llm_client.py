@@ -309,6 +309,9 @@ class OpenAIClient:
 
         choice = response.choices[0]
         finish_reason = getattr(choice, "finish_reason", None) or ""
+        # A refusal can arrive with finish_reason="stop" and no content.
+        if getattr(choice.message, "refusal", None):
+            finish_reason = "refusal"
         return Generation(
             text=cast(str, choice.message.content or ""),
             stop_reason=str(finish_reason),
@@ -322,12 +325,8 @@ class OpenAIClient:
 # ---------------------------------------------------------------------------
 
 
-def _gemini_stop_reason(response: Any) -> str:
-    """Return the first candidate's finish reason name, if present."""
-    candidates = getattr(response, "candidates", None) or ()
-    if not candidates:
-        return ""
-    reason = getattr(candidates[0], "finish_reason", None)
+def _gemini_reason_name(reason: Any) -> str:
+    """Accept both SDK enums and strings."""
     if reason is None:
         return ""
     name = getattr(reason, "name", None)
@@ -339,11 +338,25 @@ def _gemini_stop_reason(response: Any) -> str:
     return str(reason)
 
 
+def _gemini_stop_reason(response: Any) -> str:
+    candidates = getattr(response, "candidates", None)
+    if candidates:
+        return _gemini_reason_name(getattr(candidates[0], "finish_reason", None))
+
+    # Blocked prompts have no candidate. Keep the cause distinct from a
+    # candidate finish reason such as OTHER, which need not be a refusal.
+    feedback = getattr(response, "prompt_feedback", None)
+    block = _gemini_reason_name(getattr(feedback, "block_reason", None))
+    if not block or block == "BLOCK_REASON_UNSPECIFIED":
+        return ""
+    return f"prompt_block:{block}"
+
+
 @dataclass
 class GeminiClient:
     """Google Gemini client using the ``google-genai`` SDK."""
 
-    model: str = "gemini-3.1-pro"
+    model: str = "gemini-3.1-pro-preview"
     max_tokens: int = 2048
     temperature: float = 0.0
     max_retries: int = 3

@@ -120,7 +120,7 @@ _TRUNCATED_STOP_REASONS = frozenset({"max_tokens", "length"})
 def _generation_outcome(gen: GenerationResult) -> str:
     """Classify a reply that arrived; see ``GenerationResult.outcome``."""
     reason = gen.stop_reason.lower()
-    if reason in _REFUSAL_STOP_REASONS:
+    if reason in _REFUSAL_STOP_REASONS or reason.startswith("prompt_block:"):
         return "refused"
     if reason in _TRUNCATED_STOP_REASONS:
         return "truncated"

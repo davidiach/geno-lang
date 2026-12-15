@@ -16,12 +16,12 @@ Example usage:
 
     # Dry-run to see how many API calls will be made
     python scripts/run_experiment.py \\
-        --models claude-sonnet-4-6 gpt-5.4 gemini-3.1-pro \\
+        --models claude-sonnet-4-6 gpt-5.4 gemini-3.1-pro-preview \\
         --trials 3 --dry-run
 
     # Full run (writes results to results/<experiment_id>/)
     python scripts/run_experiment.py \\
-        --models claude-sonnet-4-6 gpt-5.4 gemini-3.1-pro \\
+        --models claude-sonnet-4-6 gpt-5.4 gemini-3.1-pro-preview \\
         --trials 3
 
     # Quick smoke-test with one model and easy problems only
