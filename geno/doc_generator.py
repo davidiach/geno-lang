@@ -10,7 +10,7 @@ impl blocks, and /// doc comments.
 import html as _html
 import re
 from pathlib import Path
-from typing import Dict, List, Mapping
+from typing import TYPE_CHECKING, Dict, List, Mapping
 
 from .ast_nodes import (
     SLICE_OPERATOR,
@@ -28,6 +28,9 @@ from .ast_nodes import (
 )
 from .lexer import Lexer
 from .parser import Parser
+
+if TYPE_CHECKING:
+    from .dependency_graph import DependencyGraph
 
 # ---------------------------------------------------------------------------
 # Type rendering
@@ -308,6 +311,71 @@ class ModuleDoc:
 # ---------------------------------------------------------------------------
 # Parse a file into a ModuleDoc
 # ---------------------------------------------------------------------------
+
+
+def resolve_doc_modules(path: str) -> list[ModuleDoc]:
+    """Resolve the modules that should be included in generated docs."""
+    from .project_resolution import resolve_project_context
+
+    resolved = resolve_project_context(path)
+    inferred = _inferred_effects(resolved.dependency_graph)
+    modules = []
+    for rf in resolved.project.files:
+        source = resolved.dependency_graph.original_sources[rf.graph_key]
+        modules.append(
+            parse_module(source, str(rf.path), inferred.get(rf.graph_key, {}))
+        )
+    return modules
+
+
+def _inferred_effects(
+    dependency_graph: "DependencyGraph",
+) -> dict[str, dict[tuple[str, int], frozenset[str]]]:
+    """Per module, the inferred effects of each function that declares none.
+
+    Keyed by the function's name and line, as hover reads them (proposal
+    0019, Unresolved Question 4). Empty when the project does not check:
+    documentation is still generated, from the signatures as written.
+    """
+    from .typechecker import TypeChecker
+    from .typechecker import TypeError as GenoTypeError
+    from .types import FuncType
+
+    checker = TypeChecker()
+    try:
+        checker.check_project_graph(dependency_graph, retain_module_checkers=True)
+    except (GenoTypeError, RecursionError):
+        # `geno doc` documents programs that do not check, or that nest too
+        # deeply for the checker, from their signatures alone.
+        return {}
+    inferred: dict[str, dict[tuple[str, int], frozenset[str]]] = {}
+    for module_name, module_checker in checker.module_checkers.items():
+        if not module_checker.effects_settled:
+            continue
+        functions: dict[tuple[str, int], frozenset[str]] = {}
+        for defn in dependency_graph.parsed[module_name].definitions:
+            if not isinstance(defn, FunctionDef) or defn.effects:
+                continue
+            function_type = module_checker.global_env.lookup(defn.name)
+            if isinstance(function_type, FuncType):
+                functions[(defn.name, defn.location.line)] = function_type.effects
+        inferred[module_name] = functions
+    return inferred
+
+
+def document_inline_source(source: str, filename: str) -> ModuleDoc:
+    """Infer effects in an isolated module. The filename is only a display label."""
+    from .dependency_graph import DependencyGraph, DependencyGraphError
+    from .project_graph import ProjectGraph, ResolvedFile
+
+    main = ResolvedFile("Main", Path("Main.geno"))
+    project = ProjectGraph(root=None, entrypoint="Main", files=[main], dependencies={})
+    try:
+        graph = DependencyGraph.resolve(project, source_overrides={main.path: source})
+    except DependencyGraphError:
+        # Even with circular imports we can document the declarations.
+        return parse_module(source, filename)
+    return parse_module(source, filename, _inferred_effects(graph).get("Main"))
 
 
 def parse_module(

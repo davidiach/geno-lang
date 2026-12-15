@@ -8,11 +8,14 @@ happy path plus the major user-facing commands.
 
 from __future__ import annotations
 
+import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 HELLO_SOURCE = """\
 func greet(name: String) -> String
@@ -86,10 +89,81 @@ def _find_command(name: str) -> str | None:
     return shutil.which(name)
 
 
+def _smoke_mcp(geno: list[str], tmp: Path) -> None:
+    _run([*geno, "init", "mcp-smoke"], tmp)
+    project = tmp / "mcp-smoke"
+    (project / "Broken.geno").write_text(
+        'func main() -> Int\n    return "not an integer"\nend func\n',
+        encoding="utf-8",
+    )
+    requests = [
+        (
+            "initialize",
+            {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "clean-install-smoke", "version": "1"},
+            },
+        ),
+        ("notifications/initialized", {}),
+        ("tools/list", {}),
+        ("tools/call", {"name": "geno_check", "arguments": {"path": "Broken.geno"}}),
+        ("tools/call", {"name": "geno_test", "arguments": {"path": "."}}),
+        ("resources/read", {"uri": "geno://stdlib/Math"}),
+    ]
+    messages = [
+        {"jsonrpc": "2.0", "method": method, "params": params}
+        | ({} if method.startswith("notifications/") else {"id": index})
+        for index, (method, params) in enumerate(requests)
+    ]
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    env["PYTHONNOUSERSITE"] = "1"
+    result = subprocess.run(  # noqa: S603
+        [*geno, "mcp", "--root", str(project), "--read-only"],
+        cwd=tmp,
+        input="".join(json.dumps(message) + "\n" for message in messages),
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=30,
+        check=True,
+    )
+    replies: dict[int, dict[str, Any]] = {}
+    for line in result.stdout.splitlines():
+        reply = json.loads(line)
+        if "id" not in reply:
+            continue
+        if "error" in reply or reply["result"].get("isError"):
+            raise SystemExit(f"installed MCP returned an error: {reply}")
+        replies[reply["id"]] = reply["result"]
+
+    if set(replies) != {0, 2, 3, 4, 5}:
+        raise SystemExit(f"unexpected MCP reply IDs: {sorted(replies)}")
+    if replies[0]["serverInfo"]["name"] != "geno":
+        raise SystemExit("installed MCP did not identify itself as Geno")
+    tool_names = {tool["name"] for tool in replies[2]["tools"]}
+    if not {"geno_check", "geno_test"} <= tool_names:
+        raise SystemExit("installed MCP did not expose Geno check and test tools")
+    checked = replies[3]["structuredContent"]
+    if checked["ok"] or not any(
+        item["severity"] == "error" for item in checked["diagnostics"]
+    ):
+        raise SystemExit("installed MCP missed the deliberately mistyped return")
+    tested = replies[4]["structuredContent"]
+    if not tested["success"] or tested["total"] < 1:
+        raise SystemExit(f"installed MCP starter tests did not pass: {tested}")
+    contents = replies[5]["contents"]
+    if not contents or not contents[0].get("text", "").strip():
+        raise SystemExit("installed MCP did not return the packaged Math module")
+    print("Installed MCP smoke passed.")
+
+
 def main() -> int:
     geno_path = _find_command("geno")
     geno = [geno_path] if geno_path is not None else [sys.executable, "-m", "geno"]
     node = shutil.which("node")
+    require_mcp = "--mcp" in sys.argv[1:]
 
     with tempfile.TemporaryDirectory(prefix="geno-clean-install-") as raw_tmp:
         tmp = Path(raw_tmp)
@@ -143,6 +217,11 @@ def main() -> int:
         html_text = html_out.read_text(encoding="utf-8")
         if "requestAnimationFrame" not in html_text:
             raise SystemExit("built app is missing browser runtime bootstrap")
+
+        if require_mcp:
+            if geno_path is None:
+                raise SystemExit("geno must be installed as a console script")
+            _smoke_mcp(geno, tmp)
 
     print("Clean install smoke passed.")
     return 0

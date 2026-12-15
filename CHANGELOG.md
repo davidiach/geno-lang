@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Stdlib-only Model Context Protocol server (`geno mcp [--root DIR] [--read-only]`):
+  exposes `geno_check`, `geno_fix`, `geno_test`, `geno_fmt`, `geno_constrain`,
+  and `geno_doc` tools alongside `geno://targets` and `geno://stdlib` resources
+  over stdio JSON-RPC 2.0, with workspace root confinement, opt-in file writes,
+  and sandboxed test limits ([MCP reference](docs/reference/mcp.md)).
 - More habits from other languages get a diagnostic that names Geno's form,
   most with a fix that `geno check --fix` applies: a trailing `;`, `'text'`
   (double quotes), a backtick template (an f-string), `const` (`let`),

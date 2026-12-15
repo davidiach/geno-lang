@@ -42,7 +42,7 @@ jobs:
         python -m pip install --force-reinstall dist/*.whl
 
     - name: Run clean install smoke
-      run: python scripts/smoke_clean_install.py
+      run: python -I scripts/smoke_clean_install.py --mcp
 
   release-check:
     runs-on: ubuntu-latest

@@ -12,6 +12,7 @@ Usage:
     geno add <name> [url]   # Add a git dependency or curated package
     geno update [name]      # Update dependencies
     geno lsp                # Start LSP server
+    geno mcp                # Start MCP server over stdio
     geno serve              # Run the hosted HTTP runtime
 """
 
@@ -71,6 +72,7 @@ _LAZY_REEXPORTS = {
     "generate_docs": "geno.cli.docs",
     "init_project": "geno.cli.init",
     "start_lsp": "geno.cli.lsp",
+    "start_mcp": "geno.cli.mcp",
     "pkg_add": "geno.cli.pkg",
     "pkg_install": "geno.cli.pkg",
     "pkg_search": "geno.cli.pkg",
@@ -586,6 +588,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--port", type=int, default=2087, help="TCP port (default: 2087)"
     )
 
+    # MCP server command
+    mcp_parser = subparsers.add_parser(
+        "mcp", help="Start the Model Context Protocol (MCP) server over stdio"
+    )
+    mcp_parser.add_argument(
+        "--root",
+        default=None,
+        help="Workspace root directory for path-based tools (default: current directory)",
+    )
+    mcp_parser.add_argument(
+        "--read-only",
+        action="store_true",
+        default=False,
+        help="Refuse disk writes in geno_fix and geno_fmt",
+    )
+
     # Watch command
     watch_parser = subparsers.add_parser(
         "watch", help="Watch .geno files and re-run on changes"
@@ -842,6 +860,9 @@ def dispatch_args(
     elif args.command == "lsp":
         start_lsp = _command("start_lsp")
         start_lsp(tcp=args.tcp, port=args.port)
+    elif args.command == "mcp":
+        start_mcp = _command("start_mcp")
+        start_mcp(root=args.root, read_only=args.read_only)
     elif args.command == "serve":
         try:
             allowed_capabilities = (

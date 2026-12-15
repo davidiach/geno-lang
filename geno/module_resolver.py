@@ -19,6 +19,7 @@ from .ast_nodes import ImportStatement, Program
 from .lexer import Lexer
 from .parser import Parser
 from .project_graph import ProjectGraph, ResolvedFile, dependency_private_graph_name
+from .workspace_boundary import project_ancestors
 
 _logger = logging.getLogger(__name__)
 
@@ -352,7 +353,7 @@ def _find_exact_case(name: str, base_dir: Path) -> Path | None:
 def _find_project_root(start: Path) -> Path | None:
     """Walk up from *start* looking for geno.toml. Returns None if not found."""
     current = start.resolve()
-    for parent in [current, *current.parents]:
+    for parent in project_ancestors(current):
         if (parent / "geno.toml").exists():
             return parent
     return None

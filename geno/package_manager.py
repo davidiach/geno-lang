@@ -45,12 +45,13 @@ from .manifest import (
     save_manifest,
     validate_dependency_name,
 )
+from .workspace_boundary import project_ancestors
 
 
 def find_project_root(start: Path | None = None) -> Path:
     """Walk up from *start* looking for geno.toml. Raise if not found."""
     current = (start or Path.cwd()).resolve()
-    for parent in [current, *current.parents]:
+    for parent in project_ancestors(current):
         if (parent / "geno.toml").exists():
             return parent
     raise FileNotFoundError("No geno.toml found in current directory or any parent")
@@ -63,7 +64,7 @@ def find_package_lock_roots(start: Path) -> tuple[Path, ...]:
     owners: set[Path] = set()
     for current in candidates:
         nearest: Path | None = None
-        for parent in [current, *current.parents]:
+        for parent in project_ancestors(current):
             if not (parent / "geno.toml").exists():
                 continue
             resolved_parent = parent.resolve()

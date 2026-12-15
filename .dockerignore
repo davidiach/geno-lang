@@ -39,6 +39,7 @@
 !geno/cli/docs.py
 !geno/cli/init.py
 !geno/cli/lsp.py
+!geno/cli/mcp.py
 !geno/cli/pkg.py
 !geno/cli/repl.py
 !geno/cli/run.py
@@ -65,6 +66,7 @@
 !geno/lsp_diagnostics.py
 !geno/lsp_server.py
 !geno/manifest.py
+!geno/mcp_server.py
 !geno/module_resolver.py
 !geno/monitoring.py
 !geno/package_index.py
@@ -101,3 +103,4 @@
 !geno/types.py
 !geno/values.py
 !geno/version_support.py
+!geno/workspace_boundary.py
