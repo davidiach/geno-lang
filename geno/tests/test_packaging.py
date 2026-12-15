@@ -270,13 +270,11 @@ def test_docker_build_context_and_copy_are_allowlisted():
 
     from_lines = [line for line in dockerfile.splitlines() if line.startswith("FROM ")]
     assert len(from_lines) == 2
-    assert all(
-        re.fullmatch(
-            r"FROM python:3\.11-slim@sha256:[0-9a-f]{64} AS (builder|runtime)",
-            line,
-        )
-        for line in from_lines
+    builder = re.fullmatch(
+        r"FROM (python:3\.13-slim@sha256:[0-9a-f]{64}) AS builder", from_lines[0]
     )
+    assert builder is not None
+    assert from_lines[1] == f"FROM {builder.group(1)} AS runtime"
     assert "COPY --chown=geno:geno . /app" not in dockerfile
     assert "COPY --from=builder" in dockerfile
     assert "python -m twine check --strict dist/*" in dockerfile
