@@ -271,11 +271,13 @@ def is_std_module_path(path: str | Path) -> bool:
 
 
 def project_warnings(dep_graph: Any) -> list[Diagnostic]:
-    """Return W300 warnings for a project's own modules.
+    """Return W300-W302 warnings for a project's own modules.
 
     Standard-library modules and installed dependencies are skipped: their
     authors, not the project, can act on the warning.
     """
+    from .source_lints import source_lint_warnings
+
     warnings: list[Diagnostic] = []
     for name in dep_graph.sorted_modules:
         resolved = dep_graph.file_map.get(name)
@@ -283,5 +285,8 @@ def project_warnings(dep_graph: Any) -> list[Diagnostic]:
             continue
         if is_std_module_path(resolved.path):
             continue
-        warnings.extend(find_redeclared_vars(dep_graph.parsed[name]))
+        program = dep_graph.parsed[name]
+        warnings.extend(find_redeclared_vars(program))
+        sources = getattr(dep_graph, "original_sources", {})
+        warnings.extend(source_lint_warnings(program, sources.get(name)))
     return warnings

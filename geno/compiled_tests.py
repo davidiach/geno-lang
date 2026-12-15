@@ -911,7 +911,12 @@ def _judge(
         return (
             passed
             if reason is None
-            else failed("example", reason, location=trace_location, stack=trace_stack)
+            else failed(
+                "example",
+                reason,
+                location=trace_location or case.location,
+                stack=trace_stack,
+            )
         )
 
     if outcome == "equal":
@@ -919,10 +924,17 @@ def _judge(
     if outcome == "different":
         actual = record.get("actual")
         return failed(
-            "example", f"expected {record.get('expected')}, got {actual}", actual
+            "example",
+            f"expected {record.get('expected')}, got {actual}",
+            actual,
+            location=case.location,
         )
     if outcome == "timeout":
-        return failed("example", f"Runtime error: {_timeout_text(timeout)}")
+        return failed(
+            "example",
+            f"Runtime error: {_timeout_text(timeout)}",
+            location=case.location,
+        )
     return failed(
         error.get("contract") or "example",
         f"Runtime error: {error.get('message')}",

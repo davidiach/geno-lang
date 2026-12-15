@@ -195,11 +195,11 @@ def _available_fixes(path: Path) -> list[Fix]:
         resolved = resolve_project_context(str(path))
         TypeChecker().check_project_graph(resolved.dependency_graph)
         return []
-    except (ParseError, ParseErrors, TypeError) as error:
+    except (LexerError, ParseError, ParseErrors, TypeError) as error:
+        # A lexer error carries fixes too (`&&` -> `and`, `'a'` -> `"a"`).
         errors = getattr(error, "errors", None) or [error]
     except (
         DependencyGraphError,
-        LexerError,
         ProjectGraphError,
         ProjectResolutionError,
         OSError,

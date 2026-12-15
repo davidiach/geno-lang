@@ -140,6 +140,59 @@ _CLAUSE_KEYWORDS = {
     TokenType.WITH: "with",
 }
 
+# The words that name a block after `end`.
+_BLOCK_KEYWORDS = frozenset(
+    {
+        TokenType.FUNC,
+        TokenType.IF,
+        TokenType.FOR,
+        TokenType.WHILE,
+        TokenType.MATCH,
+        TokenType.TRAIT,
+        TokenType.IMPL,
+        TokenType.TEST,
+    }
+)
+
+# Words other languages declare a function with.
+_FOREIGN_FUNCTION_WORDS = frozenset({"def", "function", "fun", "fn", "fnc", "proc"})
+
+# Other languages' names for Geno's built-in types, lowercase as they write
+# them. Only names that are never a Geno type.
+_FOREIGN_TYPE_NAMES = {
+    "int": "Int",
+    "integer": "Int",
+    "i32": "Int",
+    "i64": "Int",
+    "u32": "Int",
+    "u64": "Int",
+    "usize": "Int",
+    "isize": "Int",
+    "long": "Int",
+    "str": "String",
+    "string": "String",
+    "char": "String",
+    "bool": "Bool",
+    "boolean": "Bool",
+    "float": "Float",
+    "double": "Float",
+    "f32": "Float",
+    "f64": "Float",
+    "number": "Float",
+    "void": "Unit",
+    "unit": "Unit",
+    "list": "List",
+    "vec": "Vec",
+    "array": "Array",
+    "dict": "Map",
+    "map": "Map",
+    "set": "Set",
+    "option": "Option",
+    "optional": "Option",
+    "result": "Result",
+    "bytes": "Bytes",
+}
+
 
 class ParserBase:
     """
@@ -340,6 +393,15 @@ class ParserBase:
         fixes: tuple[Fix, ...] = ()
         location = self._current().location
         keyword = _CLAUSE_KEYWORDS.get(token_type)
+        if keyword is not None and self._current_type is TokenType.LBRACE:
+            # `if c {` / `while c {` (C, JavaScript, Rust, Go).
+            raise ParseError(
+                f"Geno blocks have no braces: write '{keyword}' here, and close "
+                "the block with 'end' and its keyword, as in 'end if'",
+                location,
+                ErrorCode.PARSE_EXPECTED_TOKEN,
+                (replace_fix(location, "{", keyword, f"Change '{{' to '{keyword}'"),),
+            )
         if keyword is not None and self._ends_line_with_colon():
             # Python's `if c:` / `for x in xs:`.
             fixes = (
@@ -401,20 +463,105 @@ class ParserBase:
                 (replace_fix(self._current().location, ":", "", "Remove ':'"),),
             )
 
+    def _reject_closing_brace(self, word: str) -> None:
+        """A ``}`` where a block ends: Geno closes it with ``end <word>``."""
+        current = self._current()
+        if current.type is not TokenType.RBRACE:
+            return
+        raise ParseError(
+            f"Geno closes this block with 'end {word}', not '}}'",
+            current.location,
+            ErrorCode.PARSE_EXPECTED_TOKEN,
+            (replace_fix(current.location, "}", f"end {word}", f"Write 'end {word}'"),),
+        )
+
+    def _reject_brace_around_else(self) -> None:
+        """``} else {``: the branches of an ``if`` need no braces around ``else``."""
+        current = self._current()
+        following = self._peek(1)
+        if not (
+            current.type is TokenType.RBRACE
+            and following.type is TokenType.ELSE
+            and following.location.line == current.location.line
+        ):
+            return
+        start = current.location
+        raise ParseError(
+            "Geno blocks have no braces: 'else' alone ends the first branch",
+            start,
+            ErrorCode.PARSE_EXPECTED_TOKEN,
+            (
+                Fix(
+                    "Remove '}'",
+                    (
+                        TextEdit(
+                            start.line,
+                            start.column,
+                            following.location.line,
+                            following.location.column,
+                            "",
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+    def _reject_brace_after_else(self, else_token: Token) -> None:
+        """``else {``: the branch follows ``else`` on its own lines."""
+        current = self._current()
+        if current.type is not TokenType.LBRACE:
+            return
+        if current.location.line != else_token.location.line:
+            return
+        after_else = SourceLocation(
+            else_token.location.line,
+            else_token.location.column + 4,
+            else_token.location.filename,
+        )
+        raise ParseError(
+            "Geno blocks have no braces: the branch follows 'else' on its own lines",
+            current.location,
+            ErrorCode.PARSE_EXPECTED_TOKEN,
+            (
+                Fix(
+                    "Remove '{'",
+                    (
+                        TextEdit(
+                            after_else.line,
+                            after_else.column,
+                            current.location.line,
+                            current.location.column + 1,
+                            "",
+                        ),
+                    ),
+                ),
+            ),
+        )
+
     def _expect_end(self, keyword: TokenType) -> None:
         """Consume ``end <keyword>``, which closes a block.
 
         A bare ``end`` (Ruby, Lua) is an error with a fix that names the
         block, rather than a confusing one about the next line's first token.
         """
+        word = token_type_to_str(keyword).strip("'")
+        self._reject_closing_brace(word)
         end = self._expect(TokenType.END)
         current = self._current()
         if current.location.line == end.location.line and current.type is not (
             TokenType.EOF
         ):
+            if current.type is not keyword and current.type in _BLOCK_KEYWORDS:
+                # `while ... end for`: the block is named by its opening word.
+                written = str(current.value)
+                raise ParseError(
+                    f"This block closes with 'end {word}', not 'end {written}'",
+                    current.location,
+                    ErrorCode.PARSE_EXPECTED_TOKEN,
+                    (replace_fix(current.location, written, word),),
+                )
             self._expect(keyword)
             return
-        word = token_type_to_str(keyword).strip("'")
         after_end = SourceLocation(
             end.location.line, end.location.column + 3, end.location.filename
         )
@@ -605,6 +752,691 @@ class ParserBase:
             line, len(text[:end].rstrip()) + 1, self._eof_token.location.filename
         )
 
+    # ------------------------------------------------------------------
+    # Other languages' spellings, each rejected with a message that names
+    # Geno's form and, where the rewrite is certain, a fix.
+    # ------------------------------------------------------------------
+
+    def _reject_semicolon(self) -> None:
+        """``return x;`` (C, JavaScript, Rust): a Geno statement ends with its line."""
+        current = self._current()
+        if current.type is not TokenType.SEMICOLON:
+            return
+        raise ParseError(
+            "Geno ends a statement at the end of its line; remove the ';'",
+            current.location,
+            ErrorCode.PARSE_INVALID_SYNTAX,
+            (replace_fix(current.location, ";", "", "Remove ';'"),),
+        )
+
+    def _reject_case_arm(self) -> None:
+        """``case 1 -> ...`` (Scala, Swift, Python): a Geno arm starts with ``|``."""
+        current = self._current()
+        following = self._peek(1)
+        if not (
+            current.type is TokenType.IDENTIFIER
+            and current.value == "case"
+            and following.location.line == current.location.line
+            and following.type
+            not in (
+                TokenType.ASSIGN,
+                TokenType.LPAREN,
+                TokenType.DOT,
+                TokenType.LBRACKET,
+                TokenType.ARROW,
+            )
+        ):
+            return
+        raise ParseError(
+            "Geno starts each match arm with '|', not 'case'",
+            current.location,
+            ErrorCode.PARSE_INVALID_SYNTAX,
+            (replace_fix(current.location, "case", "|"),),
+        )
+
+    def _reject_foreign_statement_keyword(self) -> None:
+        """``const x = 1``, ``raise E``, ``assert c`` outside a test block."""
+        self._reject_case_arm()
+        current = self._current()
+        following = self._peek(1)
+        same_line = following.location.line == current.location.line
+        if (
+            current.type is TokenType.IDENTIFIER
+            and current.value == "const"
+            and following.type is TokenType.IDENTIFIER
+            and same_line
+        ):
+            raise ParseError(
+                "Geno has no 'const'; declare an immutable binding with 'let'",
+                current.location,
+                ErrorCode.PARSE_INVALID_SYNTAX,
+                (replace_fix(current.location, "const", "let"),),
+            )
+        if (
+            current.type is TokenType.IDENTIFIER
+            and current.value == "raise"
+            and same_line
+            and following.type
+            in (
+                TokenType.STRING,
+                TokenType.FSTRING,
+                TokenType.TYPE_IDENTIFIER,
+                TokenType.IDENTIFIER,
+            )
+        ):
+            fixes: tuple[Fix, ...] = ()
+            close = self._peek(2)
+            if following.type is TokenType.STRING and (
+                close.type is not TokenType.LPAREN
+                and close.type is not TokenType.DOT
+                and close.type is not TokenType.LBRACKET
+            ):
+                # `raise "message"` is a bug report: panic("message").
+                end = self._token_source_end(following)
+                if end is not None:
+                    fixes = (
+                        Fix(
+                            "Call panic(...)",
+                            (
+                                TextEdit(
+                                    current.location.line,
+                                    current.location.column,
+                                    following.location.line,
+                                    following.location.column,
+                                    "panic(",
+                                ),
+                                TextEdit(
+                                    end.line, end.column, end.line, end.column, ")"
+                                ),
+                            ),
+                        ),
+                    )
+            raise ParseError(
+                "Geno has no 'raise'. Return Err(...) from a function that "
+                'returns Result, or call panic("...") for a bug',
+                current.location,
+                ErrorCode.PARSE_INVALID_SYNTAX,
+                fixes,
+            )
+        if (
+            current.type is TokenType.IDENTIFIER
+            and current.value == "switch"
+            and same_line
+            and (
+                following.type in (TokenType.IDENTIFIER, TokenType.TYPE_IDENTIFIER)
+                or (following.type is TokenType.LPAREN and self._switch_block_follows())
+            )
+        ):
+            raise ParseError(
+                "Geno has no 'switch': write 'match value', an arm per case as "
+                "'| pattern -> ...', and 'end match'",
+                current.location,
+                ErrorCode.PARSE_INVALID_SYNTAX,
+                (replace_fix(current.location, "switch", "match"),),
+            )
+        if current.type is TokenType.ASSERT:
+            raise ParseError(
+                "'assert' is only allowed in a test block. In a function, state "
+                "the condition as 'requires', or write "
+                "'if not (condition) then panic(\"...\") end if'",
+                current.location,
+                ErrorCode.PARSE_INVALID_SYNTAX,
+            )
+
+    def _switch_block_follows(self) -> bool:
+        """``switch (x) {`` or ``switch (x):``, not a call ``switch(x)``.
+
+        At ``switch`` with ``(`` next: the token after the matching ``)``, on
+        the same line, opens a block. A function may be named ``switch``.
+        """
+        line = self._current().location.line
+        depth = 0
+        offset = 1
+        while True:
+            token = self._peek(offset)
+            if token.type is TokenType.EOF or token.location.line != line:
+                return False
+            if token.type is TokenType.LPAREN:
+                depth += 1
+            elif token.type is TokenType.RPAREN:
+                depth -= 1
+                if depth == 0:
+                    after = self._peek(offset + 1)
+                    return after.location.line == line and after.type in (
+                        TokenType.LBRACE,
+                        TokenType.COLON,
+                    )
+            offset += 1
+
+    def _reject_diamond_operator(self, less: Token) -> None:
+        """``a <> b`` (SQL, Pascal, BASIC): Geno writes ``a != b``."""
+        greater = self._current()
+        if not (
+            greater.type is TokenType.GT
+            and greater.location.line == less.location.line
+            and greater.location.column == less.location.column + 1
+        ):
+            return
+        raise ParseError(
+            "Geno writes '!=' for 'not equal', not '<>'",
+            less.location,
+            ErrorCode.PARSE_INVALID_SYNTAX,
+            (replace_fix(less.location, "<>", "!="),),
+        )
+
+    def _reject_new_keyword(self, new: Token) -> None:
+        """``new Point(1, 2)`` (Java, JavaScript, C#): call the constructor."""
+        name = self._peek(1)
+        if not (
+            name.type is TokenType.TYPE_IDENTIFIER
+            and name.location.line == new.location.line
+        ):
+            return
+        raise ParseError(
+            f"Geno has no 'new': call the constructor, as in {name.value}(...)",
+            new.location,
+            ErrorCode.PARSE_INVALID_SYNTAX,
+            (
+                Fix(
+                    "Remove 'new'",
+                    (
+                        TextEdit(
+                            new.location.line,
+                            new.location.column,
+                            name.location.line,
+                            name.location.column,
+                            "",
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+    def _reject_c_style_for(self) -> None:
+        """``for (i = 0; i < n; i++)`` / ``for (int i = 0; ...)``."""
+        if self._current_type is not TokenType.LPAREN:
+            return
+        first, second = self._peek(1), self._peek(2)
+        declares = first.type in (TokenType.LET, TokenType.VAR) or (
+            first.type is TokenType.IDENTIFIER
+            and first.value in ("int", "let", "var", "auto", "size_t")
+            and second.type is TokenType.IDENTIFIER
+        )
+        if not (declares or second.type is TokenType.ASSIGN):
+            return
+        raise ParseError(
+            "Geno has no C-style for loop: count with a range, as in "
+            "'for i in range(0, n) do' (range stops before n)",
+            self._current().location,
+            ErrorCode.PARSE_INVALID_SYNTAX,
+        )
+
+    def _token_source_end(self, token: Token) -> SourceLocation | None:
+        """Where a one-line string literal token ends in the source."""
+        lines = self._source_lines
+        location = token.location
+        if lines is None or not 0 < location.line <= len(lines):
+            return None
+        text = lines[location.line - 1]
+        start = location.column - 1
+        if not text.startswith('"', start) or text.startswith('"""', start):
+            return None
+        end = string_literal_end(text, start)
+        if end > len(text) or text[end - 1] != '"':
+            return None
+        return SourceLocation(location.line, end + 1, location.filename)
+
+    def _reject_lambda_result_type(self) -> None:
+        """``fn(x: Int): Int -> x + 1``: a lambda's result type is inferred."""
+        colon = self._advance()
+        self._parse_type()
+        following = self._current()
+        fixes: tuple[Fix, ...] = ()
+        if following.type in (TokenType.ARROW, TokenType.DO) and (
+            following.location.line == colon.location.line
+        ):
+            fixes = (
+                Fix(
+                    "Remove the result type",
+                    (
+                        TextEdit(
+                            colon.location.line,
+                            colon.location.column,
+                            following.location.line,
+                            following.location.column,
+                            " ",
+                        ),
+                    ),
+                ),
+            )
+        raise ParseError(
+            "A lambda's result type is inferred from its body: write "
+            "fn(x: Int) -> x + 1, without ': Type'",
+            colon.location,
+            ErrorCode.PARSE_INVALID_SYNTAX,
+            fixes,
+        )
+
+    def _reject_from_import(self, from_token: Token, module_token: Token) -> None:
+        """``from Math import sqrt, abs`` (Python): ``import Math (sqrt, abs)``."""
+        module = module_token.value[:1].upper() + module_token.value[1:]
+        line = from_token.location.line
+        index = self.pos + 2
+        names: list[str] = []
+        last = module_token
+        star = False
+        if index < len(self.tokens) and self.tokens[index].type is TokenType.IMPORT:
+            index += 1
+            while index < len(self.tokens) and self.tokens[index].location.line == line:
+                token = self.tokens[index]
+                if token.type is TokenType.STAR:
+                    star = True
+                    last = token
+                elif token.type in (TokenType.IDENTIFIER, TokenType.TYPE_IDENTIFIER):
+                    names.append(token.value)
+                    last = token
+                elif token.type is not TokenType.COMMA:
+                    names = []
+                    break
+                index += 1
+        fixes: tuple[Fix, ...] = ()
+        text = (
+            f"import {module}"
+            if star or not names
+            else (f"import {module} ({', '.join(names)})")
+        )
+        if star or names:
+            end = (
+                SourceLocation(line, last.location.column + 1, last.location.filename)
+                if last.type is TokenType.STAR
+                else self._token_end(last)
+            )
+            fixes = (
+                Fix(
+                    f"Write '{text}'",
+                    (
+                        TextEdit(
+                            line, from_token.location.column, end.line, end.column, text
+                        ),
+                    ),
+                ),
+            )
+        raise ParseError(
+            f"Geno writes 'import Module' or 'import Module (name, ...)': {text}",
+            from_token.location,
+            ErrorCode.PARSE_INVALID_SYNTAX,
+            fixes,
+        )
+
+    def _reject_foreign_declaration(self) -> None:
+        """A top-level declaration in another language's words.
+
+        ``def``/``function``/``fun``/``fn`` name a function, ``struct``,
+        ``class``, ``enum``, ``interface`` and ``const`` name the forms Geno
+        writes with ``type``, ``trait`` and ``let``.
+        """
+        current = self._current()
+        following = self._peek(1)
+        if following.location.line != current.location.line:
+            return
+        word = current.value if current.type is TokenType.IDENTIFIER else None
+        if current.type is TokenType.FN:
+            word = "fn"
+        if word is None:
+            return
+        location = current.location
+        if word in ("pub", "public") and following.type in (
+            TokenType.FUNC,
+            TokenType.TYPE,
+            TokenType.LET,
+        ):
+            raise ParseError(
+                f"Geno marks a public definition with 'export', not '{word}'",
+                location,
+                ErrorCode.PARSE_INVALID_SYNTAX,
+                (replace_fix(location, word, "export"),),
+            )
+        if word in ("use", "using", "include") and following.type in (
+            TokenType.TYPE_IDENTIFIER,
+            TokenType.IDENTIFIER,
+        ):
+            module = following.value[:1].upper() + following.value[1:]
+            end = self._token_end(following)
+            raise ParseError(
+                f"Geno imports a module with 'import', as in import {module}",
+                location,
+                ErrorCode.PARSE_INVALID_SYNTAX,
+                (
+                    Fix(
+                        f"Write 'import {module}'",
+                        (
+                            TextEdit(
+                                location.line,
+                                location.column,
+                                end.line,
+                                end.column,
+                                f"import {module}",
+                            ),
+                        ),
+                    ),
+                ),
+            )
+        if word == "from" and following.type in (
+            TokenType.TYPE_IDENTIFIER,
+            TokenType.IDENTIFIER,
+        ):
+            self._reject_from_import(current, following)
+        if word in _FOREIGN_FUNCTION_WORDS and following.type is TokenType.IDENTIFIER:
+            raise ParseError(
+                f"Geno declares a function with 'func', not '{word}'",
+                location,
+                ErrorCode.PARSE_INVALID_SYNTAX,
+                (replace_fix(location, word, "func"),),
+            )
+        if word == "const" and following.type in (
+            TokenType.IDENTIFIER,
+            TokenType.TYPE_IDENTIFIER,
+        ):
+            raise ParseError(
+                "Geno has no 'const'; declare a module constant with 'let'",
+                location,
+                ErrorCode.PARSE_INVALID_SYNTAX,
+                (replace_fix(location, "const", "let"),),
+            )
+        if following.type is not TokenType.TYPE_IDENTIFIER:
+            return
+        name = following.value
+        if word in ("struct", "record", "data"):
+            fixes: tuple[Fix, ...] = ()
+            brace = self._peek(2)
+            if brace.type is TokenType.LBRACE and brace.location.line == location.line:
+                # `struct P { x: Int }` becomes `type P = { x: Int }`, whose own
+                # fix then writes the constructor.
+                fixes = (
+                    Fix(
+                        f"Write 'type {name} ='",
+                        (
+                            TextEdit(
+                                location.line,
+                                location.column,
+                                location.line,
+                                location.column + len(word),
+                                "type",
+                            ),
+                            TextEdit(
+                                brace.location.line,
+                                brace.location.column,
+                                brace.location.line,
+                                brace.location.column,
+                                "= ",
+                            ),
+                        ),
+                    ),
+                )
+            raise ParseError(
+                "Geno declares a record as a type with one constructor: "
+                f"type {name} = {name}(field: Type, ...)",
+                location,
+                ErrorCode.PARSE_INVALID_SYNTAX,
+                fixes,
+            )
+        if word == "class":
+            raise ParseError(
+                "Geno has no classes. Declare the data as a type with one "
+                f"constructor, type {name} = {name}(field: Type, ...), and its "
+                "operations as functions that take it",
+                location,
+                ErrorCode.PARSE_INVALID_SYNTAX,
+            )
+        if word == "enum":
+            raise ParseError(
+                "Geno declares an enumeration as a type with variants: "
+                f"type {name} = First | Second",
+                location,
+                ErrorCode.PARSE_INVALID_SYNTAX,
+                self._enum_fix(name),
+            )
+        if word in ("interface", "protocol"):
+            raise ParseError(
+                f"Geno declares an interface as a trait: trait {name} ... end trait",
+                location,
+                ErrorCode.PARSE_INVALID_SYNTAX,
+            )
+
+    def _enum_fix(self, name: str) -> tuple[Fix, ...]:
+        """Rewrite ``enum Name { A, B }`` as ``type Name = A | B``.
+
+        Only for variants that are bare names: a variant with a payload, or a
+        comment in the braces, gets no fix.
+        """
+        brace = self._peek(2)
+        if brace.type is not TokenType.LBRACE:
+            return ()
+        variants: list[str] = []
+        offset = 3
+        while True:
+            token = self._peek(offset)
+            if token.type is TokenType.RBRACE:
+                break
+            if token.type is not TokenType.TYPE_IDENTIFIER:
+                return ()
+            variants.append(token.value)
+            offset += 1
+            separator = self._peek(offset)
+            if separator.type is TokenType.COMMA:
+                offset += 1
+            elif separator.type is not TokenType.RBRACE:
+                return ()
+        if not variants:
+            return ()
+        return self._rewrite_fix(
+            f"Write 'type {name} = {' | '.join(variants)}'",
+            self._current().location,
+            self._peek(offset),
+            f"type {name} = {' | '.join(variants)}",
+        )
+
+    def _reject_range_operator(self) -> None:
+        """``for i in 0..n do`` (Rust, Swift, Kotlin): Geno writes ``range(0, n)``.
+
+        Called at the start of a ``for`` loop's iterable. ``a..b`` and Swift's
+        ``a..<b`` exclude ``b`` and ``a..=b`` includes it, so each has a fix;
+        ``a...b`` means different things in different languages and has none.
+        """
+        start = self._current()
+        offset = 0
+        depth = 0
+        dots = -1
+        while True:
+            token = self._peek(offset)
+            if token.type is TokenType.EOF or (
+                token.type is TokenType.DO and depth == 0
+            ):
+                break
+            if token.location.line != start.location.line:
+                return
+            if token.type in (TokenType.LPAREN, TokenType.LBRACKET):
+                depth += 1
+            elif token.type in (TokenType.RPAREN, TokenType.RBRACKET):
+                depth -= 1
+            elif (
+                depth == 0
+                and token.type is TokenType.DOT
+                and self._peek(offset + 1).type is TokenType.DOT
+            ):
+                dots = offset
+                break
+            offset += 1
+        if dots < 0:
+            return
+        first_dot = self._peek(dots)
+        marker = self._peek(dots + 2)
+        inclusive = marker.type is TokenType.ASSIGN
+        exclusive_swift = marker.type is TokenType.LT
+        ambiguous = marker.type is TokenType.DOT
+        upper_offset = dots + (3 if inclusive or exclusive_swift or ambiguous else 2)
+        end_offset = upper_offset
+        while self._peek(end_offset).type not in (TokenType.DO, TokenType.EOF):
+            end_offset += 1
+        do_token = self._peek(end_offset)
+        fixes: tuple[Fix, ...] = ()
+        lower = self._source_between(start.location, first_dot.location)
+        upper = self._source_between(
+            self._peek(upper_offset).location, do_token.location
+        )
+        if (
+            not ambiguous
+            and do_token.type is TokenType.DO
+            and do_token.location.line == start.location.line
+            and lower is not None
+            and upper is not None
+            and lower.strip()
+            and upper.strip()
+        ):
+            stop = f"{upper.strip()} + 1" if inclusive else upper.strip()
+            text = f"range({lower.strip()}, {stop}) "
+            fixes = (
+                Fix(
+                    f"Write '{text.strip()}'",
+                    (
+                        TextEdit(
+                            start.location.line,
+                            start.location.column,
+                            do_token.location.line,
+                            do_token.location.column,
+                            text,
+                        ),
+                    ),
+                ),
+            )
+        raise ParseError(
+            "Geno has no range operator: write range(start, stop), which counts "
+            "from start up to stop - 1",
+            first_dot.location,
+            ErrorCode.PARSE_INVALID_SYNTAX,
+            fixes,
+        )
+
+    def _reject_missing_initializer(
+        self, keyword: str, name: str, location: SourceLocation
+    ) -> None:
+        """``let x: Int`` with no value: Geno has no uninitialized bindings.
+
+        Reported at the binding rather than at the next line's first token.
+        """
+        current = self._current()
+        if current.type is TokenType.ASSIGN or (
+            current.location.line == location.line and current.type is not TokenType.EOF
+        ):
+            return
+        raise ParseError(
+            f"'{keyword} {name}' needs a value: write '{keyword} {name} = ...'. "
+            "Geno has no uninitialized variables; start a 'var' at a value "
+            'such as 0, "" or [] and assign it later',
+            location,
+            ErrorCode.PARSE_EXPECTED_TOKEN,
+        )
+
+    def _reject_ternary(self, question: Token) -> None:
+        """``c ? a : b`` (C, JavaScript): Geno writes ``if c then a else b end if``.
+
+        Called after a ``?`` postfix. Another value starting on the same line
+        can only be a ternary's first branch.
+        """
+        current = self._current()
+        if current.location.line != question.location.line or current.type not in (
+            TokenType.INTEGER,
+            TokenType.FLOAT,
+            TokenType.STRING,
+            TokenType.FSTRING,
+            TokenType.IDENTIFIER,
+            TokenType.TYPE_IDENTIFIER,
+            TokenType.TRUE,
+            TokenType.FALSE,
+        ):
+            return
+        raise ParseError(
+            "Geno has no '? :' operator: write 'if condition then a else b end if'",
+            question.location,
+            ErrorCode.PARSE_INVALID_SYNTAX,
+        )
+
+    def _reject_lowercase_type(self) -> None:
+        """``x: int`` or ``-> str``: Geno's type names are capitalized."""
+        current = self._current()
+        if current.type is not TokenType.IDENTIFIER:
+            return
+        geno_name = _FOREIGN_TYPE_NAMES.get(current.value)
+        if geno_name is None:
+            return
+        raise ParseError(
+            f"Geno type names are capitalized: write '{geno_name}', not "
+            f"'{current.value}'",
+            current.location,
+            ErrorCode.PARSE_INVALID_SYNTAX,
+            (replace_fix(current.location, current.value, geno_name),),
+        )
+
+    def _reject_angle_type_arguments(self, name: Token) -> None:
+        """``List<Int>`` (Java, TypeScript, Rust): Geno writes ``List[Int]``.
+
+        Called with the type's name token when ``<`` follows it. The fix
+        rewrites every ``<`` and ``>`` of the type, nested ones included,
+        when the closing ``>`` is found on the same line.
+        """
+        opening = self._current()
+        edits: list[TextEdit] = []
+        depth = 0
+        offset = 0
+        while True:
+            token = self._peek(offset)
+            if token.location.line != opening.location.line or token.type is (
+                TokenType.EOF
+            ):
+                edits = []
+                break
+            loc = token.location
+            if token.type is TokenType.LT:
+                depth += 1
+                edits.append(
+                    TextEdit(loc.line, loc.column, loc.line, loc.column + 1, "[")
+                )
+            elif token.type is TokenType.GT:
+                depth -= 1
+                edits.append(
+                    TextEdit(loc.line, loc.column, loc.line, loc.column + 1, "]")
+                )
+            elif token.type is TokenType.RSHIFT:
+                depth -= 2
+                edits.append(
+                    TextEdit(loc.line, loc.column, loc.line, loc.column + 2, "]]")
+                )
+            elif token.type not in (
+                TokenType.TYPE_IDENTIFIER,
+                TokenType.IDENTIFIER,
+                TokenType.COMMA,
+                TokenType.LPAREN,
+                TokenType.RPAREN,
+                TokenType.ARROW,
+            ):
+                edits = []
+                break
+            if depth <= 0:
+                if depth < 0:
+                    edits = []
+                break
+            offset += 1
+        fixes = (
+            (Fix("Write type arguments in brackets", tuple(edits)),) if edits else ()
+        )
+        raise ParseError(
+            f"Geno writes type arguments in brackets, as in {name.value}[Int], "
+            f"not {name.value}<...>",
+            opening.location,
+            ErrorCode.PARSE_INVALID_SYNTAX,
+            fixes,
+        )
+
     def _error(
         self,
         message: str,
@@ -623,8 +1455,11 @@ class ParserBase:
     def _synchronize_to_definition(self) -> None:
         """Synchronize to the start of the next top-level definition."""
         self._panic_mode = False
+        start = self.pos
 
         while not self._check(TokenType.EOF):
+            if self.pos > start and self._at_extern_keyword():
+                return  # A later `extern func` starts a definition.
             # `end func` closes the definition that failed; stopping at its
             # `func` would report "Expected function name" as a second error.
             if self._current().type in {
@@ -637,8 +1472,37 @@ class ParserBase:
             } and (
                 self.pos == 0 or self.tokens[self.pos - 1].type is not TokenType.END
             ):
-                return
+                if not self._func_of_failed_extern():
+                    return
             self._advance()
+
+    def _at_extern_keyword(self) -> bool:
+        """At the contextual ``extern`` of ``extern func`` or ``extern async func``."""
+        current = self._current()
+        if current.type is not TokenType.IDENTIFIER or current.value != "extern":
+            return False
+        following = self._peek(1).type
+        return following is TokenType.FUNC or (
+            following is TokenType.ASYNC and self._peek(2).type is TokenType.FUNC
+        )
+
+    def _func_of_failed_extern(self) -> bool:
+        """``func`` of the ``extern func`` (or ``extern async func``) that failed.
+
+        Restarting there would read the extern's ``python "m:f"`` bindings as a
+        function body and report them as a second error. (A later extern is
+        restarted at its ``extern``, before this is reached.)
+        """
+        if not self._check(TokenType.FUNC):
+            return False
+        index = self.pos - 1
+        if index >= 0 and self.tokens[index].type is TokenType.ASYNC:
+            index -= 1
+        return (
+            index >= 0
+            and self.tokens[index].type is TokenType.IDENTIFIER
+            and self.tokens[index].value == "extern"
+        )
 
     # Cross-mixin parse hooks. Concrete implementations live in the parser
     # mixins / Parser class, but declaring them here keeps mypy aware that
