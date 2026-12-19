@@ -336,3 +336,63 @@ class TestLspQuickFixHelpers:
 
         assert inside is False
         assert state == (False, False)
+
+
+def test_bounded_dict_order_insensitive_equality_and_negative_maxsize():
+    from geno.lsp_cache import BoundedDict
+
+    a = BoundedDict(4)
+    a["x"] = 1
+    a["y"] = 2
+    b = BoundedDict(4)
+    b["y"] = 2
+    b["x"] = 1
+    assert a == b
+    assert (a != b) is False
+    assert a == {"y": 2, "x": 1}
+    assert (a != {"y": 2, "x": 1}) is False
+    c = BoundedDict(4)
+    c["x"] = 1
+    assert a != c
+    assert (a == c) is False
+    assert a._order == ["x", "y"]
+
+    neg = BoundedDict(-1)
+    neg["k"] = 1
+    assert len(neg) == 0
+
+
+def test_cache_read_during_iteration_keeps_insertion_order():
+    cache = lsp_server._BoundedDict(maxsize=3)
+    for key in "abc":
+        cache[key] = key.upper()
+    assert [cache[key] for key in cache] == ["A", "B", "C"]
+    assert cache.get("a") == "A"
+    assert list(cache.keys()) == ["a", "b", "c"]
+    assert cache._order == ["b", "c", "a"]
+    cache["d"] = "D"
+    assert list(cache.items()) == [("a", "A"), ("c", "C"), ("d", "D")]
+
+
+def test_cache_copy_is_independent_and_does_not_change_recency():
+    cache = lsp_server._BoundedDict(maxsize=2)
+    cache["a"] = 1
+    cache["b"] = 2
+    assert cache["a"] == 1
+    copied = cache.copy()
+    assert copied == {"a": 1, "b": 2}
+    copied.clear()
+    assert cache._order == ["b", "a"]
+    cache["c"] = 3
+    assert cache == {"a": 1, "c": 3}
+
+
+def test_cache_bulk_updates_respect_capacity_and_recency():
+    cache = lsp_server._BoundedDict(maxsize=2)
+    cache.update(a=1, b=2)
+    assert cache.setdefault("a", 9) == 1
+    cache |= {"c": 3}
+    assert cache == {"a": 1, "c": 3}
+    assert cache.popitem() == ("c", 3)
+    assert cache.setdefault("d", 4) == 4
+    assert cache._order == ["a", "d"]

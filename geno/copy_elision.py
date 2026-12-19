@@ -35,7 +35,8 @@ holds:
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass, field, fields, is_dataclass, replace
+from dataclasses import dataclass, field, replace
+from typing import Any
 
 from .ast_nodes import (
     AssignStatement,
@@ -65,6 +66,7 @@ from .ast_nodes import (
     TypeAnnotation,
     TypeDef,
     TypeIdentifier,
+    _public_ast_field_names,
 )
 from .mutation_ownership import owned_list_appends
 from .types import (
@@ -143,6 +145,12 @@ class CopyElisionPlan:
     aliased_import_names: frozenset[str] = frozenset()
     pure_leaf_functions: frozenset[int] = frozenset()
     owned_appends: dict[int, Expression] = field(default_factory=dict)
+    _type_reach_cache: dict[Type, bool] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    _typedef_reach_cache: dict[str, bool] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
 
     @classmethod
     def conservative(cls) -> CopyElisionPlan:
@@ -182,37 +190,39 @@ class CopyElisionPlan:
                     has_untyped_index_writes = True
                     break
 
-        stack: list[object] = [program.definitions for program in program_list]
+        get_fields = _public_ast_field_names
+        prim_types = (str, int, float, bool, bytes, type(None))
+        stack: list[Any] = [program.definitions for program in program_list]
         while stack:
             node = stack.pop()
-            if isinstance(node, (list, tuple)):
+            ntype = type(node)
+            if ntype in prim_types:
+                continue
+            if ntype is list or ntype is tuple:
                 stack.extend(node)
                 continue
-            if isinstance(node, dict):
+            if ntype is dict:
                 stack.extend(node.values())
                 continue
-            if isinstance(node, FunctionDef):
+            if ntype is FunctionDef:
                 owned_appends.update(owned_list_appends(node))
-            elif isinstance(node, FieldAssignStatement):
+            elif ntype is FieldAssignStatement:
                 has_field_writes = True
                 target_type = getattr(node.target, "_resolved_type", None)
                 if isinstance(target_type, UserType):
                     mutated_user_types.add(target_type.name)
                 else:
                     has_unknown_field_write = True
-            elif isinstance(node, IndexAssignStatement):
+            elif ntype is IndexAssignStatement:
                 target_type = getattr(node.target, "_resolved_type", None)
                 if not isinstance(target_type, (ArrayType, VecType, MutableMapType)):
                     has_untyped_index_writes = True
 
-            if is_dataclass(node) and not isinstance(node, type):
-                for item in fields(node):
-                    if item.name.startswith("_") or item.name == "location":
-                        continue
-                    child = getattr(node, item.name)
-                    if child is not None and not isinstance(
-                        child, (str, int, float, bool, bytes)
-                    ):
+            field_names = get_fields(ntype)
+            if field_names:
+                for fname in field_names:
+                    child = getattr(node, fname)
+                    if child is not None and type(child) not in prim_types:
                         stack.append(child)
 
         plan = cls(
@@ -249,11 +259,57 @@ class CopyElisionPlan:
         """Whether any value-typed container can be mutated in this unit."""
         return self.has_field_writes or self.has_untyped_index_writes
 
+    def _typedef_body_may_reach_mutation(
+        self,
+        name: str,
+        arg_count: int,
+        visited: frozenset[str],
+        seen_defs: set[str] | None,
+    ) -> bool:
+        defns = self.type_defs.get(name)
+        if not defns:
+            return True
+        for defn in defns:
+            if defn.type_params and arg_count != len(defn.type_params):
+                return True
+        cached = self._typedef_reach_cache.get(name)
+        if cached is not None:
+            return cached
+        # Search each definition at most once per query, even when both
+        # branches of a diamond loop back to an ancestor. A repeated node
+        # adds no new paths, but its final answer may still depend on a
+        # later field of an ancestor.
+        root = seen_defs is None
+        if seen_defs is None:
+            seen_defs = set()
+        if name in seen_defs:
+            return False
+        seen_defs.add(name)
+        for defn in defns:
+            param_set = frozenset(defn.type_params)
+            for variant in defn.variants:
+                for _fname, field_annot in variant.fields:
+                    if self.annotation_may_reach_mutation(
+                        field_annot,
+                        _type_params=param_set,
+                        _visited=visited,
+                        _seen_defs=seen_defs,
+                    ):
+                        self._typedef_reach_cache[name] = True
+                        return True
+        if root:
+            # Only a completed negative search proves that every visited
+            # definition is safe. A positive search caches its proof path only.
+            for checked in seen_defs:
+                self._typedef_reach_cache[checked] = False
+        return False
+
     def type_may_reach_mutation(
         self,
         type_: Type,
         *,
         _visited: frozenset[str] = frozenset(),
+        _seen_defs: set[str] | None = None,
     ) -> bool:
         """Return True if a value of *type_* may contain a mutated value container."""
         if not self.has_any_value_writes:
@@ -262,30 +318,55 @@ class CopyElisionPlan:
             return False
         if isinstance(type_, (AnyType, TypeVar, TypeParam)):
             return True
+        if not _visited and _seen_defs is None:
+            cached = self._type_reach_cache.get(type_)
+            if cached is not None:
+                return cached
+        result = self._type_may_reach_mutation_uncached(type_, _visited, _seen_defs)
+        if not _visited and _seen_defs is None:
+            self._type_reach_cache[type_] = result
+        return result
+
+    def _type_may_reach_mutation_uncached(
+        self,
+        type_: Type,
+        _visited: frozenset[str],
+        _seen_defs: set[str] | None,
+    ) -> bool:
         if isinstance(type_, ListType):
             return self.has_untyped_index_writes or self.type_may_reach_mutation(
-                type_.element_type, _visited=_visited
+                type_.element_type, _visited=_visited, _seen_defs=_seen_defs
             )
         if isinstance(type_, MapType):
             return (
                 self.has_untyped_index_writes
-                or self.type_may_reach_mutation(type_.key_type, _visited=_visited)
-                or self.type_may_reach_mutation(type_.value_type, _visited=_visited)
+                or self.type_may_reach_mutation(
+                    type_.key_type, _visited=_visited, _seen_defs=_seen_defs
+                )
+                or self.type_may_reach_mutation(
+                    type_.value_type, _visited=_visited, _seen_defs=_seen_defs
+                )
             )
         if isinstance(type_, TupleType):
             return any(
-                self.type_may_reach_mutation(elem, _visited=_visited)
+                self.type_may_reach_mutation(
+                    elem, _visited=_visited, _seen_defs=_seen_defs
+                )
                 for elem in type_.element_types
             )
         if isinstance(type_, OptionType):
             return self.has_unknown_field_write or self.type_may_reach_mutation(
-                type_.value_type, _visited=_visited
+                type_.value_type, _visited=_visited, _seen_defs=_seen_defs
             )
         if isinstance(type_, ResultType):
             return (
                 self.has_unknown_field_write
-                or self.type_may_reach_mutation(type_.ok_type, _visited=_visited)
-                or self.type_may_reach_mutation(type_.err_type, _visited=_visited)
+                or self.type_may_reach_mutation(
+                    type_.ok_type, _visited=_visited, _seen_defs=_seen_defs
+                )
+                or self.type_may_reach_mutation(
+                    type_.err_type, _visited=_visited, _seen_defs=_seen_defs
+                )
             )
         if isinstance(type_, UserType):
             if self.has_unknown_field_write:
@@ -293,29 +374,15 @@ class CopyElisionPlan:
             if type_.name in self.mutated_user_types:
                 return True
             if any(
-                self.type_may_reach_mutation(arg, _visited=_visited)
+                self.type_may_reach_mutation(
+                    arg, _visited=_visited, _seen_defs=_seen_defs
+                )
                 for arg in type_.type_args
             ):
                 return True
-            if type_.name in _visited:
-                return False
-            defns = self.type_defs.get(type_.name)
-            if not defns:
-                return True
-            next_visited = _visited | {type_.name}
-            for defn in defns:
-                if defn.type_params and len(type_.type_args) != len(defn.type_params):
-                    return True
-                param_set = frozenset(defn.type_params)
-                for variant in defn.variants:
-                    for _fname, field_annot in variant.fields:
-                        if self.annotation_may_reach_mutation(
-                            field_annot,
-                            _type_params=param_set,
-                            _visited=next_visited,
-                        ):
-                            return True
-            return False
+            return self._typedef_body_may_reach_mutation(
+                type_.name, len(type_.type_args), _visited, _seen_defs
+            )
         return True
 
     def annotation_may_reach_mutation(
@@ -324,12 +391,15 @@ class CopyElisionPlan:
         *,
         _type_params: frozenset[str] = frozenset(),
         _visited: frozenset[str] = frozenset(),
+        _seen_defs: set[str] | None = None,
     ) -> bool:
         """Return True if an AST type annotation may hold a mutated value container."""
         if not self.has_any_value_writes:
             return False
         if isinstance(annot, Type):
-            return self.type_may_reach_mutation(annot, _visited=_visited)
+            return self.type_may_reach_mutation(
+                annot, _visited=_visited, _seen_defs=_seen_defs
+            )
         if isinstance(annot, FunctionType):
             return False
         if not isinstance(annot, SimpleType):
@@ -357,11 +427,15 @@ class CopyElisionPlan:
                     alias.target_type,
                     _type_params=frozenset(alias.type_params),
                     _visited=next_visited,
+                    _seen_defs=_seen_defs,
                 ):
                     return True
                 if any(
                     self.annotation_may_reach_mutation(
-                        arg, _type_params=_type_params, _visited=next_visited
+                        arg,
+                        _type_params=_type_params,
+                        _visited=next_visited,
+                        _seen_defs=_seen_defs,
                     )
                     for arg in annot.type_params
                 ):
@@ -372,14 +446,20 @@ class CopyElisionPlan:
             if self.has_untyped_index_writes or len(annot.type_params) != 1:
                 return True
             return self.annotation_may_reach_mutation(
-                annot.type_params[0], _type_params=_type_params, _visited=_visited
+                annot.type_params[0],
+                _type_params=_type_params,
+                _visited=_visited,
+                _seen_defs=_seen_defs,
             )
         if name == "Map":
             if self.has_untyped_index_writes or len(annot.type_params) != 2:
                 return True
             return any(
                 self.annotation_may_reach_mutation(
-                    arg, _type_params=_type_params, _visited=_visited
+                    arg,
+                    _type_params=_type_params,
+                    _visited=_visited,
+                    _seen_defs=_seen_defs,
                 )
                 for arg in annot.type_params
             )
@@ -388,7 +468,10 @@ class CopyElisionPlan:
                 return True
             return any(
                 self.annotation_may_reach_mutation(
-                    arg, _type_params=_type_params, _visited=_visited
+                    arg,
+                    _type_params=_type_params,
+                    _visited=_visited,
+                    _seen_defs=_seen_defs,
                 )
                 for arg in annot.type_params
             )
@@ -397,7 +480,10 @@ class CopyElisionPlan:
                 return True
             return any(
                 self.annotation_may_reach_mutation(
-                    arg, _type_params=_type_params, _visited=_visited
+                    arg,
+                    _type_params=_type_params,
+                    _visited=_visited,
+                    _seen_defs=_seen_defs,
                 )
                 for arg in annot.type_params
             )
@@ -405,30 +491,17 @@ class CopyElisionPlan:
             return True
         if any(
             self.annotation_may_reach_mutation(
-                arg, _type_params=_type_params, _visited=_visited
+                arg,
+                _type_params=_type_params,
+                _visited=_visited,
+                _seen_defs=_seen_defs,
             )
             for arg in annot.type_params
         ):
             return True
-        if name in _visited:
-            return False
-        defns = self.type_defs.get(name)
-        if not defns:
-            return True
-        next_visited = _visited | {name}
-        for defn in defns:
-            if defn.type_params and len(annot.type_params) != len(defn.type_params):
-                return True
-            param_set = frozenset(defn.type_params)
-            for variant in defn.variants:
-                for _fname, field_annot in variant.fields:
-                    if self.annotation_may_reach_mutation(
-                        field_annot,
-                        _type_params=param_set,
-                        _visited=next_visited,
-                    ):
-                        return True
-        return False
+        return self._typedef_body_may_reach_mutation(
+            name, len(annot.type_params), _visited, _seen_defs
+        )
 
     def is_fresh_alias_free(self, expr: Expression) -> bool:
         """Return True when *expr* produces a value sharing no mutable alias."""
@@ -502,6 +575,18 @@ class CopyElisionPlan:
         return not (expr is not None and self.is_fresh_alias_free(expr))
 
 
+_IMPURE_LEAF_NODE_TYPES: frozenset[type] = frozenset(
+    {
+        FieldAssignStatement,
+        IndexAssignStatement,
+        LambdaExpr,
+        FunctionCall,
+        Pipeline,
+        AwaitExpr,
+    }
+)
+
+
 def _is_pure_leaf_function(defn: FunctionDef, plan: CopyElisionPlan) -> bool:
     """Return True when *defn* performs no writes, calls, lambdas, or awaits,
     and its return type cannot reach any mutated value container."""
@@ -517,34 +602,27 @@ def _is_pure_leaf_function(defn: FunctionDef, plan: CopyElisionPlan) -> bool:
     else:
         return False
 
-    stack: list[object] = list(defn.body)
+    get_fields = _public_ast_field_names
+    prim_types = (str, int, float, bool, bytes, type(None))
+    impure = _IMPURE_LEAF_NODE_TYPES
+    stack: list[Any] = list(defn.body)
     while stack:
         node = stack.pop()
-        if isinstance(node, (list, tuple)):
+        ntype = type(node)
+        if ntype in prim_types:
+            continue
+        if ntype is list or ntype is tuple:
             stack.extend(node)
             continue
-        if isinstance(node, dict):
+        if ntype is dict:
             stack.extend(node.values())
             continue
-        if isinstance(
-            node,
-            (
-                FieldAssignStatement,
-                IndexAssignStatement,
-                LambdaExpr,
-                FunctionCall,
-                Pipeline,
-                AwaitExpr,
-            ),
-        ):
+        if ntype in impure:
             return False
-        if is_dataclass(node) and not isinstance(node, type):
-            for item in fields(node):
-                if item.name.startswith("_") or item.name == "location":
-                    continue
-                child = getattr(node, item.name)
-                if child is not None and not isinstance(
-                    child, (str, int, float, bool, bytes)
-                ):
+        field_names = get_fields(ntype)
+        if field_names:
+            for fname in field_names:
+                child = getattr(node, fname)
+                if child is not None and type(child) not in prim_types:
                     stack.append(child)
     return True

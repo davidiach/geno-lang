@@ -7,7 +7,9 @@ definition site, enabling semantic (not text-based) symbol resolution.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from typing import Any, TypeVar
 
 from .ast_nodes import (
     AssertStatement,
@@ -98,20 +100,101 @@ class Scope:
         return Scope(parent=self)
 
 
+_Symbol = TypeVar("_Symbol", bound=SymbolDef | SymbolRef)
+
+
+def _track_edit(operation: Callable[..., Any]) -> Callable[..., Any]:
+    """Invalidate before editing, even if an iterable fails partway through."""
+
+    def edit(self: _SymbolList[Any], *args: Any, **kwargs: Any) -> Any:
+        self.revision = object()
+        return operation(self, *args, **kwargs)
+
+    return edit
+
+
+class _SymbolList(list[_Symbol]):
+    """Give table-owned lists a new identity token on every mutation."""
+
+    def __init__(self, items: Iterable[_Symbol] = ()) -> None:
+        super().__init__(items)
+        self.revision = object()
+
+    __setitem__ = _track_edit(list.__setitem__)
+    __delitem__ = _track_edit(list.__delitem__)
+    __iadd__ = _track_edit(list.__iadd__)
+    __imul__ = _track_edit(list.__imul__)
+    append = _track_edit(list.append)
+    clear = _track_edit(list.clear)
+    extend = _track_edit(list.extend)
+    insert = _track_edit(list.insert)
+    pop = _track_edit(list.pop)
+    remove = _track_edit(list.remove)
+    reverse = _track_edit(list.reverse)
+    sort = _track_edit(list.sort)
+
+
+def _revision(items: list[Any]) -> object:
+    # Plain lists supplied by callers can change through outside references.
+    # Rebuild on demand for them instead of relying on their length.
+    return items.revision if isinstance(items, _SymbolList) else object()
+
+
 @dataclass
 class SymbolTable:
     """Maps identifier locations to their definitions."""
 
     # All definitions found
-    definitions: list[SymbolDef] = field(default_factory=list)
+    definitions: list[SymbolDef] = field(default_factory=_SymbolList)
     # All references found (each mapped to its definition)
-    references: list[SymbolRef] = field(default_factory=list)
+    references: list[SymbolRef] = field(default_factory=_SymbolList)
     # Module namespace bindings (for qualified access like Module.func)
     module_scopes: dict[str, Scope] = field(default_factory=dict)
     # References already recorded, so the same use is recorded once.
     _recorded: set[SymbolRef] = field(
         default_factory=set, init=False, repr=False, compare=False
     )
+    _refs_by_def: dict[SymbolDef, list[SymbolRef]] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _refs_by_line: dict[tuple[str, int], list[SymbolRef]] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _ref_revision: object = field(default=None, init=False, repr=False, compare=False)
+    _defs_by_line: dict[tuple[str, int], list[SymbolDef]] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _def_revision: object = field(default=None, init=False, repr=False, compare=False)
+
+    _recorded_revision: object = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def _ensure_ref_indexes(self) -> None:
+        revision = _revision(self.references)
+        if self._ref_revision is revision:
+            return
+        by_def: dict[SymbolDef, list[SymbolRef]] = {}
+        by_line: dict[tuple[str, int], list[SymbolRef]] = {}
+        for ref in self.references:
+            by_def.setdefault(ref.definition, []).append(ref)
+            loc = ref.location
+            by_line.setdefault((loc.filename, loc.line), []).append(ref)
+        self._refs_by_def = by_def
+        self._refs_by_line = by_line
+        self._ref_revision = revision
+
+    def _ensure_def_indexes(self) -> dict[tuple[str, int], list[SymbolDef]]:
+        revision = _revision(self.definitions)
+        if self._defs_by_line is not None and self._def_revision is revision:
+            return self._defs_by_line
+        by_line: dict[tuple[str, int], list[SymbolDef]] = {}
+        for defn in self.definitions:
+            loc = defn.location
+            by_line.setdefault((loc.filename, loc.line), []).append(defn)
+        self._defs_by_line = by_line
+        self._def_revision = revision
+        return by_line
 
     def add_reference(self, ref: SymbolRef) -> None:
         """Record a reference unless the same use is already recorded.
@@ -122,34 +205,44 @@ class SymbolTable:
         Recording it twice would give rename two overlapping edits, which
         the LSP forbids, and list the use twice in references.
         """
+        revision = _revision(self.references)
+        if self._recorded_revision is not revision:
+            self._recorded = set(self.references)
+            self._recorded_revision = revision
         if ref in self._recorded:
             return
         self._recorded.add(ref)
         self.references.append(ref)
+        self._recorded_revision = _revision(self.references)
+        if (
+            self._refs_by_def is not None
+            and self._refs_by_line is not None
+            and self._ref_revision is revision
+        ):
+            self._refs_by_def.setdefault(ref.definition, []).append(ref)
+            loc = ref.location
+            self._refs_by_line.setdefault((loc.filename, loc.line), []).append(ref)
+            self._ref_revision = self._recorded_revision
 
     def refs_for_def(self, defn: SymbolDef) -> list[SymbolRef]:
         """Find all references that point to a given definition."""
-        return [r for r in self.references if r.definition == defn]
+        self._ensure_ref_indexes()
+        assert self._refs_by_def is not None
+        return list(self._refs_by_def.get(defn, ()))
 
     def def_at(self, filename: str, line: int, col: int) -> SymbolDef | None:
         """Find the definition at the given location."""
-        for d in self.definitions:
-            if (
-                d.location.filename == filename
-                and d.location.line == line
-                and d.location.column <= col < d.location.column + len(d.name)
-            ):
+        for d in self._ensure_def_indexes().get((filename, line), ()):
+            if d.location.column <= col < d.location.column + len(d.name):
                 return d
         return None
 
     def ref_at(self, filename: str, line: int, col: int) -> SymbolRef | None:
         """Find the reference at the given location."""
-        for r in self.references:
-            if (
-                r.location.filename == filename
-                and r.location.line == line
-                and r.location.column <= col < r.location.column + len(r.name)
-            ):
+        self._ensure_ref_indexes()
+        assert self._refs_by_line is not None
+        for r in self._refs_by_line.get((filename, line), ()):
+            if r.location.column <= col < r.location.column + len(r.name):
                 return r
         return None
 
@@ -171,29 +264,24 @@ class SymbolTable:
             return r.definition
         # Fallback: find definition by name on the same line
         if name:
-            for d in self.definitions:
-                if (
-                    d.name == name
-                    and d.location.filename == filename
-                    and d.location.line == line
-                ):
+            for d in self._ensure_def_indexes().get((filename, line), ()):
+                if d.name == name:
                     return d
             # Check references by name on same line
-            for r in self.references:
-                if (
-                    r.name == name
-                    and r.location.filename == filename
-                    and r.location.line == line
-                ):
+            self._ensure_ref_indexes()
+            assert self._refs_by_line is not None
+            for r in self._refs_by_line.get((filename, line), ()):
+                if r.name == name:
                     return r.definition
         return None
 
     def all_locations(self, defn: SymbolDef) -> list[SourceLocation]:
         """Return definition + all reference locations for a symbol."""
+        self._ensure_ref_indexes()
+        assert self._refs_by_def is not None
         locs = [defn.location]
-        for r in self.references:
-            if r.definition == defn:
-                locs.append(r.location)
+        for r in self._refs_by_def.get(defn, ()):
+            locs.append(r.location)
         return list(dict.fromkeys(locs))
 
 

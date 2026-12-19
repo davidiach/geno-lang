@@ -15,17 +15,20 @@ immutable, so declarations that shadow them do not warn.
 
 from __future__ import annotations
 
-import dataclasses
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 from .ast_nodes import (
+    BooleanLiteral,
     Expression,
+    FloatLiteral,
     ForStatement,
     FunctionDef,
+    Identifier,
     IfStatement,
     ImplDef,
+    IntegerLiteral,
     LambdaExpr,
     LetStatement,
     ListComprehension,
@@ -38,21 +41,39 @@ from .ast_nodes import (
     Program,
     RestPattern,
     Statement,
+    StringLiteral,
     TestBlock,
     TupleDestructureStatement,
     TypeAnnotation,
+    TypeIdentifier,
     VariablePattern,
     VarStatement,
     WhileStatement,
+    _public_ast_field_names,
 )
 from .diagnostics import Diagnostic, ErrorCode, Severity
 from .tokens import SourceLocation
 
 _STD_DIR = (Path(__file__).parent / "std").resolve()
+_LEAF_EXPR_TYPES: frozenset[type] = frozenset(
+    {
+        Identifier,
+        IntegerLiteral,
+        FloatLiteral,
+        StringLiteral,
+        BooleanLiteral,
+        TypeIdentifier,
+    }
+)
+_PRIMITIVE_TYPES: frozenset[type] = frozenset(
+    {str, int, float, bool, bytes, type(None)}
+)
 
 
 class _Scope:
     """Names bound in one block: name -> declaration line of a ``var``, or None."""
+
+    __slots__ = ("names", "parent")
 
     def __init__(self, parent: _Scope | None = None) -> None:
         self.parent = parent
@@ -188,7 +209,11 @@ class _Finder:
     def expression(self, expr: Expression | None, scope: _Scope) -> None:
         if expr is None:
             return
-        if isinstance(expr, LambdaExpr):
+        expr_type = type(expr)
+        if expr_type in _LEAF_EXPR_TYPES:
+            return
+        if expr_type is LambdaExpr:
+            assert isinstance(expr, LambdaExpr)
             body_scope = scope.child()
             for param in expr.params:
                 self.bind_immutable(param.name, body_scope)
@@ -196,11 +221,13 @@ class _Finder:
                 self.block(expr.block_body, body_scope)
             else:
                 self.expression(expr.body, body_scope)
-        elif isinstance(expr, MatchExpr):
+        elif expr_type is MatchExpr:
+            assert isinstance(expr, MatchExpr)
             self.expression(expr.scrutinee, scope)
             for arm in expr.arms:
                 self.arm(arm, scope)
-        elif isinstance(expr, ListComprehension):
+        elif expr_type is ListComprehension:
+            assert isinstance(expr, ListComprehension)
             self.expression(expr.iterable, scope)
             body_scope = scope.child()
             self.bind_immutable(expr.variable, body_scope)
@@ -211,38 +238,57 @@ class _Finder:
 
     def children(self, node: Any, scope: _Scope) -> None:
         """Visit the expressions and nested statements of any other node."""
-        for value in _field_values(node):
-            for item in _flatten(value):
-                if isinstance(item, Expression):
-                    self.expression(item, scope)
-                elif isinstance(item, Statement):
-                    self.statement(item, scope)
+        stack: list[Any] = [
+            getattr(node, name)
+            for name in reversed(_public_ast_field_names(type(node)))
+        ]
+        while stack:
+            value = stack.pop()
+            vtype = type(value)
+            if vtype in _PRIMITIVE_TYPES:
+                continue
+            if isinstance(value, Expression):
+                if vtype not in _LEAF_EXPR_TYPES:
+                    self.expression(value, scope)
+            elif isinstance(value, Statement):
+                self.statement(value, scope)
+            elif vtype is list or vtype is tuple:
+                stack.extend(reversed(value))
+            elif vtype is dict:
+                stack.extend(reversed(tuple(value.values())))
+            elif not isinstance(value, (Pattern, TypeAnnotation)):
+                field_names = _public_ast_field_names(vtype)
+                if field_names:
+                    for name in reversed(field_names):
+                        stack.append(getattr(value, name))
 
 
 def _field_values(node: Any) -> Iterator[Any]:
-    for f in dataclasses.fields(node):
-        if f.name == "location" or f.name.startswith("_"):
-            continue
-        yield getattr(node, f.name)
+    for name in _public_ast_field_names(type(node)):
+        yield getattr(node, name)
 
 
 def _flatten(value: Any) -> Iterator[Any]:
+    vtype = type(value)
+    if vtype in _PRIMITIVE_TYPES:
+        return
     if isinstance(value, (Expression, Statement, Pattern)):
         yield value
-    elif isinstance(value, (list, tuple)):
+    elif vtype is list or vtype is tuple:
         for item in value:
-            yield from _flatten(item)
-    elif isinstance(value, dict):
+            if type(item) not in _PRIMITIVE_TYPES:
+                yield from _flatten(item)
+    elif vtype is dict:
         for item in value.values():
-            yield from _flatten(item)
-    elif (
-        dataclasses.is_dataclass(value)
-        and not isinstance(value, type)
-        and not isinstance(value, TypeAnnotation)
-    ):
-        # Helper records such as named arguments hold expressions too.
-        for item in _field_values(value):
-            yield from _flatten(item)
+            if type(item) not in _PRIMITIVE_TYPES:
+                yield from _flatten(item)
+    elif not isinstance(value, TypeAnnotation):
+        field_names = _public_ast_field_names(vtype)
+        if field_names:
+            for name in field_names:
+                item = getattr(value, name)
+                if type(item) not in _PRIMITIVE_TYPES:
+                    yield from _flatten(item)
 
 
 def find_redeclared_vars(program: Program) -> list[Diagnostic]:
