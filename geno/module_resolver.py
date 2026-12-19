@@ -299,7 +299,9 @@ def _resolve_imports(
             if override_source is None:
                 from .dependency_graph import _get_parsed_module_cache
 
-                mod_program, _ = _get_parsed_module_cache().load_or_parse(resolved_file)
+                mod_program, _ = _get_parsed_module_cache().load_or_parse(
+                    resolved_file, source
+                )
             else:
                 tokens = Lexer(source, str(file_path)).tokenize()
                 mod_program = Parser(tokens, source).parse_program()

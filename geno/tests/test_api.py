@@ -1998,3 +1998,42 @@ def test_check_path_reuses_resolved_asts_without_reparsing(tmp_path, monkeypatch
     finally:
         if cache_dir is not None:
             dependency_graph._PARSED_MODULE_CACHES.pop(str(cache_dir), None)
+
+
+@pytest.mark.parametrize("edit_entry", [False, True])
+def test_check_path_revalidates_saved_source_after_import_discovery(
+    tmp_path, monkeypatch, edit_entry
+):
+    """The graph must check the same snapshot it records, even during a save."""
+    from geno import dependency_graph, project_resolution
+
+    monkeypatch.setenv("GENO_CACHE_DIR", str(tmp_path / ".geno-cache"))
+    monkeypatch.setattr(dependency_graph, "_PARSED_MODULE_CACHES", {})
+    entry = tmp_path / "Main.geno"
+    lib = tmp_path / "Helper.geno"
+    entry.write_text(
+        "import Helper\nfunc main() -> Int\n    return Helper.answer()\nend func\n",
+        encoding="utf-8",
+    )
+    lib.write_text(
+        '@untested("test")\nfunc answer() -> Int\n    return 100\nend func\n',
+        encoding="utf-8",
+    )
+    assert check_path(str(entry)).ok
+    discover = project_resolution.resolve_module_sources
+    edited = entry if edit_entry else lib
+    old = "Helper.answer()" if edit_entry else "100"
+    new = '"x"'.ljust(len(old))
+    changed = edited.read_text(encoding="utf-8").replace(old, new)
+
+    def save_after_discovery(*args, **kwargs):
+        modules = discover(*args, **kwargs)
+        edited.write_text(changed, encoding="utf-8")
+        return modules
+
+    monkeypatch.setattr(
+        project_resolution, "resolve_module_sources", save_after_discovery
+    )
+    result = check_path(str(entry))
+    assert not result.ok
+    assert any("expected Int, got String" in d.message for d in result.diagnostics)

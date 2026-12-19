@@ -185,11 +185,11 @@ class _ParsedModuleCache:
                 )
                 self.cache_dir = None
 
-    def load_or_parse(self, path: Path) -> Tuple[Program, List[str]]:
-        """Load a cached parse result when valid, otherwise parse from source."""
+    def load_or_parse(self, path: Path, source: str) -> Tuple[Program, List[str]]:
+        """Hash and parse the same snapshot that the caller stores in the graph."""
         resolved = path.resolve()
         stat = resolved.stat()
-        source_hash = _source_digest(resolved.read_bytes())
+        source_hash = _source_digest(source.encode("utf-8"))
         compiler_fingerprint = _get_compiler_fingerprint()
         key = str(resolved)
         memory_entry = self._memory.get(key)
@@ -234,7 +234,7 @@ class _ParsedModuleCache:
                 )
                 return cached_result
 
-        program, imports = _parse_module(resolved)
+        program, imports = _parse_module_source(source, resolved)
         imports_list = list(imports)
         # Serializing the AST can exceed Python's recursion limit for a valid
         # but very deeply-nested program (e.g. a long left-associative operator
@@ -426,7 +426,7 @@ class DependencyGraph:
         project: ProjectGraph,
         source_overrides: Mapping[Path, str] | None = None,
         *,
-        _preparsed: Mapping[Path, Program] | None = None,
+        _preparsed: Mapping[Path, tuple[str, Program]] | None = None,
     ) -> DependencyGraph:
         """Build and validate the dependency graph from a ProjectGraph.
 
@@ -455,16 +455,17 @@ class DependencyGraph:
             resolved_path = resolved_file.path.resolve()
             override_source = overrides.get(resolved_path)
             if override_source is None:
-                cached_program = _preparsed.get(resolved_path) if _preparsed else None
-                if cached_program is not None:
-                    program = cached_program
-                    imports = _extract_imports(program)
+                source_text = resolved_path.read_text(encoding="utf-8")
+                # A save can land between import discovery and graph expansion.
+                # Reuse the AST only when it describes the source we just read.
+                previous = _preparsed.get(resolved_path) if _preparsed else None
+                if previous is not None and previous[0] == source_text:
+                    program = previous[1]
                 else:
-                    program, imports = parse_cache.load_or_parse(resolved_file.path)
-                source_text = resolved_file.path.read_text(encoding="utf-8")
+                    program, _ = parse_cache.load_or_parse(resolved_path, source_text)
             else:
                 source_text = override_source
-                program, imports = _parse_module_source(
+                program, _ = _parse_module_source(
                     override_source,
                     resolved_file.path,
                 )
@@ -476,11 +477,7 @@ class DependencyGraph:
                     dependency_package_modules.get(resolved_file.package_name, {}),
                 )
             else:
-                imports = [
-                    defn.module_name
-                    for defn in program.definitions
-                    if isinstance(defn, ImportStatement)
-                ]
+                imports = _extract_imports(program)
             graph.parsed[name] = program
             graph.edges[name] = imports
             graph.normalized_sources[name] = source_text
@@ -604,7 +601,7 @@ def _resolve_std_imports(
         override_source = overrides.get(std_path.resolve())
         if override_source is None:
             source_text = std_path.read_text(encoding="utf-8")
-            program, mod_imports = parse_cache.load_or_parse(std_path)
+            program, mod_imports = parse_cache.load_or_parse(std_path, source_text)
         else:
             source_text = override_source
             program, mod_imports = _parse_module_source(override_source, std_path)
@@ -613,12 +610,6 @@ def _resolve_std_imports(
         graph.normalized_sources[name] = source_text
         graph.original_sources[name] = source_text
         enqueue(mod_imports)
-
-
-def _parse_module(path: Path) -> Tuple[Program, List[str]]:
-    """Parse a single Geno module and extract its direct imports."""
-    source = path.read_text(encoding="utf-8")
-    return _parse_module_source(source, path)
 
 
 def _parse_module_source(source: str, path: Path) -> Tuple[Program, List[str]]:
