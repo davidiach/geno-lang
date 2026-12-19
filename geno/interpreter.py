@@ -776,7 +776,7 @@ class Interpreter:
     def _init_builtins(self) -> None:
         """Initialize built-in functions."""
         # Format: (name, func, arity, fallback_param_names)
-        builtins = [
+        builtins: list[tuple[str, Callable[..., Any], int, list[str]]] = [
             # List operations
             ("length", _builtins.builtin_length, 1, ["list"]),
             ("head", _builtins.builtin_head, 1, ["list"]),
