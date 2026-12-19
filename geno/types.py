@@ -7,7 +7,7 @@ Type representations used by the type checker.
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 from .tokens import SourceLocation
 
@@ -339,6 +339,23 @@ class AsyncType(Type):
 # =============================================================================
 
 
+_SIMPLE_LEAF_TYPES: frozenset[type[Type]] = frozenset(
+    {
+        IntType,
+        FloatType,
+        StringType,
+        BytesType,
+        BoolType,
+        UnitType,
+        NeverType,
+    }
+)
+_UNARY_CONTAINER_TYPES: frozenset[type[Type]] = frozenset(
+    {ListType, ArrayType, SetType, VecType}
+)
+_MAP_CONTAINER_TYPES: frozenset[type[Type]] = frozenset({MapType, MutableMapType})
+
+
 def type_children(
     t: Type,
 ) -> tuple[tuple[Type, ...], Callable[[tuple[Type, ...]], Type]] | None:
@@ -349,49 +366,139 @@ def type_children(
     returned *children*) and produces the same type constructor with
     updated children.
 
-    This is the single extension point for structural type traversals:
-    adding a new ``Type`` subclass with child types requires only one
-    branch here.
+    Adding a new ``Type`` subclass with child types requires updating
+    ``type_children``, ``map_type``, and ``any_child`` together.
     """
-    if isinstance(t, (ListType, ArrayType, SetType, VecType)):
-        container_cls = type(t)
-        return (t.element_type,), lambda cs, _c=container_cls: _c(cs[0])
-    if isinstance(t, OptionType):
-        return (t.value_type,), lambda cs: OptionType(cs[0])
-    if isinstance(t, AsyncType):
-        return (t.result_type,), lambda cs: AsyncType(cs[0])
-    if isinstance(t, ResultType):
-        return (t.ok_type, t.err_type), lambda cs: ResultType(cs[0], cs[1])
-    if isinstance(t, (MapType, MutableMapType)):
-        map_cls = type(t)
-        return (t.key_type, t.value_type), lambda cs, _c=map_cls: _c(cs[0], cs[1])
-    if isinstance(t, TupleType):
-        return tuple(t.element_types), lambda cs: TupleType(cs)
-    if isinstance(t, FuncType):
-        n = len(t.param_types)
-        children = (*t.param_types, t.return_type)
-        return children, lambda cs: FuncType(cs[:n], cs[n], t.effects, t.unavailable)
-    if isinstance(t, UserType) and t.type_args:
-        return t.type_args, lambda cs: UserType(t.name, cs, t.definition_scope)
+    cls: Any = type(t)
+    t_any: Any = t
+    if (
+        cls in _SIMPLE_LEAF_TYPES
+        or cls is TypeVar
+        or cls is AnyType
+        or cls is TypeParam
+    ):
+        return None
+    if cls in _UNARY_CONTAINER_TYPES:
+        return (t_any.element_type,), lambda cs, _c=cls: _c(cs[0])
+    if cls is OptionType:
+        return (t_any.value_type,), lambda cs: OptionType(cs[0])
+    if cls is AsyncType:
+        return (t_any.result_type,), lambda cs: AsyncType(cs[0])
+    if cls is ResultType:
+        return (t_any.ok_type, t_any.err_type), lambda cs: ResultType(cs[0], cs[1])
+    if cls in _MAP_CONTAINER_TYPES:
+        return (t_any.key_type, t_any.value_type), lambda cs, _c=cls: _c(cs[0], cs[1])
+    if cls is TupleType:
+        return tuple(t_any.element_types), lambda cs: TupleType(cs)
+    if cls is FuncType:
+        n = len(t_any.param_types)
+        children = (*t_any.param_types, t_any.return_type)
+        return children, lambda cs: FuncType(
+            cs[:n],
+            cs[n],
+            t_any.effects,
+            t_any.unavailable,
+        )
+    if cls is UserType:
+        if t_any.type_args:
+            return t_any.type_args, lambda cs: UserType(
+                t_any.name,
+                cs,
+                t_any.definition_scope,
+            )
+        return None
     return None
 
 
 def map_type(t: Type, f: Callable[[Type], Type]) -> Type:
-    """Apply *f* to every child type and reconstruct the parent."""
-    parts = type_children(t)
-    if parts is None:
+    """Apply *f* to every child type and reconstruct the parent when changed."""
+    cls: Any = type(t)
+    if (
+        cls in _SIMPLE_LEAF_TYPES
+        or cls is TypeVar
+        or cls is AnyType
+        or cls is TypeParam
+    ):
         return t
-    children, rebuild = parts
-    return rebuild(tuple(f(c) for c in children))
+    t_any: Any = t
+    if cls is UserType:
+        args = t_any.type_args
+        if not args:
+            return t
+        new_args = tuple(f(c) for c in args)
+        if all(a is b for a, b in zip(new_args, args)):
+            return t
+        return UserType(t_any.name, new_args, t_any.definition_scope)
+    if cls in _UNARY_CONTAINER_TYPES:
+        elem = t_any.element_type
+        new_elem = f(elem)
+        return t if new_elem is elem else cast(Type, cls(new_elem))
+    if cls is OptionType:
+        val = t_any.value_type
+        new_val = f(val)
+        return t if new_val is val else OptionType(new_val)
+    if cls is ResultType:
+        ok = t_any.ok_type
+        err = t_any.err_type
+        new_ok = f(ok)
+        new_err = f(err)
+        return t if (new_ok is ok and new_err is err) else ResultType(new_ok, new_err)
+    if cls in _MAP_CONTAINER_TYPES:
+        kt = t_any.key_type
+        vt = t_any.value_type
+        new_kt = f(kt)
+        new_vt = f(vt)
+        return t if (new_kt is kt and new_vt is vt) else cast(Type, cls(new_kt, new_vt))
+    if cls is TupleType:
+        elems = t_any.element_types
+        new_elems = tuple(f(c) for c in elems)
+        if all(a is b for a, b in zip(new_elems, elems)):
+            return t
+        return TupleType(new_elems)
+    if cls is FuncType:
+        params = t_any.param_types
+        ret = t_any.return_type
+        new_params = tuple(f(c) for c in params)
+        new_ret = f(ret)
+        if new_ret is ret and all(a is b for a, b in zip(new_params, params)):
+            return t
+        return FuncType(new_params, new_ret, t_any.effects, t_any.unavailable)
+    if cls is AsyncType:
+        res = t_any.result_type
+        new_res = f(res)
+        return t if new_res is res else AsyncType(new_res)
+    return t
 
 
 def any_child(t: Type, pred: Callable[[Type], bool]) -> bool:
     """Return ``True`` if *pred* holds for any child type of *t*."""
-    parts = type_children(t)
-    if parts is None:
+    cls = type(t)
+    if (
+        cls in _SIMPLE_LEAF_TYPES
+        or cls is TypeVar
+        or cls is AnyType
+        or cls is TypeParam
+    ):
         return False
-    children, _ = parts
-    return any(pred(c) for c in children)
+    t_any: Any = t
+    if cls is UserType:
+        args = t_any.type_args
+        return bool(args) and any(pred(c) for c in args)
+    if cls in _UNARY_CONTAINER_TYPES:
+        return pred(t_any.element_type)
+    if cls is OptionType:
+        return pred(t_any.value_type)
+    if cls is ResultType:
+        return pred(t_any.ok_type) or pred(t_any.err_type)
+    if cls in _MAP_CONTAINER_TYPES:
+        return pred(t_any.key_type) or pred(t_any.value_type)
+    if cls is TupleType:
+        return any(pred(c) for c in t_any.element_types)
+    if cls is FuncType:
+        return any(pred(c) for c in t_any.param_types) or pred(t_any.return_type)
+    if cls is AsyncType:
+        return pred(t_any.result_type)
+    return False
 
 
 # =============================================================================
