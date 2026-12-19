@@ -4289,3 +4289,67 @@ end func
 """
 
     assert compile_and_run_js(source) == "1.25"
+
+
+class TestJSHoistedUserTypeFormatting:
+    """Regression tests for hoisted UserType f-string shapes and stringify helpers."""
+
+    def test_diamond_recursive_adt_hoists_shapes_and_formatters(self):
+        lines = ["type T0 = Leaf(x: Int)"]
+        for i in range(1, 16):
+            lines.append(f"type T{i} = Node{i}(a: T{i - 1}, b: T{i - 1})")
+        lines.extend(
+            [
+                '@untested("bench")',
+                "func main() -> String",
+                "    let leaf = Leaf(1)",
+                "    let n1 = Node1(leaf, leaf)",
+                '    return f"{n1}|{to_string(n1)}"',
+                "end func",
+            ]
+        )
+        source = "\n".join(lines) + "\n"
+        js_code = compile_to_js(source)
+        assert isinstance(js_code, str)
+        # Without hoisting, 15 levels of diamond ADTs expand 2^15 times (multi-MB).
+        assert len(js_code) - len(JS_RUNTIME_PRELUDE) < 10_000
+        assert compile_and_run_js(source) == (
+            "Node1(a: Leaf(x: 1), b: Leaf(x: 1))|Node1(a: Leaf(x: 1), b: Leaf(x: 1))"
+        )
+
+    @pytest.mark.skipif(
+        not __import__("shutil").which("node"), reason="Node.js is not installed"
+    )
+    def test_cross_module_same_named_type_fallback_does_not_false_cycle(self, tmp_path):
+        from geno.project_resolution import resolve_project_context
+
+        (tmp_path / "ModA.geno").write_text(
+            "type Node = NodeA(x: Int)\n"
+            "type WrapA = WrapA(n: Node)\n"
+            '@untested("test")\n'
+            "func make_a() -> WrapA\n"
+            "    return WrapA(NodeA(1))\n"
+            "end func\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "Main.geno").write_text(
+            "import ModA\n"
+            "type Node = NodeB(y: Float)\n"
+            '@untested("test")\n'
+            "func main() -> String\n"
+            "    let a = ModA.make_a()\n"
+            "    return to_string(a)\n"
+            "end func\n",
+            encoding="utf-8",
+        )
+        dg = resolve_project_context(str(tmp_path / "Main.geno")).dependency_graph
+        TypeChecker().check_project_graph(dg)
+        js_code = JSCompiler().compile_project(dg)
+        proc = run_node_code(js_code)
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.strip() == "WrapA(n: NodeA(x: 1))"
+
+    def test_escape_js_string_preserves_control_and_script_escaping(self):
+        raw = '\\"\n\r\t\0`</script>\x01\x1f\x7f'
+        escaped = JSCompiler._escape_js_string(raw)
+        assert escaped == r"\\\"\n\r\t\0\`\x3C/script>\x01\x1f\x7f"
