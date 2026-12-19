@@ -1956,3 +1956,32 @@ class TestRuntimeStacks:
         # installed library's host directory.
         std_dir = str(Path(__file__).resolve().parents[1] / "std")
         assert std_dir not in json.dumps(payload)
+
+
+def test_check_path_reuses_resolved_asts_without_reparsing(tmp_path, monkeypatch):
+    """check_path should reuse ASTs resolved during project discovery."""
+    from geno.lexer import Lexer
+
+    (tmp_path / "Helper.geno").write_text(
+        "func double(n: Int) -> Int\n    example 2 -> 4\n    return n * 2\nend func\n",
+        encoding="utf-8",
+    )
+    main_file = tmp_path / "Main.geno"
+    main_file.write_text(
+        "import Helper\nfunc main() -> Int\n    return Helper.double(21)\nend func\n",
+        encoding="utf-8",
+    )
+
+    # First call warms parse cache; second call should not re-lex inside check().
+    assert check_path(str(main_file)).ok
+    lex_calls: list[str] = []
+    orig_tokenize = Lexer.tokenize
+
+    def spy_tokenize(self):
+        lex_calls.append(self.filename)
+        return orig_tokenize(self)
+
+    monkeypatch.setattr(Lexer, "tokenize", spy_tokenize)
+    result = check_path(str(main_file))
+    assert result.ok
+    assert lex_calls == []
