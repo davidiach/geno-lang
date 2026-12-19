@@ -388,5 +388,38 @@ class TestTokenHashing:
         assert len({a, b, c}) == 2
 
 
+class TestSourceLocationAndStringEdgeCases:
+    """Regression tests for SourceLocation slot fast paths and NUL string lexing."""
+
+    def test_source_location_rejects_none_column_and_mutation(self):
+        from dataclasses import FrozenInstanceError
+
+        with pytest.raises(TypeError, match="requires line and column"):
+            SourceLocation(1, None, "x.geno")  # type: ignore[arg-type]
+
+        loc = SourceLocation(2, 5, "x.geno")
+        with pytest.raises(FrozenInstanceError):
+            loc.line = 3
+
+    def test_source_location_pickle_roundtrip_and_malformed_state(self):
+        import pickle
+
+        loc = SourceLocation(4, 9, "mod.geno")
+        restored = pickle.loads(pickle.dumps(loc, protocol=3))
+        assert restored == loc
+        assert restored.line == 4 and restored.column == 9
+        assert restored.filename == "mod.geno"
+
+        for bad_state in ((), (None,), (None, {}), (None, "not-a-dict")):
+            blank = object.__new__(SourceLocation)
+            with pytest.raises((TypeError, ValueError)):
+                blank.__setstate__(bad_state)
+
+    @pytest.mark.parametrize("source", ['"a\x00b"', '"""a\x00b"""'])
+    def test_embedded_nul_in_strings_raises_lexer_error(self, source):
+        with pytest.raises(LexerError):
+            Lexer(source, "<test>").tokenize()
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

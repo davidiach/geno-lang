@@ -3256,3 +3256,46 @@ class TestUndefinedFunctionPunctuation:
         )
         assert "Undefined function: zzz_nothing_like_this" in str(error)
         assert "zzz_nothing_like_this." not in str(error)
+
+
+class TestLargeADTExhaustiveness:
+    """Verify linear-time exhaustiveness fast paths and bucketed witnesses."""
+
+    def test_large_adt_exhaustive_and_missing_variant(self):
+        n = 120
+        variants = "\n".join(f"    | V{i}(x: Int)" for i in range(n))
+        full_arms = "\n".join(f"        | V{i}(x) -> x + {i}" for i in range(n))
+        ok_src = (
+            f"type Big =\n{variants}\n"
+            '@untested("bench")\n'
+            "func handle(b: Big) -> Int\n"
+            f"    return match b with\n{full_arms}\n    end match\n"
+            "end func\n"
+        )
+        check_program(ok_src)
+
+        missing_arms = "\n".join(f"        | V{i}(x) -> x" for i in range(n - 1))
+        bad_src = (
+            f"type Big =\n{variants}\n"
+            '@untested("bench")\n'
+            "func handle(b: Big) -> Int\n"
+            f"    return match b with\n{missing_arms}\n    end match\n"
+            "end func\n"
+        )
+        err = expect_type_error(bad_src)
+        assert f"V{n - 1}(_)" in str(err)
+
+    def test_nested_constructor_missing_witness_with_catchall_tail(self):
+        src = (
+            "type Flag = On | Off\n"
+            "type Wrap = Wrap(a: Flag, b: Flag)\n"
+            '@untested("test")\n'
+            "func f(w: Wrap) -> Int\n"
+            "    return match w with\n"
+            "        | Wrap(On, _) -> 1\n"
+            "        | Wrap(Off, On) -> 2\n"
+            "    end match\n"
+            "end func\n"
+        )
+        err = expect_type_error(src)
+        assert "Wrap(Off, Off)" in str(err)

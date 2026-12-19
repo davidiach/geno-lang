@@ -122,6 +122,7 @@ from .stdlib_scope import binds_unqualified
 from .tokens import SourceLocation
 from .typechecker_calls import resolve_call_parameter_info
 from .types import (
+    _SIMPLE_LEAF_TYPES,
     BUILTIN_BOUNDS,
     AnyType,
     ArrayType,
@@ -157,6 +158,18 @@ from .types import (
     close_bounds,
     map_type,
     type_children,
+)
+
+_NON_TV_LEAF_TYPES = _SIMPLE_LEAF_TYPES | frozenset({AnyType, TypeParam})
+_EFFECT_LEAF_EXPRS = frozenset(
+    {
+        Identifier,
+        IntegerLiteral,
+        FloatLiteral,
+        StringLiteral,
+        BooleanLiteral,
+        TypeIdentifier,
+    }
 )
 
 _ANY_TYPE = AnyType()
@@ -4879,6 +4892,8 @@ class TypeChecker(ExhaustivenessMixin):
 
     def _infer_expr_effects(self, expr: Expression, env: TypeEnv) -> set[str]:
         """Infer effects from an expression."""
+        if type(expr) in _EFFECT_LEAF_EXPRS:
+            return set()
         effects: set[str] = set()
 
         if isinstance(expr, FunctionCall):
@@ -9928,8 +9943,15 @@ class TypeChecker(ExhaustivenessMixin):
 
     def _substitute_type_vars(self, t: Type, subs: dict[str, Type]) -> Type:
         """Replace TypeVars in a type according to a substitution map."""
+        if not subs:
+            return t
+        cls = type(t)
+        if cls in _NON_TV_LEAF_TYPES:
+            return t
         if isinstance(t, TypeVar):
             return subs.get(t.name, t)
+        if isinstance(t, UserType) and not t.type_args:
+            return t
         return map_type(t, lambda c: self._substitute_type_vars(c, subs))
 
     def _types_compatible(self, expected: Type, actual: Type) -> bool:
@@ -9976,6 +9998,8 @@ class TypeChecker(ExhaustivenessMixin):
         the flag here (and in ``_types_compatible_with_subs``) gives that work
         a single gated seam rather than having to audit every producer.
         """
+        if expected is actual and type(expected) in _SIMPLE_LEAF_TYPES:
+            return True
         if isinstance(expected, AnyType) or isinstance(actual, AnyType):
             return in_recovery
         # NeverType (bottom) is assignable to any type — a divergent
@@ -10115,15 +10139,27 @@ class TypeChecker(ExhaustivenessMixin):
     @staticmethod
     def _has_type_vars(t: Type) -> bool:
         """Return True if the type contains any TypeVar."""
+        if type(t) in _NON_TV_LEAF_TYPES:
+            return False
         if isinstance(t, TypeVar):
             return True
+        if isinstance(t, UserType) and not t.type_args:
+            return False
         return cast(bool, any_child(t, TypeChecker._has_type_vars))
 
     @staticmethod
     def _contains_any(t: Type) -> bool:
         """Return True if the type contains Any anywhere inside it."""
-        if isinstance(t, AnyType):
+        cls = type(t)
+        if cls is AnyType:
             return True
+        if (
+            cls in _SIMPLE_LEAF_TYPES
+            or cls is TypeVar
+            or cls is TypeParam
+            or (isinstance(t, UserType) and not t.type_args)
+        ):
+            return False
         return cast(bool, any_child(t, TypeChecker._contains_any))
 
     @staticmethod
@@ -10131,6 +10167,8 @@ class TypeChecker(ExhaustivenessMixin):
         t: Type, subs: dict[str, Type], seen: set[str] | None = None
     ) -> Type:
         """Replace TypeVars in *t* using the substitution map."""
+        if not subs or type(t) in _NON_TV_LEAF_TYPES:
+            return t
         if isinstance(t, TypeVar):
             replacement = subs.get(t.name)
             if replacement is None:
@@ -10139,13 +10177,19 @@ class TypeChecker(ExhaustivenessMixin):
                 return t
             next_seen = {t.name} if seen is None else seen | {t.name}
             return TypeChecker._apply_substitutions(replacement, subs, next_seen)
+        if isinstance(t, UserType) and not t.type_args:
+            return t
         return map_type(t, lambda c: TypeChecker._apply_substitutions(c, subs, seen))
 
     @staticmethod
     def _occurs_in(name: str, t: Type) -> bool:
         """Return True if the TypeVar *name* appears anywhere inside *t*."""
+        if type(t) in _NON_TV_LEAF_TYPES:
+            return False
         if isinstance(t, TypeVar):
             return cast(bool, t.name == name)
+        if isinstance(t, UserType) and not t.type_args:
+            return False
         return cast(bool, any_child(t, lambda c: TypeChecker._occurs_in(name, c)))
 
     def _fresh_type_var(self, hint: str = "T") -> TypeVar:
@@ -10165,6 +10209,10 @@ class TypeChecker(ExhaustivenessMixin):
         Seeding ``_freshen_type_vars`` with it renames only the type's rigid
         variables and keeps its placeholders unifiable.
         """
+        if type(t) in _NON_TV_LEAF_TYPES or (
+            isinstance(t, UserType) and not t.type_args
+        ):
+            return {}
         mapping: dict[str, TypeVar] = {}
         pending = [t]
         while pending:
@@ -10183,6 +10231,10 @@ class TypeChecker(ExhaustivenessMixin):
         t: Type, prefix: str, mapping: dict[str, TypeVar] | None = None
     ) -> Type:
         """Rename TypeVars in *t* so they don't collide with outer substitutions."""
+        if type(t) in _NON_TV_LEAF_TYPES or (
+            isinstance(t, UserType) and not t.type_args
+        ):
+            return t
         if mapping is None:
             mapping = {}
         if isinstance(t, TypeVar):
@@ -10216,26 +10268,55 @@ class TypeChecker(ExhaustivenessMixin):
         ``in_recovery`` mirrors the flag on ``_types_structurally_compatible``
         (see that method's docstring).
         """
-        # Numeric generics use their common widened type regardless of
-        # argument order: Num=Int followed by Float must widen to Float just
-        # as Num=Float followed by Int already does.
-        if (
-            isinstance(expected, TypeVar)
-            and expected.name in _NUMERIC_TYPEVAR_NAMES
-            and isinstance(subs.get(expected.name), (IntType, FloatType))
-            and isinstance(actual, (IntType, FloatType))
-        ):
-            if isinstance(actual, FloatType):
-                subs[expected.name] = _FLOAT_TYPE
+        if expected is actual and type(expected) in _SIMPLE_LEAF_TYPES:
             return True
-        expected = self._apply_substitutions(expected, subs)
-        actual = self._apply_substitutions(actual, subs)
+        if subs:
+            # Numeric generics use their common widened type regardless of
+            # argument order: Num=Int followed by Float must widen to Float just
+            # as Num=Float followed by Int already does.
+            if (
+                isinstance(expected, TypeVar)
+                and expected.name in _NUMERIC_TYPEVAR_NAMES
+                and isinstance(subs.get(expected.name), (IntType, FloatType))
+                and isinstance(actual, (IntType, FloatType))
+            ):
+                if isinstance(actual, FloatType):
+                    subs[expected.name] = _FLOAT_TYPE
+                return True
+            expected = self._apply_substitutions(expected, subs)
+            actual = self._apply_substitutions(actual, subs)
+            if expected is actual and type(expected) in _SIMPLE_LEAF_TYPES:
+                return True
 
         if isinstance(expected, AnyType) or isinstance(actual, AnyType):
             return in_recovery
         # Never is bottom: it should satisfy any expected type without
         # constraining generic substitutions to Never.
         if isinstance(actual, NeverType):
+            return True
+
+        if _is_fresh_placeholder(expected) and expected == actual:
+            # An unbound inference placeholder unifies with itself. The
+            # reverse half of an invariant check meets this once the forward
+            # half bound a parameter to the placeholder (``Tree[T]`` against
+            # ``Leaf``'s ``Tree[__fresh_T_1]``); binding it to itself would
+            # fail the occurs check below.
+            return True
+
+        if isinstance(expected, TypeVar):
+            if expected.name in subs:
+                # Already bound — check the actual type against the bound type
+                return self._types_compatible_with_subs(
+                    subs[expected.name], actual, subs, in_recovery=in_recovery
+                )
+            # Unbound — bind it, but refuse to create a cyclic binding
+            # (occurs check). Without this, binding T = List[T] produces
+            # an infinite type.
+            if not self._typevar_accepts(expected, actual):
+                return False
+            if self._occurs_in(expected.name, actual):
+                return False
+            subs[expected.name] = actual
             return True
 
         # Local recursion helper that propagates the in_recovery flag so a
@@ -10254,28 +10335,6 @@ class TypeChecker(ExhaustivenessMixin):
                 return False
             subs.clear()
             subs.update(trial_subs)
-            return True
-
-        if _is_fresh_placeholder(expected) and expected == actual:
-            # An unbound inference placeholder unifies with itself. The
-            # reverse half of an invariant check meets this once the forward
-            # half bound a parameter to the placeholder (``Tree[T]`` against
-            # ``Leaf``'s ``Tree[__fresh_T_1]``); binding it to itself would
-            # fail the occurs check below.
-            return True
-
-        if isinstance(expected, TypeVar):
-            if expected.name in subs:
-                # Already bound — check the actual type against the bound type
-                return recurse(subs[expected.name], actual)
-            # Unbound — bind it, but refuse to create a cyclic binding
-            # (occurs check). Without this, binding T = List[T] produces
-            # an infinite type.
-            if not self._typevar_accepts(expected, actual):
-                return False
-            if self._occurs_in(expected.name, actual):
-                return False
-            subs[expected.name] = actual
             return True
 
         if isinstance(actual, TypeVar):

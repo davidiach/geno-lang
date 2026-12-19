@@ -225,10 +225,19 @@ def plan_specializations(
             if isinstance(defn, FunctionDef) and defn.type_params:
                 plan._generic_defs[(module, defn.name)] = defn
 
+    if not plan._generic_defs:
+        return plan
+
     work: list[tuple[str | None, FunctionDef, Specialization]] = []
+    refs_cache: dict[int, tuple[GenericInstance, ...]] = {}
 
     def visit(node: Any, subst: Mapping[str, Type], module: str | None) -> None:
-        for instance in _generic_references(node, examples):
+        node_id = id(node)
+        refs = refs_cache.get(node_id)
+        if refs is None:
+            refs = tuple(_generic_references(node, examples))
+            refs_cache[node_id] = refs
+        for instance in refs:
             requested = plan._request(instance, subst, module)
             if requested is not None:
                 work.append(requested)

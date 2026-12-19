@@ -1225,6 +1225,8 @@ def check(
     _module_name: str | None = None,
     _check_default_run: bool = False,
     _lint_modules: Collection[str] | None = None,
+    _parsed_program: Program | None = None,
+    _parsed_modules: Mapping[str, Program] | None = None,
 ) -> CheckResult:
     """
     Parse and type-check Geno source code without executing it.
@@ -1256,38 +1258,56 @@ def check(
     timing = Timing()
     t0 = time.perf_counter()
 
-    # --- Lex ---
-    t_lex = time.perf_counter()
-    try:
-        lexer = Lexer(source, filename)
-        tokens = lexer.tokenize()
-    except LexerError as e:
-        _finalize_timing(timing, "lex_ms", t_lex, t0)
-        diagnostics.append(_make_diagnostic(e, ErrorCode.LEX_UNEXPECTED_CHAR))
-        return CheckResult(ok=False, diagnostics=diagnostics, timing=timing)
-    timing.lex_ms = (time.perf_counter() - t_lex) * 1000
+    if _parsed_program is not None:
+        program = _parsed_program
+        t_parse = time.perf_counter()
+    else:
+        # --- Lex ---
+        t_lex = time.perf_counter()
+        try:
+            lexer = Lexer(source, filename)
+            tokens = lexer.tokenize()
+        except LexerError as e:
+            _finalize_timing(timing, "lex_ms", t_lex, t0)
+            diagnostics.append(_make_diagnostic(e, ErrorCode.LEX_UNEXPECTED_CHAR))
+            return CheckResult(ok=False, diagnostics=diagnostics, timing=timing)
+        timing.lex_ms = (time.perf_counter() - t_lex) * 1000
 
-    # --- Parse ---
-    t_parse = time.perf_counter()
-    try:
-        parser = Parser(tokens, source)
-        program = parser.parse_program()
-    except ParseErrors as e:
-        _finalize_timing(timing, "parse_ms", t_parse, t0)
-        for err in e.errors:
-            diagnostics.append(_make_diagnostic(err, ErrorCode.PARSE_UNEXPECTED_TOKEN))
-        return CheckResult(ok=False, diagnostics=diagnostics, timing=timing)
-    except ParseError as e:
-        _finalize_timing(timing, "parse_ms", t_parse, t0)
-        diagnostics.append(_make_diagnostic(e, ErrorCode.PARSE_UNEXPECTED_TOKEN))
-        return CheckResult(ok=False, diagnostics=diagnostics, timing=timing)
+        # --- Parse ---
+        t_parse = time.perf_counter()
+        try:
+            parser = Parser(tokens, source)
+            program = parser.parse_program()
+        except ParseErrors as e:
+            _finalize_timing(timing, "parse_ms", t_parse, t0)
+            for err in e.errors:
+                diagnostics.append(
+                    _make_diagnostic(err, ErrorCode.PARSE_UNEXPECTED_TOKEN)
+                )
+            return CheckResult(ok=False, diagnostics=diagnostics, timing=timing)
+        except ParseError as e:
+            _finalize_timing(timing, "parse_ms", t_parse, t0)
+            diagnostics.append(_make_diagnostic(e, ErrorCode.PARSE_UNEXPECTED_TOKEN))
+            return CheckResult(ok=False, diagnostics=diagnostics, timing=timing)
 
     # Parse module sources (if any)
-    parsed_modules = None
+    parsed_modules: dict[str, Program] | None = None
     module_sources = _with_stdlib_modules(program, modules)
     if module_sources is not None:
         try:
-            parsed_modules = _parse_modules(module_sources)
+            if _parsed_modules:
+                parsed_modules = {}
+                missing_sources: dict[str, str] = {}
+                for name, mod_source in module_sources.items():
+                    cached = _parsed_modules.get(name)
+                    if cached is not None:
+                        parsed_modules[name] = cached
+                    else:
+                        missing_sources[name] = mod_source
+                if missing_sources:
+                    parsed_modules.update(_parse_modules(missing_sources))
+            else:
+                parsed_modules = _parse_modules(module_sources)
         except ValueError as e:
             _finalize_timing(timing, "parse_ms", t_parse, t0)
             diagnostics.append(_make_config_diagnostic(str(e)))
@@ -1504,6 +1524,13 @@ def check_path(
     diagnostics: list[Diagnostic] = []
     result = CheckResult(ok=True, timing=timing)
     check_targets: list[str | None] = list(target_names) if target_names else [None]
+    reuse_parsed = modules is None and len(check_targets) == 1
+    parsed_program = (
+        resolved.dependency_graph.parsed.get(resolved.entrypoint)
+        if reuse_parsed
+        else None
+    )
+    parsed_modules = resolved.parsed_modules if reuse_parsed else None
     for target_name in check_targets:
         current = check(
             resolved.source,
@@ -1512,6 +1539,8 @@ def check_path(
             target=target_name,
             _module_name=resolved.entrypoint,
             _lint_modules=lint_modules,
+            _parsed_program=parsed_program,
+            _parsed_modules=parsed_modules,
         )
         if not current.ok:
             diagnostics.extend(
