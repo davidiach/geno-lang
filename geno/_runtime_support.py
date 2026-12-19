@@ -477,35 +477,51 @@ class Constructor:
         return f"{type(self).__name__}({field_strs})"
 
 
+_IMMUTABLE_COPY_TYPES = (int, float, str, bool, _GenoBytes, None.__class__)
+
+
 def _geno_deepcopy(
     value: Any, memo: dict[int, list[tuple[Any, Any]]] | None = None
 ) -> Any:
     """Copy Geno value containers while preserving explicit reference types."""
-    if memo is None:
-        memo = {}
-
-    if isinstance(value, (_GenoArray, _GenoVec, _GenoMutableMap, _GenoSet)):
+    if isinstance(value, _IMMUTABLE_COPY_TYPES) or isinstance(  # noqa: SIM101
+        value, (_GenoArray, _GenoVec, _GenoMutableMap, _GenoSet)
+    ):
         return value
 
-    found = _identity_find(memo, value)
-    if found is not None:
-        return found[1]
+    if memo is None:
+        memo = {}
+    else:
+        found = _identity_find(memo, value)
+        if found is not None:
+            return found[1]
 
+    imm = _IMMUTABLE_COPY_TYPES
     if isinstance(value, list):
         copied_list: list[Any] = []
         _identity_store(memo, value, copied_list)
-        copied_list.extend(_geno_deepcopy(item, memo) for item in value)
+        copied_list.extend(
+            item if isinstance(item, imm) else _geno_deepcopy(item, memo)
+            for item in value
+        )
         return copied_list
 
     if isinstance(value, dict):
         copied_dict: dict[Any, Any] = {}
         _identity_store(memo, value, copied_dict)
         for key, nested_value in value.items():
-            copied_dict[_geno_deepcopy(key, memo)] = _geno_deepcopy(nested_value, memo)
+            copied_dict[key if isinstance(key, imm) else _geno_deepcopy(key, memo)] = (
+                nested_value
+                if isinstance(nested_value, imm)
+                else _geno_deepcopy(nested_value, memo)
+            )
         return copied_dict
 
     if isinstance(value, tuple):
-        copied_tuple = tuple(_geno_deepcopy(item, memo) for item in value)
+        copied_tuple = tuple(
+            item if isinstance(item, imm) else _geno_deepcopy(item, memo)
+            for item in value
+        )
         _identity_store(memo, value, copied_tuple)
         return copied_tuple
 
@@ -514,10 +530,13 @@ def _geno_deepcopy(
         copied_constructor = geno_object.__new__(type(value))
         _identity_store(memo, value, copied_constructor)
         for field in _dataclasses_fields(value):
+            field_val = _object_getattribute(value, field.name)
             _object_setattr(
                 copied_constructor,
                 field.name,
-                _geno_deepcopy(_object_getattribute(value, field.name), memo),
+                field_val
+                if isinstance(field_val, imm)
+                else _geno_deepcopy(field_val, memo),
             )
         return copied_constructor
 
@@ -2212,6 +2231,8 @@ def array_new(size, default):
         raise RuntimeError(
             f"Array size exceeds limit ({_geno_scalar_text(size)} > {_MAX_COLLECTION_SIZE})"
         )
+    if isinstance(default, _IMMUTABLE_COPY_TYPES):
+        return _GenoArray([default] * size)
     return _GenoArray([_geno_deepcopy(default) for _ in range(size)])
 
 
@@ -2222,7 +2243,10 @@ def array_from_list(lst):
         raise RuntimeError(
             f"Array size exceeds limit ({len(lst)} > {_MAX_COLLECTION_SIZE})"
         )
-    return _GenoArray([_geno_deepcopy(item) for item in lst])
+    imm = _IMMUTABLE_COPY_TYPES
+    return _GenoArray(
+        [item if isinstance(item, imm) else _geno_deepcopy(item) for item in lst]
+    )
 
 
 def array_get(arr, index):
@@ -2246,7 +2270,9 @@ def array_set(arr, index, value):
         raise RuntimeError(
             f"array_set index {_geno_scalar_text(index)} out of bounds (length {len(arr)})"
         )
-    arr[index] = _geno_deepcopy(value)
+    arr[index] = (
+        value if isinstance(value, _IMMUTABLE_COPY_TYPES) else _geno_deepcopy(value)
+    )
     return None
 
 
@@ -2265,15 +2291,25 @@ def array_to_list(arr):
 def array_fill(arr, value):
     if not isinstance(arr, _GenoArray):
         raise RuntimeError(f"array_fill expects array, got {type(arr).__name__}")
-    for i in range(len(arr._elements)):
-        arr._elements[i] = _geno_deepcopy(value)
+    elems = arr._elements
+    if isinstance(value, _IMMUTABLE_COPY_TYPES):
+        elems[:] = [value] * len(elems)
+        return None
+    for i in range(len(elems)):
+        elems[i] = _geno_deepcopy(value)
     return None
 
 
 def array_copy(arr):
     if not isinstance(arr, _GenoArray):
         raise RuntimeError(f"array_copy expects array, got {type(arr).__name__}")
-    return _GenoArray([_geno_deepcopy(item) for item in arr._elements])
+    imm = _IMMUTABLE_COPY_TYPES
+    return _GenoArray(
+        [
+            item if isinstance(item, imm) else _geno_deepcopy(item)
+            for item in arr._elements
+        ]
+    )
 
 
 # =============================================================================
@@ -2301,9 +2337,13 @@ def mutable_map_new():
 def mutable_map_set(m, key, value):
     if not isinstance(m, _GenoMutableMap):
         raise RuntimeError("mutable_map_set expects MutableMap")
-    if key not in m._data:
-        _check_collection_kind("MutableMap", len(m._data) + 1)
-    m._data[_geno_deepcopy(key)] = _geno_deepcopy(value)
+    data = m._data
+    if key not in data:
+        _check_collection_kind("MutableMap", len(data) + 1)
+    imm = _IMMUTABLE_COPY_TYPES
+    data[key if isinstance(key, imm) else _geno_deepcopy(key)] = (
+        value if isinstance(value, imm) else _geno_deepcopy(value)
+    )
     return None
 
 
@@ -2374,8 +2414,11 @@ def vec_new():
 def vec_push(v, item):
     if not isinstance(v, _GenoVec):
         raise RuntimeError("vec_push expects Vec")
-    _check_collection_kind("Vec", len(v) + 1)
-    v._elements.append(_geno_deepcopy(item))
+    elems = v._elements
+    _check_collection_kind("Vec", len(elems) + 1)
+    elems.append(
+        item if isinstance(item, _IMMUTABLE_COPY_TYPES) else _geno_deepcopy(item)
+    )
     return None
 
 
@@ -2400,7 +2443,9 @@ def vec_set(v, index, value):
         raise RuntimeError(
             f"vec_set index {_geno_scalar_text(index)} out of bounds (length {len(v)})"
         )
-    v._elements[index] = _geno_deepcopy(value)
+    v._elements[index] = (
+        value if isinstance(value, _IMMUTABLE_COPY_TYPES) else _geno_deepcopy(value)
+    )
     return None
 
 
@@ -2429,7 +2474,12 @@ def vec_from_list(lst):
     if not isinstance(lst, list):
         raise RuntimeError("vec_from_list expects list")
     _check_collection_kind("Vec", len(lst))
-    return _GenoVec([_geno_deepcopy(item) for item in lst])
+    return _GenoVec(
+        [
+            item if isinstance(item, _IMMUTABLE_COPY_TYPES) else _geno_deepcopy(item)
+            for item in lst
+        ]
+    )
 
 
 # =============================================================================
@@ -2508,7 +2558,9 @@ def set_from_list(lst):
     for item in lst:
         if item not in data:
             _check_collection_kind("Set", len(data) + 1)
-        data.add(_geno_deepcopy(item))
+        data.add(
+            item if isinstance(item, _IMMUTABLE_COPY_TYPES) else _geno_deepcopy(item)
+        )
     return _GenoSet(data)
 
 
@@ -2517,7 +2569,9 @@ def set_add(s, item):
         raise RuntimeError("set_add expects Set")
     if item not in s._data:
         _check_collection_kind("Set", len(s._data) + 1)
-    s._data.add(_geno_deepcopy(item))
+    s._data.add(
+        item if isinstance(item, _IMMUTABLE_COPY_TYPES) else _geno_deepcopy(item)
+    )
     return None
 
 
