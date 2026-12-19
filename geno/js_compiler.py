@@ -741,6 +741,16 @@ class JSCompiler(BaseCompiler):
         # Proposal 0018: the runtime trace table of a Node entry or test build.
         self._trace: TraceRecorder | None = None
         self.trace_absolute_paths: bool = False
+        # Hoisted UserType display shapes emitted once per compiled unit so
+        # recursive or diamond ADTs do not expand exponentially inline.
+        self._shared_fstring_shapes: (
+            dict[tuple[str | None, UserType], tuple[str, str]] | None
+        ) = None
+        # Hoisted UserType stringify functions emitted once per compiled unit
+        # so nested/mutually recursive ADTs do not inline exponentially.
+        self._shared_formatters: (
+            dict[tuple[str | None, UserType], tuple[str, str]] | None
+        ) = None
 
     _BUILTIN_NAME_MAP: dict[str, str] = js_backend_builtin_name_map()
 
@@ -1164,6 +1174,8 @@ class JSCompiler(BaseCompiler):
         self.output = StringIO()
         self.indent_level = 0
         self._reset_definition_state()
+        self._shared_fstring_shapes = {}
+        self._shared_formatters = {}
         self._shadow_runtime_names(program)
         self._active_module_bindings = {}
         self._reserve_user_temp_names(program)
@@ -1282,10 +1294,14 @@ class JSCompiler(BaseCompiler):
         marked_code = str(self.output.getvalue())
         user_code = self._finish_trace(marked_code, anchor_at)
 
+        shared_formatters = self._render_shared_formatters()
         # Prepend the prelude (tree-shaken or full). The shaker reads the
         # code without the trace table, whose text names host functions.
         if tree_shake:
-            prelude = _tree_shake_prelude(TRACE_ANY_MARKER.sub("", marked_code))
+            shake_input = TRACE_ANY_MARKER.sub("", marked_code)
+            if shared_formatters:
+                shake_input = shake_input + "\n" + shared_formatters
+            prelude = _tree_shake_prelude(shake_input)
         else:
             prelude = JS_RUNTIME_PRELUDE
 
@@ -1294,6 +1310,11 @@ class JSCompiler(BaseCompiler):
         self._out_line = 0
         self._write(prelude)
         self._write("\n")
+        shared_shapes = self._render_shared_fstring_shapes()
+        if shared_shapes:
+            self._write(shared_shapes)
+        if shared_formatters:
+            self._write(shared_formatters)
 
         # Offset all recorded source mappings by the prelude line count
         if self._track_source_map:
@@ -1339,6 +1360,8 @@ class JSCompiler(BaseCompiler):
         self.output = StringIO()
         self.indent_level = 0
         self._reset_definition_state()
+        self._shared_fstring_shapes = {}
+        self._shared_formatters = {}
         self._active_module_bindings = {}
         for program in dep_graph.parsed.values():
             self._reserve_user_temp_names(program)
@@ -1532,12 +1555,12 @@ class JSCompiler(BaseCompiler):
             self._register_import_alias_param_names(program)
             collect_definitions(program, into=self._definition_index)
 
-            self._compile_module_constants(program)
-
-            # Compile definitions
             self._current_module = mod_name
             self._test_module = mod_name
             self._display_module = None if mod_name == entrypoint else mod_name
+            self._compile_module_constants(program)
+
+            # Compile definitions
             for defn in program.definitions:
                 if isinstance(defn, TypeDef):
                     self._compile_type_def(defn)
@@ -1599,6 +1622,7 @@ class JSCompiler(BaseCompiler):
             self._writeln("requestAnimationFrame(_geno_frame);")
         elif "main" in func_names:
             self._trace_end_of_body()
+            self._current_module = entrypoint
             self._emit_entry_main_call(
                 f"{entry_binding}['main']()",
                 main_def,
@@ -1611,13 +1635,18 @@ class JSCompiler(BaseCompiler):
                 esm=esm,
                 node_host=node_host,
             )
+            self._current_module = None
 
         marked_code = str(self.output.getvalue())
         user_code = self._finish_trace(marked_code, anchor_at)
 
+        shared_formatters = self._render_shared_formatters()
         # The shaker reads the code without the trace table (see compile).
         if tree_shake:
-            prelude = _tree_shake_prelude(TRACE_ANY_MARKER.sub("", marked_code))
+            shake_input = TRACE_ANY_MARKER.sub("", marked_code)
+            if shared_formatters:
+                shake_input = shake_input + "\n" + shared_formatters
+            prelude = _tree_shake_prelude(shake_input)
         else:
             prelude = JS_RUNTIME_PRELUDE
 
@@ -1625,6 +1654,11 @@ class JSCompiler(BaseCompiler):
         self._out_line = 0
         self._write(prelude)
         self._write("\n")
+        shared_shapes = self._render_shared_fstring_shapes()
+        if shared_shapes:
+            self._write(shared_shapes)
+        if shared_formatters:
+            self._write(shared_formatters)
 
         if self._track_source_map:
             prelude_lines = self._out_line
@@ -3005,6 +3039,7 @@ class JSCompiler(BaseCompiler):
         mode: str,
         active_user_types: frozenset[UserType],
         seen_ref: str | None = None,
+        fallback_seen_ref: str | None = None,
     ) -> str:
         cases: list[str] = []
         for variant_name, fields in variants.items():
@@ -3039,7 +3074,10 @@ class JSCompiler(BaseCompiler):
             )
 
         fallback = self._compile_runtime_formatted_value(
-            value_ref, mode=mode, top_level=False, seen_ref=seen_ref
+            value_ref,
+            mode=mode,
+            top_level=False,
+            seen_ref=seen_ref if fallback_seen_ref is None else fallback_seen_ref,
         )
         return (
             "(() => { "
@@ -3250,6 +3288,43 @@ class JSCompiler(BaseCompiler):
 
         variant_active_user_types = active_user_types
         if isinstance(resolved_type, UserType):
+            shared_fmt = self._shared_formatters
+            if mode == "stringify" and shared_fmt is not None:
+                shared_key = (self._current_module, resolved_type)
+                existing_fmt = shared_fmt.get(shared_key)
+                if existing_fmt is not None:
+                    return f"{existing_fmt[0]}({value_ref}, {seen_ref or 'undefined'})"
+                variants = self._variant_field_types(resolved_type)
+                if variants is not None:
+                    fn_name = self._fresh_temp()
+                    v_var = self._fresh_temp()
+                    s_var = self._fresh_temp()
+                    ns_var = self._fresh_temp()
+                    # Reserve before recursing so mutually recursive types call fn_name.
+                    shared_fmt[shared_key] = (fn_name, "")
+                    body = self._compile_variant_formatted_value(
+                        v_var,
+                        variants,
+                        mode=mode,
+                        active_user_types=active_user_types | {resolved_type},
+                        seen_ref=ns_var,
+                        fallback_seen_ref=s_var,
+                    )
+                    fn_def = (
+                        f"function {fn_name}({v_var}, {s_var}) {{ "
+                        f"let {ns_var} = {s_var}; "
+                        f"if ({v_var} !== null && typeof {v_var} === 'object') {{ "
+                        f"if ({s_var} && {s_var}.has({v_var})) "
+                        f"return _stringifyValue({v_var}, {s_var}, false); "
+                        f"{ns_var} = {s_var} ? new _GENO_SET({s_var}) : new _GENO_SET(); "
+                        f"{ns_var}.add({v_var}); }} "
+                        f"return {body}; }}"
+                    )
+                    shared_fmt[shared_key] = (fn_name, fn_def)
+                    return f"{fn_name}({value_ref}, {seen_ref or 'undefined'})"
+                return self._compile_runtime_formatted_value(
+                    value_ref, mode=mode, top_level=top_level, seen_ref=seen_ref
+                )
             if resolved_type in active_user_types:
                 return self._compile_runtime_formatted_value(
                     value_ref, mode=mode, top_level=top_level, seen_ref=seen_ref
@@ -4763,18 +4838,31 @@ class JSCompiler(BaseCompiler):
         if isinstance(resolved_type, TupleType):
             elements = ", ".join(nested(item) for item in resolved_type.element_types)
             return '["tuple", [' + elements + "]]"
+        shared = self._shared_fstring_shapes if definitions is None else None
         if isinstance(resolved_type, UserType):
-            if definitions is not None and resolved_type in definitions:
-                return definitions[resolved_type][0]
-            if resolved_type in active_user_types:
+            if definitions is not None:
+                if resolved_type in definitions:
+                    return definitions[resolved_type][0]
+            elif shared is not None:
+                shared_key = (self._current_module, resolved_type)
+                existing = shared.get(shared_key)
+                if existing is not None:
+                    return existing[0]
+            elif resolved_type in active_user_types:
                 return "null"
             active_user_types = active_user_types | {resolved_type}
         if resolved_type is not None:
             variants = self._variant_field_types(resolved_type)
             if variants is not None:
-                if definitions is not None and isinstance(resolved_type, UserType):
-                    # Reserve the shape before walking mutually recursive fields.
-                    definitions[resolved_type] = (self._fresh_temp(), "")
+                if isinstance(resolved_type, UserType):
+                    if definitions is not None:
+                        # Reserve the shape before walking mutually recursive fields.
+                        definitions[resolved_type] = (self._fresh_temp(), "")
+                    elif shared is not None:
+                        shared[(self._current_module, resolved_type)] = (
+                            self._fresh_temp(),
+                            "",
+                        )
                 cases = []
                 for name, fields in variants.items():
                     field_shapes = ", ".join(
@@ -4783,12 +4871,36 @@ class JSCompiler(BaseCompiler):
                     )
                     cases.append(self._js_string_literal(name) + f": [{field_shapes}]")
                 record = '["record", {' + ", ".join(cases) + "}]"
-                if definitions is not None and isinstance(resolved_type, UserType):
-                    ref = definitions[resolved_type][0]
-                    definitions[resolved_type] = (ref, record)
-                    return ref
+                if isinstance(resolved_type, UserType):
+                    if definitions is not None:
+                        ref = definitions[resolved_type][0]
+                        definitions[resolved_type] = (ref, record)
+                        return ref
+                    if shared is not None:
+                        shared_key = (self._current_module, resolved_type)
+                        ref = shared[shared_key][0]
+                        shared[shared_key] = (ref, record)
+                        return ref
                 return record
         return "null"
+
+    def _render_shared_fstring_shapes(self) -> str:
+        """Render hoisted UserType display shapes once, freeing the table."""
+        shared = self._shared_fstring_shapes
+        self._shared_fstring_shapes = None
+        if not shared:
+            return ""
+        declare = " ".join(f"const {ref} = [];" for ref, _ in shared.values())
+        link = " ".join(f"{ref}.push(...{record});" for ref, record in shared.values())
+        return f"{declare}\n{link}\n"
+
+    def _render_shared_formatters(self) -> str:
+        """Render hoisted UserType stringify helpers once, freeing the table."""
+        shared = self._shared_formatters
+        self._shared_formatters = None
+        if not shared:
+            return ""
+        return "".join(f"{fn_def}\n" for _, fn_def in shared.values())
 
     def _compile_example_shape(self, result_type: Type | None) -> str:
         """A comparison shape retains Float fields through recursive records."""
@@ -4884,26 +4996,26 @@ class JSCompiler(BaseCompiler):
     # Helpers
     # =========================================================================
 
-    @staticmethod
-    def _escape_js_string(s: str) -> str:
-        escaped = (
-            s.replace("\\", "\\\\")
-            .replace('"', '\\"')
-            .replace("\n", "\\n")
-            .replace("\r", "\\r")
-            .replace("\t", "\\t")
-            .replace("\0", "\\0")
-            .replace("`", "\\`")
+    _JS_ESCAPE_TABLE: dict[int, str] = str.maketrans(
+        {
+            **{chr(i): f"\\x{i:02x}" for i in range(0x20)},
+            "\x7f": "\\x7f",
+            "\\": "\\\\",
+            '"': '\\"',
+            "\n": "\\n",
+            "\r": "\\r",
+            "\t": "\\t",
+            "\0": "\\0",
+            "`": "\\`",
             # Keep inline <script> wrappers intact when compiled JS is embedded
             # into single-file HTML output.
-            .replace("<", "\\x3C")
-        )
-        escaped = _re.sub(
-            r"[\x01-\x08\x0b\x0c\x0e-\x1f\x7f]",
-            lambda m: f"\\x{ord(m.group()):02x}",
-            escaped,
-        )
-        return escaped
+            "<": "\\x3C",
+        }
+    )
+
+    @staticmethod
+    def _escape_js_string(s: str) -> str:
+        return s.translate(JSCompiler._JS_ESCAPE_TABLE)
 
 
 # =============================================================================
