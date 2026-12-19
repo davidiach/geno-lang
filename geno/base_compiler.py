@@ -13,9 +13,9 @@ import math
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass
 from io import StringIO
-from typing import Any, cast
+from typing import Any
 
 from ._definition_index import DefinitionIndex
 from .ast_nodes import (
@@ -65,6 +65,7 @@ from .ast_nodes import (
     WhileStatement,
     WildcardPattern,
     WithExpr,
+    _public_ast_field_names,
 )
 from .builtin_registry import all_builtin_names, builtin_param_name_lists
 from .copy_elision import CopyElisionPlan
@@ -289,47 +290,52 @@ class BaseCompiler(ABC):
         """
         self._shadowed_runtime_names = top_level_runtime_shadows(program)
 
-    def _reserve_temp_name(self, name: str) -> None:
-        """Reserve a user-visible target identifier from generated temps."""
-        if not name.isidentifier():
-            return
-        self._reserved_temp_names.add(name)
-        self._reserved_temp_names.add(self._mangle_name(name))
-
     def _reserve_user_temp_names(self, node: object) -> None:
         """Reserve identifiers that appear in the AST before generating temps."""
+        reserved = self._reserved_temp_names
+        mangle = self._mangle_name
+        get_fields = _public_ast_field_names
         seen: set[int] = set()
+        stack: list[Any] = [node]
+        skip_types = (int, float, bool, bytes, type(None))
 
-        def visit(value: object) -> None:
-            if isinstance(value, str):
-                self._reserve_temp_name(value)
-                return
-            if value is None or isinstance(value, (bool, int, float, bytes)):
-                return
-
-            value_id = id(value)
-            if value_id in seen:
-                return
-
-            if isinstance(value, (list, tuple, set, frozenset)):
-                seen.add(value_id)
-                for item in value:
-                    visit(item)
-                return
-
-            if isinstance(value, dict):
-                seen.add(value_id)
-                for key, item in value.items():
-                    visit(key)
-                    visit(item)
-                return
-
-            if is_dataclass(value) and not isinstance(value, type):
-                seen.add(value_id)
-                for field_info in fields(value):
-                    visit(getattr(value, field_info.name))
-
-        visit(node)
+        while stack:
+            value = stack.pop()
+            vtype = type(value)
+            if vtype is str:
+                if value not in reserved and value.isidentifier():
+                    reserved.add(value)
+                    reserved.add(mangle(value))
+                continue
+            if vtype in skip_types:
+                continue
+            if vtype is list or vtype is tuple or vtype is set or vtype is frozenset:
+                value_id = id(value)
+                if value_id not in seen:
+                    seen.add(value_id)
+                    stack.extend(value)
+                continue
+            if vtype is dict:
+                value_id = id(value)
+                if value_id not in seen:
+                    seen.add(value_id)
+                    stack.extend(value.keys())
+                    stack.extend(value.values())
+                continue
+            field_names = get_fields(vtype)
+            if field_names:
+                value_id = id(value)
+                if value_id not in seen:
+                    seen.add(value_id)
+                    for fname in field_names:
+                        child = getattr(value, fname)
+                        if child is not None and type(child) not in (
+                            int,
+                            float,
+                            bool,
+                            bytes,
+                        ):
+                            stack.append(child)
 
     def _validate_runtime_name_collisions(
         self,
@@ -395,7 +401,6 @@ class BaseCompiler(ABC):
             if direct_reference_reserved_names is None
             else direct_reference_reserved_names
         )
-        seen_references: set[int] = set()
         if top_level_dispatchers_share_scope:
             function_names = {
                 defn.name
@@ -416,40 +421,50 @@ class BaseCompiler(ABC):
                     f"Module constant '{name}' conflicts with a trait dispatcher"
                 )
 
-        def validate_reference(value: object) -> None:
-            if isinstance(value, Identifier):
+        builtins_set = all_builtin_names()
+        get_fields = _public_ast_field_names
+        prim_types = (str, bool, int, float, bytes, type(None))
+        seen_references: set[int] = set()
+        ref_stack: list[Any] = [program.definitions]
+        while ref_stack:
+            value = ref_stack.pop()
+            vtype = type(value)
+            if vtype is Identifier:
+                ident_name = value.name
                 if (
-                    value.name in reference_reserved_names
+                    ident_name in reference_reserved_names
                     and value._resolved_builtin_name is None
-                    and value.name not in all_builtin_names()
+                    and ident_name not in builtins_set
                 ):
                     raise error_type(
-                        f"'{value.name}' is a reserved runtime name and cannot "
+                        f"'{ident_name}' is a reserved runtime name and cannot "
                         "be referenced directly"
                     )
-                return
-            if value is None or isinstance(value, (str, bool, int, float, bytes)):
-                return
-            value_id = id(value)
-            if value_id in seen_references:
-                return
-            if isinstance(value, (list, tuple, set, frozenset)):
-                seen_references.add(value_id)
-                for item in value:
-                    validate_reference(item)
-                return
-            if isinstance(value, dict):
-                seen_references.add(value_id)
-                for key, item in value.items():
-                    validate_reference(key)
-                    validate_reference(item)
-                return
-            if is_dataclass(value) and not isinstance(value, type):
-                seen_references.add(value_id)
-                for field_info in fields(value):
-                    validate_reference(getattr(value, field_info.name))
-
-        validate_reference(program)
+                continue
+            if vtype in prim_types:
+                continue
+            if vtype is list or vtype is tuple:
+                value_id = id(value)
+                if value_id not in seen_references:
+                    seen_references.add(value_id)
+                    ref_stack.extend(reversed(value))
+                continue
+            if vtype is dict:
+                value_id = id(value)
+                if value_id not in seen_references:
+                    seen_references.add(value_id)
+                    ref_stack.extend(reversed(tuple(value.values())))
+                    ref_stack.extend(reversed(tuple(value.keys())))
+                continue
+            field_names = get_fields(vtype)
+            if field_names:
+                value_id = id(value)
+                if value_id not in seen_references:
+                    seen_references.add(value_id)
+                    for fname in reversed(field_names):
+                        child = getattr(value, fname)
+                        if child is not None and type(child) not in prim_types:
+                            ref_stack.append(child)
 
         # Only helpers emitted directly inside user scopes need local-name
         # protection. Global prelude functions resolve their dependencies in
@@ -469,8 +484,7 @@ class BaseCompiler(ABC):
         host_names.py) must not meet a name the program spells that way.
         """
         names: set[str] = set()
-
-        named = (
+        named_types = {
             Identifier,
             TypeIdentifier,
             FunctionDef,
@@ -482,29 +496,42 @@ class BaseCompiler(ABC):
             VariablePattern,
             RestPattern,
             ModuleConstant,
-        )
-
-        def collect(value: object) -> None:
-            if isinstance(value, named):
-                if value.name:
-                    names.add(value.name)
-            elif isinstance(value, (ForStatement, ListComprehension)):
+        }
+        prim_types = (str, bool, int, float, bytes, type(None))
+        get_fields = _public_ast_field_names
+        stack: list[Any] = [program.definitions]
+        while stack:
+            value = stack.pop()
+            vtype = type(value)
+            if vtype in prim_types:
+                continue
+            if vtype is list or vtype is tuple:
+                stack.extend(value)
+                continue
+            if vtype is dict:
+                stack.extend(value.values())
+                continue
+            if vtype in named_types:
+                vname = value.name
+                if vname:
+                    names.add(vname)
+                if (
+                    vtype is Identifier
+                    or vtype is TypeIdentifier
+                    or vtype is VariablePattern
+                ):
+                    continue
+            elif vtype is ForStatement or vtype is ListComprehension:
                 names.add(value.variable)
-            elif isinstance(value, TupleDestructureStatement):
+            elif vtype is TupleDestructureStatement:
                 names.update(value.names)
-            if isinstance(value, (list, tuple)):
-                for item in value:
-                    collect(item)
-            elif isinstance(value, dict):
-                for item in value.values():
-                    collect(item)
-            elif is_dataclass(value) and not isinstance(value, type):
-                for field_info in fields(value):
-                    if field_info.name.startswith("_"):
-                        continue
-                    collect(getattr(value, field_info.name))
+            field_names = get_fields(vtype)
+            if field_names:
+                for fname in field_names:
+                    child = getattr(value, fname)
+                    if child is not None and type(child) not in prim_types:
+                        stack.append(child)
 
-        collect(program.definitions)
         sources: dict[str, str] = {}
         for name in sorted(names):
             emitted = self._mangle_name(name)
@@ -545,11 +572,16 @@ class BaseCompiler(ABC):
         for imported_name in imported_names:
             check_constant_collision(imported_name)
 
+        has_constants = bool(constant_names)
+
         def check_name(name: str | None, kind: str) -> None:
             # Same-spelled locals may shadow constants. A distinct source
             # name that mangles to the constant would capture its references.
-            check_constant_collision(name)
-            if name is not None and name in reserved_names:
+            if name is None:
+                return
+            if has_constants:
+                check_constant_collision(name)
+            if name in reserved_names:
                 raise error_type(
                     f"'{name}' is a reserved runtime name and cannot be used "
                     f"as a {kind} name"
@@ -562,62 +594,80 @@ class BaseCompiler(ABC):
                     visit_expr(param.default_value)
 
         def check_pattern(pattern: Pattern) -> None:
-            if isinstance(pattern, (VariablePattern, RestPattern)):
-                check_name(pattern.name, "pattern binding")
-            elif isinstance(pattern, ConstructorPattern):
-                for subpattern in pattern.subpatterns:
+            pat: Any = pattern
+            ptype = type(pat)
+            if ptype is VariablePattern or ptype is RestPattern:
+                check_name(pat.name, "pattern binding")
+            elif ptype is ConstructorPattern:
+                for subpattern in pat.subpatterns:
                     check_pattern(subpattern)
-            elif isinstance(pattern, (ListPattern, TuplePattern)):
-                for element in pattern.elements:
+            elif ptype is ListPattern or ptype is TuplePattern:
+                for element in pat.elements:
                     check_pattern(element)
 
-        def visit_value(value: object) -> None:
-            if value is None:
-                return
-            if isinstance(value, Expression):
-                visit_expr(value)
-            elif isinstance(value, Statement):
-                visit_stmt(value)
-            elif isinstance(value, MatchArm):
-                check_pattern(value.pattern)
-                visit_expr(value.guard)
-                visit_statements(value.body)
-            elif isinstance(value, CallArg):
-                visit_expr(value.value)
-            elif isinstance(value, (list, tuple)):
-                for item in value:
-                    visit_value(item)
+        get_fields = _public_ast_field_names
+        prim_types = (str, bool, int, float, bytes, type(None))
+
+        def visit_value(root: object) -> None:
+            stack: list[Any] = [root]
+            while stack:
+                value = stack.pop()
+                vtype = type(value)
+                if vtype in prim_types:
+                    continue
+                if vtype is list or vtype is tuple:
+                    stack.extend(reversed(value))
+                    continue
+                if isinstance(value, Expression):
+                    if vtype is Identifier or vtype is TypeIdentifier:
+                        continue
+                    expr_any: Any = value
+                    if vtype is LambdaExpr:
+                        check_params(expr_any.params, "lambda")
+                    elif vtype is ListComprehension:
+                        check_name(expr_any.variable, "list comprehension binding")
+                    field_names = get_fields(vtype)
+                    if field_names:
+                        for fname in reversed(field_names):
+                            child = getattr(value, fname)
+                            if child is not None and type(child) not in prim_types:
+                                stack.append(child)
+                elif isinstance(value, Statement):
+                    stmt_any: Any = value
+                    if vtype is LetStatement or vtype is VarStatement:
+                        check_name(stmt_any.name, "local binding")
+                    elif vtype is TupleDestructureStatement:
+                        for name in stmt_any.names:
+                            check_name(name, "local binding")
+                    elif vtype is PatternDestructureStatement:
+                        for name in pattern_bound_names(stmt_any.pattern):
+                            check_name(name, "local binding")
+                    elif vtype is ForStatement:
+                        check_name(stmt_any.variable, "for-loop binding")
+                    field_names = get_fields(vtype)
+                    if field_names:
+                        for fname in reversed(field_names):
+                            child = getattr(value, fname)
+                            if child is not None and type(child) not in prim_types:
+                                stack.append(child)
+                elif vtype is MatchArm:
+                    check_pattern(value.pattern)
+                    guard = value.guard
+                    body = value.body
+                    if body:
+                        stack.extend(reversed(body))
+                    if guard is not None:
+                        stack.append(guard)
+                elif vtype is CallArg:
+                    stack.append(value.value)
 
         def visit_expr(expr: Expression | None) -> None:
-            if expr is None:
-                return
-            if isinstance(expr, LambdaExpr):
-                check_params(expr.params, "lambda")
-            elif isinstance(expr, ListComprehension):
-                check_name(expr.variable, "list comprehension binding")
-            if is_dataclass(expr) and not isinstance(expr, type):
-                for field_info in fields(expr):
-                    visit_value(getattr(expr, field_info.name))
-
-        def visit_stmt(stmt: Statement) -> None:
-            if isinstance(stmt, (LetStatement, VarStatement)):
-                check_name(stmt.name, "local binding")
-            elif isinstance(stmt, TupleDestructureStatement):
-                for name in stmt.names:
-                    check_name(name, "local binding")
-            elif isinstance(stmt, PatternDestructureStatement):
-                for name in pattern_bound_names(stmt.pattern):
-                    check_name(name, "local binding")
-            elif isinstance(stmt, ForStatement):
-                check_name(stmt.variable, "for-loop binding")
-
-            if is_dataclass(stmt) and not isinstance(stmt, type):
-                for field_info in fields(stmt):
-                    visit_value(getattr(stmt, field_info.name))
+            if expr is not None:
+                visit_value(expr)
 
         def visit_statements(statements: list[Statement]) -> None:
-            for stmt in statements:
-                visit_stmt(stmt)
+            if statements:
+                visit_value(statements)
 
         def visit_function(defn: FunctionDef) -> None:
             check_params(defn.params, "function")
@@ -1355,6 +1405,17 @@ class BaseCompiler(ABC):
         )
         return BaseCompiler._contains_propagate(body)
 
+    _PROPAGATE_SKIP_FIELDS = frozenset(
+        {
+            "type_annotation",
+            "param_type",
+            "return_type",
+            "var_type",
+            "hole_type",
+        }
+    )
+    _PROPAGATE_FIELD_CACHE: dict[type, tuple[str, ...]] = {}
+
     @staticmethod
     def _contains_propagate(root: object) -> bool:
         """Whether *root* (a node or a list of them) contains a ``?`` of its own.
@@ -1364,47 +1425,36 @@ class BaseCompiler(ABC):
         """
         from .ast_nodes import PropagateExpr
 
-        field_cache: dict[type, tuple[str, ...]] = {}
-        stack: list[object] = [root]
+        field_cache = BaseCompiler._PROPAGATE_FIELD_CACHE
+        skip_fields = BaseCompiler._PROPAGATE_SKIP_FIELDS
+        get_fields = _public_ast_field_names
+        prim_types = (str, bool, int, float, bytes, type(None))
+        stack: list[Any] = [root]
 
         while stack:
             node = stack.pop()
             node_type = type(node)
-            if isinstance(node, LambdaExpr):
-                # A nested lambda owns its propagation boundary.
+            if node_type in prim_types or isinstance(node, LambdaExpr):
                 continue
             if isinstance(node, PropagateExpr):
                 return True
-            if node_type is list:
-                stack.extend(reversed(cast(list[object], node)))
-                continue
-            if node_type is tuple:
-                stack.extend(reversed(cast(tuple[object, ...], node)))
-                continue
-            if not hasattr(node, "__dict__"):
+            if node_type is list or node_type is tuple:
+                stack.extend(node)
                 continue
 
             field_names = field_cache.get(node_type)
             if field_names is None:
-                field_names = tuple(
-                    name
-                    for name in vars(node)
-                    if not name.startswith("_")
-                    and name
-                    not in {
-                        "location",
-                        "type_annotation",
-                        "param_type",
-                        "return_type",
-                        "var_type",
-                        "hole_type",
-                    }
+                public_names = get_fields(node_type)
+                field_names = (
+                    tuple(n for n in public_names if n not in skip_fields)
+                    if public_names
+                    else ()
                 )
                 field_cache[node_type] = field_names
 
-            for field_name in reversed(field_names):
+            for field_name in field_names:
                 child = getattr(node, field_name)
-                if child is not None:
+                if child is not None and type(child) not in prim_types:
                     stack.append(child)
 
         return False
@@ -1468,30 +1518,36 @@ class BaseCompiler(ABC):
     @staticmethod
     def _uses_typed_json(programs: Iterable[Program]) -> bool:
         """Whether any call or extern in *programs* needs constructor registration."""
-        stack: list[object] = [program.definitions for program in programs]
+        get_fields = _public_ast_field_names
+        prim_types = (str, bool, int, float, bytes, type(None))
+        stack: list[Any] = [program.definitions for program in programs]
         while stack:
             node = stack.pop()
-            if isinstance(node, (list, tuple)):
+            ntype = type(node)
+            if ntype in prim_types:
+                continue
+            if ntype is list or ntype is tuple:
                 stack.extend(node)
-            elif isinstance(node, dict):
+            elif ntype is dict:
                 stack.extend(node.values())
-            elif isinstance(node, FunctionCall):
+            elif ntype is FunctionCall:
                 if node._json_codec is not None:
                     return True
                 stack.append(node.function)
                 stack.extend(argument.value for argument in node.arguments)
             elif (
-                isinstance(node, FunctionDef)
+                ntype is FunctionDef
                 and node._extern_shapes is not None
                 and bool(node._extern_shapes.types)
             ):
                 return True
-            elif is_dataclass(node) and not isinstance(node, type):
-                stack.extend(
-                    getattr(node, item.name)
-                    for item in fields(node)
-                    if not item.name.startswith("_") and item.name != "location"
-                )
+            else:
+                field_names = get_fields(ntype)
+                if field_names:
+                    for fname in field_names:
+                        child = getattr(node, fname)
+                        if child is not None and type(child) not in prim_types:
+                            stack.append(child)
         return False
 
     @staticmethod
@@ -1675,41 +1731,38 @@ class BaseCompiler(ABC):
         any one call is made.
         """
         names = {param.name for param in defn.params}
-        field_cache: dict[type, tuple[str, ...]] = {}
-        stack: list[object] = [defn.specs, defn.body]
+        get_fields = _public_ast_field_names
+        prim_types = (str, int, float, bool, bytes, type(None))
+        stack: list[Any] = [defn.specs, defn.body]
         while stack:
             node = stack.pop()
             node_type = type(node)
+            if node_type in prim_types:
+                continue
             if node_type is list or node_type is tuple:
-                stack.extend(cast(Sequence[object], node))
+                stack.extend(node)
                 continue
-            if not hasattr(node, "__dict__"):
+            if node_type is Identifier or node_type is TypeIdentifier:
                 continue
-            if isinstance(node, (LetStatement, VarStatement)):
+            if node_type is LetStatement or node_type is VarStatement:
                 names.add(node.name)
-            elif isinstance(node, TupleDestructureStatement):
+            elif node_type is TupleDestructureStatement:
                 names.update(node.names)
-            elif isinstance(node, PatternDestructureStatement):
+            elif node_type is PatternDestructureStatement:
                 names.update(pattern_bound_names(node.pattern))
-            elif isinstance(node, (ForStatement, ListComprehension)):
+            elif node_type is ForStatement or node_type is ListComprehension:
                 names.add(node.variable)
-            elif isinstance(node, (VariablePattern, RestPattern)):
+            elif node_type is VariablePattern or node_type is RestPattern:
                 if node.name is not None:
                     names.add(node.name)
-            elif isinstance(node, LambdaExpr):
+            elif node_type is LambdaExpr:
                 names.update(param.name for param in node.params)
-            field_names = field_cache.get(node_type)
-            if field_names is None:
-                field_names = tuple(
-                    name
-                    for name in vars(node)
-                    if not name.startswith("_") and name != "location"
-                )
-                field_cache[node_type] = field_names
-            for field_name in field_names:
-                child = getattr(node, field_name)
-                if child is not None and not isinstance(child, (str, int, float, bool)):
-                    stack.append(child)
+            field_names = get_fields(node_type)
+            if field_names:
+                for field_name in field_names:
+                    child = getattr(node, field_name)
+                    if child is not None and type(child) not in prim_types:
+                        stack.append(child)
         return names
 
     def _is_indirect_callee(self, function: Expression) -> bool:

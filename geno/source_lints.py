@@ -18,12 +18,12 @@ is, and only for a project's own modules.
 
 from __future__ import annotations
 
-import dataclasses
 import re
 from collections.abc import Iterator
 from typing import Any
 
 from .ast_nodes import (
+    ASTNode,
     BreakStatement,
     ContinueStatement,
     ExampleClause,
@@ -36,15 +36,16 @@ from .ast_nodes import (
     LambdaExpr,
     LetStatement,
     Parameter,
-    PatternDestructureStatement,
     Program,
     ReturnStatement,
     Statement,
     StringLiteral,
     TestBlock,
     TupleDestructureStatement,
+    TypeAnnotation,
     VariablePattern,
     VarStatement,
+    _public_ast_field_names,
 )
 from .diagnostics import (
     Diagnostic,
@@ -64,46 +65,39 @@ from .tokens import KEYWORDS, SourceLocation
 _INTERPOLATION = re.compile(
     r"(?<!\{)\{([a-z_][A-Za-z0-9_]*)(?:\.[a-z_][A-Za-z0-9_]*(?:\(\))?)*\}(?!\})"
 )
+_PRIMITIVE_TYPES: frozenset[type] = frozenset(
+    {str, int, float, bool, bytes, type(None), SourceLocation}
+)
+_LINE_SCAN_RE = re.compile(r'"""|"|/\*|//')
+_WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
-def _children(node: Any) -> Iterator[Any]:
-    from .var_shadowing import _field_values, _flatten
-
-    for value in _field_values(node):
-        yield from _flatten(value)
-
-
-def _walk(node: Any) -> Iterator[Any]:
-    """Every AST node under ``node``, ``node`` included, skipping examples."""
-    stack = [node]
+def _walk_body(body: list[Any]) -> Iterator[Any]:
+    """Every AST node under ``body``, skipping examples and type annotations."""
+    stack: list[Any] = list(reversed(body))
+    get_fields = _public_ast_field_names
+    prims = _PRIMITIVE_TYPES
     while stack:
         current = stack.pop()
-        if isinstance(current, ExampleClause):
+        ctype = type(current)
+        if ctype in prims:
             continue
-        yield current
-        stack.extend(_children(current))
-
-
-def _bound_names(params: list[Parameter], body: list[Any]) -> set[str]:
-    """The names a function body can refer to that it binds itself."""
-    names = {param.name for param in params}
-    for statement in body:
-        for node in _walk(statement):
-            if isinstance(node, (LetStatement, VarStatement)):
-                names.add(node.name)
-            elif isinstance(node, ForStatement):
-                names.add(node.variable)
-            elif isinstance(node, TupleDestructureStatement):
-                names.update(node.names)
-            elif isinstance(node, VariablePattern):
-                names.add(node.name)
-            elif isinstance(node, LambdaExpr):
-                names.update(param.name for param in node.params)
-            elif isinstance(node, PatternDestructureStatement):
-                for inner in _walk(node.pattern):
-                    if isinstance(inner, VariablePattern):
-                        names.add(inner.name)
-    return names
+        if ctype is list or ctype is tuple:
+            stack.extend(reversed(current))
+            continue
+        if ctype is dict:
+            stack.extend(reversed(tuple(current.values())))
+            continue
+        if ctype is ExampleClause or isinstance(current, TypeAnnotation):
+            continue
+        if isinstance(current, ASTNode):
+            yield current
+        field_names = get_fields(ctype)
+        if field_names:
+            for name in reversed(field_names):
+                val = getattr(current, name)
+                if type(val) not in prims:
+                    stack.append(val)
 
 
 # Calls that search for or replace text: `template.replace("{name}", name)`
@@ -129,29 +123,22 @@ _TEXT_SEARCH_CALLS = frozenset(
 )
 
 
-def _searched_literals(body: list[Any]) -> set[int]:
-    """The ids of string literals passed to a text-search call in ``body``."""
-    searched: set[int] = set()
-    for statement in body:
-        for node in _walk(statement):
-            if not isinstance(node, FunctionCall):
-                continue
-            callee = node.function
-            name = node._method_call or (
-                callee.field_name
-                if isinstance(callee, FieldAccess)
-                else callee.name
-                if isinstance(callee, Identifier)
-                else None
-            )
-            if name is not None and name.startswith("string_"):
-                name = name.removeprefix("string_")
-            if name not in _TEXT_SEARCH_CALLS:
-                continue
-            for arg in node.arguments:
-                if isinstance(arg.value, StringLiteral):
-                    searched.add(id(arg.value))
-    return searched
+def _record_searched_call(node: FunctionCall, searched: set[int]) -> None:
+    callee = node.function
+    name = node._method_call or (
+        callee.field_name
+        if isinstance(callee, FieldAccess)
+        else callee.name
+        if isinstance(callee, Identifier)
+        else None
+    )
+    if name is not None and name.startswith("string_"):
+        name = name.removeprefix("string_")
+    if name not in _TEXT_SEARCH_CALLS:
+        return
+    for arg in node.arguments:
+        if type(arg.value) is StringLiteral:
+            searched.add(id(arg.value))
 
 
 def _function_bodies(program: Program) -> Iterator[tuple[list[Parameter], list[Any]]]:
@@ -169,44 +156,62 @@ def find_missing_fstring_prefixes(
     program: Program, source: str | None = None
 ) -> list[Diagnostic]:
     """W301: plain strings that interpolate a binding of their function."""
-    lines = source.split("\n") if source is not None else None
+    if source is not None and "{" not in source:
+        return []
+    lines: list[str] | None = None
     diagnostics: list[Diagnostic] = []
     for params, body in _function_bodies(program):
-        names = _bound_names(params, body)
-        if not names:
+        names = {param.name for param in params}
+        searched: set[int] = set()
+        candidates: list[StringLiteral] = []
+        for node in _walk_body(body):
+            ntype = type(node)
+            if ntype is StringLiteral:
+                val = node.value
+                if "{" in val and "\n" not in val and node.location is not None:
+                    candidates.append(node)
+            elif ntype is LetStatement or ntype is VarStatement:
+                names.add(node.name)
+            elif ntype is FunctionCall:
+                _record_searched_call(node, searched)
+            elif ntype is VariablePattern:
+                names.add(node.name)
+            elif ntype is ForStatement:
+                names.add(node.variable)
+            elif ntype is TupleDestructureStatement:
+                names.update(node.names)
+            elif ntype is LambdaExpr:
+                names.update(param.name for param in node.params)
+        if not candidates or not names:
             continue
-        searched = _searched_literals(body)
-        for statement in body:
-            for node in _walk(statement):
-                if not isinstance(node, StringLiteral) or node.location is None:
-                    continue
-                if id(node) in searched:
-                    continue
-                if "\n" in node.value:
-                    continue
-                match = next(
-                    (
-                        found
-                        for found in _INTERPOLATION.finditer(node.value)
-                        if found.group(1) in names
+        for node in candidates:
+            if id(node) in searched:
+                continue
+            match = next(
+                (
+                    found
+                    for found in _INTERPOLATION.finditer(node.value)
+                    if found.group(1) in names
+                ),
+                None,
+            )
+            if match is None:
+                continue
+            if lines is None and source is not None:
+                lines = source.split("\n")
+            diagnostics.append(
+                Diagnostic(
+                    code=ErrorCode.WARN_STRING_NOT_FSTRING,
+                    message=(
+                        f"This string is not an f-string, so '{match.group(0)}' "
+                        "is kept as written. To insert the value, put f before "
+                        'the quote: f"..."'
                     ),
-                    None,
+                    severity=Severity.WARNING,
+                    location=node.location,
+                    fixes=_fstring_fix(node, lines),
                 )
-                if match is None:
-                    continue
-                diagnostics.append(
-                    Diagnostic(
-                        code=ErrorCode.WARN_STRING_NOT_FSTRING,
-                        message=(
-                            f"This string is not an f-string, so '{match.group(0)}' "
-                            "is kept as written. To insert the value, put f before "
-                            'the quote: f"..."'
-                        ),
-                        severity=Severity.WARNING,
-                        location=node.location,
-                        fixes=_fstring_fix(node, lines),
-                    )
-                )
+            )
     return diagnostics
 
 
@@ -255,67 +260,88 @@ def find_division_comments(source: str, filename: str) -> list[Diagnostic]:
     (``// count``). A comment in words (``// seconds``, ``// the count``) is
     left alone.
     """
+    if "//" not in source:
+        return []
     lines = source.split("\n")
     candidates: list[tuple[int, int, str]] = []
-    code_words: set[str] = set()
+    trimmed_ends: dict[int, int] = {}
     in_block = False
     in_triple = False
-    for number, line in enumerate(lines, start=1):
-        index = 0
-        code_end = len(line)
-        while index < len(line):
-            if in_block:
-                close = line.find("*/", index)
-                if close == -1:
-                    index = len(line)
+    scan_search = _LINE_SCAN_RE.search
+    for idx, line in enumerate(lines):
+        line_len = len(line)
+        code_end = line_len
+        if in_block or in_triple or '"' in line or "/" in line:
+            index = 0
+            while index < line_len:
+                if in_block:
+                    close = line.find("*/", index)
+                    if close == -1:
+                        break
+                    in_block = False
+                    index = close + 2
+                    continue
+                if in_triple:
+                    close = line.find('"""', index)
+                    if close == -1:
+                        break
+                    in_triple = False
+                    index = close + 3
+                    continue
+                found = scan_search(line, index)
+                if found is None:
                     break
-                in_block = False
-                index = close + 2
-                continue
-            if in_triple:
-                close = line.find('"""', index)
-                if close == -1:
-                    index = len(line)
+                tok = found.group(0)
+                pos = found.start()
+                if tok == '"""':
+                    in_triple = True
+                    index = pos + 3
+                elif tok == '"':
+                    index = string_literal_end(line, pos)
+                elif tok == "/*":
+                    in_block = True
+                    index = pos + 2
+                else:
+                    code_end = pos
                     break
-                in_triple = False
-                index = close + 3
-                continue
-            if line.startswith('"""', index):
-                in_triple = True
-                index += 3
-                continue
-            char = line[index]
-            if char == '"':
-                index = string_literal_end(line, index)
-                continue
-            if line.startswith("/*", index):
-                in_block = True
-                index += 2
-                continue
-            if line.startswith("//", index):
-                code_end = index
-                break
-            index += 1
-        code = line[:code_end]
-        code_words.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", _without_strings(code)))
-        if code_end == len(line):
+        if code_end == line_len:
             continue
+        trimmed_ends[idx] = code_end
+        code = line[:code_end]
         comment = line[code_end + 2 :]
         last = _LAST_OPERAND.search(code)
-        if last is None or not code.strip():
+        if last is None:
+            continue
+        stripped_code = code.strip()
+        if not stripped_code:
             continue
         operand = last.group(1)
-        if operand in KEYWORDS or code.strip().startswith(("end ", "else")):
+        if operand in KEYWORDS or stripped_code.startswith(("end ", "else")):
             continue
         if not _DIVISOR.match(comment):
             continue
-        candidates.append((number, code_end + 1, comment.strip()))
+        candidates.append((idx + 1, code_end + 1, comment.strip()))
 
+    if not candidates:
+        return []
+
+    code_words: set[str] | None = None
     diagnostics: list[Diagnostic] = []
     for number, column, divisor in candidates:
-        is_name = re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", divisor) is not None
-        if is_name and divisor not in code_words:
-            continue
+        if _WORD_RE.fullmatch(divisor) is not None:
+            if code_words is None:
+                code_words = set()
+                for idx, line in enumerate(lines):
+                    end = trimmed_ends.get(idx)
+                    segment = line if end is None else line[:end]
+                    if segment:
+                        code_words.update(
+                            _WORD_RE.findall(
+                                _without_strings(segment) if '"' in segment else segment
+                            )
+                        )
+            if divisor not in code_words:
+                continue
         location = SourceLocation(number, column, filename)
         diagnostics.append(
             Diagnostic(
@@ -334,16 +360,20 @@ def find_division_comments(source: str, filename: str) -> list[Diagnostic]:
 
 def _without_strings(code: str) -> str:
     """``code`` with its string literals blanked out."""
+    if '"' not in code:
+        return code
     out: list[str] = []
     index = 0
-    while index < len(code):
-        if code[index] == '"':
-            end = string_literal_end(code, index)
-            out.append(" ")
-            index = end
-            continue
-        out.append(code[index])
-        index += 1
+    length = len(code)
+    while index < length:
+        quote = code.find('"', index)
+        if quote == -1:
+            out.append(code[index:])
+            break
+        if quote > index:
+            out.append(code[index:quote])
+        out.append(" ")
+        index = string_literal_end(code, quote)
     return "".join(out)
 
 
@@ -358,26 +388,48 @@ def find_unreachable_statements(program: Program) -> list[Diagnostic]:
     """W303: a statement after ``return``, ``break`` or ``continue`` in its block."""
     diagnostics: list[Diagnostic] = []
     seen: set[int] = set()
+    get_fields = _public_ast_field_names
+    prims = _PRIMITIVE_TYPES
     for _params, body in _function_bodies(program):
         blocks: list[list[Any]] = [body]
-        for statement in body:
-            for node in _walk(statement):
-                if not dataclasses.is_dataclass(node):
-                    continue
-                for item in dataclasses.fields(node):
-                    value = getattr(node, item.name, None)
-                    if (
-                        isinstance(value, list)
-                        and value
-                        and all(isinstance(entry, Statement) for entry in value)
-                    ):
-                        blocks.append(value)
-        for block in blocks:
-            if id(block) in seen:
+        stack: list[Any] = list(reversed(body))
+        while stack:
+            current = stack.pop()
+            ctype = type(current)
+            if ctype in prims:
                 continue
-            seen.add(id(block))
-            for index, statement in enumerate(block[:-1]):
-                word = _TERMINATORS.get(type(statement))
+            if ctype is list or ctype is tuple:
+                stack.extend(reversed(current))
+                continue
+            if ctype is dict:
+                stack.extend(reversed(tuple(current.values())))
+                continue
+            if ctype is ExampleClause or isinstance(current, TypeAnnotation):
+                continue
+            field_names = get_fields(ctype)
+            if field_names:
+                for name in field_names:
+                    value = getattr(current, name)
+                    if (
+                        type(value) is list
+                        and value
+                        and isinstance(value[0], Statement)
+                    ):
+                        if all(isinstance(entry, Statement) for entry in value):
+                            blocks.append(value)
+                for name in reversed(field_names):
+                    value = getattr(current, name)
+                    if type(value) not in prims:
+                        stack.append(value)
+        for block in blocks:
+            if len(block) < 2:
+                continue
+            block_id = id(block)
+            if block_id in seen:
+                continue
+            seen.add(block_id)
+            for index in range(len(block) - 1):
+                word = _TERMINATORS.get(type(block[index]))
                 if word is None:
                     continue
                 following = block[index + 1]

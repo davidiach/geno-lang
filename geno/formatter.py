@@ -125,12 +125,18 @@ def _format_source_text(source: str, *, normalize_spacing: bool = True) -> str:
         cursor = end
     parts.append(source[cursor:])
     formatted = _format_lines("".join(parts), normalize_spacing=normalize_spacing)
-    for placeholder, literal in literals:
-        formatted = formatted.replace(placeholder, literal)
+    if len(literals) == 1:
+        placeholder, literal = literals[0]
+        return formatted.replace(placeholder, literal)
+    if literals:
+        literal_map = dict(literals)
+        pattern = re.compile("|".join(re.escape(ph) for ph, _ in literals))
+        return pattern.sub(lambda m: literal_map[m.group(0)], formatted)
     return formatted
 
 
 _TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|\|>|->|\S")
+_STRIP_SCAN_RE = re.compile(r'"|//|/\*')
 _OPEN_BRACKETS = {"(": ")", "[": "]", "{": "}"}
 _CLOSE_BRACKETS = {")", "]", "}"}
 # Keywords that always open a block closed by ``end <kw>``.
@@ -143,7 +149,7 @@ _CONTINUES_LINE_WORDS = {"and", "or", "not"}
 _ARM = "arm"
 
 
-@dataclass
+@dataclass(slots=True)
 class _Frame:
     """One open block or bracket and the indent its contents use."""
 
@@ -163,7 +169,9 @@ def _format_lines(source: str, *, normalize_spacing: bool = True) -> str:
     """
     lines = source.split("\n")
     codes = _line_codes(lines)
-    else_if_lines = _else_if_continuation_lines(lines, codes)
+    token_findall = _TOKEN_RE.findall
+    line_tokens = [token_findall(code) if code else [] for code in codes]
+    else_if_lines = _else_if_continuation_lines(lines, codes, line_tokens)
     result: list[str] = []
     stack: list[_Frame] = []
     in_block_comment = False
@@ -201,7 +209,7 @@ def _format_lines(source: str, *, normalize_spacing: bool = True) -> str:
                 result.append("")
             continue
 
-        tokens = _TOKEN_RE.findall(codes[index])
+        tokens = line_tokens[index]
         first_token = tokens[0] if tokens else ""
         if first_token == "export" and len(tokens) > 1:  # noqa: S105
             first_token = tokens[1]
@@ -250,7 +258,10 @@ def _format_lines(source: str, *, normalize_spacing: bool = True) -> str:
             line_depth = depth + 1
 
         if normalize_spacing and tokens:
-            stripped = _normalize_spacing(stripped)
+            if _normalize_spacing is _DEFAULT_NORMALIZE_SPACING:
+                stripped = _normalize_spacing(stripped, code_end=len(codes[index]))
+            else:
+                stripped = _normalize_spacing(stripped)
         result.append(_indent(line_depth) + stripped)
 
         if first_token == "type" and "=" in tokens:  # noqa: S105
@@ -324,7 +335,7 @@ _ELLIPSIS = "..."
 _REST_OF_FIELDS = ".."  # ends a named-field pattern: Cfg(port: p, ..)
 
 
-@dataclass
+@dataclass(slots=True)
 class _Piece:
     """One token of a line: its type and its exact source text."""
 
@@ -335,7 +346,7 @@ class _Piece:
     tight: bool = False  # the ``:`` of a slice, written without spaces: ``xs[1:3]``
 
 
-def _normalize_spacing(stripped: str) -> str:
+def _normalize_spacing(stripped: str, *, code_end: int | None = None) -> str:
     """Put canonical spaces between the tokens of one stripped source line.
 
     One space around binary operators and ``->``, after ``,`` and ``:``, none
@@ -346,7 +357,8 @@ def _normalize_spacing(stripped: str) -> str:
     """
     if stripped.startswith("#") or "/*" in stripped:
         return stripped
-    code_end = len(_strip_strings_and_line_comments(stripped))
+    if code_end is None:
+        code_end = len(_strip_strings_and_line_comments(stripped))
     code = stripped[:code_end].rstrip()
     comment = stripped[code_end:]
     try:
@@ -550,20 +562,28 @@ def _pop_block(stack: list[_Frame], kind: str) -> None:
         stack.pop()
 
 
-def _else_if_continuation_lines(lines: list[str], codes: list[str]) -> set[int]:
+def _else_if_continuation_lines(
+    lines: list[str],
+    codes: list[str],
+    line_tokens: list[list[str]] | None = None,
+) -> set[int]:
     """Lines whose leading ``if`` continues the chain of the ``else`` above.
 
     The parser treats an ``if`` on a later line as ``else if`` when it sits at
     or left of the ``else`` column, so the formatter must keep both level.
     """
     chained: set[int] = set()
-    for index, code in enumerate(codes):
-        tokens = _TOKEN_RE.findall(code)
+    all_tokens = (
+        line_tokens
+        if line_tokens is not None
+        else [_TOKEN_RE.findall(code) if code else [] for code in codes]
+    )
+    for index, tokens in enumerate(all_tokens):
         if not tokens or tokens[-1] != "else":
             continue
-        else_column = _token_column(lines[index], code, len(tokens) - 1)
-        for next_index in range(index + 1, len(codes)):
-            next_tokens = _TOKEN_RE.findall(codes[next_index])
+        else_column = _token_column(lines[index], codes[index], len(tokens) - 1)
+        for next_index in range(index + 1, len(all_tokens)):
+            next_tokens = all_tokens[next_index]
             if not next_tokens:
                 continue
             if next_tokens[0] == "if":
@@ -604,18 +624,29 @@ def _starts_block_comment(stripped: str) -> bool:
 
 def _strip_strings_and_line_comments(line: str) -> str:
     """Remove string literal contents and line comments from one source line."""
+    if '"' not in line and "/" not in line:
+        return line
+    match = _STRIP_SCAN_RE.search(line)
+    if match is None:
+        return line
     chars: list[str] = []
     i = 0
-    while i < len(line):
-        if line[i] == '"':
-            end = string_literal_end(line, i)
-            chars.append(" " * (end - i))
-            i = end
-            continue
-        if line.startswith("//", i) or line.startswith("/*", i):
+    length = len(line)
+    search = _STRIP_SCAN_RE.search
+    while i < length:
+        if match is None:
+            chars.append(line[i:])
             break
-        chars.append(line[i])
-        i += 1
+        pos = match.start()
+        if pos > i:
+            chars.append(line[i:pos])
+        if match.group(0) == '"':
+            end = string_literal_end(line, pos)
+            chars.append(" " * (end - pos))
+            i = end
+            match = search(line, i)
+        else:
+            break
     return "".join(chars)
 
 
@@ -637,8 +668,8 @@ def _is_comment_line(stripped: str) -> bool:
 def _next_significant_token(lines: list[str], start: int) -> str:
     """Return the first token after comments and blank lines."""
     in_block_comment = False
-    for line in lines[start:]:
-        stripped = line.strip()
+    for index in range(start, len(lines)):
+        stripped = lines[index].strip()
         if not stripped:
             continue
         if in_block_comment:
@@ -653,3 +684,6 @@ def _next_significant_token(lines: list[str], start: int) -> str:
             continue
         return _first_token(stripped)
     return ""
+
+
+_DEFAULT_NORMALIZE_SPACING = _normalize_spacing

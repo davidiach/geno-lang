@@ -8,6 +8,7 @@ Uses dataclasses for clean, immutable node definitions.
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from dataclasses import fields as _dc_fields
 from typing import Any, Union, cast
 
 from .tokens import SourceLocation
@@ -16,17 +17,50 @@ from .tokens import SourceLocation
 # Base Classes
 # =============================================================================
 
+_PUBLIC_FIELD_NAMES_CACHE: dict[type, tuple[str, ...]] = {}
+
+
+def _public_ast_field_names(cls: type) -> tuple[str, ...]:
+    """Cached tuple of public, non-location dataclass field names for *cls*."""
+    names = _PUBLIC_FIELD_NAMES_CACHE.get(cls)
+    if names is None:
+        dc_fields = getattr(cls, "__dataclass_fields__", None)
+        if dc_fields is None:
+            names = ()
+        else:
+            names = tuple(
+                f.name
+                for f in _dc_fields(cls)
+                if f.name != "location" and not f.name.startswith("_")
+            )
+        _PUBLIC_FIELD_NAMES_CACHE[cls] = names
+    return names
+
 
 @dataclass
-class ASTNode(ABC):
-    """Base class for all AST nodes."""
+class ASTNode:
+    """Base class for all AST nodes.
+
+    Deliberately avoids ``abc.ABC`` so ``isinstance`` checks across the
+    parser, typechecker, linter and compilers take CPython's fast C path
+    instead of ``ABCMeta.__instancecheck__``.
+    """
 
     location: SourceLocation
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        cast(Any, cls).__abstractmethods__ = (
+            frozenset({"accept"}) if cls.accept is ASTNode.accept else frozenset()
+        )
 
     @abstractmethod
     def accept(self, visitor: "ASTVisitor") -> Any:
         """Accept a visitor for tree traversal."""
-        pass
+        raise NotImplementedError(f"{type(self).__name__}.accept() is not implemented")
+
+
+cast(Any, ASTNode).__abstractmethods__ = frozenset({"accept"})
 
 
 # ``Expression._float_promotion`` before the typechecker has looked at it.

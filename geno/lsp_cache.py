@@ -3,69 +3,63 @@
 from __future__ import annotations
 
 import threading
+from collections import OrderedDict
 from collections.abc import Iterable
 from typing import Any, Hashable
 
 
-class BoundedDict(dict[Any, Any]):
+class BoundedDict(OrderedDict[Any, Any]):
     """Dict with a max-size cap; evicts least-recently-used entries on insert."""
 
     def __init__(self, maxsize: int) -> None:
         super().__init__()
         self._maxsize = maxsize
-        self._order: list[Any] = []
         self._lock = threading.RLock()
 
     def __getitem__(self, key: Any) -> Any:
         with self._lock:
             value = super().__getitem__(key)
-            try:
-                self._order.remove(key)
-            except ValueError:
-                pass
-            self._order.append(key)
+            self.move_to_end(key)
             return value
 
     def __setitem__(self, key: Any, value: Any) -> None:
         with self._lock:
-            if key in self:
-                try:
-                    self._order.remove(key)
-                except ValueError:
-                    pass
+            exists = key in self
             super().__setitem__(key, value)
-            self._order.append(key)
-            while len(self) > self._maxsize and self._order:
-                oldest = self._order.pop(0)
-                super().pop(oldest, None)
+            if exists:
+                self.move_to_end(key)
+            while len(self) > self._maxsize and self:
+                self.popitem(last=False)
 
     def __delitem__(self, key: Any) -> None:
         with self._lock:
             super().__delitem__(key)
-            try:
-                self._order.remove(key)
-            except ValueError:
-                pass
 
     def pop(self, key: Any, *args: Any) -> Any:
         with self._lock:
-            result = super().pop(key, *args)
-            try:
-                self._order.remove(key)
-            except ValueError:
-                pass
-            return result
+            return super().pop(key, *args)
 
     def clear(self) -> None:
         with self._lock:
             super().clear()
-            self._order.clear()
 
     def get(self, key: Any, default: Any = None) -> Any:
         with self._lock:
             if key in self:
                 return self[key]
             return default
+
+    def __eq__(self, other: object) -> bool:
+        return dict.__eq__(self, other)
+
+    def __ne__(self, other: object) -> bool:
+        return dict.__ne__(self, other)
+
+    @property
+    def _order(self) -> list[Any]:
+        """Snapshot of keys in LRU-to-MRU order."""
+        with self._lock:
+            return list(self.keys())
 
 
 def project_view_cache_key(

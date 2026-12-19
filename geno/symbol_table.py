@@ -112,6 +112,45 @@ class SymbolTable:
     _recorded: set[SymbolRef] = field(
         default_factory=set, init=False, repr=False, compare=False
     )
+    _refs_by_def: dict[SymbolDef, list[SymbolRef]] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _refs_by_line: dict[tuple[str, int], list[SymbolRef]] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _indexed_ref_count: int = field(default=0, init=False, repr=False, compare=False)
+    _defs_by_line: dict[tuple[str, int], list[SymbolDef]] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _indexed_def_count: int = field(default=0, init=False, repr=False, compare=False)
+
+    def _ensure_ref_indexes(self) -> None:
+        if self._refs_by_def is not None and self._indexed_ref_count == len(
+            self.references
+        ):
+            return
+        by_def: dict[SymbolDef, list[SymbolRef]] = {}
+        by_line: dict[tuple[str, int], list[SymbolRef]] = {}
+        for ref in self.references:
+            by_def.setdefault(ref.definition, []).append(ref)
+            loc = ref.location
+            by_line.setdefault((loc.filename, loc.line), []).append(ref)
+        self._refs_by_def = by_def
+        self._refs_by_line = by_line
+        self._indexed_ref_count = len(self.references)
+
+    def _ensure_def_indexes(self) -> dict[tuple[str, int], list[SymbolDef]]:
+        if self._defs_by_line is not None and self._indexed_def_count == len(
+            self.definitions
+        ):
+            return self._defs_by_line
+        by_line: dict[tuple[str, int], list[SymbolDef]] = {}
+        for defn in self.definitions:
+            loc = defn.location
+            by_line.setdefault((loc.filename, loc.line), []).append(defn)
+        self._defs_by_line = by_line
+        self._indexed_def_count = len(self.definitions)
+        return by_line
 
     def add_reference(self, ref: SymbolRef) -> None:
         """Record a reference unless the same use is already recorded.
@@ -126,30 +165,35 @@ class SymbolTable:
             return
         self._recorded.add(ref)
         self.references.append(ref)
+        if (
+            self._refs_by_def is not None
+            and self._refs_by_line is not None
+            and self._indexed_ref_count == len(self.references) - 1
+        ):
+            self._refs_by_def.setdefault(ref.definition, []).append(ref)
+            loc = ref.location
+            self._refs_by_line.setdefault((loc.filename, loc.line), []).append(ref)
+            self._indexed_ref_count += 1
 
     def refs_for_def(self, defn: SymbolDef) -> list[SymbolRef]:
         """Find all references that point to a given definition."""
-        return [r for r in self.references if r.definition == defn]
+        self._ensure_ref_indexes()
+        assert self._refs_by_def is not None
+        return list(self._refs_by_def.get(defn, ()))
 
     def def_at(self, filename: str, line: int, col: int) -> SymbolDef | None:
         """Find the definition at the given location."""
-        for d in self.definitions:
-            if (
-                d.location.filename == filename
-                and d.location.line == line
-                and d.location.column <= col < d.location.column + len(d.name)
-            ):
+        for d in self._ensure_def_indexes().get((filename, line), ()):
+            if d.location.column <= col < d.location.column + len(d.name):
                 return d
         return None
 
     def ref_at(self, filename: str, line: int, col: int) -> SymbolRef | None:
         """Find the reference at the given location."""
-        for r in self.references:
-            if (
-                r.location.filename == filename
-                and r.location.line == line
-                and r.location.column <= col < r.location.column + len(r.name)
-            ):
+        self._ensure_ref_indexes()
+        assert self._refs_by_line is not None
+        for r in self._refs_by_line.get((filename, line), ()):
+            if r.location.column <= col < r.location.column + len(r.name):
                 return r
         return None
 
@@ -171,29 +215,24 @@ class SymbolTable:
             return r.definition
         # Fallback: find definition by name on the same line
         if name:
-            for d in self.definitions:
-                if (
-                    d.name == name
-                    and d.location.filename == filename
-                    and d.location.line == line
-                ):
+            for d in self._ensure_def_indexes().get((filename, line), ()):
+                if d.name == name:
                     return d
             # Check references by name on same line
-            for r in self.references:
-                if (
-                    r.name == name
-                    and r.location.filename == filename
-                    and r.location.line == line
-                ):
+            self._ensure_ref_indexes()
+            assert self._refs_by_line is not None
+            for r in self._refs_by_line.get((filename, line), ()):
+                if r.name == name:
                     return r.definition
         return None
 
     def all_locations(self, defn: SymbolDef) -> list[SourceLocation]:
         """Return definition + all reference locations for a symbol."""
+        self._ensure_ref_indexes()
+        assert self._refs_by_def is not None
         locs = [defn.location]
-        for r in self.references:
-            if r.definition == defn:
-                locs.append(r.location)
+        for r in self._refs_by_def.get(defn, ()):
+            locs.append(r.location)
         return list(dict.fromkeys(locs))
 
 

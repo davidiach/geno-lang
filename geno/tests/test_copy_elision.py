@@ -752,3 +752,93 @@ class TestMultiModuleAndConservativeGuards:
 
         assert _run_python(py_code) == "5,3,42"
         assert _run_js(js_code) == "5,3,42"
+
+
+class TestDiamondMemoizationAndASTNodeAbstractness:
+    def test_deep_diamond_adt_reachability_is_memoized(self) -> None:
+        from geno.copy_elision import CopyElisionPlan
+        from geno.lexer import Lexer
+        from geno.parser import Parser
+        from geno.types import UserType
+
+        lines = ["type T0 = Leaf(x: Int)"]
+        for i in range(1, 21):
+            lines.append(f"type T{i} = Node{i}(a: T{i - 1}, b: T{i - 1})")
+        lines.append('@untested("bench")\nfunc f() -> Int\n    return 1\nend func\n')
+        src = "\n".join(lines)
+        prog = Parser(Lexer(src, "<diamond>").tokenize(), src).parse_program()
+        plan = CopyElisionPlan.analyze([prog])
+        # Force has_field_writes=True to exercise reachability walk across 2^20 paths.
+        mut_plan = CopyElisionPlan(
+            has_field_writes=True,
+            has_unknown_field_write=False,
+            has_untyped_index_writes=False,
+            mutated_user_types=frozenset({"Unrelated"}),
+            type_defs=plan.type_defs,
+            type_aliases=plan.type_aliases,
+            aliased_import_names=plan.aliased_import_names,
+            pure_leaf_functions=plan.pure_leaf_functions,
+            owned_appends=plan.owned_appends,
+        )
+        assert mut_plan.type_may_reach_mutation(UserType("T20")) is False
+
+        mut_leaf_plan = CopyElisionPlan(
+            has_field_writes=True,
+            has_unknown_field_write=False,
+            has_untyped_index_writes=False,
+            mutated_user_types=frozenset({"T0"}),
+            type_defs=plan.type_defs,
+            type_aliases=plan.type_aliases,
+            aliased_import_names=plan.aliased_import_names,
+            pure_leaf_functions=plan.pure_leaf_functions,
+            owned_appends=plan.owned_appends,
+        )
+        assert mut_leaf_plan.type_may_reach_mutation(UserType("T20")) is True
+
+    def test_mutually_recursive_cycle_reachability_is_sound(self) -> None:
+        from geno.copy_elision import CopyElisionPlan
+        from geno.lexer import Lexer
+        from geno.parser import Parser
+        from geno.types import UserType
+
+        src = (
+            "type Cell = Cell(n: Int)\n"
+            "type A = A1(b: B) | A2(c: Cell)\n"
+            "type B = B1(a: A)\n"
+            '@untested("test")\n'
+            "func main() -> Int\n"
+            "    var c = Cell(1)\n"
+            "    c.n = 2\n"
+            "    return c.n\n"
+            "end func\n"
+        )
+        prog = Parser(Lexer(src, "<cycle>").tokenize(), src).parse_program()
+        TypeChecker().check_program(prog)
+        # Query A first: while A is on the active visited stack, B hits the
+        # cycle back-edge to A before A discovers Cell via A2. B must not be
+        # poisoned with a cached False result.
+        plan_a_first = CopyElisionPlan.analyze([prog])
+        assert plan_a_first.type_may_reach_mutation(UserType("A")) is True
+        assert plan_a_first.type_may_reach_mutation(UserType("B")) is True
+
+        # Also verify the reverse query order on a fresh plan.
+        plan_b_first = CopyElisionPlan.analyze([prog])
+        assert plan_b_first.type_may_reach_mutation(UserType("B")) is True
+        assert plan_b_first.type_may_reach_mutation(UserType("A")) is True
+
+    def test_ast_node_uses_plain_type_while_preserving_isabstract(self) -> None:
+        import inspect
+
+        from geno import ast_nodes
+
+        assert type(ast_nodes.ASTNode) is type
+        for base in (
+            ast_nodes.ASTNode,
+            ast_nodes.Expression,
+            ast_nodes.Statement,
+            ast_nodes.Pattern,
+            ast_nodes.TypeAnnotation,
+            ast_nodes.Definition,
+        ):
+            assert inspect.isabstract(base)
+        assert not inspect.isabstract(ast_nodes.IntegerLiteral)
