@@ -784,9 +784,13 @@ def _single_file_project(
 def _resolve_dependency_graph(
     project: ProjectGraph,
     source_overrides: Mapping[Path, str] | None = None,
+    *,
+    _preparsed: Mapping[Path, tuple[str, Program]] | None = None,
 ) -> DependencyGraph:
     """Build a dependency graph, optionally overriding module source strings."""
-    return DependencyGraph.resolve(project, source_overrides=source_overrides)
+    return DependencyGraph.resolve(
+        project, source_overrides=source_overrides, _preparsed=_preparsed
+    )
 
 
 def _normalize_source_overrides(
@@ -946,9 +950,22 @@ def _maybe_expand_single_file_project(
         files=synthetic_files,
         dependencies=dict(project.dependencies),
     )
+    preparsed: dict[Path, tuple[str, Program]] = {
+        focus_file.path.resolve(): (
+            dependency_graph.original_sources[focus_module],
+            dependency_graph.parsed[focus_module],
+        )
+    }
+    for resolved_mod in resolved_imports.values():
+        if resolved_mod.parsed is not None:
+            preparsed[resolved_mod.path.resolve()] = (
+                resolved_mod.source,
+                resolved_mod.parsed,
+            )
     dependency_graph = _resolve_dependency_graph(
         project,
         source_overrides,
+        _preparsed=preparsed,
     )
     return project, dependency_graph, focus_module
 

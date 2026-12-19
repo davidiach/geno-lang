@@ -13,6 +13,8 @@ from typing import Any
 class TokenType(Enum):
     """All token types in the Geno language."""
 
+    __hash__ = object.__hash__
+
     # Literals
     INTEGER = auto()
     FLOAT = auto()
@@ -152,10 +154,20 @@ KEYWORDS: dict[str, TokenType] = {
 }
 
 
+_OBJECT_NEW = object.__new__
+_OBJECT_SETATTR = object.__setattr__
+_OBJECT_GETATTRIBUTE = object.__getattribute__
+_SOURCE_LOCATION_SLOTS = frozenset({"column", "filename", "line"})
+
+
 class SourceLocation:
     """Location in source code for error reporting."""
 
     __slots__ = ("column", "filename", "line")
+
+    line: int
+    column: int
+    filename: str
 
     def __init__(
         self,
@@ -165,23 +177,33 @@ class SourceLocation:
         filename: str = "<unknown>",
     ):
         if args:
-            if len(args) == 1:
+            nargs = len(args)
+            if nargs == 3 and line is None and column is None:
+                first, second, third = args
+                if type(first) is int and second is not None:
+                    _OBJECT_SETATTR(self, "line", first)
+                    _OBJECT_SETATTR(self, "column", second)
+                    _OBJECT_SETATTR(self, "filename", third)
+                    return
+                if isinstance(first, str) and not isinstance(second, str):
+                    line, column, filename = second, third, first
+                else:
+                    line, column, filename = first, second, third
+            elif nargs == 2 and line is None and column is None:
+                line, column = args
+            elif nargs == 1:
                 if line is not None:
                     raise TypeError(
                         "__init__() got multiple values for argument 'line'"
                     )
                 line = args[0]
-            elif len(args) == 2:
+            elif nargs == 2:
                 if line is not None:
                     raise TypeError(
                         "__init__() got multiple values for argument 'line'"
                     )
-                if column is not None:
-                    raise TypeError(
-                        "__init__() got multiple values for argument 'column'"
-                    )
-                line, column = args
-            elif len(args) == 3:
+                raise TypeError("__init__() got multiple values for argument 'column'")
+            elif nargs == 3:
                 first, second, third = args
                 if isinstance(first, str) and not isinstance(second, str):
                     filename, line, column = first, second, third
@@ -196,14 +218,35 @@ class SourceLocation:
         if line is None or column is None:
             raise TypeError("SourceLocation requires line and column")
 
-        self.line = line
-        self.column = column
-        self.filename = filename
+        _OBJECT_SETATTR(self, "line", line)
+        _OBJECT_SETATTR(self, "column", column)
+        _OBJECT_SETATTR(self, "filename", filename)
+
+    def __setstate__(self, state: Any) -> None:
+        if isinstance(state, tuple):
+            if len(state) != 2:
+                raise ValueError("Invalid SourceLocation pickle state")
+            slotstate = state[1]
+        else:
+            slotstate = state
+        if not isinstance(slotstate, dict):
+            raise TypeError("Invalid SourceLocation slot state")
+        try:
+            _sl_set_line(self, slotstate["line"])
+            _sl_set_column(self, slotstate["column"])
+            _sl_set_filename(self, slotstate["filename"])
+        except KeyError as exc:
+            raise ValueError(f"Missing SourceLocation slot: {exc}") from exc
 
     def __setattr__(self, name: str, value: Any) -> None:
-        if name in self.__slots__ and hasattr(self, name):
+        if name in _SOURCE_LOCATION_SLOTS:
+            try:
+                _OBJECT_GETATTRIBUTE(self, name)
+            except AttributeError:
+                _OBJECT_SETATTR(self, name, value)
+                return
             raise FrozenInstanceError(f"cannot assign to field '{name}'")
-        object.__setattr__(self, name, value)
+        _OBJECT_SETATTR(self, name, value)
 
     def __str__(self) -> str:
         return f"{self.filename}:{self.line}:{self.column}"
@@ -218,7 +261,7 @@ class SourceLocation:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, SourceLocation):
             return NotImplemented
-        return (
+        return bool(
             self.line == other.line
             and self.column == other.column
             and self.filename == other.filename
@@ -275,90 +318,118 @@ class Token:
         return hash((self.type, self.value, self.location))
 
 
+_sl_set_line: Any = SourceLocation.__dict__["line"].__set__
+_sl_set_column: Any = SourceLocation.__dict__["column"].__set__
+_sl_set_filename: Any = SourceLocation.__dict__["filename"].__set__
+_tok_set_type: Any = Token.__dict__["type"].__set__
+_tok_set_value: Any = Token.__dict__["value"].__set__
+_tok_set_location: Any = Token.__dict__["location"].__set__
+
+
+def _make_location(line: int, column: int, filename: str) -> SourceLocation:
+    """Fast internal constructor for canonical ``(line, column, filename)``."""
+    loc = _OBJECT_NEW(SourceLocation)
+    _sl_set_line(loc, line)
+    _sl_set_column(loc, column)
+    _sl_set_filename(loc, filename)
+    return loc
+
+
+def _make_token(token_type: TokenType, value: Any, location: SourceLocation) -> Token:
+    """Fast internal constructor for ``Token``."""
+    tok = _OBJECT_NEW(Token)
+    _tok_set_type(tok, token_type)
+    _tok_set_value(tok, value)
+    _tok_set_location(tok, location)
+    return tok
+
+
+_TOKEN_TYPE_NAMES: dict[TokenType, str] = {
+    TokenType.INTEGER: "integer",
+    TokenType.FLOAT: "float",
+    TokenType.STRING: "string",
+    TokenType.FSTRING: "f-string",
+    TokenType.TRUE: "'true'",
+    TokenType.FALSE: "'false'",
+    TokenType.IDENTIFIER: "identifier",
+    TokenType.TYPE_IDENTIFIER: "type name",
+    TokenType.FUNC: "'func'",
+    TokenType.END: "'end'",
+    TokenType.LET: "'let'",
+    TokenType.VAR: "'var'",
+    TokenType.IF: "'if'",
+    TokenType.THEN: "'then'",
+    TokenType.ELSE: "'else'",
+    TokenType.WHILE: "'while'",
+    TokenType.DO: "'do'",
+    TokenType.FOR: "'for'",
+    TokenType.IN: "'in'",
+    TokenType.MATCH: "'match'",
+    TokenType.WITH: "'with'",
+    TokenType.RETURN: "'return'",
+    TokenType.AND: "'and'",
+    TokenType.OR: "'or'",
+    TokenType.NOT: "'not'",
+    TokenType.TYPE: "'type'",
+    TokenType.REQUIRES: "'requires'",
+    TokenType.ENSURES: "'ensures'",
+    TokenType.EXAMPLE: "'example'",
+    TokenType.REF: "'ref'",
+    TokenType.FN: "'fn'",
+    TokenType.WHERE: "'where'",
+    TokenType.IMPORT: "'import'",
+    TokenType.BREAK: "'break'",
+    TokenType.CONTINUE: "'continue'",
+    TokenType.TRY: "'try'",
+    TokenType.CATCH: "'catch'",
+    TokenType.THROW: "'throw'",
+    TokenType.TRAIT: "'trait'",
+    TokenType.IMPL: "'impl'",
+    TokenType.ASYNC: "'async'",
+    TokenType.AWAIT: "'await'",
+    TokenType.TEST: "'test'",
+    TokenType.ASSERT: "'assert'",
+    TokenType.EXPORT: "'export'",
+    TokenType.PLUS: "'+'",
+    TokenType.MINUS: "'-'",
+    TokenType.STAR: "'*'",
+    TokenType.SLASH: "'/'",
+    TokenType.PERCENT: "'%'",
+    TokenType.EQ: "'=='",
+    TokenType.NEQ: "'!='",
+    TokenType.LT: "'<'",
+    TokenType.GT: "'>'",
+    TokenType.LTE: "'<='",
+    TokenType.GTE: "'>='",
+    TokenType.ASSIGN: "'='",
+    TokenType.ARROW: "'->'",
+    TokenType.PIPE: "'|>'",
+    TokenType.BAR: "'|'",
+    TokenType.DOUBLESTAR: "'**'",
+    TokenType.AMPERSAND: "'&'",
+    TokenType.CARET: "'^'",
+    TokenType.TILDE: "'~'",
+    TokenType.LSHIFT: "'<<'",
+    TokenType.RSHIFT: "'>>'",
+    TokenType.LPAREN: "'('",
+    TokenType.RPAREN: "')'",
+    TokenType.LBRACKET: "'['",
+    TokenType.RBRACKET: "']'",
+    TokenType.LBRACE: "'{'",
+    TokenType.RBRACE: "'}'",
+    TokenType.COMMA: "','",
+    TokenType.COLON: "':'",
+    TokenType.SEMICOLON: "';'",
+    TokenType.DOT: "'.'",
+    TokenType.UNDERSCORE: "'_'",
+    TokenType.QUESTION: "'?'",
+    TokenType.AT: "'@'",
+    TokenType.NEWLINE: "newline",
+    TokenType.EOF: "end of file",
+    TokenType.COMMENT: "comment",
+}
+
+
 def token_type_to_str(tt: TokenType) -> str:
     """Convert token type to human-readable string for error messages."""
-    names = {
-        TokenType.INTEGER: "integer",
-        TokenType.FLOAT: "float",
-        TokenType.STRING: "string",
-        TokenType.FSTRING: "f-string",
-        TokenType.TRUE: "'true'",
-        TokenType.FALSE: "'false'",
-        TokenType.IDENTIFIER: "identifier",
-        TokenType.TYPE_IDENTIFIER: "type name",
-        TokenType.FUNC: "'func'",
-        TokenType.END: "'end'",
-        TokenType.LET: "'let'",
-        TokenType.VAR: "'var'",
-        TokenType.IF: "'if'",
-        TokenType.THEN: "'then'",
-        TokenType.ELSE: "'else'",
-        TokenType.WHILE: "'while'",
-        TokenType.DO: "'do'",
-        TokenType.FOR: "'for'",
-        TokenType.IN: "'in'",
-        TokenType.MATCH: "'match'",
-        TokenType.WITH: "'with'",
-        TokenType.RETURN: "'return'",
-        TokenType.AND: "'and'",
-        TokenType.OR: "'or'",
-        TokenType.NOT: "'not'",
-        TokenType.TYPE: "'type'",
-        TokenType.REQUIRES: "'requires'",
-        TokenType.ENSURES: "'ensures'",
-        TokenType.EXAMPLE: "'example'",
-        TokenType.REF: "'ref'",
-        TokenType.FN: "'fn'",
-        TokenType.WHERE: "'where'",
-        TokenType.IMPORT: "'import'",
-        TokenType.BREAK: "'break'",
-        TokenType.CONTINUE: "'continue'",
-        TokenType.TRY: "'try'",
-        TokenType.CATCH: "'catch'",
-        TokenType.THROW: "'throw'",
-        TokenType.TRAIT: "'trait'",
-        TokenType.IMPL: "'impl'",
-        TokenType.ASYNC: "'async'",
-        TokenType.AWAIT: "'await'",
-        TokenType.TEST: "'test'",
-        TokenType.ASSERT: "'assert'",
-        TokenType.EXPORT: "'export'",
-        TokenType.PLUS: "'+'",
-        TokenType.MINUS: "'-'",
-        TokenType.STAR: "'*'",
-        TokenType.SLASH: "'/'",
-        TokenType.PERCENT: "'%'",
-        TokenType.EQ: "'=='",
-        TokenType.NEQ: "'!='",
-        TokenType.LT: "'<'",
-        TokenType.GT: "'>'",
-        TokenType.LTE: "'<='",
-        TokenType.GTE: "'>='",
-        TokenType.ASSIGN: "'='",
-        TokenType.ARROW: "'->'",
-        TokenType.PIPE: "'|>'",
-        TokenType.BAR: "'|'",
-        TokenType.DOUBLESTAR: "'**'",
-        TokenType.AMPERSAND: "'&'",
-        TokenType.CARET: "'^'",
-        TokenType.TILDE: "'~'",
-        TokenType.LSHIFT: "'<<'",
-        TokenType.RSHIFT: "'>>'",
-        TokenType.LPAREN: "'('",
-        TokenType.RPAREN: "')'",
-        TokenType.LBRACKET: "'['",
-        TokenType.RBRACKET: "']'",
-        TokenType.LBRACE: "'{'",
-        TokenType.RBRACE: "'}'",
-        TokenType.COMMA: "','",
-        TokenType.COLON: "':'",
-        TokenType.SEMICOLON: "';'",
-        TokenType.DOT: "'.'",
-        TokenType.UNDERSCORE: "'_'",
-        TokenType.QUESTION: "'?'",
-        TokenType.AT: "'@'",
-        TokenType.NEWLINE: "newline",
-        TokenType.EOF: "end of file",
-        TokenType.COMMENT: "comment",
-    }
-    return names.get(tt, tt.name)
+    return _TOKEN_TYPE_NAMES.get(tt, tt.name)

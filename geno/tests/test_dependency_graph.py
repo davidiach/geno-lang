@@ -644,14 +644,14 @@ class TestParseCache:
         )
 
         parse_count = 0
-        original_parse = dependency_graph._parse_module
+        original_parse = dependency_graph._parse_module_source
 
-        def counting_parse(path):
+        def counting_parse(source, path):
             nonlocal parse_count
             parse_count += 1
-            return original_parse(path)
+            return original_parse(source, path)
 
-        monkeypatch.setattr(dependency_graph, "_parse_module", counting_parse)
+        monkeypatch.setattr(dependency_graph, "_parse_module_source", counting_parse)
 
         DependencyGraph.resolve(ProjectGraph.discover(tmp_path))
         assert parse_count > 0, "same-size same-mtime edit should reparse"
@@ -674,14 +674,14 @@ class TestParseCache:
         )
 
         parse_count = 0
-        original_parse = dependency_graph._parse_module
+        original_parse = dependency_graph._parse_module_source
 
-        def counting_parse(path):
+        def counting_parse(source, path):
             nonlocal parse_count
             parse_count += 1
-            return original_parse(path)
+            return original_parse(source, path)
 
-        monkeypatch.setattr(dependency_graph, "_parse_module", counting_parse)
+        monkeypatch.setattr(dependency_graph, "_parse_module_source", counting_parse)
 
         DependencyGraph.resolve(pg)
         assert parse_count > 0, "cache should miss after compiler fingerprint changes"
@@ -706,14 +706,14 @@ class TestParseCache:
         dependency_graph._PARSED_MODULE_CACHES.clear()
 
         parse_count = 0
-        original_parse = dependency_graph._parse_module
+        original_parse = dependency_graph._parse_module_source
 
-        def counting_parse(path):
+        def counting_parse(source, path):
             nonlocal parse_count
             parse_count += 1
-            return original_parse(path)
+            return original_parse(source, path)
 
-        monkeypatch.setattr(dependency_graph, "_parse_module", counting_parse)
+        monkeypatch.setattr(dependency_graph, "_parse_module_source", counting_parse)
 
         # Should still work — falls back to reparsing
         result = DependencyGraph.resolve(pg)
@@ -821,7 +821,9 @@ class TestParseCache:
             source_path=str(source_path.resolve()),
             mtime_ns=source_path.stat().st_mtime_ns,
             size=source_path.stat().st_size,
-            source_hash=dependency_graph._source_digest(source_path.read_bytes()),
+            source_hash=dependency_graph._source_digest(
+                source_path.read_text(encoding="utf-8").encode("utf-8")
+            ),
             program_payload=b"not a pickle payload",
             imports=[],
         )
@@ -835,14 +837,14 @@ class TestParseCache:
         dependency_graph._PARSED_MODULE_CACHES.clear()
 
         parse_count = 0
-        original_parse = dependency_graph._parse_module
+        original_parse = dependency_graph._parse_module_source
 
-        def counting_parse(path):
+        def counting_parse(source, path):
             nonlocal parse_count
             parse_count += 1
-            return original_parse(path)
+            return original_parse(source, path)
 
-        monkeypatch.setattr(dependency_graph, "_parse_module", counting_parse)
+        monkeypatch.setattr(dependency_graph, "_parse_module_source", counting_parse)
 
         result = DependencyGraph.resolve(pg)
         assert "A" in result.parsed
