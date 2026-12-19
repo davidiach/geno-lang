@@ -4311,8 +4311,8 @@ class TestJSHoistedUserTypeFormatting:
         source = "\n".join(lines) + "\n"
         js_code = compile_to_js(source)
         assert isinstance(js_code, str)
-        # Without hoisting, 15 levels of diamond ADTs expand 2^15 times (~MBs).
-        assert len(js_code) - len(js_compiler.JS_RUNTIME_PRELUDE) < 25_000
+        # Without hoisting, 15 levels of diamond ADTs expand 2^15 times (multi-MB).
+        assert len(js_code) - len(JS_RUNTIME_PRELUDE) < 10_000
         assert compile_and_run_js(source) == (
             "Node1(a: Leaf(x: 1), b: Leaf(x: 1))|Node1(a: Leaf(x: 1), b: Leaf(x: 1))"
         )
@@ -4321,8 +4321,6 @@ class TestJSHoistedUserTypeFormatting:
         not __import__("shutil").which("node"), reason="Node.js is not installed"
     )
     def test_cross_module_same_named_type_fallback_does_not_false_cycle(self, tmp_path):
-        import subprocess
-
         from geno.project_resolution import resolve_project_context
 
         (tmp_path / "ModA.geno").write_text(
@@ -4347,15 +4345,7 @@ class TestJSHoistedUserTypeFormatting:
         dg = resolve_project_context(str(tmp_path / "Main.geno")).dependency_graph
         TypeChecker().check_project_graph(dg)
         js_code = JSCompiler().compile_project(dg)
-        out_js = tmp_path / "out.js"
-        out_js.write_text(js_code, encoding="utf-8")
-        proc = subprocess.run(
-            ["node", str(out_js)],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
+        proc = run_node_code(js_code)
         assert proc.returncode == 0, proc.stderr
         assert proc.stdout.strip() == "WrapA(n: NodeA(x: 1))"
 
