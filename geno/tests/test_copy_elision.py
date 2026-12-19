@@ -842,3 +842,39 @@ class TestDiamondMemoizationAndASTNodeAbstractness:
         ):
             assert inspect.isabstract(base)
         assert not inspect.isabstract(ast_nodes.IntegerLiteral)
+
+    def test_recursive_diamond_visits_each_type_body_once(self, monkeypatch):
+        from geno.copy_elision import CopyElisionPlan
+        from geno.parser import parse
+        from geno.types import UserType
+
+        depth = 14
+        lines = [
+            "type Cell = Cell(n: Int)",
+            f"type T0 = Leaf(x: Int) | Back(root: T{depth})",
+        ]
+        lines.extend(
+            f"type T{i} = Node{i}(a: T{i - 1}, b: T{i - 1})"
+            for i in range(1, depth + 1)
+        )
+        lines.append(
+            '@untested("test")\nfunc main() -> Int\n'
+            "    var c = Cell(1)\n    c.n = 2\n    return c.n\nend func\n"
+        )
+        program = parse("\n".join(lines))
+        TypeChecker().check_program(program)
+        plan = CopyElisionPlan.analyze([program])
+        assert plan.has_any_value_writes
+        calls = 0
+        check_annotation = CopyElisionPlan.annotation_may_reach_mutation
+
+        def counted(self, *args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return check_annotation(self, *args, **kwargs)
+
+        monkeypatch.setattr(CopyElisionPlan, "annotation_may_reach_mutation", counted)
+        assert not plan.type_may_reach_mutation(UserType(f"T{depth}"))
+        assert not plan.type_may_reach_mutation(UserType("T0"))
+        # Two fields per node, one leaf and one edge back to the root.
+        assert calls <= 2 * depth + 2

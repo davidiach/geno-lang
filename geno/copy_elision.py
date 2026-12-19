@@ -264,7 +264,7 @@ class CopyElisionPlan:
         name: str,
         arg_count: int,
         visited: frozenset[str],
-        cycle_deps: set[str] | None,
+        seen_defs: set[str] | None,
     ) -> bool:
         defns = self.type_defs.get(name)
         if not defns:
@@ -275,12 +275,16 @@ class CopyElisionPlan:
         cached = self._typedef_reach_cache.get(name)
         if cached is not None:
             return cached
-        if name in visited:
-            if cycle_deps is not None:
-                cycle_deps.add(name)
+        # Search each definition at most once per query, even when both
+        # branches of a diamond loop back to an ancestor. A repeated node
+        # adds no new paths, but its final answer may still depend on a
+        # later field of an ancestor.
+        root = seen_defs is None
+        if seen_defs is None:
+            seen_defs = set()
+        if name in seen_defs:
             return False
-        next_visited = visited | {name}
-        sub_deps: set[str] = set()
+        seen_defs.add(name)
         for defn in defns:
             param_set = frozenset(defn.type_params)
             for variant in defn.variants:
@@ -288,16 +292,16 @@ class CopyElisionPlan:
                     if self.annotation_may_reach_mutation(
                         field_annot,
                         _type_params=param_set,
-                        _visited=next_visited,
-                        _cycle_deps=sub_deps,
+                        _visited=visited,
+                        _seen_defs=seen_defs,
                     ):
                         self._typedef_reach_cache[name] = True
                         return True
-        sub_deps.discard(name)
-        if not sub_deps:
-            self._typedef_reach_cache[name] = False
-        elif cycle_deps is not None:
-            cycle_deps.update(sub_deps)
+        if root:
+            # Only a completed negative search proves that every visited
+            # definition is safe. A positive search caches its proof path only.
+            for checked in seen_defs:
+                self._typedef_reach_cache[checked] = False
         return False
 
     def type_may_reach_mutation(
@@ -305,7 +309,7 @@ class CopyElisionPlan:
         type_: Type,
         *,
         _visited: frozenset[str] = frozenset(),
-        _cycle_deps: set[str] | None = None,
+        _seen_defs: set[str] | None = None,
     ) -> bool:
         """Return True if a value of *type_* may contain a mutated value container."""
         if not self.has_any_value_writes:
@@ -314,12 +318,12 @@ class CopyElisionPlan:
             return False
         if isinstance(type_, (AnyType, TypeVar, TypeParam)):
             return True
-        if not _visited:
+        if not _visited and _seen_defs is None:
             cached = self._type_reach_cache.get(type_)
             if cached is not None:
                 return cached
-        result = self._type_may_reach_mutation_uncached(type_, _visited, _cycle_deps)
-        if not _visited:
+        result = self._type_may_reach_mutation_uncached(type_, _visited, _seen_defs)
+        if not _visited and _seen_defs is None:
             self._type_reach_cache[type_] = result
         return result
 
@@ -327,41 +331,41 @@ class CopyElisionPlan:
         self,
         type_: Type,
         _visited: frozenset[str],
-        _cycle_deps: set[str] | None,
+        _seen_defs: set[str] | None,
     ) -> bool:
         if isinstance(type_, ListType):
             return self.has_untyped_index_writes or self.type_may_reach_mutation(
-                type_.element_type, _visited=_visited, _cycle_deps=_cycle_deps
+                type_.element_type, _visited=_visited, _seen_defs=_seen_defs
             )
         if isinstance(type_, MapType):
             return (
                 self.has_untyped_index_writes
                 or self.type_may_reach_mutation(
-                    type_.key_type, _visited=_visited, _cycle_deps=_cycle_deps
+                    type_.key_type, _visited=_visited, _seen_defs=_seen_defs
                 )
                 or self.type_may_reach_mutation(
-                    type_.value_type, _visited=_visited, _cycle_deps=_cycle_deps
+                    type_.value_type, _visited=_visited, _seen_defs=_seen_defs
                 )
             )
         if isinstance(type_, TupleType):
             return any(
                 self.type_may_reach_mutation(
-                    elem, _visited=_visited, _cycle_deps=_cycle_deps
+                    elem, _visited=_visited, _seen_defs=_seen_defs
                 )
                 for elem in type_.element_types
             )
         if isinstance(type_, OptionType):
             return self.has_unknown_field_write or self.type_may_reach_mutation(
-                type_.value_type, _visited=_visited, _cycle_deps=_cycle_deps
+                type_.value_type, _visited=_visited, _seen_defs=_seen_defs
             )
         if isinstance(type_, ResultType):
             return (
                 self.has_unknown_field_write
                 or self.type_may_reach_mutation(
-                    type_.ok_type, _visited=_visited, _cycle_deps=_cycle_deps
+                    type_.ok_type, _visited=_visited, _seen_defs=_seen_defs
                 )
                 or self.type_may_reach_mutation(
-                    type_.err_type, _visited=_visited, _cycle_deps=_cycle_deps
+                    type_.err_type, _visited=_visited, _seen_defs=_seen_defs
                 )
             )
         if isinstance(type_, UserType):
@@ -371,13 +375,13 @@ class CopyElisionPlan:
                 return True
             if any(
                 self.type_may_reach_mutation(
-                    arg, _visited=_visited, _cycle_deps=_cycle_deps
+                    arg, _visited=_visited, _seen_defs=_seen_defs
                 )
                 for arg in type_.type_args
             ):
                 return True
             return self._typedef_body_may_reach_mutation(
-                type_.name, len(type_.type_args), _visited, _cycle_deps
+                type_.name, len(type_.type_args), _visited, _seen_defs
             )
         return True
 
@@ -387,14 +391,14 @@ class CopyElisionPlan:
         *,
         _type_params: frozenset[str] = frozenset(),
         _visited: frozenset[str] = frozenset(),
-        _cycle_deps: set[str] | None = None,
+        _seen_defs: set[str] | None = None,
     ) -> bool:
         """Return True if an AST type annotation may hold a mutated value container."""
         if not self.has_any_value_writes:
             return False
         if isinstance(annot, Type):
             return self.type_may_reach_mutation(
-                annot, _visited=_visited, _cycle_deps=_cycle_deps
+                annot, _visited=_visited, _seen_defs=_seen_defs
             )
         if isinstance(annot, FunctionType):
             return False
@@ -423,7 +427,7 @@ class CopyElisionPlan:
                     alias.target_type,
                     _type_params=frozenset(alias.type_params),
                     _visited=next_visited,
-                    _cycle_deps=_cycle_deps,
+                    _seen_defs=_seen_defs,
                 ):
                     return True
                 if any(
@@ -431,7 +435,7 @@ class CopyElisionPlan:
                         arg,
                         _type_params=_type_params,
                         _visited=next_visited,
-                        _cycle_deps=_cycle_deps,
+                        _seen_defs=_seen_defs,
                     )
                     for arg in annot.type_params
                 ):
@@ -445,7 +449,7 @@ class CopyElisionPlan:
                 annot.type_params[0],
                 _type_params=_type_params,
                 _visited=_visited,
-                _cycle_deps=_cycle_deps,
+                _seen_defs=_seen_defs,
             )
         if name == "Map":
             if self.has_untyped_index_writes or len(annot.type_params) != 2:
@@ -455,7 +459,7 @@ class CopyElisionPlan:
                     arg,
                     _type_params=_type_params,
                     _visited=_visited,
-                    _cycle_deps=_cycle_deps,
+                    _seen_defs=_seen_defs,
                 )
                 for arg in annot.type_params
             )
@@ -467,7 +471,7 @@ class CopyElisionPlan:
                     arg,
                     _type_params=_type_params,
                     _visited=_visited,
-                    _cycle_deps=_cycle_deps,
+                    _seen_defs=_seen_defs,
                 )
                 for arg in annot.type_params
             )
@@ -479,7 +483,7 @@ class CopyElisionPlan:
                     arg,
                     _type_params=_type_params,
                     _visited=_visited,
-                    _cycle_deps=_cycle_deps,
+                    _seen_defs=_seen_defs,
                 )
                 for arg in annot.type_params
             )
@@ -490,13 +494,13 @@ class CopyElisionPlan:
                 arg,
                 _type_params=_type_params,
                 _visited=_visited,
-                _cycle_deps=_cycle_deps,
+                _seen_defs=_seen_defs,
             )
             for arg in annot.type_params
         ):
             return True
         return self._typedef_body_may_reach_mutation(
-            name, len(annot.type_params), _visited, _cycle_deps
+            name, len(annot.type_params), _visited, _seen_defs
         )
 
     def is_fresh_alias_free(self, expr: Expression) -> bool:
