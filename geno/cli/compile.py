@@ -22,13 +22,20 @@ def compile_file(
     profile: str | None = None,
 ):
     """Compile a Geno source file or project to Python or JavaScript."""
-    from ..compiler import CompileError
+    BackendCompileError: type[Exception]
+    if target == "js":
+        from ..js_compiler import JSCompileError
+
+        BackendCompileError = JSCompileError
+    else:
+        from ..compiler import CompileError
+
+        BackendCompileError = CompileError
     from ..dependency_graph import (
         CircularDependencyError,
         DependencyGraphError,
         NameCollisionError,
     )
-    from ..js_compiler import JSCompileError
     from ..lexer import LexerError
     from ..parser import ParseError, ParseErrors
     from ..project_graph import ProjectGraphError
@@ -160,7 +167,7 @@ def compile_file(
     except ManifestTargetError as e:
         print(f"Manifest Error: {e}", file=sys.stderr)
         sys.exit(1)
-    except (CompileError, JSCompileError) as e:
+    except BackendCompileError as e:
         print(f"Compile Error: {e}", file=sys.stderr)
         sys.exit(1)
     except ValueError as e:

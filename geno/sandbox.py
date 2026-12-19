@@ -2885,6 +2885,9 @@ def main():
                 frontend_error_tags as _frontend_error_tags,
                 preload_isolated_capability_support as _preload_isolated_support,
             )
+            from geno.compiler import (
+                _stripped_runtime_prelude as _trusted_stripped_prelude,
+            )
             _preload_process_run_support()
     except BaseException as exc:
         _detail = str(exc) or type(exc).__name__
@@ -3273,6 +3276,21 @@ def main():
         config["trusted_prelude_line_count"] = _prepared[
             "trusted_prelude_line_count"
         ]
+        # Mirror _frame_prelude_blob: when the compiled output starts with the
+        # exact canonical prelude from the trusted package, compile it directly
+        # without materializing ~8.6k lines of Python AST nodes, and validate
+        # 100% of the tail with trusted_prelude_line_count = 0.
+        _canonical_prelude = _trusted_stripped_prelude()
+        if (
+            _prelude_blob_code is None
+            and _canonical_prelude
+            and code.startswith(_canonical_prelude)
+        ):
+            _prelude_blob_code = compile(
+                _canonical_prelude, "<geno-runtime-prelude>", "exec"
+            )
+            code = code[len(_canonical_prelude):]
+            config["trusted_prelude_line_count"] = 0
 
         config["runtime_capabilities"] = _prepared["runtime_capabilities"]
 
@@ -4228,19 +4246,13 @@ _WORKER_AST_BLOCKED_BUILTINS = frozenset(
 )
 
 
-def _reject_dangerous_dunders(code: str) -> None:
-    """Reject class definitions containing dangerous dunder overrides.
-
-    Dunders in ``_DANGEROUS_DUNDERS`` are called by Python's class machinery
-    at the C level, bypassing the sandbox's ``safe_getattr`` wrapper.  This
-    mirrors the identical check in the process sandbox worker.
-
-    Raises :class:`SecurityViolation` if a dangerous dunder is found.
-    """
+@lru_cache(maxsize=4)
+def _cached_dangerous_dunder_error(code: str) -> str | None:
+    """Return a SecurityViolation message if *code* defines a dangerous dunder."""
     try:
         tree = ast.parse(code)
     except SyntaxError as exc:
-        raise SecurityViolation(f"Invalid Python syntax: {exc}") from exc
+        return f"Invalid Python syntax: {exc}"
 
     for node in ast.walk(tree):
         if not isinstance(node, ast.ClassDef):
@@ -4260,10 +4272,39 @@ def _reject_dangerous_dunders(code: str) -> None:
                 if child.target.id in _DANGEROUS_DUNDERS:
                     dangerous_name = child.target.id
             if dangerous_name:
-                raise SecurityViolation(
+                return (
                     f"Class '{node.name}' defines {dangerous_name} "
                     f"which is not allowed (bypasses sandbox attribute controls)"
                 )
+    return None
+
+
+def _reject_dangerous_dunders(code: str) -> None:
+    """Reject class definitions containing dangerous dunder overrides.
+
+    Dunders in ``_DANGEROUS_DUNDERS`` are called by Python's class machinery
+    at the C level, bypassing the sandbox's ``safe_getattr`` wrapper.  This
+    mirrors the identical check in the process sandbox worker.
+
+    Raises :class:`SecurityViolation` if a dangerous dunder is found.
+    """
+    from .compiler import _stripped_runtime_prelude
+
+    prefix = _stripped_runtime_prelude()
+    if prefix and code.startswith(prefix):
+        prefix_err = _cached_dangerous_dunder_error(prefix)
+        if prefix_err is not None:
+            raise SecurityViolation(prefix_err)
+        tail = code[len(prefix) :]
+        if not tail:
+            return
+        tail_err = _cached_dangerous_dunder_error(tail)
+        if tail_err is not None:
+            raise SecurityViolation(tail_err)
+        return
+    err = _cached_dangerous_dunder_error(code)
+    if err is not None:
+        raise SecurityViolation(err)
 
 
 @lru_cache(maxsize=8)

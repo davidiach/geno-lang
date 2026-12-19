@@ -5,11 +5,12 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
-from typing import TextIO
+from typing import TYPE_CHECKING, TextIO
 
-from ..diagnostics import Diagnostic, ErrorCode, error_parts
-from ..tokens import SourceLocation
 from ..version_support import is_supported_python, unsupported_python_message
+
+if TYPE_CHECKING:
+    from ..diagnostics import Diagnostic
 
 
 def _format_source_snippet(location) -> str:
@@ -36,6 +37,8 @@ def _format_error(label: str, error) -> str:
     error's structured location and message, never its ``str()``, which may
     already carry a phase label of its own (type errors do).
     """
+    from ..diagnostics import error_parts
+
     lines = []
     for err in getattr(error, "errors", None) or [error]:
         fix_notes = "".join(
@@ -145,6 +148,7 @@ def runtime_report_lines(
         snippet_location,
         stack_of,
     )
+    from ..tokens import SourceLocation
 
     message = getattr(error, "message", None)
     if not isinstance(message, str):
@@ -197,6 +201,8 @@ def _emit_unsupported_python_error(
         import json as json_mod
 
         if command == "run":
+            from ..diagnostics import ErrorCode
+
             print(
                 json_mod.dumps(
                     {
