@@ -336,3 +336,20 @@ class TestLspQuickFixHelpers:
 
         assert inside is False
         assert state == (False, False)
+
+
+def test_bounded_dict_order_insensitive_equality_and_negative_maxsize():
+    from geno.lsp_cache import BoundedDict
+
+    a = BoundedDict(4)
+    a["x"] = 1
+    a["y"] = 2
+    b = BoundedDict(4)
+    b["y"] = 2
+    b["x"] = 1
+    assert a == b
+    assert a._order == ["x", "y"]
+
+    neg = BoundedDict(-1)
+    neg["k"] = 1
+    assert len(neg) == 0

@@ -526,3 +526,22 @@ def test_a_redeclared_name_is_owned_only_if_every_declaration_is_fresh(
     func_type = checker.global_env.lookup("f")
     assert isinstance(func_type, FuncType)
     assert func_type.effects == effects
+
+
+def test_sibling_expression_warnings_report_in_source_order():
+    source = (
+        '@untested("test")\n'
+        "func f() -> Int\n"
+        "    var x: Int = 1\n"
+        "    let a = (fn() do\n"
+        "        var x: Int = 2\n"
+        "        return x\n"
+        "    end fn)() + (fn() do\n"
+        "        var x: Int = 3\n"
+        "        return x\n"
+        "    end fn)()\n"
+        "    return a + x\n"
+        "end func\n"
+    )
+    warnings = _warnings(source)
+    assert [w.location.line for w in warnings] == [5, 8]
