@@ -8,40 +8,54 @@ from collections.abc import Iterable
 from typing import Any, Hashable
 
 
-class BoundedDict(OrderedDict[Any, Any]):
-    """Dict with a max-size cap; evicts least-recently-used entries on insert."""
+class BoundedDict(dict[Any, Any]):
+    """A bounded dict with constant-time least-recently-used eviction.
+
+    Keep recency separate so reads never reorder or invalidate dict iterators.
+    """
 
     def __init__(self, maxsize: int) -> None:
         super().__init__()
-        self._maxsize = maxsize
+        self._maxsize = max(0, maxsize)
+        self._recency: OrderedDict[Any, None] = OrderedDict()
         self._lock = threading.RLock()
 
     def __getitem__(self, key: Any) -> Any:
         with self._lock:
             value = super().__getitem__(key)
-            self.move_to_end(key)
+            self._recency.move_to_end(key)
             return value
 
     def __setitem__(self, key: Any, value: Any) -> None:
         with self._lock:
-            exists = key in self
             super().__setitem__(key, value)
-            if exists:
-                self.move_to_end(key)
-            while len(self) > self._maxsize and self:
-                self.popitem(last=False)
+            self._recency[key] = None
+            self._recency.move_to_end(key)
+            if len(self) > self._maxsize:
+                oldest, _ = self._recency.popitem(last=False)
+                super().__delitem__(oldest)
 
     def __delitem__(self, key: Any) -> None:
         with self._lock:
             super().__delitem__(key)
+            del self._recency[key]
 
     def pop(self, key: Any, *args: Any) -> Any:
         with self._lock:
-            return super().pop(key, *args)
+            result = super().pop(key, *args)
+            self._recency.pop(key, None)
+            return result
+
+    def popitem(self) -> tuple[Any, Any]:
+        with self._lock:
+            key, value = super().popitem()
+            del self._recency[key]
+            return key, value
 
     def clear(self) -> None:
         with self._lock:
             super().clear()
+            self._recency.clear()
 
     def get(self, key: Any, default: Any = None) -> Any:
         with self._lock:
@@ -49,17 +63,32 @@ class BoundedDict(OrderedDict[Any, Any]):
                 return self[key]
             return default
 
-    def __eq__(self, other: object) -> bool:
-        return dict.__eq__(self, other)
+    # dict's bulk operations bypass __setitem__ on subclasses.
+    def setdefault(self, key: Any, default: Any = None) -> Any:
+        with self._lock:
+            if key in self:
+                return self[key]
+            self[key] = default
+            return default
 
-    def __ne__(self, other: object) -> bool:
-        return dict.__ne__(self, other)
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        with self._lock:
+            for key, value in dict(*args, **kwargs).items():
+                self[key] = value
+
+    def __or__(self, other: Any, /) -> dict[Any, Any]:
+        with self._lock:
+            return super().__or__(other)
+
+    def __ior__(self, other: Any, /) -> BoundedDict:
+        self.update(other)
+        return self
 
     @property
     def _order(self) -> list[Any]:
         """Snapshot of keys in LRU-to-MRU order."""
         with self._lock:
-            return list(self.keys())
+            return list(self._recency)
 
 
 def project_view_cache_key(

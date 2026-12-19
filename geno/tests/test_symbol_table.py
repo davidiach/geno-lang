@@ -442,3 +442,31 @@ class TestBlockScopes:
         assert len(table.refs_for_def(x_def)) == 2
         assert table.ref_at("test.geno", 4, 5) is extra
         assert table.symbol_at("test.geno", 4, 5, name="x") is x_def
+
+
+def test_indexed_lookups_follow_replacements_and_removals():
+    table = SymbolTable()
+    old = SymbolDef("a", SourceLocation(1, 1, "m"), "variable")
+    new = SymbolDef("b", SourceLocation(3, 1, "m"), "variable")
+    old_ref = SymbolRef("a", SourceLocation(2, 1, "m"), old)
+    new_ref = SymbolRef("b", SourceLocation(4, 1, "m"), new)
+    table.definitions.append(old)
+    table.add_reference(old_ref)
+    assert table.def_at("m", 1, 1) == old
+    assert table.refs_for_def(old) == [old_ref]
+    table.definitions[0] = new
+    table.references[:] = [new_ref]
+    assert table.def_at("m", 1, 1) is None
+    assert table.def_at("m", 3, 1) == new
+    assert table.refs_for_def(old) == []
+    assert table.ref_at("m", 4, 1) == new_ref
+    table.add_reference(new_ref)
+    assert table.refs_for_def(new) == [new_ref]
+    table.references.pop()
+    table.add_reference(old_ref)
+    assert table.refs_for_def(old) == [old_ref]
+    assert table.refs_for_def(new) == []
+    table.references = [new_ref]
+    assert table.refs_for_def(new) == [new_ref]
+    table.references[0] = old_ref
+    assert table.refs_for_def(new) == []
