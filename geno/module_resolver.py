@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping, cast
 
@@ -76,6 +76,7 @@ class ResolvedModuleSource:
     is_dependency: bool = False
     package_name: str | None = None
     graph_name: str | None = None
+    parsed: Program | None = field(default=None, compare=False, repr=False, hash=False)
 
     @property
     def graph_key(self) -> str:
@@ -292,6 +293,16 @@ def _resolve_imports(
                 if override_source is not None
                 else resolved_file.read_text(encoding="utf-8")
             )
+            # Parse the module to find its transitive imports
+            # Use the resolved file's directory as base_dir so dependency-internal
+            # imports resolve relative to the dependency, not the caller's project
+            if override_source is None:
+                from .dependency_graph import _get_parsed_module_cache
+
+                mod_program, _ = _get_parsed_module_cache().load_or_parse(resolved_file)
+            else:
+                tokens = Lexer(source, str(file_path)).tokenize()
+                mod_program = Parser(tokens, source).parse_program()
             modules[storage_key] = ResolvedModuleSource(
                 module_name=declared_file.module_name if declared_file else name,
                 path=resolved_file,
@@ -299,13 +310,8 @@ def _resolve_imports(
                 is_dependency=package_name is not None,
                 package_name=package_name,
                 graph_name=graph_name,
+                parsed=mod_program,
             )
-
-            # Parse the module to find its transitive imports
-            # Use the resolved file's directory as base_dir so dependency-internal
-            # imports resolve relative to the dependency, not the caller's project
-            tokens = Lexer(source, str(file_path)).tokenize()
-            mod_program = Parser(tokens, source).parse_program()
             mod_base_dir = resolved_file.parent
             pending.append((iter(mod_program.definitions), mod_base_dir, storage_key))
 

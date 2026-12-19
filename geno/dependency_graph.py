@@ -425,6 +425,8 @@ class DependencyGraph:
         cls,
         project: ProjectGraph,
         source_overrides: Mapping[Path, str] | None = None,
+        *,
+        _preparsed: Mapping[Path, Program] | None = None,
     ) -> DependencyGraph:
         """Build and validate the dependency graph from a ProjectGraph.
 
@@ -453,7 +455,12 @@ class DependencyGraph:
             resolved_path = resolved_file.path.resolve()
             override_source = overrides.get(resolved_path)
             if override_source is None:
-                program, imports = parse_cache.load_or_parse(resolved_file.path)
+                cached_program = _preparsed.get(resolved_path) if _preparsed else None
+                if cached_program is not None:
+                    program = cached_program
+                    imports = _extract_imports(program)
+                else:
+                    program, imports = parse_cache.load_or_parse(resolved_file.path)
                 source_text = resolved_file.path.read_text(encoding="utf-8")
             else:
                 source_text = override_source

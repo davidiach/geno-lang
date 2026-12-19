@@ -10,14 +10,35 @@ from collections.abc import Sequence
 from typing import Iterator
 
 from .diagnostics import ErrorCode, Fix, TextEdit, replace_fix
-from .tokens import KEYWORDS, SourceLocation, Token, TokenType
+from .tokens import (
+    KEYWORDS,
+    SourceLocation,
+    Token,
+    TokenType,
+    _make_location,
+    _make_token,
+)
 
 _WHITESPACE = " \t\r\n"
+_WS_RE = re.compile(r"[ \t\r\n]+")
+_PLAIN_STRING_RE = re.compile(r'[^"\\\n\x00]*')
+_DEC_DIGITS_RE = re.compile(r"[0-9]+")
 _STRING_ESCAPE_MAP = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", '"': '"'}
 _NUMBER_RE = re.compile(
     r"0[xX][0-9A-Fa-f_]+|0[bB][01_]+|0[oO][0-7_]+|[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9_]+)?"
 )
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_TWO_CHAR_TOKENS: dict[str, TokenType] = {
+    "->": TokenType.ARROW,
+    "|>": TokenType.PIPE,
+    "==": TokenType.EQ,
+    "!=": TokenType.NEQ,
+    "**": TokenType.DOUBLESTAR,
+    "<<": TokenType.LSHIFT,
+    "<=": TokenType.LTE,
+    ">>": TokenType.RSHIFT,
+    ">=": TokenType.GTE,
+}
 _RADIX_SPECS: dict[str, tuple[int, str, str]] = {
     "x": (16, "0123456789abcdefABCDEF", "hexadecimal"),
     "b": (2, "01", "binary"),
@@ -376,7 +397,7 @@ class Lexer:
 
     def _current_location(self) -> SourceLocation:
         """Get the current source location."""
-        return SourceLocation(self.line, self.column, self.filename)
+        return _make_location(self.line, self.column, self.filename)
 
     def _peek(self, offset: int = 0) -> str:
         """Look at a character without consuming it."""
@@ -400,16 +421,36 @@ class Lexer:
 
     def _read_string(self) -> Token:
         """Read a string literal."""
-        start_loc = self._current_location()
-        self._advance()  # consume opening quote
+        source = self.source
+        source_len = self._source_len
+        start_pos = self.pos
+        line = self.line
+        column = self.column
+        start_loc = _make_location(line, column, self.filename)
+        body_start = start_pos + 1
 
         # Check for multi-line string """
-        if self._peek() == '"' and self._peek(1) == '"':
-            self._advance()
-            self._advance()
+        if (
+            body_start + 1 < source_len
+            and source[body_start] == '"'
+            and source[body_start + 1] == '"'
+        ):
+            self.pos = body_start + 2
+            self.column = column + 3
             return self._read_multiline_string(start_loc)
 
-        chars: list[str] = []
+        # Fast path for single-line strings without escape sequences.
+        plain = _PLAIN_STRING_RE.match(source, body_start)
+        assert plain is not None
+        end = plain.end()
+        if end < source_len and source[end] == '"':
+            self.pos = end + 1
+            self.column = column + (end + 1 - start_pos)
+            return _make_token(TokenType.STRING, source[body_start:end], start_loc)
+
+        self.pos = end
+        self.column = column + (end - start_pos)
+        chars: list[str] = [source[body_start:end]] if end > body_start else []
         while True:
             char = self._peek()
             if char == "\0" or char == "\n":
@@ -435,22 +476,25 @@ class Lexer:
             else:
                 chars.append(self._advance())
 
-        return Token(TokenType.STRING, "".join(chars), start_loc)
+        return _make_token(TokenType.STRING, "".join(chars), start_loc)
 
     def _read_multiline_string(self, start_loc: SourceLocation) -> Token:
         """Read a multi-line string literal enclosed in triple quotes."""
-        chars: list[str] = []
-        while True:
-            if self._peek() == "\0":
-                raise LexerError("Unterminated multi-line string", start_loc)
-            if self._peek() == '"' and self._peek(1) == '"' and self._peek(2) == '"':
-                self._advance()
-                self._advance()
-                self._advance()
-                break
-            chars.append(self._advance())
-
-        return Token(TokenType.STRING, "".join(chars), start_loc)
+        source = self.source
+        body_start = self.pos
+        end = source.find('"""', body_start)
+        nul = source.find("\0", body_start, None if end == -1 else end)
+        if end == -1 or nul != -1:
+            raise LexerError("Unterminated multi-line string", start_loc)
+        value = source[body_start:end]
+        newlines = value.count("\n")
+        if newlines:
+            self.line += newlines
+            self.column = (end - (body_start + value.rfind("\n"))) + 3
+        else:
+            self.column += (end - body_start) + 3
+        self.pos = end + 3
+        return _make_token(TokenType.STRING, value, start_loc)
 
     def _read_fstring(self) -> Token:
         """Read an f-string literal: f"text {expr} text".
@@ -585,11 +629,21 @@ class Lexer:
         source = self.source
         source_len = self._source_len
         filename = self.filename
+        ws_match = _WS_RE.match
         identifier_match = _IDENTIFIER_RE.match
+        dec_digits_match = _DEC_DIGITS_RE.match
         keyword_get = KEYWORDS.get
-        single_char_tokens = _SINGLE_CHAR_TOKENS
-        token_cls = Token
-        source_location_cls = SourceLocation
+        single_char_get = _SINGLE_CHAR_TOKENS.get
+        two_char_get = _TWO_CHAR_TOKENS.get
+        foreign_get = _FOREIGN_OPERATORS.get
+        make_token = _make_token
+        make_location = _make_location
+        tt_ident = TokenType.IDENTIFIER
+        tt_type_ident = TokenType.TYPE_IDENTIFIER
+        tt_underscore = TokenType.UNDERSCORE
+        tt_integer = TokenType.INTEGER
+        tt_import = TokenType.IMPORT
+        tt_eof = TokenType.EOF
         pos = self.pos
         line = self.line
         column = self.column
@@ -599,78 +653,56 @@ class Lexer:
 
         while pos < source_len:
             char = source[pos]
-            while char == " " or char == "\t" or char == "\r" or char == "\n":
-                if char == "\n":
-                    line += 1
-                    column = 1
+            if char == " " or char == "\n" or char == "\t" or char == "\r":
+                ws = ws_match(source, pos)
+                assert ws is not None
+                end = ws.end()
+                newlines = source.count("\n", pos, end)
+                if newlines:
+                    line += newlines
+                    column = end - source.rfind("\n", pos, end)
                 else:
-                    column += 1
-                pos += 1
+                    column += end - pos
+                pos = end
                 if pos >= source_len:
-                    self.pos = pos
-                    self.line = line
-                    self.column = column
-                    append_token(
-                        token_cls(
-                            TokenType.EOF,
-                            None,
-                            source_location_cls(line, column, filename),
-                        )
-                    )
-                    return tokens
+                    break
                 char = source[pos]
 
-            next_pos = pos + 1
-            next_char = source[next_pos] if next_pos < source_len else "\0"
+            # Identifiers and keywords (most common token kind).
+            if ("a" <= char <= "z") or ("A" <= char <= "Z") or char == "_":
+                if char == "f" and pos + 1 < source_len and source[pos + 1] == '"':
+                    if source.startswith('f"""', pos):
+                        raise LexerError(
+                            "Triple-quoted f-strings are not supported",
+                            make_location(line, column, filename),
+                        )
+                    self.pos = pos + 1
+                    self.line = line
+                    self.column = column + 1
+                    append_token(read_fstring())
+                    pos = self.pos
+                    line = self.line
+                    column = self.column
+                    continue
+                match = identifier_match(source, pos)
+                assert match is not None
+                name = match.group(0)
+                start_loc = make_location(line, column, filename)
+                end = match.end()
+                column += end - pos
+                pos = end
 
-            # Skip comments.
-            if char == "/" and next_char == "/":
-                newline_pos = source.find("\n", next_pos + 1)
-                if newline_pos == -1:
-                    column += source_len - pos
-                    pos = source_len
-                    break
-                column += newline_pos - pos
-                pos = newline_pos
-                continue
-            if char == "/" and next_char == "*":
-                start_loc = source_location_cls(line, column, filename)
-                pos += 2
-                column += 2
-                while True:
-                    if pos >= source_len:
-                        raise LexerError("Unterminated block comment", start_loc)
-                    char = source[pos]
-                    if char == "*" and pos + 1 < source_len and source[pos + 1] == "/":
-                        pos += 2
-                        column += 2
-                        break
-                    if char == "\n":
-                        line += 1
-                        column = 1
-                        pos += 1
-                    else:
-                        pos += 1
-                        column += 1
-                continue
-
-            start_loc = source_location_cls(line, column, filename)
-
-            # F-string literals: f"...".  Multiline f-strings are not part of
-            # Geno's grammar; without this guard, f"""...""" was tokenized as
-            # an empty f-string followed by an unrelated string literal.
-            if char == "f" and next_char == '"':
-                if source.startswith('f"""', pos):
-                    raise LexerError(
-                        "Triple-quoted f-strings are not supported", start_loc
-                    )
-                self.pos = pos + 1
-                self.line = line
-                self.column = column + 1
-                append_token(read_fstring())
-                pos = self.pos
-                line = self.line
-                column = self.column
+                keyword_type = keyword_get(name)
+                if keyword_type is not None:
+                    append_token(make_token(keyword_type, name, start_loc))
+                elif "a" <= char <= "z":
+                    append_token(make_token(tt_ident, name, start_loc))
+                elif name == "_":
+                    append_token(make_token(tt_underscore, name, start_loc))
+                elif "A" <= char <= "Z":
+                    append_token(make_token(tt_type_ident, name, start_loc))
+                else:
+                    append_token(make_token(tt_ident, name, start_loc))
                 continue
 
             # String literals.
@@ -686,8 +718,29 @@ class Lexer:
 
             # Numbers.
             if "0" <= char <= "9":
+                dmatch = dec_digits_match(source, pos)
+                assert dmatch is not None
+                dend = dmatch.end()
+                nlen = dend - pos
+                nxt = source[dend] if dend < source_len else ""
+                if (
+                    nlen <= 1000
+                    and nxt != "."
+                    and nxt != "_"
+                    and not ("a" <= nxt <= "z" or "A" <= nxt <= "Z")
+                ):
+                    append_token(
+                        make_token(
+                            tt_integer,
+                            int(source[pos:dend]),
+                            make_location(line, column, filename),
+                        )
+                    )
+                    column += nlen
+                    pos = dend
+                    continue
                 start_pos = pos
-                follows_import = bool(tokens) and tokens[-1].type is TokenType.IMPORT
+                follows_import = bool(tokens) and tokens[-1].type is tt_import
                 num_token, pos = _scan_numeric_literal(
                     source,
                     source_len,
@@ -701,99 +754,77 @@ class Lexer:
                 column += pos - start_pos
                 continue
 
-            # Identifiers and keywords.
-            if ("a" <= char <= "z") or ("A" <= char <= "Z") or char == "_":
-                match = identifier_match(source, pos)
-                assert match is not None
-                name = match.group(0)
-                start_pos = pos
-                pos = match.end()
-                column += pos - start_pos
+            next_pos = pos + 1
+            # Comments.
+            if char == "/" and next_pos < source_len:
+                next_char = source[next_pos]
+                if next_char == "/":
+                    newline_pos = source.find("\n", next_pos + 1)
+                    if newline_pos == -1:
+                        column += source_len - pos
+                        pos = source_len
+                        break
+                    column += newline_pos - pos
+                    pos = newline_pos
+                    continue
+                if next_char == "*":
+                    start_loc = make_location(line, column, filename)
+                    close = source.find("*/", pos + 2)
+                    if close == -1:
+                        raise LexerError("Unterminated block comment", start_loc)
+                    newlines = source.count("\n", pos + 2, close)
+                    if newlines:
+                        line += newlines
+                        column = (close - source.rfind("\n", pos + 2, close)) + 2
+                    else:
+                        column += (close - pos) + 2
+                    pos = close + 2
+                    continue
 
-                keyword_type = keyword_get(name)
-                if keyword_type is not None:
-                    append_token(token_cls(keyword_type, name, start_loc))
-                elif name == "_":
-                    append_token(token_cls(TokenType.UNDERSCORE, name, start_loc))
-                elif "A" <= name[0] <= "Z":
-                    append_token(token_cls(TokenType.TYPE_IDENTIFIER, name, start_loc))
-                else:
-                    append_token(token_cls(TokenType.IDENTIFIER, name, start_loc))
-                continue
+            # Two-character operators and delimiters.
+            if next_pos < source_len:
+                two_text = source[pos : pos + 2]
+                two_type = two_char_get(two_text)
+                if two_type is not None:
+                    append_token(
+                        make_token(
+                            two_type, two_text, make_location(line, column, filename)
+                        )
+                    )
+                    pos += 2
+                    column += 2
+                    continue
 
-            # Operators and delimiters.
-            if char == "-" and next_char == ">":
-                pos += 2
-                column += 2
-                append_token(token_cls(TokenType.ARROW, "->", start_loc))
-                continue
-            if char == "|" and next_char == ">":
-                pos += 2
-                column += 2
-                append_token(token_cls(TokenType.PIPE, "|>", start_loc))
-                continue
-            if char == "=" and next_char == "=":
-                pos += 2
-                column += 2
-                append_token(token_cls(TokenType.EQ, "==", start_loc))
-                continue
-            if char == "!" and next_char == "=":
-                pos += 2
-                column += 2
-                append_token(token_cls(TokenType.NEQ, "!=", start_loc))
-                continue
-            if char == "*" and next_char == "*":
-                pos += 2
-                column += 2
-                append_token(token_cls(TokenType.DOUBLESTAR, "**", start_loc))
-                continue
-            if char == "<" and next_char == "<":
-                pos += 2
-                column += 2
-                append_token(token_cls(TokenType.LSHIFT, "<<", start_loc))
-                continue
-            if char == "<" and next_char == "=":
-                pos += 2
-                column += 2
-                append_token(token_cls(TokenType.LTE, "<=", start_loc))
-                continue
-            if char == ">" and next_char == ">":
-                pos += 2
-                column += 2
-                append_token(token_cls(TokenType.RSHIFT, ">>", start_loc))
-                continue
-            if char == ">" and next_char == "=":
-                pos += 2
-                column += 2
-                append_token(token_cls(TokenType.GTE, ">=", start_loc))
-                continue
-
-            if char in "&|!=#" and (
-                foreign := _FOREIGN_OPERATORS.get(char + next_char)
-                or _FOREIGN_OPERATORS.get(char)
-            ):
-                written, geno_word = foreign
-                raise LexerError(
-                    f"Geno writes '{geno_word.strip()}', not '{written}'",
-                    start_loc,
-                    ErrorCode.LEX_UNEXPECTED_CHAR,
-                    (
-                        replace_fix(
-                            start_loc,
-                            written,
-                            geno_word,
-                            f"Change '{written}' to '{geno_word.strip()}'",
+            if char in "&|!=#":
+                next_char = source[next_pos] if next_pos < source_len else "\0"
+                foreign = foreign_get(char + next_char) or foreign_get(char)
+                if foreign is not None:
+                    start_loc = make_location(line, column, filename)
+                    written, geno_word = foreign
+                    raise LexerError(
+                        f"Geno writes '{geno_word.strip()}', not '{written}'",
+                        start_loc,
+                        ErrorCode.LEX_UNEXPECTED_CHAR,
+                        (
+                            replace_fix(
+                                start_loc,
+                                written,
+                                geno_word,
+                                f"Change '{written}' to '{geno_word.strip()}'",
+                            ),
                         ),
-                    ),
-                )
+                    )
 
-            token_type = single_char_tokens.get(char)
+            token_type = single_char_get(char)
             if token_type is not None:
+                append_token(
+                    make_token(token_type, char, make_location(line, column, filename))
+                )
                 pos += 1
                 column += 1
-                append_token(token_cls(token_type, char, start_loc))
                 continue
 
+            start_loc = make_location(line, column, filename)
             if char == "'" or char == "`":
                 raise _foreign_quote_error(source, pos, start_loc)
             raise LexerError(f"Unexpected character: {char!r}", start_loc)
@@ -801,9 +832,7 @@ class Lexer:
         self.pos = pos
         self.line = line
         self.column = column
-        append_token(
-            token_cls(TokenType.EOF, None, source_location_cls(line, column, filename))
-        )
+        append_token(make_token(tt_eof, None, make_location(line, column, filename)))
         return tokens
 
     def tokenize_iter(self) -> Iterator[Token]:
