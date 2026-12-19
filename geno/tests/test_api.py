@@ -1960,7 +1960,12 @@ class TestRuntimeStacks:
 
 def test_check_path_reuses_resolved_asts_without_reparsing(tmp_path, monkeypatch):
     """check_path should reuse ASTs resolved during project discovery."""
+    from geno import dependency_graph
     from geno.lexer import Lexer
+
+    monkeypatch.delenv("GENO_DISABLE_DEP_GRAPH_CACHE", raising=False)
+    monkeypatch.setenv("GENO_CACHE_DIR", str(tmp_path / ".geno-cache"))
+    cache_dir = dependency_graph._dependency_cache_dir()
 
     (tmp_path / "Helper.geno").write_text(
         "func double(n: Int) -> Int\n    example 2 -> 4\n    return n * 2\nend func\n",
@@ -1972,8 +1977,6 @@ def test_check_path_reuses_resolved_asts_without_reparsing(tmp_path, monkeypatch
         encoding="utf-8",
     )
 
-    # First call warms parse cache; second call should not re-lex inside check().
-    assert check_path(str(main_file)).ok
     lex_calls: list[str] = []
     orig_tokenize = Lexer.tokenize
 
@@ -1982,6 +1985,16 @@ def test_check_path_reuses_resolved_asts_without_reparsing(tmp_path, monkeypatch
         return orig_tokenize(self)
 
     monkeypatch.setattr(Lexer, "tokenize", spy_tokenize)
-    result = check_path(str(main_file))
-    assert result.ok
-    assert lex_calls == []
+    try:
+        # Cold call: each project file is lexed once (project resolution feeds
+        # its parsed ASTs directly into check() without re-lexing).
+        assert check_path(str(main_file)).ok
+        assert len(lex_calls) == 2
+
+        # Warm call: parse cache satisfies resolution and check() without lexing.
+        lex_calls.clear()
+        assert check_path(str(main_file)).ok
+        assert lex_calls == []
+    finally:
+        if cache_dir is not None:
+            dependency_graph._PARSED_MODULE_CACHES.pop(str(cache_dir), None)
