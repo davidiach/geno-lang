@@ -107,6 +107,29 @@ class ExhaustivenessMixin:
                 )
             return
 
+        if isinstance(scrutinee_type, (UserType, OptionType, ResultType)):
+            if isinstance(scrutinee_type, OptionType):
+                expected_ctors = {"Some", "None"}
+            elif isinstance(scrutinee_type, ResultType):
+                expected_ctors = {"Ok", "Err"}
+            else:
+                type_info = self._user_type_info(scrutinee_type)
+                expected_ctors = set(type_info.variants) if type_info else set()
+            if expected_ctors:
+                covered: set[str] = set()
+                for pattern in patterns:
+                    if isinstance(pattern, ConstructorPattern):
+                        subs = pattern.subpatterns
+                        if not subs or all(
+                            type(sp) in (WildcardPattern, VariablePattern)
+                            for sp in subs
+                        ):
+                            covered.add(
+                                pattern._resolved_constructor or pattern.constructor
+                            )
+                if len(covered) >= len(expected_ctors) and expected_ctors <= covered:
+                    return
+
         missing = self._find_missing_pattern_vectors(
             [scrutinee_type], [[pattern] for pattern in patterns], location, limit=3
         )
@@ -199,17 +222,24 @@ class ExhaustivenessMixin:
             type_info = self._user_type_info(t)
             if type_info is None:
                 return None
-            substitutions = {
-                param: arg for param, arg in zip(type_info.type_params, t.type_args)
-            }
-            cases: list[tuple[str, tuple[Type, ...]]] = []
-            for constructor, fields in type_info.variants.items():
-                resolved_fields = tuple(
-                    self._substitute_type_vars(field_type, substitutions)
-                    for _field_name, field_type in fields
-                )
-                cases.append((constructor, resolved_fields))
-            return cases
+            if type_info.type_params and t.type_args:
+                substitutions = {
+                    param: arg for param, arg in zip(type_info.type_params, t.type_args)
+                }
+                return [
+                    (
+                        constructor,
+                        tuple(
+                            self._substitute_type_vars(field_type, substitutions)
+                            for _field_name, field_type in fields
+                        ),
+                    )
+                    for constructor, fields in type_info.variants.items()
+                ]
+            return [
+                (constructor, tuple(field_type for _field_name, field_type in fields))
+                for constructor, fields in type_info.variants.items()
+            ]
         return None
 
     @staticmethod
@@ -422,11 +452,63 @@ class ExhaustivenessMixin:
 
         cases = self._constructor_cases_for_type(first_type)
         if cases is not None:
+            by_ctor: dict[str, list[int]] = {}
+            wildcard_indices: list[int] = []
+            for idx, row in enumerate(rows):
+                first = row[0]
+                if self._is_catchall_pattern(first):
+                    wildcard_indices.append(idx)
+                elif isinstance(first, ConstructorPattern):
+                    ctor_name = first._resolved_constructor or first.constructor
+                    by_ctor.setdefault(ctor_name, []).append(idx)
+            wildcard_node: WildcardPattern | None = None
             missing_vectors: list[list[str]] = []
             for constructor, field_types in cases:
-                specialized = self._specialize_constructor_rows(
-                    rows, constructor, len(field_types), location
-                )
+                field_count = len(field_types)
+                ctor_indices = by_ctor.get(constructor)
+                if not ctor_indices and not wildcard_indices:
+                    specialized = []
+                elif not wildcard_indices:
+                    assert ctor_indices is not None
+                    specialized = []
+                    for idx in ctor_indices:
+                        row = rows[idx]
+                        first = row[0]
+                        assert isinstance(first, ConstructorPattern)
+                        fields = list(first.subpatterns[:field_count])
+                        if len(fields) < field_count:
+                            if wildcard_node is None:
+                                wildcard_node = WildcardPattern(location=location)
+                            fields.extend([wildcard_node] * (field_count - len(fields)))
+                        specialized.append(fields + row[1:] if len(row) > 1 else fields)
+                else:
+                    merged_indices = (
+                        sorted(ctor_indices + wildcard_indices)
+                        if ctor_indices
+                        else wildcard_indices
+                    )
+                    if wildcard_node is None and field_count:
+                        wildcard_node = WildcardPattern(location=location)
+                    specialized = []
+                    for idx in merged_indices:
+                        row = rows[idx]
+                        first = row[0]
+                        tail = row[1:] if len(row) > 1 else []
+                        if self._is_catchall_pattern(first):
+                            if field_count:
+                                assert wildcard_node is not None
+                                fields = [wildcard_node] * field_count
+                            else:
+                                fields = []
+                        else:
+                            assert isinstance(first, ConstructorPattern)
+                            fields = list(first.subpatterns[:field_count])
+                            if len(fields) < field_count:
+                                assert wildcard_node is not None
+                                fields.extend(
+                                    [wildcard_node] * (field_count - len(fields))
+                                )
+                        specialized.append(fields + tail if tail else fields)
                 sub_missing = self._find_missing_pattern_vectors(
                     list(field_types) + rest_types,
                     specialized,
@@ -434,7 +516,6 @@ class ExhaustivenessMixin:
                     limit=limit - len(missing_vectors),
                 )
                 for vector in sub_missing:
-                    field_count = len(field_types)
                     field_witnesses = vector[:field_count]
                     rest_witnesses = vector[field_count:]
                     head = self._render_constructor_witness(
@@ -459,36 +540,6 @@ class ExhaustivenessMixin:
                 rest_types, default_rows, location, limit=limit
             )
         ]
-
-    def _specialize_constructor_rows(
-        self,
-        rows: list[list[Pattern]],
-        constructor: str,
-        arity: int,
-        location: SourceLocation,
-    ) -> list[list[Pattern]]:
-        """Specialize a pattern matrix to one constructor case."""
-        specialized: list[list[Pattern]] = []
-        for row in rows:
-            first, tail = row[0], row[1:]
-            if self._is_catchall_pattern(first):
-                wildcards = [WildcardPattern(location=location) for _ in range(arity)]
-                specialized.append(wildcards + list(tail))
-            elif (
-                isinstance(first, ConstructorPattern)
-                and (first._resolved_constructor or first.constructor) == constructor
-            ):
-                # Pattern checking reports constructor arity errors separately.
-                # Normalize malformed rows here so exhaustiveness analysis can
-                # still produce diagnostics instead of indexing an empty or
-                # otherwise ragged pattern vector.
-                fields = list(first.subpatterns[:arity])
-                fields.extend(
-                    WildcardPattern(location=location)
-                    for _ in range(arity - len(fields))
-                )
-                specialized.append(fields + list(tail))
-        return specialized
 
     @staticmethod
     def _render_constructor_witness(
