@@ -700,3 +700,74 @@ class TestPreludeBlobFraming:
         assert "--cap" not in denied_error
         assert allowed_error is None
         assert isinstance(allowed_result, (int, float))
+
+
+class TestRuntimeFastPathsAndPreludeCache:
+    """Regression tests for prelude-split dunder validation, deepcopy fast paths, and CLI imports."""
+
+    def test_reject_dangerous_dunders_validates_tail_after_canonical_prelude(self):
+        from geno.compiler import _stripped_runtime_prelude
+        from geno.sandbox import SecurityViolation, _reject_dangerous_dunders
+
+        prelude = _stripped_runtime_prelude()
+        # Warm the cached prelude scan with a benign tail first.
+        _reject_dangerous_dunders(prelude + "\n__result__ = 1\n")
+
+        # Subsequent malicious tail must still be rejected.
+        with pytest.raises(SecurityViolation, match="__getattribute__"):
+            _reject_dangerous_dunders(
+                prelude + "\nclass Evil:\n    __getattribute__ = object\n"
+            )
+
+        # Non-ASCII whitespace tail (invalid Python syntax) must still fail closed.
+        with pytest.raises(SecurityViolation, match="Invalid Python syntax"):
+            _reject_dangerous_dunders(prelude + "\u00a0")
+
+    def test_runtime_collection_helpers_preserve_mutable_element_isolation(self):
+        from geno import _runtime_support as rs
+
+        # array_new with immutable default shares safely; mutable default isolates elements.
+        ints = rs.array_new(4, 7)
+        assert rs.array_to_list(ints) == [7, 7, 7, 7]
+
+        template = [1, 2]
+        nested = rs.array_new(3, template)
+        template.append(99)
+        rs.array_get(nested, 0).append(3)
+        assert rs.array_to_list(nested) == [[1, 2, 3], [1, 2], [1, 2]]
+
+        # vec_push, vec_set, mutable_map_set, and _geno_deepcopy isolate mutable values.
+        v = rs.vec_new()
+        elem = [10]
+        rs.vec_push(v, elem)
+        elem.append(20)
+        assert rs.vec_get(v, 0) == [10]
+
+        mm = rs.mutable_map_new()
+        val = [1]
+        rs.mutable_map_set(mm, "k", val)
+        val.append(2)
+        assert rs.mutable_map_get(mm, "k") == rs.Some([1])
+
+        copied_list = rs._geno_deepcopy([1, [2, 3], "a"])
+        copied_list[1].append(4)
+        assert rs._geno_deepcopy(42) == 42
+        assert copied_list == [1, [2, 3, 4], "a"]
+
+    def test_cli_util_does_not_eagerly_import_diagnostics(self):
+        import subprocess
+        import sys
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys, geno.cli._util; print('geno.diagnostics' in sys.modules)",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.strip() == "False"

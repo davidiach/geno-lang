@@ -554,3 +554,31 @@ class TestAnyChild:
     def test_does_not_recurse_deeper(self):
         t = ListType(OptionType(TypeVar("T")))
         assert not any_child(t, lambda c: isinstance(c, TypeVar))
+
+
+class TestStructuralSharingAndFloatShape:
+    def test_map_type_preserves_identity_when_children_unchanged(self):
+        compound = [
+            ListType(IntType()),
+            OptionType(StringType()),
+            ResultType(IntType(), StringType()),
+            MapType(StringType(), IntType()),
+            TupleType((IntType(), BoolType())),
+            FuncType((IntType(),), BoolType(), frozenset({"io"})),
+            UserType("Box", (IntType(),)),
+            AsyncType(IntType()),
+        ]
+        for t in compound:
+            assert map_type(t, lambda c: c) is t
+
+    def test_float_shape_and_promotion_shape_leaf_fast_paths(self):
+        from geno.float_promotion import float_shape, promotion_shape
+
+        assert float_shape(IntType()) is None
+        assert float_shape(StringType()) is None
+        assert float_shape(FloatType()) == "F"
+        assert float_shape(ListType(IntType())) is None
+        assert float_shape(ListType(FloatType())) == ("L", "F")
+        assert promotion_shape(IntType(), IntType()) is None
+        assert promotion_shape(FloatType(), IntType()) == "F"
+        assert promotion_shape(FloatType(), FloatType()) is None
