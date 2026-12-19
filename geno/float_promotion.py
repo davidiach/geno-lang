@@ -23,26 +23,31 @@ from typing import Any
 from .ast_nodes import SimpleType
 from .types import FloatType, ListType, MapType, OptionType, ResultType, TupleType
 
+_SHAPE_RELEVANT_TYPES: frozenset[type] = frozenset(
+    {FloatType, ListType, OptionType, ResultType, MapType, TupleType, SimpleType}
+)
+
 
 def float_shape(expected: Any) -> Any:
     """Return the Float shape of an expected type, or ``None``."""
-    if isinstance(expected, FloatType):
+    cls = type(expected)
+    if cls not in _SHAPE_RELEVANT_TYPES:
+        return None
+    if cls is FloatType:
         return "F"
-    if isinstance(expected, ListType):
+    if cls is ListType:
         return _wrap("L", float_shape(expected.element_type))
-    if isinstance(expected, OptionType):
+    if cls is OptionType:
         return _wrap("O", float_shape(expected.value_type))
-    if isinstance(expected, ResultType):
+    if cls is ResultType:
         return _pair("R", float_shape(expected.ok_type), float_shape(expected.err_type))
-    if isinstance(expected, MapType):
+    if cls is MapType:
         return _pair(
             "M", float_shape(expected.key_type), float_shape(expected.value_type)
         )
-    if isinstance(expected, TupleType):
+    if cls is TupleType:
         return _tuple(float_shape(item) for item in expected.element_types)
-    if isinstance(expected, SimpleType):
-        return _annotation_shape(expected)
-    return None
+    return _annotation_shape(expected)
 
 
 def _annotation_shape(annotation: SimpleType) -> Any:
@@ -87,31 +92,38 @@ def promotion_shape(expected: Any, actual: Any) -> Any:
     that needs no widening is not copied.  An unknown ``actual`` falls back to
     the full ``float_shape``.
     """
-    if isinstance(actual, FloatType):
+    exp_cls = type(expected)
+    if exp_cls not in _SHAPE_RELEVANT_TYPES:
         return None
-    if isinstance(expected, ListType) and isinstance(actual, ListType):
-        return _wrap("L", promotion_shape(expected.element_type, actual.element_type))
-    if isinstance(expected, OptionType) and isinstance(actual, OptionType):
-        return _wrap("O", promotion_shape(expected.value_type, actual.value_type))
-    if isinstance(expected, ResultType) and isinstance(actual, ResultType):
-        return _pair(
-            "R",
-            promotion_shape(expected.ok_type, actual.ok_type),
-            promotion_shape(expected.err_type, actual.err_type),
-        )
-    if isinstance(expected, MapType) and isinstance(actual, MapType):
-        return _pair(
-            "M",
-            promotion_shape(expected.key_type, actual.key_type),
-            promotion_shape(expected.value_type, actual.value_type),
-        )
-    if (
-        isinstance(expected, TupleType)
-        and isinstance(actual, TupleType)
-        and len(expected.element_types) == len(actual.element_types)
-    ):
-        return _tuple(
-            promotion_shape(item, actual_item)
-            for item, actual_item in zip(expected.element_types, actual.element_types)
-        )
+    act_cls = type(actual)
+    if act_cls is FloatType:
+        return None
+    if exp_cls is act_cls:
+        if exp_cls is ListType:
+            return _wrap(
+                "L", promotion_shape(expected.element_type, actual.element_type)
+            )
+        if exp_cls is OptionType:
+            return _wrap("O", promotion_shape(expected.value_type, actual.value_type))
+        if exp_cls is ResultType:
+            return _pair(
+                "R",
+                promotion_shape(expected.ok_type, actual.ok_type),
+                promotion_shape(expected.err_type, actual.err_type),
+            )
+        if exp_cls is MapType:
+            return _pair(
+                "M",
+                promotion_shape(expected.key_type, actual.key_type),
+                promotion_shape(expected.value_type, actual.value_type),
+            )
+        if exp_cls is TupleType and len(expected.element_types) == len(
+            actual.element_types
+        ):
+            return _tuple(
+                promotion_shape(item, actual_item)
+                for item, actual_item in zip(
+                    expected.element_types, actual.element_types
+                )
+            )
     return float_shape(expected)
