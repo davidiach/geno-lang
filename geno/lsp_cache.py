@@ -52,6 +52,9 @@ class BoundedDict(OrderedDict[Any, Any]):
     def __eq__(self, other: object) -> bool:
         return dict.__eq__(self, other)
 
+    def __ne__(self, other: object) -> bool:
+        return dict.__ne__(self, other)
+
     @property
     def _order(self) -> list[Any]:
         """Snapshot of keys in LRU-to-MRU order."""

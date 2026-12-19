@@ -348,6 +348,13 @@ def test_bounded_dict_order_insensitive_equality_and_negative_maxsize():
     b["y"] = 2
     b["x"] = 1
     assert a == b
+    assert (a != b) is False
+    assert a == {"y": 2, "x": 1}
+    assert (a != {"y": 2, "x": 1}) is False
+    c = BoundedDict(4)
+    c["x"] = 1
+    assert a != c
+    assert (a == c) is False
     assert a._order == ["x", "y"]
 
     neg = BoundedDict(-1)

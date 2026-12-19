@@ -290,13 +290,6 @@ class BaseCompiler(ABC):
         """
         self._shadowed_runtime_names = top_level_runtime_shadows(program)
 
-    def _reserve_temp_name(self, name: str) -> None:
-        """Reserve a user-visible target identifier from generated temps."""
-        if not name.isidentifier():
-            return
-        self._reserved_temp_names.add(name)
-        self._reserved_temp_names.add(self._mangle_name(name))
-
     def _reserve_user_temp_names(self, node: object) -> None:
         """Reserve identifiers that appear in the AST before generating temps."""
         reserved = self._reserved_temp_names

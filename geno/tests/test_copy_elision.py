@@ -814,9 +814,17 @@ class TestDiamondMemoizationAndASTNodeAbstractness:
         )
         prog = Parser(Lexer(src, "<cycle>").tokenize(), src).parse_program()
         TypeChecker().check_program(prog)
-        plan = CopyElisionPlan.analyze([prog])
-        assert plan.type_may_reach_mutation(UserType("B")) is True
-        assert plan.type_may_reach_mutation(UserType("A")) is True
+        # Query A first: while A is on the active visited stack, B hits the
+        # cycle back-edge to A before A discovers Cell via A2. B must not be
+        # poisoned with a cached False result.
+        plan_a_first = CopyElisionPlan.analyze([prog])
+        assert plan_a_first.type_may_reach_mutation(UserType("A")) is True
+        assert plan_a_first.type_may_reach_mutation(UserType("B")) is True
+
+        # Also verify the reverse query order on a fresh plan.
+        plan_b_first = CopyElisionPlan.analyze([prog])
+        assert plan_b_first.type_may_reach_mutation(UserType("B")) is True
+        assert plan_b_first.type_may_reach_mutation(UserType("A")) is True
 
     def test_ast_node_uses_plain_type_while_preserving_isabstract(self) -> None:
         import inspect
