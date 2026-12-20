@@ -2587,6 +2587,74 @@ class TestDuplicateNamedArg:
 class TestUserTypeInvariance:
     """Invariant user-type parameters must stay exact in compatibility checks."""
 
+    def test_recursive_variance_propagates_only_affected_parameters(self):
+        source = """
+        type Top[A, B] = MakeTop(nested: List[Left[A, B]])
+        type Left[A, B] = Stop | LeftStep(next: Right[B, A])
+        type Right[A, B] = RightStep(back: Left[B, A], value: A)
+        type Circle[T] = Empty | Around(other: Circle[T])
+        type SelfRef[A, B] = First(value: A) | Next(other: SelfRef[B, A])
+        """
+        checker = TypeChecker()
+        checker.check_program(parse(source))
+        types = checker.type_defs
+        assert types["Top"].invariant_params == {1}
+        assert types["Left"].invariant_params == {1}
+        assert types["Right"].invariant_params == {0}
+        assert types["Circle"].invariant_params == set()
+        assert types["SelfRef"].invariant_params == {0, 1}
+
+    def test_forward_variance_chain_avoids_full_rescans(self, monkeypatch):
+        size = 60
+        source = (
+            "".join(
+                f"type Box{i}[T] = Wrap{i}(v: Box{i + 1}[T])\n" for i in range(size - 1)
+            )
+            + f"type Box{size - 1}[T] = Wrap{size - 1}(v: T)\n"
+        )
+        checker = TypeChecker()
+        calls = 0
+        compute = checker._compute_invariant_params
+
+        def count(*args):
+            nonlocal calls
+            calls += 1
+            return compute(*args)
+
+        monkeypatch.setattr(checker, "_compute_invariant_params", count)
+        checker.check_program(parse(source))
+        assert checker.type_defs["Box0"].invariant_params == {0}
+        assert calls <= 2 * size
+
+    def test_seeded_variance_cycle_keeps_declaration_order(self, monkeypatch):
+        # A summary can contain previously computed invariants. Here C and E
+        # lose theirs, but B sees C before that happens, and D sees B. A FIFO
+        # revisit of B before A would oscillate instead of settling the cycle.
+        checker = TypeChecker()
+        checker.check_program(
+            parse("""
+        type A[T] = MakeA(d: D[T])
+        type B[T] = MakeB(c: C[T], a: A[T])
+        type C[T] = MakeC(values: List[T])
+        type D[T] = MakeD(b: B[T], e: E[T])
+        type E[T] = MakeE(values: List[T])
+        """)
+        )
+        types = {name: checker.type_defs[name] for name in "ABCDE"}
+        types["C"].invariant_params = types["E"].invariant_params = frozenset({0})
+        compute = checker._compute_invariant_params
+        calls = 0
+
+        def bounded(*args):
+            nonlocal calls
+            calls += 1
+            assert calls < 20, "variance did not converge"
+            return compute(*args)
+
+        monkeypatch.setattr(checker, "_compute_invariant_params", bounded)
+        checker._refresh_type_def_variance(types)
+        assert {k for k, v in types.items() if v.invariant_params} == {"A", "B", "D"}
+
     def test_usertype_invariant_rejects_covariant_promotion(self):
         """Box[Int] must not be assignable to Box[Float]."""
         source = """

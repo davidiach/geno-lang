@@ -776,6 +776,50 @@ class TestDependencyPrivateModuleVisibility:
 class TestDocumentSymbols:
     """Tests for textDocument/documentSymbol."""
 
+    @pytest.mark.parametrize(
+        ("text", "column", "start"),
+        [
+            ("λcat cat_ cat", 1, 10),
+            ("cat catapult", 5, 0),
+            ("cat cat", 5, 4),
+            ("missing", 12, 11),
+        ],
+    )
+    def test_ranges_respect_word_boundaries_and_column_fallback(
+        self, text, column, start
+    ):
+        span = lsp_server._symbol_range_from_lines([text], "cat", 1, column)
+        assert (span.start.character, span.end.character) == (start, start + 3)
+
+    def test_ranges_follow_unsaved_lines_and_distinguish_repeated_names(self, tmp_path):
+        path = tmp_path / "Main.geno"
+        uri = path.as_uri()
+        source = "type Pair = Pair(x: Int) | Other\r\n"
+        path.write_text(source)
+        server = create_server(diag_debounce_sec=0)
+        workspace = Workspace(None, sync_kind=types.TextDocumentSyncKind.Full)
+        server.lsp._workspace = workspace
+        did_open = server.lsp._get_handler(types.TEXT_DOCUMENT_DID_OPEN)
+        symbols = server.lsp._get_handler(types.TEXT_DOCUMENT_DOCUMENT_SYMBOL)
+        params = types.DocumentSymbolParams(types.TextDocumentIdentifier(uri))
+
+        def ranges(text, version):
+            item = types.TextDocumentItem(uri, "geno", version, text)
+            workspace.put_text_document(item)
+            did_open(types.DidOpenTextDocumentParams(item))
+            return [
+                (s.name, s.range.start.line, s.range.start.character)
+                for s in symbols(params)
+            ]
+
+        assert ranges(source, 1) == [("Pair", 0, 5), ("Pair", 0, 12), ("Other", 0, 27)]
+        # The astral character occupies two UTF-16 units at the LSP boundary.
+        assert ranges("\r\n/* 😀 */ " + source, 2) == [
+            ("Pair", 1, 14),
+            ("Pair", 1, 21),
+            ("Other", 1, 36),
+        ]
+
     def test_document_symbols_include_top_level_defs(self, tmp_path):
         source = (
             "trait Describable\n"

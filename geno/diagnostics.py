@@ -235,22 +235,31 @@ def apply_fixes(source: str, fixes: list[Fix]) -> tuple[str, int]:
 
     Returns the new text and how many fixes were applied.
     """
-    lines = source.split("\n")
     offsets = [0]
-    for line in lines:
+    for line in source.split("\n"):
         offsets.append(offsets[-1] + len(line) + 1)
 
     def offset(line: int, column: int) -> int:
-        return offsets[min(line, len(lines)) - 1] + column - 1
+        return offsets[min(line, len(offsets) - 1) - 1] + column - 1
 
-    taken: list[tuple[int, int]] = []
-    edits: list[tuple[int, int, str]] = []
-    applied = 0
-    for fix in fixes:
-        spans = [
+    batches = [
+        [
             (offset(e.line, e.column), offset(e.end_line, e.end_column), e.text)
             for e in fix.edits
         ]
+        for fix in fixes
+    ]
+    combined = _splice_disjoint_edits(source, batches)
+    if combined is not None:
+        return combined, len(batches)
+
+    # Overlaps require original fix priority and all-or-nothing selection
+    # per fix. Retain reverse slicing for overlapping edits within a fix
+    # and for out-of-bounds or reversed coordinates.
+    taken: list[tuple[int, int]] = []
+    edits: list[tuple[int, int, str]] = []
+    applied = 0
+    for spans in batches:
         if any(
             (start < other_end and other_start < end)
             or (start == end == other_start == other_end)
@@ -265,6 +274,41 @@ def apply_fixes(source: str, fixes: list[Fix]) -> tuple[str, int]:
     for start, end, text in sorted(edits, reverse=True):
         result = result[:start] + text + result[end:]
     return result, applied
+
+
+def _splice_disjoint_edits(
+    source: str, batches: list[list[tuple[int, int, str]]]
+) -> str | None:
+    """Splice disjoint edits once, or defer to priority-based selection."""
+    # Joining would bypass overloaded string concatenation. Don't sort or
+    # slice with nonstandard coordinates from fixes that may be rejected.
+    if type(source) is not str:
+        return None
+    edits = []
+    for batch in batches:
+        for edit in batch:
+            start, end, text = edit
+            if type(start) is not int or type(end) is not int or type(text) is not str:
+                return None
+            edits.append(edit)
+
+    # Sorting by (start, end) puts an insertion before a replacement at
+    # the same start, just as applying them in reverse order would.
+    edits.sort()
+    parts: list[str] = []
+    cursor = 0
+    last_insertion = None
+    for start, end, text in edits:
+        if not cursor <= start <= end <= len(source):
+            return None
+        if start == end:
+            if start == last_insertion:
+                return None
+            last_insertion = start
+        parts.extend((source[cursor:start], text))
+        cursor = end
+    parts.append(source[cursor:])
+    return "".join(parts)
 
 
 def location_to_dict(location: SourceLocation) -> dict:

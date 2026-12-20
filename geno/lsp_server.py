@@ -220,37 +220,38 @@ def _top_level_symbol_defs(table: SymbolTable, filename: str) -> list[SymbolDef]
     return defs
 
 
-def _symbol_range_from_source(
-    source: str,
+_WORD_BOUNDARY = re.compile(r"\b")
+
+
+def _symbol_range_from_lines(
+    lines: list[str],
     name: str,
     line_1_based: int,
     fallback_column_1_based: int,
 ) -> types.Range:
     """Return a code-point range, converted to client units at the boundary."""
     line_index = max(line_1_based - 1, 0)
-    lines = source.splitlines()
-    if line_index >= len(lines):
-        start_char = max(fallback_column_1_based - 1, 0)
-        return types.Range(
-            start=types.Position(line=line_index, character=start_char),
-            end=types.Position(line=line_index, character=start_char + len(name)),
-        )
-
-    line_text = lines[line_index]
-    fallback_start = max(fallback_column_1_based - 1, 0)
-    pattern = re.compile(rf"\b{re.escape(name)}\b")
-    match = pattern.search(line_text, pos=min(fallback_start, len(line_text)))
-    if match is None:
-        match = pattern.search(line_text)
-    if match is not None:
-        return types.Range(
-            start=types.Position(line=line_index, character=match.start()),
-            end=types.Position(line=line_index, character=match.end()),
-        )
+    start = max(fallback_column_1_based - 1, 0)
+    if line_index < len(lines):
+        line = lines[line_index]
+        # Most declarations have a unique name. Avoid compiling one regex
+        # per symbol, while preserving the original Unicode word boundaries.
+        pos = line.find(name, start)
+        if (
+            pos >= 0
+            and _WORD_BOUNDARY.match(line, pos)
+            and _WORD_BOUNDARY.match(line, pos + len(name))
+        ):
+            start = pos
+        else:
+            pattern = re.compile(rf"\b{re.escape(name)}\b")
+            match = pattern.search(line, min(start, len(line))) or pattern.search(line)
+            if match is not None:
+                start = match.start()
 
     return types.Range(
-        start=types.Position(line=line_index, character=fallback_start),
-        end=types.Position(line=line_index, character=fallback_start + len(name)),
+        start=types.Position(line=line_index, character=start),
+        end=types.Position(line=line_index, character=start + len(name)),
     )
 
 
@@ -2275,8 +2276,8 @@ class GenoLanguageServer:
             if match:
                 return types.Location(
                     uri=uri,
-                    range=_symbol_range_from_source(
-                        source, fact.target, index + 1, len(match.group(1)) + 1
+                    range=_symbol_range_from_lines(
+                        lines, fact.target, index + 1, len(match.group(1)) + 1
                     ),
                 )
         return None
@@ -2324,8 +2325,8 @@ class GenoLanguageServer:
             if def_source is not None:
                 return types.Location(
                     uri=def_uri,
-                    range=_symbol_range_from_source(
-                        def_source,
+                    range=_symbol_range_from_lines(
+                        lines if def_uri == uri else def_source.splitlines(),
                         defn.name,
                         defn.location.line,
                         defn.location.column,
@@ -2338,8 +2339,8 @@ class GenoLanguageServer:
             if m:
                 return types.Location(
                     uri=uri,
-                    range=_symbol_range_from_source(
-                        doc.source,
+                    range=_symbol_range_from_lines(
+                        lines,
                         word,
                         i + 1,
                         m.start() + 1,
@@ -2363,8 +2364,8 @@ class GenoLanguageServer:
                         mod_uri = self._project_uri_for_path(Path(mod_path))
                         return types.Location(
                             uri=mod_uri,
-                            range=_symbol_range_from_source(
-                                mod_source,
+                            range=_symbol_range_from_lines(
+                                mod_lines,
                                 word,
                                 i + 1,
                                 m.start() + 1,
@@ -2402,8 +2403,8 @@ class GenoLanguageServer:
             for loc in locs:
                 if loc.filename != filename:
                     continue
-                highlight_range = _symbol_range_from_source(
-                    doc.source,
+                highlight_range = _symbol_range_from_lines(
+                    lines,
                     word,
                     loc.line,
                     loc.column,
@@ -2422,7 +2423,7 @@ class GenoLanguageServer:
 
         highlights: list[types.DocumentHighlight] = []
         pattern = re.compile(rf"\b{re.escape(word)}\b")
-        for line_no, line_text in enumerate(doc.source.splitlines()):
+        for line_no, line_text in enumerate(lines):
             for match in pattern.finditer(line_text):
                 if _is_in_comment_or_string(line_text, match.start()):
                     continue
@@ -2454,10 +2455,11 @@ class GenoLanguageServer:
             return []
 
         filename = str(_uri_to_path(uri))
+        lines = doc.source.splitlines()
         symbols: list[types.DocumentSymbol] = []
         for defn in _top_level_symbol_defs(table, filename):
-            symbol_range = _symbol_range_from_source(
-                doc.source,
+            symbol_range = _symbol_range_from_lines(
+                lines,
                 defn.name,
                 defn.location.line,
                 defn.location.column,
@@ -2500,12 +2502,15 @@ class GenoLanguageServer:
                 continue
 
             module_name = self._module_name_for_path(path_str) or path.stem
+            lines = None
             for defn in _top_level_symbol_defs(table, path_str):
                 if query and query not in defn.name.lower():
                     continue
 
-                symbol_range = _symbol_range_from_source(
-                    source,
+                if lines is None:
+                    lines = source.splitlines()
+                symbol_range = _symbol_range_from_lines(
+                    lines,
                     defn.name,
                     defn.location.line,
                     defn.location.column,
@@ -3079,7 +3084,7 @@ class GenoLanguageServer:
     def _semantic_location_target(
         self,
         current_uri: str,
-        current_source: str,
+        current_lines: list[str],
         name: str,
         loc: SourceLocation,
     ) -> tuple[str, types.Range] | None:
@@ -3097,15 +3102,16 @@ class GenoLanguageServer:
             if resolved_path == current_path
             else self._project_uri_for_path(resolved_path)
         )
-        location_source = (
-            current_source
-            if loc_uri == current_uri
-            else self._read_project_source(str(resolved_path))
-        )
+        lines: list[str] | None
+        if loc_uri == current_uri:
+            lines = current_lines
+        else:
+            source = self._read_project_source(str(resolved_path))
+            lines = source.splitlines() if source is not None else None
 
-        if location_source is not None:
-            location_range = _symbol_range_from_source(
-                location_source,
+        if lines is not None:
+            location_range = _symbol_range_from_lines(
+                lines,
                 name,
                 loc.line,
                 loc.column,
@@ -3199,7 +3205,7 @@ class GenoLanguageServer:
             # The LSP forbids overlapping edits in one rename.
             seen: set[tuple[str, int, int, int, int]] = set()
             for loc in locs:
-                target = self._semantic_location_target(uri, doc.source, defn.name, loc)
+                target = self._semantic_location_target(uri, lines, defn.name, loc)
                 if target is None:
                     continue
                 loc_uri, location_range = target
@@ -3270,9 +3276,7 @@ class GenoLanguageServer:
             semantic_results: list[types.Location] = []
             seen: set[tuple[str, int, int, int, int]] = set()
             for loc in locs:
-                target = self._semantic_location_target(
-                    uri, doc.source, _defn.name, loc
-                )
+                target = self._semantic_location_target(uri, lines, _defn.name, loc)
                 if target is None:
                     continue
                 loc_uri, location_range = target
