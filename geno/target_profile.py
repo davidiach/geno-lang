@@ -10,6 +10,7 @@ current target does not support.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Dict, Literal, Set
 
@@ -41,6 +42,17 @@ class ManifestTargetError(ValueError):
 
 def _valid_targets_text() -> str:
     return ", ".join(sorted(VALID_TARGETS))
+
+
+@lru_cache(maxsize=1)
+def _suggestion_matrix(source: str) -> dict:
+    """Reuse the last parse across builtin diagnostics, keyed by exact content.
+
+    Only the suggestion lookup reads this private tree. Profile loading and
+    validation stay independent, including for callers who mutate a profile.
+    """
+    matrix: dict = tomllib.loads(source)
+    return matrix
 
 
 @dataclass
@@ -90,7 +102,7 @@ class TargetProfile:
         path = self._toml_path
         if not path.exists() or tomllib is None:
             return []
-        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+        raw = _suggestion_matrix(path.read_text(encoding="utf-8"))
         info = raw.get("builtins", {}).get(builtin_name, {})
         return [
             t

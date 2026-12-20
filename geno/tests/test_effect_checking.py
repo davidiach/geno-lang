@@ -371,6 +371,85 @@ end func use_map
 
 
 class TestEffectStabilization:
+    def test_long_forward_chain_revisits_only_readers(self, monkeypatch):
+        size = 40
+        source = (
+            "".join(
+                f"func step{i}() -> Int\n    example () -> 1\n"
+                f"    return step{i + 1}()\nend func\n"
+                for i in range(size - 1)
+            )
+            + f"func step{size - 1}() -> Int\n    example () -> 1\n    print(1)\n    return 1\nend func\n"
+        )
+        checker = TypeChecker()
+        infer = checker._stable_effects_for_function
+        visits = []
+
+        def record(defn):
+            visits.append(defn.name)
+            return infer(defn)
+
+        monkeypatch.setattr(checker, "_stable_effects_for_function", record)
+        checker.check_program(parse(source))
+        assert checker.global_env.lookup("step0").effects == {"io"}
+        assert len(visits) <= 2 * size
+
+    def test_recursive_callers_report_violations_in_source_order(self):
+        from geno import check
+
+        result = check("""func a(x: Int) -> Int with mutation
+    example 0 -> 0
+    return first(x)
+end func
+func b(x: Int) -> Int with clock
+    example 0 -> 0
+    return second(x)
+end func
+func first(x: Int) -> Int
+    example 0 -> 0
+    return second(x)
+end func
+func second(x: Int) -> Int
+    example 0 -> 0
+    if x == 0 then
+        return print_value(x)
+    end if
+    return first(x - 1)
+end func
+func print_value(x: Int) -> Int
+    example 0 -> 0
+    print(x)
+    return x
+end func
+""")
+        assert not result.ok
+        assert [d.message for d in result.diagnostics] == [
+            "Function 'a' performs undeclared effects: io. Declared effects: mutation. "
+            "First use: 'io' from calling 'first' at 3:12",
+            "Function 'b' performs undeclared effects: io. Declared effects: clock. "
+            "First use: 'io' from calling 'second' at 7:12",
+        ]
+
+    def test_inferred_alias_and_shadowed_callback(self):
+        checker = _typecheck("""
+func through_alias() -> Int
+    example () -> 1
+    let action = later
+    return action()
+end func
+func shadow(later: () -> Int) -> Int
+    example (fn() -> 3) -> 3
+    return later()
+end func
+func later() -> Int
+    example () -> 1
+    print(1)
+    return 1
+end func
+""")
+        assert checker.global_env.lookup("through_alias").effects == {"io"}
+        assert checker.global_env.lookup("shadow").effects == set()
+
     def test_forward_call_effects_stabilize(self):
         """Inference should not depend on source order."""
         checker = _typecheck("""

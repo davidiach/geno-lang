@@ -135,6 +135,55 @@ def test_overlapping_fixes_are_applied_once() -> None:
     assert apply_fixes("abc def", [first, overlapping, later]) == ("xyz !def", 2)
 
 
+def test_unsorted_edits_at_both_ends_of_a_multiline_replacement() -> None:
+    fixes = [
+        Fix("after", (TextEdit(2, 2, 2, 2, ">"),)),
+        Fix("span", (TextEdit(1, 2, 2, 2, "X"), TextEdit(1, 2, 1, 2, "<"))),
+        Fix("empty", ()),
+    ]
+    assert apply_fixes("🍐ab\r\ncd", fixes) == ("🍐<X>d", 3)
+
+
+def test_conflicting_insertions_skip_whole_fixes_in_input_order() -> None:
+    first = Fix("first", (TextEdit(1, 3, 1, 3, "Z"),))
+    both = Fix("both", (TextEdit(1, 1, 1, 2, "X"), TextEdit(1, 3, 1, 3, "A")))
+    inside = Fix("inside", (TextEdit(1, 2, 1, 4, "Y"),))
+    later = Fix("later", (TextEdit(1, 1, 1, 2, "B"),))
+    assert apply_fixes("abc", [first, both, inside, later]) == ("BbZc", 2)
+    assert apply_fixes("abc", [both, first, inside, later]) == ("XbAc", 1)
+
+
+@pytest.mark.parametrize(
+    ("edits", "expected"),
+    [
+        ((TextEdit(1, 4, 1, 2, "!"),), "abc!bc"),
+        ((TextEdit(1, 0, 1, 1, "!"),), "ab!abc"),
+        ((TextEdit(1, 3, 1, 99, "!"),), "ab!"),
+        ((TextEdit(1, 1, 1, 3, "X"), TextEdit(1, 2, 1, 4, "Y")), "X"),
+    ],
+)
+def test_unusual_edits_keep_reverse_slice_semantics(edits, expected) -> None:
+    assert apply_fixes("abc", [Fix("one", edits)]) == (expected, 1)
+
+
+def test_replacement_retains_string_subclass_concatenation() -> None:
+    class Marked(str):
+        def __radd__(self, prefix):
+            return prefix + "<" + str(self) + ">"
+
+    fix = Fix("mark", (TextEdit(1, 1, 1, 2, Marked("X")),))
+    assert apply_fixes("abc", [fix]) == ("<X>bc", 1)
+
+
+def test_rejected_overlap_never_slices_with_invalid_coordinates() -> None:
+    first = Fix("first", (TextEdit(1, 3, 1, 5, "x"),))
+    # The second edit sorts first by position but loses by fix priority.
+    invalid = Fix("invalid", (TextEdit(1, 1.5, 1, 4, "y"),))
+    assert apply_fixes("abcde", [first, invalid]) == ("abxe", 1)
+    with pytest.raises(TypeError):
+        apply_fixes("abcde", [invalid])
+
+
 def test_geno_check_fix_applies_every_fix(tmp_path: Path) -> None:
     path = tmp_path / "fixme.geno"
     path.write_text(

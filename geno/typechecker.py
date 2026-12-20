@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import heapq
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -1414,6 +1415,9 @@ class TypeChecker(ExhaustivenessMixin):
         # approximate environment; those re-checks record no ownership or
         # write facts, so the real check's stay authoritative.
         self._effect_inference_depth: int = 0
+        # During the first stabilization pass, record the names whose types
+        # inference reads. None disables tracking (including on complex reads).
+        self._effect_reads: set[str] | None = None
         # While an E310 is explained, the sites that charged each effect;
         # None the rest of the time.
         self._effect_origins: dict[str, list[_EffectSite]] | None = None
@@ -3291,22 +3295,52 @@ class TypeChecker(ExhaustivenessMixin):
         lookup = dict(self.type_defs)
         lookup.update(type_defs)
 
-        changed = True
-        while changed:
-            changed = False
-            for info in type_defs.values():
-                invariant = self._compute_invariant_params(
-                    info.type_params, info.variants, lookup
-                )
-                if invariant != info.invariant_params:
-                    info.invariant_params = invariant
-                    changed = True
+        # Record the actual lookups, including nested arguments and aliases.
+        # Following the computation's short circuits avoids a second walk of
+        # potentially shared type trees. Keep old edges if a later evaluation
+        # short circuits earlier: a redundant revisit is harmless.
+        readers: dict[str, set[int]] = {}
+
+        # Re-exported types can carry previously computed values. Preserve
+        # the original pass and declaration order even when a value shrinks:
+        # a later reader can still run this pass, an earlier one must wait.
+        names = list(type_defs)
+        pending: list[tuple[int, int]] = []
+        queued: set[int] = set()
+
+        def refresh(pass_no: int, index: int) -> None:
+            def read(name: str) -> TypeDefInfo | None:
+                readers.setdefault(name, set()).add(index)
+                return lookup.get(name)
+
+            name = names[index]
+            info = type_defs[name]
+            invariant = self._compute_invariant_params(
+                info.type_params, info.variants, read
+            )
+            if invariant == info.invariant_params:
+                return
+            info.invariant_params = invariant
+            for reader in readers.get(name, ()):
+                if reader not in queued:
+                    queued.add(reader)
+                    due = pass_no if reader > index else pass_no + 1
+                    heapq.heappush(pending, (due, reader))
+
+        # The first pass is linear. Only previously visited declarations
+        # can be readers, so the heap is needed solely for revisits.
+        for index in range(len(names)):
+            refresh(0, index)
+        while pending:
+            pass_no, index = heapq.heappop(pending)
+            queued.remove(index)
+            refresh(pass_no, index)
 
     @staticmethod
     def _compute_invariant_params(
         type_params: list[str],
         variants: dict[str, list[tuple[str, Type]]],
-        type_defs: dict[str, TypeDefInfo],
+        lookup: Callable[[str], TypeDefInfo | None],
     ) -> frozenset[int]:
         """Determine which type parameters require invariant checking.
 
@@ -3320,7 +3354,7 @@ class TypeChecker(ExhaustivenessMixin):
                 for _fname, ftype in fields:
                     if (
                         isinstance(ftype, TypeVar) and ftype.name == param
-                    ) or TypeChecker._in_noncovariant_position(ftype, param, type_defs):
+                    ) or TypeChecker._in_noncovariant_position(ftype, param, lookup):
                         invariant.add(i)
                         break
                 else:
@@ -3330,7 +3364,7 @@ class TypeChecker(ExhaustivenessMixin):
 
     @staticmethod
     def _in_noncovariant_position(
-        t: Type, param: str, type_defs: dict[str, TypeDefInfo]
+        t: Type, param: str, lookup: Callable[[str], TypeDefInfo | None]
     ) -> bool:
         """Return True if TypeVar *param* appears in an invariant or contravariant position."""
         if isinstance(t, TypeVar):
@@ -3344,40 +3378,34 @@ class TypeChecker(ExhaustivenessMixin):
         if isinstance(t, FuncType):
             if any(TypeChecker._occurs_in(param, p) for p in t.param_types):
                 return True
-            return TypeChecker._in_noncovariant_position(
-                t.return_type, param, type_defs
-            )
+            return TypeChecker._in_noncovariant_position(t.return_type, param, lookup)
         if isinstance(t, ListType):
-            return TypeChecker._in_noncovariant_position(
-                t.element_type, param, type_defs
-            )
+            return TypeChecker._in_noncovariant_position(t.element_type, param, lookup)
         if isinstance(t, OptionType):
-            return TypeChecker._in_noncovariant_position(t.value_type, param, type_defs)
+            return TypeChecker._in_noncovariant_position(t.value_type, param, lookup)
         if isinstance(t, ResultType):
             return TypeChecker._in_noncovariant_position(
-                t.ok_type, param, type_defs
-            ) or TypeChecker._in_noncovariant_position(t.err_type, param, type_defs)
+                t.ok_type, param, lookup
+            ) or TypeChecker._in_noncovariant_position(t.err_type, param, lookup)
         if isinstance(t, TupleType):
             return any(
-                TypeChecker._in_noncovariant_position(e, param, type_defs)
+                TypeChecker._in_noncovariant_position(e, param, lookup)
                 for e in t.element_types
             )
         if isinstance(t, MapType):
             return TypeChecker._in_noncovariant_position(
-                t.key_type, param, type_defs
-            ) or TypeChecker._in_noncovariant_position(t.value_type, param, type_defs)
+                t.key_type, param, lookup
+            ) or TypeChecker._in_noncovariant_position(t.value_type, param, lookup)
         if isinstance(t, AsyncType):
-            return TypeChecker._in_noncovariant_position(
-                t.result_type, param, type_defs
-            )
+            return TypeChecker._in_noncovariant_position(t.result_type, param, lookup)
         if isinstance(t, UserType):
-            type_info = type_defs.get(t.name)
+            type_info = lookup(t.name)
             if type_info is None:
                 return any(TypeChecker._occurs_in(param, a) for a in t.type_args)
             return any(
                 TypeChecker._occurs_in(param, arg)
                 if i in type_info.invariant_params
-                else TypeChecker._in_noncovariant_position(arg, param, type_defs)
+                else TypeChecker._in_noncovariant_position(arg, param, lookup)
                 for i, arg in enumerate(t.type_args)
             )
         return False
@@ -4267,14 +4295,36 @@ class TypeChecker(ExhaustivenessMixin):
                 for method in defn.methods:
                     impl_methods.append((defn, method))
 
+        # When inference only rechecks identifiers, the only varying inputs
+        # are the effects on those names. Record even shadowed names (an
+        # unnecessary revisit is harmless). Trait dispatch has a separate
+        # registry, and tools can observe repeated binding records. Keep
+        # full passes for both, and if any recheck needs more than a name.
+        selective = not impl_methods and self.binding_types is None
+        readers: dict[str, list[int]] = {}
+        first_pass = True
+        pending: Iterable[int] = range(len(functions))
         while True:
-            changed = False
+            changed: set[str] = set()
 
-            for defn in functions:
+            for index in pending:
+                defn = functions[index]
                 existing_type = self.global_env.lookup(defn.name)
                 if not isinstance(existing_type, FuncType):
                     continue
-                final_effects = self._stable_effects_for_function(defn)
+                if selective and first_pass:
+                    self._effect_reads = set()
+                    try:
+                        final_effects = self._stable_effects_for_function(defn)
+                        if self._effect_reads is None or self.errors:
+                            selective = False
+                        else:
+                            for name in self._effect_reads:
+                                readers.setdefault(name, []).append(index)
+                    finally:
+                        self._effect_reads = None
+                else:
+                    final_effects = self._stable_effects_for_function(defn)
                 if existing_type.effects != final_effects:
                     self.global_env.bind(
                         defn.name,
@@ -4284,7 +4334,7 @@ class TypeChecker(ExhaustivenessMixin):
                             final_effects,
                         ),
                     )
-                    changed = True
+                    changed.add(defn.name)
 
             for impl_def, method in impl_methods:
                 method_types = self.impl_registry.get(
@@ -4300,10 +4350,13 @@ class TypeChecker(ExhaustivenessMixin):
                         existing_type.return_type,
                         final_effects,
                     )
-                    changed = True
+                    changed.add(method.name)
 
             if not changed:
                 break
+            first_pass = False
+            if selective:
+                pending = sorted({i for name in changed for i in readers.get(name, ())})
 
     def _infer_body_effects(
         self, stmts: list[Statement], env: TypeEnv
@@ -6748,6 +6801,13 @@ class TypeChecker(ExhaustivenessMixin):
 
     def _check_expression(self, expr: Expression, env: TypeEnv) -> Type:
         """Type check an expression and return its type."""
+        if self._effect_reads is not None:
+            if type(expr) is Identifier:
+                self._effect_reads.add(expr.name)
+            else:
+                # Computed callees and initializer checks can themselves
+                # perform inference, rewrite nodes or produce diagnostics.
+                self._effect_reads = None
         result = self._check_expression_inner(expr, env)
         expr._resolved_type = result
         return result

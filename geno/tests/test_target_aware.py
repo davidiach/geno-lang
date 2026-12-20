@@ -171,6 +171,51 @@ class TestTargetProfile:
         assert "Available on:" in msg
         assert "python-cli" in msg
 
+    def test_suggestions_reuse_only_identical_metadata(self, tmp_path, monkeypatch):
+        path = tmp_path / "targets.toml"
+        matrix = (
+            '[targets.browser]\nruntime = "browser"\n'
+            '[builtins.read_sample]\nbrowser = "unavailable"\n'
+            'node-cli = "unavailable"\npython-cli = "available"\n'
+        )
+        path.write_text(matrix, encoding="utf-8")
+        stat = path.stat()
+        profile = TargetProfile.load("browser", path)
+        loads = tomllib.loads
+        parsed = []
+
+        def count(text):
+            parsed.append(text)
+            return loads(text)
+
+        monkeypatch.setattr(tomllib, "loads", count)
+        prefix = "'read_sample' is not available on the 'browser' target."
+        assert profile.rejection_message("read_sample") == (
+            prefix + " Available on: python-cli, python-hosted"
+        )
+        profile.rejection_message("another_builtin")
+        assert parsed == [matrix]
+
+        changed = matrix.replace('node-cli = "unavailable"', 'node-cli = "available"')
+        changed = changed.replace(
+            'python-cli = "available"', 'python-cli = "unavailable"'
+        )
+        path.write_text(changed, encoding="utf-8")
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        assert profile.rejection_message("read_sample") == (
+            prefix + " Available on: node-cli, python-hosted"
+        )
+        assert not profile.is_available("read_sample")
+        path.write_text("[broken", encoding="utf-8")
+        with pytest.raises(tomllib.TOMLDecodeError):
+            profile.rejection_message("read_sample")
+        with pytest.raises(tomllib.TOMLDecodeError):
+            TargetProfile.load("browser", path)
+        path.unlink()
+        assert profile.rejection_message("read_sample") == prefix
+        with pytest.raises(RuntimeError, match="Target metadata not found"):
+            TargetProfile.load("browser", path)
+
 
 # =========================================================================
 # Target-aware typechecking
