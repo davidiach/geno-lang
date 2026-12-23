@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -27,6 +27,7 @@ from .ast_nodes import (
     IntegerLiteral,
     Program,
 )
+from .lsp_positions import source_lines
 from .tokens import SourceLocation
 from .types import FloatType, FuncType, IntType, Type, TypeEnv, TypeVar, UserType
 from .types import TypeError as GenoTypeError
@@ -69,7 +70,7 @@ class Analysis:
 
     def fact_at(self, line: int, character: int) -> Fact | None:
         """The fact for the name at 0-based ``line``/``character``."""
-        lines = self.source.splitlines()
+        lines = source_lines(self.source)
         if not 0 <= line < len(lines):
             return None
         text = lines[line]
@@ -118,7 +119,7 @@ class Analysis:
         if written is None:
             return None
         line, column = written
-        lines = self.source.splitlines()
+        lines = source_lines(self.source)
         name_column = _name_column(lines, line, column, fact.name)
         for other in self.facts.get(line, ()):
             if (
@@ -253,8 +254,15 @@ def _within(scope: tuple[int, int], line: int) -> bool:
     return scope[0] <= line <= scope[1]
 
 
-def analyze(source: str, path: Path | None) -> Analysis | None:
+def analyze(
+    source: str,
+    path: Path | None,
+    open_sources: Mapping[Path, str] | None = None,
+) -> Analysis | None:
     """Check ``source`` (the document at ``path``, if on disk) and index it.
+
+    ``open_sources`` holds the text of other open documents, which imports of
+    them see in place of what is on disk.
 
     Returns ``None`` when the document does not parse. Type errors do not
     stop the analysis: everything checked before an error keeps its type.
@@ -267,9 +275,9 @@ def analyze(source: str, path: Path | None) -> Analysis | None:
     checker.binding_types = []
     program: Program | None = None
     if path is not None:
-        checked = _check_in_project(checker, source, path)
+        checked = _check_in_project(checker, source, path, open_sources or {})
         if checked is not None:
-            program, checker = checked
+            program, checker, method_names = checked
     if program is None:
         try:
             program = parse(source, filename=str(path) if path else "<input>")
@@ -277,6 +285,7 @@ def analyze(source: str, path: Path | None) -> Analysis | None:
             return None
         checker = TypeChecker()
         checker.binding_types = []
+        method_names = _method_name_locations(program)
         with contextlib.suppress(*_CHECK_ERRORS):
             checker.check_program(program)
     filename = program.location.filename if program.location else None
@@ -285,7 +294,12 @@ def analyze(source: str, path: Path | None) -> Analysis | None:
         program=program,
         checker=checker,
         facts=_collect_facts(
-            source, program, checker.binding_types, filename, checker.global_env
+            source,
+            program,
+            checker.binding_types,
+            filename,
+            checker.global_env,
+            method_names,
         ),
         scopes=_scopes(program, source),
         uses={
@@ -297,11 +311,12 @@ def analyze(source: str, path: Path | None) -> Analysis | None:
 
 
 def _check_in_project(
-    checker: TypeChecker, source: str, path: Path
-) -> tuple[Program, TypeChecker] | None:
+    checker: TypeChecker, source: str, path: Path, open_sources: Mapping[Path, str]
+) -> tuple[Program, TypeChecker, dict[int, SourceLocation]] | None:
     """Check ``path`` with its imports resolved, as ``geno check`` does.
 
-    Returns the module's syntax tree and the checker that checked it.
+    Returns the module's syntax tree, the checker that checked it and its
+    ``_method_name_locations``.
     """
     from .dependency_graph import DependencyGraph, DependencyGraphError
     from .lexer import LexerError
@@ -309,21 +324,25 @@ def _check_in_project(
     from .project_graph import ProjectGraph, ProjectGraphError
     from .project_resolution import ProjectResolutionError
 
-    try:
-        project = ProjectGraph.discover(path)
-        graph = DependencyGraph.resolve(
-            project, source_overrides={path.resolve(): source}
-        )
-    except (
-        DependencyGraphError,
-        ProjectGraphError,
-        ProjectResolutionError,
-        LexerError,
-        ParseError,
-        ParseErrors,
-        OSError,
-        ValueError,
-    ):
+    graph = None
+    own_source = {path.resolve(): source}
+    # An open document being edited may not parse; then use what is on disk.
+    for overrides in ({**open_sources, **own_source}, own_source):
+        with contextlib.suppress(
+            DependencyGraphError,
+            ProjectGraphError,
+            ProjectResolutionError,
+            LexerError,
+            ParseError,
+            ParseErrors,
+            OSError,
+            ValueError,
+        ):
+            graph = DependencyGraph.resolve(
+                ProjectGraph.discover(path), source_overrides=overrides
+            )
+            break
+    if graph is None:
         return None  # check the document on its own instead
     module = next(
         (
@@ -335,13 +354,29 @@ def _check_in_project(
     )
     if module is None:
         return None
+    method_names = _method_name_locations(graph.parsed[module])
     with contextlib.suppress(*_CHECK_ERRORS):
         checker.check_project_graph(graph)
     program = graph.parsed.get(module)
     module_checker = checker.module_checkers.get(module)
     if program is None or module_checker is None:
         return None  # an imported module failed before this one was checked
-    return program, module_checker
+    return program, module_checker, method_names
+
+
+def _method_name_locations(program: Program) -> dict[int, SourceLocation]:
+    """Where each ``receiver.name(...)`` call writes its name, by the call's id.
+
+    Collected before checking, which rewrites a method call in place to an
+    ordinary call and drops the name's location.
+    """
+    return {
+        id(node): node.function.name_location
+        for node in _walk(program)
+        if isinstance(node, FunctionCall)
+        and isinstance(node.function, FieldAccess)
+        and node.function.name_location is not None
+    }
 
 
 def _scopes(program: Program, source: str) -> list[tuple[int, int]]:
@@ -353,7 +388,7 @@ def _scopes(program: Program, source: str) -> list[tuple[int, int]]:
         elif defn.location is not None:
             starts.append(defn.location.line)
     starts = sorted(set(starts))
-    total = len(source.splitlines())
+    total = len(source_lines(source))
     return [
         (start, (starts[index + 1] - 1) if index + 1 < len(starts) else total)
         for index, start in enumerate(starts)
@@ -366,8 +401,9 @@ def _collect_facts(
     bindings: list[tuple[SourceLocation, str, Type]] | None,
     filename: str | None,
     env: TypeEnv,
+    method_names: dict[int, SourceLocation],
 ) -> dict[int, list[Fact]]:
-    lines = source.splitlines()
+    lines = source_lines(source)
     facts: dict[int, list[Fact]] = {}
     # Where each recorded fact sits in its line's list, by (line, column,
     # name, kind).
@@ -410,7 +446,7 @@ def _collect_facts(
     for node in _walk(program):
         if isinstance(node, FunctionCall) and node._method_call is not None:
             rewritten.add(id(node.function))
-            _add_method_fact(node, lines, add, env)
+            _add_method_fact(node, method_names.get(id(node)), add, env)
     for node in _walk(program):
         if isinstance(node, Identifier) and id(node) not in rewritten:
             use_type = node._resolved_type
@@ -425,9 +461,17 @@ def _collect_facts(
                     )
                 )
         elif isinstance(node, FieldAccess) and node._resolved_type is not None:
-            position = _member_position(lines, node.location, node.field_name, 0)
-            if position is not None:
-                add(Fact(*position, node.field_name, node._resolved_type, "field"))
+            written = node.name_location
+            if written is not None:
+                add(
+                    Fact(
+                        written.line,
+                        written.column,
+                        node.field_name,
+                        node._resolved_type,
+                        "field",
+                    )
+                )
         elif (
             isinstance(node, IndexAccess)
             and isinstance(node.index, IntegerLiteral)
@@ -456,32 +500,24 @@ def _follows_dot(lines: list[str], location: SourceLocation) -> bool:
 
 def _add_method_fact(
     call: FunctionCall,
-    lines: list[str],
+    name: SourceLocation | None,
     add: Callable[[Fact], None],
     env: TypeEnv,
 ) -> None:
     method = call._method_call
     assert method is not None
     target = call.function.name if isinstance(call.function, Identifier) else None
-    # `xs.map(f).map(g)`: both calls start at `xs`; the outer is the second
-    # `.map` after it.
-    occurrence = 0
-    receiver = call.arguments[0].value if call.arguments else None
-    while isinstance(receiver, FunctionCall) and receiver._method_call is not None:
-        if receiver._method_call == method:
-            occurrence += 1
-        receiver = receiver.arguments[0].value if receiver.arguments else None
-    position = _member_position(lines, call.function.location, method, occurrence)
     function_type = call.function._resolved_type
     if function_type is None and target is not None:
         function_type = env.lookup(target)
-    if position is not None and function_type is not None:
+    if name is not None and function_type is not None:
         receiver_type = (
             call.arguments[0].value._resolved_type if call.arguments else None
         )
         add(
             Fact(
-                *position,
+                name.line,
+                name.column,
                 method,
                 function_type,
                 "method",
@@ -490,23 +526,6 @@ def _add_method_fact(
                 receiver_type,
             )
         )
-
-
-def _member_position(
-    lines: list[str], start: SourceLocation | None, name: str, occurrence: int
-) -> tuple[int, int] | None:
-    """Where ``.name`` appears for the ``occurrence``-th time after ``start``."""
-    if start is None:
-        return None
-    pattern = re.compile(r"\.\s*(" + re.escape(name) + r")\b")
-    seen = 0
-    for index in range(start.line - 1, len(lines)):
-        offset = start.column - 1 if index == start.line - 1 else 0
-        for match in pattern.finditer(lines[index], offset):
-            if seen == occurrence:
-                return index + 1, match.start(1) + 1
-            seen += 1
-    return None
 
 
 def _name_column(lines: list[str], line: int, column: int, name: str) -> int | None:

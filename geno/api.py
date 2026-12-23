@@ -147,6 +147,10 @@ class RunConfig:
                 target; execution uses the first declared target because a
                 single run can only use one runtime profile.
         check_examples: Whether to verify example clauses at runtime.
+        example_policy: Which functions need an example clause: ``"all"``,
+                        ``"exported"`` or ``"off"``. ``None`` means the
+                        project's ``[checks] examples`` for ``run_path()`` and
+                        ``"all"`` otherwise.
         monitoring_hook: Optional callback that receives a normalized
                          ``geno.monitoring.RunMetrics`` payload after every
                          ``geno.run()`` completion, including parse/type/runtime
@@ -180,7 +184,7 @@ class RunConfig:
     modules: dict[str, str] | None = None
     target: str | None = None
     check_examples: bool = True
-    example_policy: str = "all"
+    example_policy: str | None = None
     monitoring_hook: Callable[[Any], None] | None = None
     allow_ffi: bool = False
     """Allow ``capabilities`` to grant ``ffi`` (proposal 0025).
@@ -624,7 +628,7 @@ def _parse_modules(modules: dict[str, str]) -> dict[str, Program]:
 def _check_modules(
     parsed_modules: dict[str, Program],
     target_profile: Any,
-    example_policy: str,
+    example_policy: str | None,
 ) -> Mapping[str, Any]:
     """Check each imported module's body; return what the entry check imports.
 
@@ -1173,6 +1177,11 @@ def run_path(path: str, config: RunConfig | None = None) -> RunResult:
             ),
         )
 
+    example_policy = (
+        cfg.example_policy
+        if cfg.example_policy is not None
+        else resolved.project.example_policy
+    )
     if len(target_names) > 1:
         diagnostics: list[Diagnostic] = []
         for target_name in target_names:
@@ -1181,6 +1190,7 @@ def run_path(path: str, config: RunConfig | None = None) -> RunResult:
                 filename=resolved.filename,
                 modules=effective_modules,
                 target=target_name,
+                example_policy=example_policy,
             )
             if not check_result.ok:
                 diagnostics.extend(
@@ -1206,7 +1216,12 @@ def run_path(path: str, config: RunConfig | None = None) -> RunResult:
     result = run(
         resolved.source,
         filename=resolved.filename,
-        config=replace(cfg, modules=effective_modules, target=effective_target),
+        config=replace(
+            cfg,
+            modules=effective_modules,
+            target=effective_target,
+            example_policy=example_policy,
+        ),
     )
     result.diagnostics = _remap_module_diagnostic_locations(
         result.diagnostics,
@@ -1538,6 +1553,7 @@ def check_path(
             filename=resolved.filename,
             modules=effective_modules,
             target=target_name,
+            example_policy=resolved.project.example_policy,
             _module_name=resolved.entrypoint,
             _lint_modules=lint_modules,
             _parsed_program=parsed_program,

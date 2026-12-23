@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import contextlib
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Mapping, cast
 
@@ -405,12 +405,7 @@ def _discover_overlay_modules(
     canonical_by_key = {
         resolved_file.graph_key: resolved_file for resolved_file in canonical_files
     }
-    canonical_project = ProjectGraph(
-        root=project.root,
-        entrypoint=project.entrypoint,
-        files=canonical_files,
-        dependencies=dict(project.dependencies),
-    )
+    canonical_project = replace(project, files=canonical_files)
     package_modules = _dependency_package_module_maps(canonical_project)
     discovered: dict[str, tuple[ResolvedFile, str]] = {}
     queue = list(target_sources.values())
@@ -496,12 +491,7 @@ def _discover_overlay_modules(
                 register(resolved_file)
                 enqueue(resolved_file, cast(str, resolved.source))
 
-    expanded_project = ProjectGraph(
-        root=project.root,
-        entrypoint=project.entrypoint,
-        files=canonical_files,
-        dependencies=dict(project.dependencies),
-    )
+    expanded_project = replace(project, files=canonical_files)
     return discovered, expanded_project, canonical_by_key
 
 
@@ -758,16 +748,12 @@ class ResolvedProjectContext:
 
 
 def _single_file_project(
-    file_path: Path,
-    *,
-    module_name: str | None = None,
-    root: Path | None = None,
-    dependencies: Mapping[str, Path] | None = None,
+    file_path: Path, project: ProjectGraph, *, module_name: str | None = None
 ) -> ProjectGraph:
-    """Build a single-file ProjectGraph for a directly requested file."""
+    """Narrow *project* to one directly requested file, keeping its settings."""
     module_name = module_name or file_path.stem
-    return ProjectGraph(
-        root=root.resolve() if root is not None else None,
+    return replace(
+        project,
         entrypoint=module_name,
         files=[
             ResolvedFile(
@@ -775,7 +761,6 @@ def _single_file_project(
                 path=file_path.resolve(),
             )
         ],
-        dependencies=dict(dependencies or {}),
     )
 
 
@@ -940,13 +925,13 @@ def _maybe_expand_single_file_project(
         )
         seen_paths.add(resolved_path)
 
-    project = ProjectGraph(
+    project = replace(
+        project,
         root=project.root
         if project.root is not None
         else requested_path.parent.resolve(),
         entrypoint=project.entrypoint or focus_module,
         files=synthetic_files,
-        dependencies=dict(project.dependencies),
     )
     preparsed: dict[Path, tuple[str, Program]] = {
         focus_file.path.resolve(): (
@@ -1028,9 +1013,6 @@ def _resolve_requested_file_project(
     if not requested_path.is_file():
         return project, None, False
 
-    if not project.files:
-        return _single_file_project(requested_path), requested_path.stem, True
-
     requested_resolved = requested_path.resolve()
     matched = next(
         (rf for rf in project.files if rf.path.resolve() == requested_resolved),
@@ -1038,21 +1020,12 @@ def _resolve_requested_file_project(
     )
     if matched is None:
         return (
-            _single_file_project(
-                requested_path,
-                root=project.root,
-                dependencies=project.dependencies,
-            ),
+            _single_file_project(requested_path, project),
             requested_path.stem,
             True,
         )
     return (
-        _single_file_project(
-            matched.path,
-            module_name=matched.module_name,
-            root=project.root,
-            dependencies=project.dependencies,
-        ),
+        _single_file_project(matched.path, project, module_name=matched.module_name),
         matched.module_name,
         True,
     )
