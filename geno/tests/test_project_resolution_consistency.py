@@ -2335,6 +2335,26 @@ def test_every_command_agrees_on_the_entry_module(tmp_path, capsys, mains, entry
         assert "Entrypoint module 'Main' not found" in capsys.readouterr().err
 
 
+def test_a_project_check_chooses_the_entry_module_once(tmp_path, monkeypatch):
+    from geno import dependency_graph
+
+    for name in ("Area", "Bell", "Cell", "Dome"):
+        (tmp_path / f"{name}.geno").write_text(
+            APP_MATH.replace("sqrt", name.lower()), encoding="utf-8"
+        )
+    graph = resolve_project_context(tmp_path).dependency_graph
+    scanned: list[Path] = []
+    is_application_file = dependency_graph._is_application_file
+
+    def recorded(resolved_file):
+        scanned.append(resolved_file.path)
+        return is_application_file(resolved_file)
+
+    monkeypatch.setattr(dependency_graph, "_is_application_file", recorded)
+    TypeChecker().check_project_graph(graph)
+    assert len(scanned) <= len(graph.file_map)
+
+
 @pytest.mark.parametrize(
     ("manifest", "file_name", "reason"),
     [

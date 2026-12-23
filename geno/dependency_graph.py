@@ -19,6 +19,7 @@ import pickle
 import re
 import sys
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from typing import Dict, Iterable, List, Mapping, Set, Tuple
 
@@ -429,7 +430,7 @@ class DependencyGraph:
     # Topologically sorted module names (dependencies first)
     sorted_modules: List[str] = field(default_factory=list)
 
-    @property
+    @cached_property
     def entry_module(self) -> str | None:
         """The module whose ``main`` every command runs, bundles or compiles.
 
