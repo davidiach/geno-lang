@@ -257,7 +257,16 @@ def serve_runtime(
 ):
     """Run the hosted HTTP runtime."""
     from ..capabilities import hosted_ffi_refusal
-    from ..server import _configure_logging, _enforce_secure_bind, serve_forever
+
+    try:
+        from ..server import (
+            _configure_logging,
+            _enforce_secure_bind,
+            serve_forever,
+            startup_errors_exit,
+        )
+    except ValueError as exc:  # The module validates the GENO_* settings.
+        raise SystemExit(f"Error: {exc}") from exc
 
     refusal = hosted_ffi_refusal(capabilities)
     if refusal is not None:
@@ -267,15 +276,16 @@ def serve_runtime(
     api_key = os.getenv("GENO_API_KEY") or None
     _enforce_secure_bind(host, api_key, allow_insecure=allow_insecure)
 
-    serve_forever(
-        host=host,
-        port=port,
-        service=service or "geno-api",
-        revision=revision,
-        allowed_capabilities=capabilities,
-        api_key=api_key,
-        allow_insecure=allow_insecure,
-    )
+    with startup_errors_exit(host, port):
+        serve_forever(
+            host=host,
+            port=port,
+            service=service or "geno-api",
+            revision=revision,
+            allowed_capabilities=capabilities,
+            api_key=api_key,
+            allow_insecure=allow_insecure,
+        )
 
 
 def _build_dev_server_html(

@@ -168,6 +168,7 @@ class TestRuntimeMetricsCollector:
         assert snapshot_dict["last_benchmark_validation"]["canonical_pass_rate"] == 1.0
 
         prom = snapshot.to_prometheus_text()
+        assert prom.endswith("\n") and not prom.endswith("\n\n")
         assert "geno_http_post_requests_total 3" in prom
         assert 'geno_http_post_requests_by_endpoint_total{endpoint="/run"} 2' in prom
         assert 'geno_http_post_requests_by_status_total{status="401"} 1' in prom
@@ -217,6 +218,16 @@ class TestRuntimeMetricsCollector:
         assert startup_check.status == "fail"
         assert "sandbox broke" in startup_check.detail
         assert "bad python" in startup_check.detail
+
+    def test_skipped_startup_errors_degrade_health(self):
+        """Overridden startup failures stay visible without failing the report."""
+        collector = geno.RuntimeMetricsCollector(service="test")
+        collector.record_startup_errors(["sandbox broke"], skipped=True)
+        report = collector.health_report()
+        startup_check = next(c for c in report.checks if c.name == "startup_checks")
+        assert (report.status, startup_check.status) == ("degraded", "skipped")
+        collector.record_worker_health("worker broke")
+        assert collector.health_report().status == "failed"
 
     def test_no_startup_errors_passes_health(self):
         """No startup errors means the startup_checks check passes."""
