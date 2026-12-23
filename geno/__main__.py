@@ -205,7 +205,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-recursion-depth",
         type=_positive_int_arg,
         default=DEFAULT_MAX_RECURSION_DEPTH,
-        help=f"Maximum Geno call depth (default: {DEFAULT_MAX_RECURSION_DEPTH})",
+        help=(
+            f"Maximum Geno call depth (default: {DEFAULT_MAX_RECURSION_DEPTH}). "
+            "Exact with --unsafe and --json; the default lane stops several "
+            "times deeper"
+        ),
     )
     run_parser.add_argument(
         "--max-output-length",
