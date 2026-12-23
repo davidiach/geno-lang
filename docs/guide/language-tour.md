@@ -907,6 +907,11 @@ The package `my-lib` is imported as `MyLib`. A package whose name has an
 underscore or a digit is imported by the name of its entry module, for example
 `import Lib` for a package whose `geno.toml` says `entrypoint = "Lib"`.
 
+An `import` inside a package looks for the module among the package's own
+modules, then the packages its `geno.toml` declares, the standard library and
+the other installed packages. Your project's modules are never among them: a
+`Math.geno` of your own does not change what `import Math` means in a package.
+
 `branch = "..."` or `tag = "..."` picks what to install; the default is the
 `main` branch. `geno install` records the commit in `geno.lock` and installs
 that commit from then on, until `geno update`. A package that `geno.toml` no

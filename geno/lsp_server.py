@@ -719,10 +719,20 @@ def _scoped_project_view(view: _ProjectView, current_path: Path) -> _ProjectView
         for module in view.indexed_modules
         if module.scope is None or module.scope == focus_scope
     ]
-    # Same-directory imports win before package lookup in the resolver. Add
-    # global modules first so the matching root/package-local alias replaces
-    # any public dependency or stdlib module with the same display name.
-    visible_modules.sort(key=lambda module: module.scope is not None)
+    # Of the modules with one name, the last is the one an import finds. A
+    # package that this view covers has no manifest that declares another one
+    # (see _dependency_package_module_maps), so its imports of the standard
+    # library come before the other packages.
+    in_package = focus_scope != _ROOT_PROJECT_SCOPE
+
+    def import_rank(module: _IndexedProjectModule) -> int:
+        if module.scope is not None or module.owner_package == focus_scope:
+            return 3
+        if module.owner_package is None:  # the standard library
+            return 1
+        return 0 if in_package else 2
+
+    visible_modules.sort(key=import_rank)
     for module in visible_modules:
         project_modules[module.display_name] = (
             module.path,

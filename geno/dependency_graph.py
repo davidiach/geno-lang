@@ -20,7 +20,7 @@ import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Mapping, Set, Tuple
+from typing import Dict, Iterable, List, Mapping, Set, Tuple
 
 from . import ast_nodes as _ast_nodes
 from . import tokens as _tokens
@@ -29,8 +29,15 @@ from .ast_nodes import ImportStatement, Program
 from .lexer import Lexer
 from .module_resolver import _STD_DIR
 from .parser import Parser
-from .project_graph import ProjectGraph, ResolvedFile, module_display_name
+from .project_graph import (
+    ProjectGraph,
+    ResolvedFile,
+    dependency_private_graph_name,
+    module_display_name,
+    std_private_graph_name,
+)
 from .source_files import read_source
+from .stdlib_scope import STDLIB_DIR
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
@@ -440,7 +447,9 @@ class DependencyGraph:
             Path(path).resolve(): source
             for path, source in (source_overrides or {}).items()
         }
-        dependency_package_modules = _dependency_package_module_maps(project)
+        dependency_package_modules = _dependency_package_module_maps(
+            project, [path.stem for path in overrides if not path.is_file()]
+        )
 
         # Step 1: Build file_map and check for name collisions
         for resolved_file in project.files:
@@ -496,16 +505,63 @@ class DependencyGraph:
 
 
 def _dependency_package_module_maps(
-    project: ProjectGraph,
+    project: ProjectGraph, in_memory_modules: Iterable[str] = ()
 ) -> Dict[str, Dict[str, str]]:
-    """Map package-local import names to unique graph keys per dependency."""
-    package_modules: Dict[str, Dict[str, str]] = {}
+    """Map the names each installed package can import to graph keys.
+
+    In order: the package's own modules, the packages its manifest declares,
+    the standard library, then the other installed packages. An application's
+    module never satisfies the import: its name maps to a key no file has.
+    ``in_memory_modules`` names those that no file backs.
+    """
+    own: Dict[str, List[ResolvedFile]] = {}
     for resolved_file in project.files:
-        if not resolved_file.is_dependency or resolved_file.package_name is None:
-            continue
-        modules = package_modules.setdefault(resolved_file.package_name, {})
-        modules[resolved_file.module_name] = resolved_file.graph_key
-        modules[resolved_file.path.stem] = resolved_file.graph_key
+        if resolved_file.is_dependency and resolved_file.package_name is not None:
+            own.setdefault(resolved_file.package_name, []).append(resolved_file)
+    if not own:
+        return {}
+    application = project.application_modules.union(
+        in_memory_modules,
+        (
+            resolved_file.module_name
+            for resolved_file in project.files
+            if not resolved_file.is_dependency
+            and resolved_file.path.parent.resolve() != STDLIB_DIR
+        ),
+    )
+    entries = [
+        entry for files in own.values() for entry in files if entry.graph_name is None
+    ]
+    taken = set(application).union(entry.module_name for entry in entries)
+    # The import walk of one file saw every module of the project.
+    taken.update(
+        module_display_name(resolved_file.graph_name)
+        for resolved_file in project.files
+        if not resolved_file.is_dependency and resolved_file.graph_name is not None
+    )
+    std_modules = {
+        path.stem: std_private_graph_name(path.stem)
+        if path.stem in taken
+        else path.stem
+        for path in STDLIB_DIR.glob("*.geno")
+    }
+    package_modules: Dict[str, Dict[str, str]] = {}
+    for package, files in own.items():
+        declared = project.package_dependencies.get(package, [])
+        modules = {
+            name: dependency_private_graph_name(package, name) for name in application
+        }
+        modules.update((entry.module_name, entry.graph_key) for entry in entries)
+        modules.update(std_modules)
+        modules.update(
+            (entry.module_name, entry.graph_key)
+            for entry in entries
+            if entry.package_name in declared
+        )
+        for resolved_file in files:
+            modules[resolved_file.module_name] = resolved_file.graph_key
+            modules[resolved_file.path.stem] = resolved_file.graph_key
+        package_modules[package] = modules
     return package_modules
 
 
@@ -536,7 +592,7 @@ def _rewrite_dependency_imports(
     source_text: str,
     package_modules: Mapping[str, str],
 ) -> Tuple[Program, List[str], str]:
-    """Rewrite same-package dependency imports to unique graph keys."""
+    """Rewrite a dependency's imports to the graph keys *package_modules* gives."""
     edits: List[Tuple[_tokens.SourceLocation, str, str]] = []
     imports: List[str] = []
     definitions: List[_ast_nodes.Definition] = []
@@ -594,11 +650,18 @@ def _resolve_std_imports(
 
     while pending:
         name = heapq.heappop(pending)
-        std_path = _STD_DIR / f"{name}.geno"
+        module_name = module_display_name(name)
+        if name not in {module_name, std_private_graph_name(module_name)}:
+            continue  # a package's import that nothing satisfies
+        std_path = _STD_DIR / f"{module_name}.geno"
         # Unlike Path.is_file, this is False for a name the file system rejects.
         if not os.path.isfile(std_path):
             continue
-        resolved = ResolvedFile(module_name=name, path=std_path)
+        resolved = ResolvedFile(
+            module_name=module_name,
+            path=std_path,
+            graph_name=name if name != module_name else None,
+        )
         graph.file_map[name] = resolved
 
         override_source = overrides.get(std_path.resolve())

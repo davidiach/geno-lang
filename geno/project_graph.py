@@ -15,9 +15,9 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, List
+from typing import TYPE_CHECKING, Dict, FrozenSet, List
 
 from .workspace_boundary import project_ancestors
 
@@ -99,6 +99,14 @@ def dependency_private_graph_name(package_name: str, module_name: str) -> str:
     return f"GenoDep{safe_package}__{safe_module}"
 
 
+def std_private_graph_name(module_name: str) -> str:
+    """Build the graph key of a standard-library module only packages import.
+
+    It is needed when the application or a package defines a module of the same
+    name, which holds the plain key. No package has an empty name."""
+    return dependency_private_graph_name("", module_name)
+
+
 _PRIVATE_GRAPH_NAME_RE = re.compile(
     r"GenoDep(Empty|[0-9A-F]+(?:_[0-9A-F]+)*)__([0-9A-F]+(?:_[0-9A-F]+)*)"
 )
@@ -146,6 +154,10 @@ class ProjectGraph:
     files: List[ResolvedFile]
     dependencies: Dict[str, Path]  # dep_name -> dep_dir
     example_policy: str = "all"
+    # dep_name -> the packages its own manifest declares
+    package_dependencies: Dict[str, List[str]] = field(default_factory=dict)
+    # Every module the application defines, also when ``files`` is narrowed
+    application_modules: FrozenSet[str] = frozenset()
 
     @property
     def file_paths(self) -> List[Path]:
@@ -271,6 +283,7 @@ class ProjectGraph:
 
         # Resolve dependencies from geno_modules/
         resolved_deps: Dict[str, Path] = {}
+        package_dependencies: Dict[str, List[str]] = {}
         geno_modules_dir = root / "geno_modules"
         if geno_modules_dir.is_symlink():
             raise ProjectGraphError(
@@ -315,6 +328,7 @@ class ProjectGraph:
                 registered_paths.add(dep_entry.resolve())
 
             if dep_manifest is not None:
+                package_dependencies[dep_name] = list(dep_manifest.dependencies)
                 for file_name in dep_manifest.files:
                     file_path = _file_entry_to_path(resolved_dep_dir, file_name)
                     resolved_file = _resolve_contained_path(file_path, resolved_dep_dir)
@@ -400,6 +414,10 @@ class ProjectGraph:
             files=resolved_files,
             dependencies=resolved_deps,
             example_policy=manifest.checks_examples,
+            package_dependencies=package_dependencies,
+            application_modules=frozenset(
+                rf.module_name for rf in resolved_files if not rf.is_dependency
+            ),
         )
 
 

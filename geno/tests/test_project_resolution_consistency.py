@@ -13,7 +13,9 @@ from geno.api import RunConfig, check_path, run_path
 from geno.cli.watch import _resolve_watch_files
 from geno.compiler import Compiler
 from geno.js_compiler import JSCompiler
+from geno.lexer import Lexer
 from geno.lsp_server import _load_project_module_index, create_server
+from geno.parser import Parser
 from geno.project_graph import ProjectGraphError
 from geno.project_resolution import (
     ProjectResolutionError,
@@ -1822,6 +1824,14 @@ class TestProjectResolutionConsistency:
         )
 
 
+APP_MATH = (
+    "export func sqrt(x: Float) -> Float\n"
+    "    example 16.0 -> 8.0\n"
+    "    return x / 2.0\n"
+    "end func\n"
+)
+
+
 def _write_package_project(
     root: Path, packages: dict[str, dict[str, str]], **modules: str
 ) -> Path:
@@ -1837,6 +1847,191 @@ def _write_package_project(
     for name, source in modules.items():
         (root / f"{name}.geno").write_text(source, encoding="utf-8")
     return root / "Main.geno"
+
+
+def _vec_kit(imported: str, call: str, result: str) -> str:
+    return (
+        f"import {imported}\n"
+        "export func norm(x: Float, y: Float) -> Float\n"
+        f"    example 3.0, 4.0 -> {result}\n"
+        f"    return {imported}.{call}\n"
+        "end func\n"
+    )
+
+
+def _printed_on_every_lane(root: Path, capsys) -> set[str]:
+    """Everything the program prints, over the ways to run a project."""
+    from geno.api import run
+    from geno.cli.build import bundle_project
+    from geno.module_resolver import resolve_modules
+
+    main = root / "Main.geno"
+    config = RunConfig(capabilities={"print"})
+    printed: set[str] = set()
+
+    def note(result) -> None:
+        assert result.ok, result.diagnostics
+        printed.add(result.output.strip())
+
+    for path in (root, main):
+        checked = check_path(str(path))
+        assert checked.ok, checked.diagnostics
+        note(run_path(str(path), config))
+        for flags in ([], ["--unsafe"]):
+            completed = _run_cli("run", *flags, str(path))
+            assert completed.returncode == 0, completed.stderr
+            printed.add(completed.stdout.strip())
+        graph = resolve_project_context(path).dependency_graph
+        TypeChecker().check_project_graph(graph)
+        for completed in (
+            run_python_code(
+                Compiler().compile_project(graph),
+                python_executable=sys.executable,
+                args=["--cap", "print"],
+            ),
+            run_node_code(JSCompiler().compile_project(graph), args=["--cap", "print"]),
+        ):
+            assert completed.returncode == 0, completed.stderr
+            printed.add(completed.stdout.strip())
+
+    source = main.read_text(encoding="utf-8")
+    program = Parser(Lexer(source, str(main)).tokenize(), source).parse_program()
+    modules = resolve_modules(main, program)
+    note(run(source, config=RunConfig(modules=modules, capabilities={"print"})))
+    bundle_project(str(root / "geno.toml"))
+    bundle = json.loads(capsys.readouterr().out)
+    entry = bundle["modules"].pop(bundle["entrypoint"])
+    config = RunConfig(modules=bundle["modules"], capabilities={"print"})
+    note(run(entry, config=config))
+
+    result = run_project_test_suite(root)
+    assert result.success, result
+    return printed
+
+
+class TestPackageImportScope:
+    """A package's imports never reach the application's modules."""
+
+    @pytest.mark.parametrize("app_imports_it", [False, True])
+    def test_application_module_does_not_replace_a_standard_module(
+        self, tmp_path, capsys, app_imports_it
+    ):
+        own = ("import Math\n", "    print(Math.sqrt(16.0))\n")
+        _write_package_project(
+            tmp_path,
+            {
+                "vec-kit": {
+                    "VecKit.geno": _vec_kit("Math", "sqrt(x * x + y * y)", "5.0")
+                }
+            },
+            Main="import VecKit\n"
+            + (own[0] if app_imports_it else "")
+            + "func main() -> Unit\n    print(norm(3.0, 4.0))\n"
+            + (own[1] if app_imports_it else "")
+            + "end func\n",
+            Math=APP_MATH,
+        )
+
+        expected = "5.0\n8.0" if app_imports_it else "5.0"
+        assert _printed_on_every_lane(tmp_path, capsys) == {expected}
+
+    @pytest.mark.parametrize("declared", [False, True])
+    def test_only_a_declared_package_replaces_a_standard_module(
+        self, tmp_path, capsys, declared
+    ):
+        manifest = 'entrypoint = "VecKit"\n'
+        if declared:
+            manifest += '[dependencies.math]\ngit = "https://example.test/x"\n'
+        norm = _vec_kit("Math", "sqrt(x * x + y * y)", "12.5" if declared else "5.0")
+        _write_package_project(
+            tmp_path,
+            {
+                "vec-kit": {"geno.toml": manifest, "VecKit.geno": norm},
+                "math": {"Math.geno": APP_MATH},
+            },
+            Main="import VecKit\nimport Math\n"
+            "func main() -> Unit\n"
+            "    print(norm(3.0, 4.0))\n    print(Math.sqrt(16.0))\nend func\n",
+        )
+
+        expected = "12.5\n8.0" if declared else "5.0\n8.0"
+        assert _printed_on_every_lane(tmp_path, capsys) == {expected}
+
+    def test_undeclared_package_is_still_found(self, tmp_path, capsys):
+        settings = APP_MATH.replace("sqrt", "half")
+        _write_package_project(
+            tmp_path,
+            {
+                "vec-kit": {"VecKit.geno": _vec_kit("Settings", "half(x + y)", "3.5")},
+                "settings": {"Settings.geno": settings},
+            },
+            Main="import VecKit\n"
+            "func main() -> Unit\n    print(norm(3.0, 4.0))\nend func\n",
+        )
+
+        assert _printed_on_every_lane(tmp_path, capsys) == {"3.5"}
+
+    def test_module_only_the_application_has_is_unknown_to_a_package(self, tmp_path):
+        main = _write_package_project(
+            tmp_path,
+            {"vec-kit": {"VecKit.geno": _vec_kit("Settings", "half(x + y)", "3.5")}},
+            Main="import VecKit\nimport Settings\n"
+            "func main() -> Unit\n    print(half(3.0))\nend func\n",
+            Settings=APP_MATH.replace("sqrt", "half"),
+        )
+
+        by_directory = _run_cli("check", str(tmp_path))
+        assert by_directory.returncode == 1
+        assert "VecKit.geno:1:1: Unknown module: 'Settings'" in by_directory.stderr
+        by_file = _run_cli("check", str(main))
+        assert by_file.returncode == 1
+        assert "Module 'Settings' not found" in by_file.stderr
+
+    def test_overlay_module_does_not_replace_a_standard_module(self, tmp_path):
+        """A module passed to the API belongs to the application."""
+        main = _write_package_project(
+            tmp_path,
+            {
+                "vec-kit": {
+                    "VecKit.geno": _vec_kit("Math", "sqrt(x * x + y * y)", "5.0")
+                }
+            },
+            Main="import VecKit\nimport Math\n"
+            "func main() -> Float\n    return norm(3.0, 4.0) + Math.sqrt(16.0)\n"
+            "end func\n",
+        )
+        overlaid = _vec_kit("Math", "sqrt(x * x + y * y) + 1.0", "6.0")
+
+        for path in (tmp_path, main):
+            for modules, value in (
+                ({}, 9.0),
+                ({"Math": APP_MATH}, 13.0),
+                ({"Math": APP_MATH, "VecKit": overlaid}, 14.0),
+            ):
+                result = run_path(str(path), RunConfig(modules=modules))
+                assert result.ok, result.diagnostics
+                assert result.value == value
+
+    def test_language_server_index_follows_the_package_scope(self, tmp_path):
+        main = _write_package_project(
+            tmp_path,
+            {
+                "vec-kit": {
+                    "VecKit.geno": _vec_kit("Math", "sqrt(x * x + y * y)", "5.0")
+                }
+            },
+            Main="import VecKit\n"
+            "func main() -> Unit\n    print(norm(3.0, 4.0))\nend func\n",
+            Math=APP_MATH,
+        )
+
+        application, _ = _load_project_module_index(main)
+        package, _ = _load_project_module_index(
+            tmp_path / "geno_modules" / "vec-kit" / "VecKit.geno"
+        )
+
+        assert Path(application["Math"][0]) == (tmp_path / "Math.geno").resolve()
+        assert Path(package["Math"][0]).parent.name == "std"
 
 
 class TestPrivateModuleNames:

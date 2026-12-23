@@ -22,6 +22,7 @@ from .dependency_graph import (
 from .module_resolver import (
     CircularImportError,
     ModuleResolutionError,
+    _find_in_std,
     resolve_module_sources,
 )
 from .project_graph import (
@@ -29,6 +30,7 @@ from .project_graph import (
     ProjectResolutionError,
     ResolvedFile,
     dependency_private_graph_name,
+    std_private_graph_name,
 )
 from .source_files import read_source
 
@@ -137,17 +139,20 @@ def _overlay_candidates(
     name: str,
     candidate_files: list[ResolvedFile],
 ) -> list[ResolvedFile]:
-    """Filter canonical candidate files by graph key, module alias, or stem."""
+    """Filter canonical candidate files by graph key, module alias, or stem.
+
+    The standard-library module that packages import beside another module of
+    its name is reached by its graph key only."""
     return _dedupe_resolved_files(
         [
             resolved_file
             for resolved_file in candidate_files
-            if name
-            in {
-                resolved_file.graph_key,
-                resolved_file.module_name,
-                resolved_file.path.stem,
-            }
+            if name == resolved_file.graph_key
+            or (
+                name in {resolved_file.module_name, resolved_file.path.stem}
+                and resolved_file.graph_name
+                != std_private_graph_name(resolved_file.module_name)
+            )
         ]
     )
 
@@ -195,8 +200,10 @@ def _package_local_overlay_target(
     importer: ResolvedFile,
     candidates: list[ResolvedFile],
     file_map: Mapping[str, ResolvedFile],
-) -> ResolvedFile:
-    """Resolve an imported overlay using the importing module's lookup scope."""
+) -> ResolvedFile | None:
+    """Resolve an imported overlay using the importing module's lookup scope.
+
+    None means that the import does not name the overlay."""
     if importer.is_dependency and importer.package_name is not None:
         local = [
             candidate
@@ -220,8 +227,14 @@ def _package_local_overlay_target(
         return local[0]
 
     # A package may import another dependency's public entry module. Preserve
-    # that public graph binding when no same-package sibling shadows it.
+    # that public graph binding when no same-package sibling shadows it. It
+    # never imports a module of the application.
     public_target = file_map.get(name)
+    if importer.is_dependency and (
+        _find_in_std(name) is not None
+        or (public_target is not None and not public_target.is_dependency)
+    ):
+        return None
     if public_target is not None:
         return public_target
 
@@ -287,14 +300,14 @@ def _resolve_overlay_targets(
             for imported_name in imports[importer_name]:
                 if imported_name not in overlay_modules:
                     continue
-                hints[imported_name].append(
-                    _package_local_overlay_target(
-                        imported_name,
-                        importer,
-                        candidates[imported_name],
-                        file_map,
-                    )
+                hint = _package_local_overlay_target(
+                    imported_name,
+                    importer,
+                    candidates[imported_name],
+                    file_map,
                 )
+                if hint is not None:
+                    hints[imported_name].append(hint)
 
         updated = dict(targets)
         for name in overlay_modules:
@@ -329,14 +342,14 @@ def _resolve_overlay_targets(
         for imported_name in imports[importer_name]:
             if imported_name not in overlay_modules:
                 continue
-            final_hints[imported_name].append(
-                _package_local_overlay_target(
-                    imported_name,
-                    importer,
-                    candidates[imported_name],
-                    file_map,
-                )
+            hint = _package_local_overlay_target(
+                imported_name,
+                importer,
+                candidates[imported_name],
+                file_map,
             )
+            if hint is not None:
+                final_hints[imported_name].append(hint)
 
     for name in overlay_modules:
         if name in explicit_graph_keys:
@@ -406,7 +419,9 @@ def _discover_overlay_modules(
         resolved_file.graph_key: resolved_file for resolved_file in canonical_files
     }
     canonical_project = replace(project, files=canonical_files)
-    package_modules = _dependency_package_module_maps(canonical_project)
+    package_modules = _dependency_package_module_maps(
+        canonical_project, overlay_modules
+    )
     discovered: dict[str, tuple[ResolvedFile, str]] = {}
     queue = list(target_sources.values())
     processed: set[str] = set()
@@ -456,6 +471,14 @@ def _discover_overlay_modules(
         )
         for imported_name in cast(list[str], imports):
             imported_key = local_modules.get(imported_name, imported_name)
+            if imported_key == std_private_graph_name(imported_name):
+                register(
+                    ResolvedFile(
+                        module_name=imported_name,
+                        path=cast(Path, _find_in_std(imported_name)),
+                        graph_name=imported_key,
+                    )
+                )
             imported_file = canonical_by_key.get(imported_key)
             if imported_file is not None:
                 imported_source = source_for(imported_file)
@@ -500,6 +523,7 @@ def _overlay_graph_source(
     source: str,
     project: ProjectGraph,
     file_map: Mapping[str, ResolvedFile],
+    overlay_modules: Mapping[str, str],
 ) -> str:
     """Rewrite an overlay's same-package dependency imports to graph keys.
 
@@ -510,7 +534,7 @@ def _overlay_graph_source(
     resolved = file_map.get(graph_key)
     if resolved is None or not resolved.is_dependency or resolved.package_name is None:
         return source
-    package_modules = _dependency_package_module_maps(project).get(
+    package_modules = _dependency_package_module_maps(project, overlay_modules).get(
         resolved.package_name, {}
     )
     if not package_modules:
@@ -563,6 +587,7 @@ def _merged_module_inputs(
             source,
             expanded_project,
             expanded_file_map,
+            overlay_modules,
         )
 
     for name, source in overlay_modules.items():
@@ -573,6 +598,7 @@ def _merged_module_inputs(
             source,
             expanded_project,
             expanded_file_map,
+            overlay_modules,
         )
     overlay_graph_keys = {
         (target.graph_key if target is not None else name): name
