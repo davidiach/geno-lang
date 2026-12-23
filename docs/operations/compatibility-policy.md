@@ -479,6 +479,13 @@ an edit:
 | two statements on one line of a multi-line test block | one statement per line |
 | a numeric builtin as a function value on other types: `xs.fold("", add)` | a lambda: `xs.fold("", fn(a: String, b: String) -> a + b)` |
 | a regular expression with `a{2}+`, on Python 3.11 and later only | `(?:a{2})+` |
+| a module name as a value: `print(Math)`, `let m = Math` | name a function of the module: `Math.sqrt` |
+| an imported generic function called with a type that lacks the trait its bound names | implement the trait, with the method types of the function's module |
+| a returned generic function called at once with a type outside its bound: `big()([1], [2])` with `T: Ord` | an argument whose type meets the bound |
+
+An empty `GENO_PROCESS_EXECUTABLES` now allows no program. 0.7.0 treated it as
+unset, which the documentation did not say. Unset the variable to run without an
+allowlist.
 
 These are defect fixes: the specification does not change its rules, so they
 have no proposal. They still ship in a minor release, and the release owner
