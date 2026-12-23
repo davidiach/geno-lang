@@ -986,6 +986,36 @@ class TestNonFiniteMatchExhaustiveness:
         """
         check_program(source)
 
+    @pytest.mark.parametrize(
+        "scrutinee",
+        [
+            "Map[String, Int]",
+            "MutableMap[String, Int]",
+            "Vec[Int]",
+            "Array[Int]",
+            "Set[Int]",
+            "Unit",
+            "(Int) -> Int",
+            "T",
+        ],
+    )
+    def test_guarded_arms_do_not_cover_a_type_without_cases(self, scrutinee):
+        params = "[T]" if scrutinee == "T" else ""
+
+        def source(last_arm):
+            return (
+                '@untested("test")\n'
+                f"func f{params}(x: {scrutinee}, flag: Bool) -> Int\n"
+                "    match x with\n"
+                f"        | y when flag -> return 1\n{last_arm}"
+                "    end match\n"
+                "end func\n"
+            )
+
+        error = expect_type_error(source(""))
+        assert f"match on {scrutinee} requires a default arm" in error.message
+        check_program(source("        | _ -> return 2\n"))
+
 
 class TestTypecheckerPipelines:
     """Pipeline type checking tests."""
@@ -1929,6 +1959,35 @@ class TestTypecheckerPatternExhaustiveness:
         """
         error = expect_type_error(source)
         assert "non-exhaustive patterns" in error.message.lower()
+
+    def test_wide_tuple_match_does_not_split_every_column(self, monkeypatch):
+        width = 26
+        arms = [
+            ", ".join("true" if i == k else "_" for i in range(width))
+            for k in range(width)
+        ]
+
+        def source(last):
+            rows = "".join(f"        | ({arm}) -> return 0\n" for arm in [*arms, last])
+            return (
+                f'@untested("test")\nfunc f(x: ({", ".join(["Bool"] * width)}))'
+                f" -> Int\n    match x with\n{rows}    end match\nend func\n"
+            )
+
+        calls = 0
+        search = TypeChecker._find_missing_pattern_vectors
+
+        def bounded(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            assert calls < 10 * width, "the search splits exponentially"
+            return search(*args, **kwargs)
+
+        monkeypatch.setattr(TypeChecker, "_find_missing_pattern_vectors", bounded)
+        check_program(source(", ".join(["false"] * width)))
+        calls = 0
+        error = expect_type_error(source(", ".join(["false"] * (width - 1) + ["true"])))
+        assert f"missing ({', '.join(['false'] * width)})" in error.message
 
 
 class TestNestedListExhaustivenessWitness:
