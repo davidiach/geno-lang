@@ -8209,6 +8209,15 @@ class TypeChecker(ExhaustivenessMixin):
                 isinstance(operand_type, TypeParam) and operand_type.has_bound("Num")
             ):
                 return operand_type
+            elif expr._decrement is not None:
+                message, location, fixes = expr._decrement
+                self._error(
+                    f"{message}. Read as '- -', it negates what follows, "
+                    f"which has type {operand_type}",
+                    location,
+                    fixes=fixes,
+                )
+                return _ANY_TYPE
             else:
                 self._error(
                     f"Cannot negate type {operand_type}: "

@@ -363,6 +363,7 @@ class ExpressionParserMixin(ParserBase):
             finally:
                 self._nesting_depth -= 1
         if self._current_type is TokenType.MINUS:
+            decrement = self._decrement_error()
             self._advance()
             self._nesting_depth += 1
             if self._nesting_depth > self.MAX_NESTING_DEPTH:
@@ -373,10 +374,51 @@ class ExpressionParserMixin(ParserBase):
             try:
                 location = self._current().location
                 operand = self._parse_unary()
-                return UnaryOp(location=location, operator="-", operand=operand)
+            except ParseError as error:
+                if decrement is None:
+                    raise
+                message, location, fixes = decrement
+                raise ParseError(
+                    message, location, ErrorCode.PARSE_INVALID_SYNTAX, fixes
+                ) from error
             finally:
                 self._nesting_depth -= 1
+            negated = UnaryOp(location=location, operator="-", operand=operand)
+            negated._decrement = decrement
+            return negated
         return self._parse_call()
+
+    def _decrement_error(
+        self,
+    ) -> tuple[str, SourceLocation, tuple[Fix, ...]] | None:
+        """What to report for an ``i--`` (C, JavaScript) that ends at this ``-``.
+
+        Geno reads it as ``i - -x`` with the ``x`` of the next line, which is
+        valid when that is a number. So this is not an error by itself, but
+        the one to report in place of any that this reading causes.
+        """
+        target, following = self._peek(-2), self._peek(1)
+        minus = self._peek(-1).location
+        if not (
+            self.pos >= 2
+            and self._at_double(TokenType.MINUS, -1)
+            and target.type in (TokenType.IDENTIFIER, TokenType.RBRACKET)
+            and target.location.line == minus.line
+            and (
+                following.location.line > minus.line
+                or following.type not in _OPERAND_STARTS
+            )
+        ):
+            return None
+        if self.pos - 2 == self._expression_statement:
+            text = f"{target.value} -= 1"
+            fixes = self._step_fix(target, self._current(), text)
+            return f"Geno has no '--': write {text}", minus, fixes
+        return (
+            "Geno has no '--': subtract 1 in a statement of its own, i -= 1",
+            minus,
+            (),
+        )
 
     def _parse_call(self) -> Expression:
         """Parse function calls and index access: f(x), arr[i]"""
@@ -1106,8 +1148,8 @@ class ExpressionParserMixin(ParserBase):
                 self._expect(TokenType.RPAREN)
                 return first
 
-        infix = self.pos > 0 and self._at_double_plus(-1)
-        if infix or self._at_double_plus(0):
+        infix = self.pos > 0 and self._at_double(TokenType.PLUS, -1)
+        if infix or self._at_double(TokenType.PLUS, 0):
             operator = self._peek(-1 if infix else 0).location
             operand = self._peek(1)
             # At the start or end of its line it may be `++i` or `i++`.

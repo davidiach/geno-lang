@@ -390,6 +390,10 @@ class UnaryOp(Expression):
 
     operator: str
     operand: Expression
+    # Set by the parser on the second `-` of `i--` at the end of a line, where
+    # the operand is on the next one: the message, location and fixes for an
+    # error that reading causes.
+    _decrement: Any = field(default=None, init=False, repr=False, compare=False)
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_unary_op(self)

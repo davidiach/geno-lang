@@ -382,6 +382,7 @@ class StatementParserMixin(ParserBase):
         statement."""
         location = self._current().location
         expr = self._parse_expression()
+        self._reject_assignment_to_decrement(expr)
 
         operator = self._compound_assign_operator()
         if operator is not None:
@@ -685,7 +686,7 @@ class StatementParserMixin(ParserBase):
         first = self._current()
         postfix = first.type is TokenType.IDENTIFIER
         plus = 1 if postfix else 0
-        if not self._at_double_plus(plus):
+        if not self._at_double(TokenType.PLUS, plus):
             return
         name = first if postfix else self._peek(2)
         last = self._peek(2) if postfix else name
@@ -699,33 +700,35 @@ class StatementParserMixin(ParserBase):
             )
         ):
             return
-        end = self._token_end(last)
         text = f"{name.value} += 1"
         raise ParseError(
             f"Geno has no '++': write {text}",
             self._peek(plus).location,
             ErrorCode.PARSE_INVALID_SYNTAX,
-            (
-                Fix(
-                    f"Write '{text}'",
-                    (
-                        TextEdit(
-                            first.location.line,
-                            first.location.column,
-                            end.line,
-                            end.column,
-                            text,
-                        ),
-                    ),
-                ),
-            ),
+            self._step_fix(first, last, text),
         )
+
+    def _reject_assignment_to_decrement(self, target: Expression) -> None:
+        """``i--`` and then ``x = 1`` on the next line, read as ``i - -x = 1``."""
+        if (
+            isinstance(target, BinaryOp)
+            and isinstance(target.right, UnaryOp)
+            and target.right._decrement is not None
+            and (
+                self._check(TokenType.ASSIGN)
+                or self._compound_assign_operator() is not None
+            )
+        ):
+            message, location, fixes = target.right._decrement
+            raise ParseError(message, location, ErrorCode.PARSE_INVALID_SYNTAX, fixes)
 
     def _parse_expression_statement(self) -> Statement:
         """Parse an expression statement, or a compound assignment ``x += v``."""
         self._reject_increment()
         location = self._token_start(self._current())
+        self._expression_statement = self.pos
         expr = self._parse_expression()
+        self._reject_assignment_to_decrement(expr)
         operator = self._compound_assign_operator()
         if operator is not None:
             return self._parse_compound_assignment(location, expr, operator)

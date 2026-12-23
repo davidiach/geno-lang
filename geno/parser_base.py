@@ -444,6 +444,8 @@ class ParserBase:
         # The token index of each `if`, `while`, `for` and `match` statement
         # being parsed, outermost first.
         self._open_blocks: list[int] = []
+        # The token index where the latest expression statement starts.
+        self._expression_statement = -1
         # The index of every `func`, `test`, `impl` and `trait` token, once a
         # missing `end` asks for them.
         self._declarations: dict[TokenType, list[int]] | None = None
@@ -1332,15 +1334,21 @@ class ParserBase:
                     )
             offset += 1
 
-    def _at_double_plus(self, offset: int) -> bool:
-        """``++``, two tokens in Geno, starts ``offset`` tokens ahead."""
-        plus, second = self._peek(offset), self._peek(offset + 1)
+    def _at_double(self, sign: TokenType, offset: int) -> bool:
+        """``++`` or ``--``, two tokens in Geno, starts ``offset`` tokens ahead."""
+        first, second = self._peek(offset), self._peek(offset + 1)
         return (
-            plus.type is TokenType.PLUS
-            and second.type is TokenType.PLUS
-            and plus.location.line == second.location.line
-            and plus.location.column + 1 == second.location.column
+            first.type is sign
+            and second.type is sign
+            and first.location.line == second.location.line
+            and first.location.column + 1 == second.location.column
         )
+
+    def _step_fix(self, first: Token, last: Token, text: str) -> tuple[Fix, ...]:
+        """Write ``i += 1`` or ``i -= 1`` for the tokens of an ``i++`` or ``i--``."""
+        start, end = first.location, self._token_end(last)
+        edit = TextEdit(start.line, start.column, end.line, end.column, text)
+        return (Fix(f"Write '{text}'", (edit,)),)
 
     def _reject_diamond_operator(self, less: Token) -> None:
         """``a <> b`` (SQL, Pascal, BASIC): Geno writes ``a != b``."""
