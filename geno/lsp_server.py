@@ -181,6 +181,82 @@ def _diagnostics_by_uri_from_exceptions(
     return grouped
 
 
+def _diagnostics_by_file(
+    diagnostics: Iterable[Any], default_uri: str
+) -> dict[str, list[Any]]:
+    """Convert Geno diagnostics, grouped by the URI of the file each is in."""
+    grouped: dict[str, list[Any]] = {}
+    for diagnostic in diagnostics:
+        file_uri = default_uri
+        if diagnostic.location is not None:
+            path = Path(diagnostic.location.filename)
+            if path.is_absolute():
+                file_uri = path.as_uri()
+        grouped.setdefault(file_uri, []).append(_to_lsp_diagnostic(diagnostic))
+    return grouped
+
+
+def _project_diagnostics(project: Any, graph: Any, uri: str) -> dict[str, list[Any]]:
+    """Check a resolved project as ``geno check`` does, for every declared target.
+
+    Returns each file's diagnostics by URI; a clean file has an empty list.
+    """
+    from geno.target_profile import TargetProfile, resolve_manifest_targets
+    from geno.target_validation import (
+        TargetValidationError,
+        validate_default_run_lowering,
+        validate_project_for_target,
+    )
+    from geno.typechecker import TypeChecker
+    from geno.types import GenoTypeError
+    from geno.types import TypeErrors as GenoTypeErrors
+
+    errors: list[Exception] = []
+    try:
+        targets: list[str | None] = [*resolve_manifest_targets(project.root)] or [None]
+        for target in targets:
+            try:
+                profile = TargetProfile.load(target) if target is not None else None
+                TypeChecker(target_profile=profile).check_project_graph(graph)
+                if profile is not None:
+                    validate_project_for_target(graph, profile)
+                else:
+                    validate_default_run_lowering(graph)
+            except (
+                TargetValidationError,
+                GenoTypeError,
+                GenoTypeErrors,
+                TypeError,
+            ) as exc:
+                errors.append(exc)
+    except ValueError as exc:
+        errors = [exc]
+    return {
+        **{rf.path.as_uri(): [] for rf in project.files},
+        **(
+            _diagnostics_by_uri_from_exceptions(errors, uri)
+            if errors
+            else _warning_diagnostics_by_uri(graph, project.files)
+        ),
+    }
+
+
+def _is_member(path: Path, files: Iterable[Any]) -> bool:
+    """Whether *path* is one of a project's resolved files."""
+    resolved_path = path.resolve()
+    return any(rf.path.resolve() == resolved_path for rf in files)
+
+
+def _imports_project_module(source: str) -> bool:
+    """Whether *source* imports a module that the standard library lacks."""
+    from geno.module_resolver import _STD_DIR
+
+    return any(
+        not (_STD_DIR / f"{name}.geno").is_file()
+        for name in re.findall(r"(?m)^[ \t]*(?:export[ \t]+)?import[ \t]+(\w+)", source)
+    )
+
+
 # ---------------------------------------------------------------------------
 # Keyword and builtin lists for completion
 # ---------------------------------------------------------------------------
@@ -1049,6 +1125,10 @@ class GenoLanguageServer:
         # the line being typed does not.
         self._analyses: _BoundedDict = _BoundedDict(_DOC_CACHE_MAX)
         self._parsed_analyses: _BoundedDict = _BoundedDict(_DOC_CACHE_MAX)
+        # Files whose last published diagnostics were not empty: URI -> (the
+        # open document whose check found them, the refresh that ran it).
+        self._published: dict[str, tuple[str, int]] = {}
+        self._refresh_count = 0
         # The pending debounced refresh per URI (#253).
         self._debounce_timers: dict[str, _DebouncedRefresh] = {}
         self._register_handlers()
@@ -1102,7 +1182,14 @@ class GenoLanguageServer:
             to_client=to_client,
         )
 
-    def _send_diagnostics(self, uri: str, diagnostics: list[Any]) -> None:
+    def _send_diagnostics(
+        self, uri: str, diagnostics: list[Any], *, checked_from: str | None = None
+    ) -> None:
+        """Publish one file's diagnostics, found by checking *checked_from*."""
+        if diagnostics:
+            self._published[uri] = (checked_from or uri, self._refresh_count)
+        else:
+            self._published.pop(uri, None)
         self.server.publish_diagnostics(
             uri, self._convert_positions(diagnostics, uri=uri, to_client=True)
         )
@@ -1524,16 +1611,19 @@ class GenoLanguageServer:
         reuse_refreshed_views: bool = False,
     ) -> None:
         """Republish diagnostics for the affected open documents only."""
+        self._refresh_count += 1
         if not self._open_docs:
             self._project_views.clear()
             self._project_view_cache.clear()
             self._symbol_table_cache.clear()
+            self._clear_outdated_diagnostics([])
             return
 
         affected_uris, covered_paths = self._affected_open_document_uris(
             focus_uri, previous_project_paths
         )
         if not affected_uris:
+            self._clear_outdated_diagnostics([])
             return
 
         from geno.project_graph import _find_project_root
@@ -1559,16 +1649,35 @@ class GenoLanguageServer:
         groups: dict[frozenset[str], list[str]] = {}
         for open_uri in affected_uris:
             project_paths = self._project_view_for_uri(open_uri).project_paths
+            open_path = self._open_doc_paths.get(open_uri)
+            if open_path is not None and str(open_path) not in project_paths:
+                # A project's check does not cover a file outside the project.
+                project_paths = frozenset({str(open_path)})
             groups.setdefault(project_paths, []).append(open_uri)
 
         for group_uris in groups.values():
             representative_uri = group_uris[0]
             if focus_uri is not None and focus_uri in group_uris:
                 representative_uri = focus_uri
-            self._publish_diagnostics(
+            published = self._publish_diagnostics(
                 representative_uri, self._open_docs[representative_uri]
             )
+            # A project that cannot be checked as a whole leaves some out.
+            for open_uri in group_uris:
+                if open_uri not in published:
+                    published |= self._publish_diagnostics(
+                        open_uri, self._open_docs[open_uri]
+                    )
+        self._clear_outdated_diagnostics(affected_uris)
         self._retire_covered_refreshes(affected_uris, covered_paths)
+
+    def _clear_outdated_diagnostics(self, refreshed_uris: list[str]) -> None:
+        """Clear what a refreshed or closed document's check no longer reports."""
+        for uri, (checked_from, refresh) in list(self._published.items()):
+            if refresh < self._refresh_count and (
+                checked_from in refreshed_uris or checked_from not in self._open_docs
+            ):
+                self._send_diagnostics(uri, [])
 
     def _retire_covered_refreshes(
         self, affected_uris: list[str], covered_paths: frozenset[str] | None
@@ -1592,134 +1701,88 @@ class GenoLanguageServer:
             ):
                 self._cancel_debounce(uri)
 
-    def _publish_diagnostics(self, uri: str, source: str) -> None:
-        """Run geno.check() and publish diagnostics."""
-        # Use ProjectGraph → DependencyGraph → check_project_graph() pipeline
-        # to match geno check output exactly. Always attempt discovery —
-        # _index_project may have failed (e.g., circular imports) but we
-        # still want to surface those errors as LSP diagnostics.
+    def _publish_diagnostics(self, uri: str, source: str) -> set[str]:
+        """Check a document as ``geno check`` does and publish what it reports.
+
+        Each diagnostic goes to the file it is located in. Returns the URIs
+        published to, clean files included.
+        """
+        all_symbols, _ = _extract_completion_symbols(source)
+        self._doc_cache[uri] = (source, all_symbols)
+        file_path = _uri_to_path_or_none(uri)
+        if file_path is None:
+            result = geno.check(source, filename=uri, _check_default_run=True)
+            self._send_diagnostics(
+                uri, [_to_lsp_diagnostic(d) for d in result.diagnostics]
+            )
+            return {uri}
+
+        from geno.dependency_graph import DependencyGraphError
+        from geno.project_graph import ProjectGraphError as _ProjectGraphError
+        from geno.project_resolution import (
+            ProjectResolutionError,
+            describe_project_resolution_error,
+        )
+
+        by_uri: dict[str, list[Any]] = {uri: []}
         try:
-            from geno.dependency_graph import (
-                DependencyGraphError,
-            )
-            from geno.lexer import LexerError
-            from geno.parser_base import ParseError, ParseErrors
-            from geno.project_graph import (
-                ProjectGraphError as _ProjectGraphError,
-            )
-            from geno.project_resolution import (
-                ProjectResolutionError,
-                resolve_file_context,
-            )
-            from geno.types import GenoTypeError
-            from geno.types import TypeErrors as GenoTypeErrors
-
-            file_path = _uri_to_path_or_none(uri)
-            if file_path is None:
+            for file_uri, diagnostics in self._check_document(
+                uri, file_path, source
+            ).items():
+                path = _uri_to_path_or_none(file_uri)
+                target = file_uri if path is None else self._project_uri_for_path(path)
+                by_uri.setdefault(target, []).extend(diagnostics)
+        except (
+            DependencyGraphError,
+            _ProjectGraphError,
+            ProjectResolutionError,
+            ValueError,
+        ) as e:
+            by_uri = {uri: [_error_diagnostic(str(e))]}
+        except Exception as e:
+            _logger.debug("Project-level diagnostics failed for %s", uri, exc_info=True)
+            if _imports_project_module(source):
+                # Without its modules, every use of one would be an error.
+                reason = describe_project_resolution_error(e)
+                by_uri = {uri: [_error_diagnostic(f"Cannot check this file: {reason}")]}
+            else:
                 result = geno.check(source, filename=uri, _check_default_run=True)
-                virtual_diags = [_to_lsp_diagnostic(d) for d in result.diagnostics]
-                self._send_diagnostics(uri, virtual_diags)
-                all_symbols, _ = _extract_completion_symbols(source)
-                self._doc_cache[uri] = (source, all_symbols)
-                return
-            source_overrides = self._source_overrides_from_open_documents()
-            project, source_overrides, dg = _load_validation_project(
-                file_path,
-                source,
-                source_overrides,
+                by_uri = {uri: [_to_lsp_diagnostic(d) for d in result.diagnostics]}
+        for target, diagnostics in by_uri.items():
+            self._send_diagnostics(target, diagnostics, checked_from=uri)
+        return set(by_uri)
+
+    def _check_document(
+        self, uri: str, file_path: Path, source: str
+    ) -> dict[str, list[Any]]:
+        """Diagnostics by file URI from checking a document and what it needs.
+
+        A member of a manifest project is checked with the whole project, whose
+        clean files have an empty list. Any other document is checked with the
+        modules it imports.
+        """
+        from geno.api import (
+            _PROJECT_SYNTAX_ERRORS,
+            _project_parse_diagnostics,
+            _remap_module_diagnostic_locations,
+        )
+        from geno.project_resolution import resolve_file_context
+        from geno.target_profile import resolve_manifest_targets
+
+        source_overrides = self._source_overrides_from_open_documents()
+        syntax_errors: dict[str, list[Any]] = {}
+        try:
+            project, source_overrides, graph = _load_validation_project(
+                file_path, source, source_overrides
             )
-            if dg is not None:
-                # Read manifest targets if available
-                from geno.target_profile import (
-                    TargetProfile,
-                    resolve_manifest_targets,
-                )
-                from geno.target_validation import (
-                    TargetValidationError,
-                    validate_default_run_lowering,
-                    validate_project_for_target,
-                )
+            if graph is not None and _is_member(file_path, project.files):
+                return _project_diagnostics(project, graph, uri)
+        except _PROJECT_SYNTAX_ERRORS as e:
+            # Some file of the project does not parse. This document may not
+            # import it, so check it on its own below.
+            syntax_errors = _diagnostics_by_file(_project_parse_diagnostics(e), uri)
 
-                # Typecheck via the same pipeline as geno check
-                from geno.typechecker import TypeChecker
-
-                try:
-                    manifest_target_names: list[str] = resolve_manifest_targets(
-                        project.root
-                    )
-                    manifest_check_targets: list[str | None] = (
-                        list(manifest_target_names) if manifest_target_names else [None]
-                    )
-                    target_errors: list[Exception] = []
-                    for manifest_target_name in manifest_check_targets:
-                        try:
-                            manifest_target_profile = (
-                                TargetProfile.load(manifest_target_name)
-                                if manifest_target_name is not None
-                                else None
-                            )
-                            checker = TypeChecker(
-                                target_profile=manifest_target_profile
-                            )
-                            checker.check_project_graph(dg)
-                            if manifest_target_profile is not None:
-                                validate_project_for_target(dg, manifest_target_profile)
-                            else:
-                                validate_default_run_lowering(dg)
-                        except (
-                            TargetValidationError,
-                            GenoTypeError,
-                            GenoTypeErrors,
-                            TypeError,
-                        ) as exc:
-                            target_errors.append(exc)
-                    if target_errors:
-                        grouped_diags = _diagnostics_by_uri_from_exceptions(
-                            target_errors, uri
-                        )
-                        for err_uri, diagnostics in grouped_diags.items():
-                            self._send_diagnostics(err_uri, diagnostics)
-                        for rf in project.files:
-                            mod_uri = rf.path.as_uri()
-                            if mod_uri not in grouped_diags:
-                                self._send_diagnostics(mod_uri, [])
-                        all_symbols, _ = _extract_completion_symbols(source)
-                        self._doc_cache[uri] = (source, all_symbols)
-                        return
-                except (
-                    DependencyGraphError,
-                    LexerError,
-                    ParseError,
-                    ParseErrors,
-                    _ProjectGraphError,
-                    ProjectResolutionError,
-                    TargetValidationError,
-                    GenoTypeError,
-                    GenoTypeErrors,
-                    TypeError,
-                    ValueError,
-                ) as e:
-                    grouped_diags = _diagnostics_by_uri_from_exception(e, uri)
-                    for err_uri, diagnostics in grouped_diags.items():
-                        self._send_diagnostics(err_uri, diagnostics)
-                    for rf in project.files:
-                        mod_uri = rf.path.as_uri()
-                        if mod_uri not in grouped_diags:
-                            self._send_diagnostics(mod_uri, [])
-                    all_symbols, _ = _extract_completion_symbols(source)
-                    self._doc_cache[uri] = (source, all_symbols)
-                    return
-
-                # No errors — publish warnings, clear every other file
-                warnings_by_uri = _warning_diagnostics_by_uri(dg, project.files)
-                for rf in project.files:
-                    mod_uri = rf.path.as_uri()
-                    self._send_diagnostics(mod_uri, warnings_by_uri.get(mod_uri, []))
-
-                all_symbols, _ = _extract_completion_symbols(source)
-                self._doc_cache[uri] = (source, all_symbols)
-                return
-
+        try:
             context = resolve_file_context(
                 file_path,
                 source_override=source,
@@ -1728,169 +1791,57 @@ class GenoLanguageServer:
                     source_overrides,
                 ),
             )
-            if len(context.project.files) > 1 and _has_manifest_project(
-                context.project.root
-            ):
-                dg = context.dependency_graph
+        except _PROJECT_SYNTAX_ERRORS as e:
+            return {
+                **syntax_errors,
+                **_diagnostics_by_file(_project_parse_diagnostics(e), uri),
+            }
+        if len(context.project.files) > 1 and _has_manifest_project(
+            context.project.root
+        ):
+            return {
+                **_project_diagnostics(context.project, context.dependency_graph, uri),
+                **syntax_errors,
+            }
 
-                # Read manifest targets if available
-                from geno.target_profile import (
-                    TargetProfile,
-                    resolve_manifest_targets,
-                )
-                from geno.target_validation import (
-                    TargetValidationError,
-                    validate_default_run_lowering,
-                    validate_project_for_target,
-                )
-
-                # Typecheck via the same pipeline as geno check
-                from geno.typechecker import TypeChecker
-
-                try:
-                    target_names: list[str] = resolve_manifest_targets(
-                        context.project.root
-                    )
-                    check_targets: list[str | None] = (
-                        list(target_names) if target_names else [None]
-                    )
-                    target_errors = []
-                    for target_name in check_targets:
-                        try:
-                            target_profile = (
-                                TargetProfile.load(target_name)
-                                if target_name is not None
-                                else None
-                            )
-                            checker = TypeChecker(target_profile=target_profile)
-                            checker.check_project_graph(dg)
-                            if target_profile is not None:
-                                validate_project_for_target(dg, target_profile)
-                            else:
-                                validate_default_run_lowering(dg)
-                        except (
-                            TargetValidationError,
-                            GenoTypeError,
-                            GenoTypeErrors,
-                            TypeError,
-                        ) as exc:
-                            target_errors.append(exc)
-                    if target_errors:
-                        grouped_diags = _diagnostics_by_uri_from_exceptions(
-                            target_errors, uri
-                        )
-                        for err_uri, diagnostics in grouped_diags.items():
-                            self._send_diagnostics(err_uri, diagnostics)
-                        for rf in context.project.files:
-                            mod_uri = rf.path.as_uri()
-                            if mod_uri not in grouped_diags:
-                                self._send_diagnostics(mod_uri, [])
-                        all_symbols, _ = _extract_completion_symbols(source)
-                        self._doc_cache[uri] = (source, all_symbols)
-                        return
-                except (
-                    DependencyGraphError,
-                    LexerError,
-                    ParseError,
-                    ParseErrors,
-                    _ProjectGraphError,
-                    ProjectResolutionError,
-                    TargetValidationError,
-                    GenoTypeError,
-                    GenoTypeErrors,
-                    TypeError,
-                    ValueError,
-                ) as e:
-                    grouped_diags = _diagnostics_by_uri_from_exception(e, uri)
-                    for err_uri, diagnostics in grouped_diags.items():
-                        self._send_diagnostics(err_uri, diagnostics)
-                    for rf in context.project.files:
-                        mod_uri = rf.path.as_uri()
-                        if mod_uri not in grouped_diags:
-                            self._send_diagnostics(mod_uri, [])
-                    all_symbols, _ = _extract_completion_symbols(source)
-                    self._doc_cache[uri] = (source, all_symbols)
-                    return
-
-                # No errors — publish warnings, clear every other file
-                warnings_by_uri = _warning_diagnostics_by_uri(dg, context.project.files)
-                for rf in context.project.files:
-                    mod_uri = rf.path.as_uri()
-                    self._send_diagnostics(mod_uri, warnings_by_uri.get(mod_uri, []))
-
-                all_symbols, _ = _extract_completion_symbols(source)
-                self._doc_cache[uri] = (source, all_symbols)
-                return
+        errors: list[Any] = []
+        warnings: list[Any] = []
+        target_names: list[str | None] = [
+            *resolve_manifest_targets(context.project.root)
+        ] or [None]
+        for target_name in target_names:
+            result = geno.check(
+                source,
+                filename=context.filename,
+                modules=context.merged_module_sources(),
+                target=target_name,
+                example_policy=context.project.example_policy,
+                _module_name=context.module_name,
+                _check_default_run=True,
+                # Warn only about this document; siblings warn when opened.
+                _lint_modules=(),
+            )
+            if result.ok:
+                # Warnings do not depend on the target; keep one copy.
+                warnings = result.diagnostics
             else:
-                from geno.target_profile import resolve_manifest_targets
-
-                lsp_diags: list[types.Diagnostic] = []
-                passing_diags: list[types.Diagnostic] = []
-                target_names = resolve_manifest_targets(context.project.root)
-                single_file_check_targets: list[str | None] = (
-                    list(target_names) if target_names else [None]
-                )
-                for target_name in single_file_check_targets:
-                    result = geno.check(
-                        source,
-                        filename=context.filename,
-                        modules=context.merged_module_sources(),
-                        target=target_name,
-                        example_policy=context.project.example_policy,
-                        _module_name=context.module_name,
-                        _check_default_run=True,
-                        # Diagnostics here land on this URI, so warn only
-                        # about this document; siblings warn when opened.
-                        _lint_modules=(),
-                    )
-                    if not result.ok:
-                        lsp_diags.extend(
-                            _to_lsp_diagnostic(d) for d in result.diagnostics
-                        )
-                    else:
-                        # Warnings do not depend on the target; keep one copy.
-                        passing_diags = [
-                            _to_lsp_diagnostic(d) for d in result.diagnostics
-                        ]
-                self._send_diagnostics(uri, lsp_diags or passing_diags)
-                all_symbols, _ = _extract_completion_symbols(source)
-                self._doc_cache[uri] = (source, all_symbols)
-                return
-        except DependencyGraphError as e:
-            diag = _error_diagnostic(str(e))
-            self._send_diagnostics(uri, [diag])
-            all_symbols, _ = _extract_completion_symbols(source)
-            self._doc_cache[uri] = (source, all_symbols)
-            return
-        except _ProjectGraphError as e:
-            diag = _error_diagnostic(str(e))
-            self._send_diagnostics(uri, [diag])
-            all_symbols, _ = _extract_completion_symbols(source)
-            self._doc_cache[uri] = (source, all_symbols)
-            return
-        except ProjectResolutionError as e:
-            diag = _error_diagnostic(str(e))
-            self._send_diagnostics(uri, [diag])
-            all_symbols, _ = _extract_completion_symbols(source)
-            self._doc_cache[uri] = (source, all_symbols)
-            return
-        except ValueError as e:
-            diag = _error_diagnostic(str(e))
-            self._send_diagnostics(uri, [diag])
-            all_symbols, _ = _extract_completion_symbols(source)
-            self._doc_cache[uri] = (source, all_symbols)
-            return
-        except Exception:
-            _logger.debug("Project-level diagnostics failed for %s", uri, exc_info=True)
-
-        # Single-file fallback — also uses geno.check() for consistency
-        result = geno.check(source, filename=uri, _check_default_run=True)
-        lsp_diags = [_to_lsp_diagnostic(d) for d in result.diagnostics]
-        self._send_diagnostics(uri, lsp_diags)
-
-        # Extract user-defined names for completion
-        all_symbols, _ = _extract_completion_symbols(source)
-        self._doc_cache[uri] = (source, all_symbols)
+                errors.extend(result.diagnostics)
+        found = _diagnostics_by_file(
+            _remap_module_diagnostic_locations(
+                errors or warnings,
+                {
+                    name: str(resolved.path)
+                    for name, resolved in context.dependency_graph.file_map.items()
+                },
+            ),
+            uri,
+        )
+        for file_uri in list(found):
+            # An open sibling is checked, and its diagnostics published, itself.
+            target_uri = self._project_uri_for_path(_uri_to_path(file_uri))
+            if target_uri != uri and target_uri in self._open_docs:
+                del found[file_uri]
+        return {**syntax_errors, **found}
 
     # _extract_names is defined at module level for testability
 

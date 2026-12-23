@@ -7,6 +7,8 @@ code actions.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 import geno
@@ -72,16 +74,47 @@ class _Editor:
             uri, list(ds)
         )
         self.source = source
+        self.open(self.uri, source)
+
+    def _handler(self, method: str):
+        return self.server.lsp._get_handler(method)
+
+    def open(self, uri: str, source: str) -> None:
         self._handler(types.TEXT_DOCUMENT_DID_OPEN)(
             types.DidOpenTextDocumentParams(
                 text_document=types.TextDocumentItem(
-                    uri=self.uri, language_id="geno", version=1, text=source
+                    uri=uri, language_id="geno", version=1, text=source
                 )
             )
         )
 
-    def _handler(self, method: str):
-        return self.server.lsp._get_handler(method)
+    def close(self, uri: str) -> None:
+        self._handler(types.TEXT_DOCUMENT_DID_CLOSE)(
+            types.DidCloseTextDocumentParams(
+                text_document=types.TextDocumentIdentifier(uri=uri)
+            )
+        )
+
+    def write(self, path: Path, source: str) -> None:
+        """Change a file on disk and report it, as an editor's watcher does."""
+        path.write_text(source, encoding="utf-8")
+        self._handler(types.WORKSPACE_DID_CHANGE_WATCHED_FILES)(
+            types.DidChangeWatchedFilesParams(
+                changes=[
+                    types.FileEvent(
+                        uri=path.as_uri(), type=types.FileChangeType.Changed
+                    )
+                ]
+            )
+        )
+
+    def problems(self) -> dict[str, list[tuple[int, str]]]:
+        """Each file's published problems: 0-based line and message."""
+        return {
+            uri.rsplit("/", 1)[-1]: [(d.range.start.line, d.message) for d in found]
+            for uri, found in self.published.items()
+            if found
+        }
 
     def edit(self, source: str) -> None:
         self.source = source
@@ -616,3 +649,91 @@ def test_add_missing_end_closes_the_open_block(source, title) -> None:
         editor.edit(source)
         title = "end func"  # an inner block's function is still open
     assert geno.check(source, example_policy="off").ok
+
+
+_AREA = (
+    "export func area(x: Int) -> Int\n    example 2 -> 4\n    return x * x\nend func\n"
+)
+_BAD_AREA = _AREA.replace("return x * x", 'return "a".upper()')
+_UNPARSED_AREA = _AREA.replace("return x * x", "let = 1")
+_USES_AREA = (
+    "import Util\n\nfunc main() -> Unit\n"
+    "    let b = Util.area(1)\n    print(b)\nend func\n"
+)
+_MANIFEST = 'name = "demo"\nentrypoint = "Main"\n'
+
+
+def _project(root: Path, manifest: str | None, **files: str) -> dict[str, Path]:
+    if manifest is not None:
+        (root / "geno.toml").write_text(manifest, encoding="utf-8")
+    paths = {name: root / f"{name}.geno" for name in files}
+    for name, path in paths.items():
+        path.write_text(files[name], encoding="utf-8")
+    return paths
+
+
+@pytest.mark.parametrize("manifest", [None, _MANIFEST])
+@pytest.mark.parametrize(
+    ("util", "line", "message"),
+    [
+        (_BAD_AREA, 2, "Type String has no method 'upper'"),
+        (_UNPARSED_AREA, 2, "Expected identifier, got '='"),
+    ],
+)
+def test_a_problem_in_an_import_is_shown_in_that_file(
+    tmp_path, manifest, util, line, message
+) -> None:
+    paths = _project(tmp_path, manifest, Main=_USES_AREA, Util=util)
+    main, other = paths["Main"].as_uri(), paths["Util"].as_uri()
+    editor = _Editor(_USES_AREA, main)
+
+    def only_in_util() -> bool:
+        problems = editor.problems()
+        [(found_line, found)] = problems.pop("Util.geno")
+        return problems == {} and found_line == line and found.startswith(message)
+
+    assert only_in_util()
+    # Opening, then closing, the import does not move or lose the problem.
+    editor.open(other, util)
+    assert only_in_util()
+    editor.close(other)
+    assert only_in_util()
+    # It goes once the import is fixed, though the import is not open.
+    editor.write(paths["Util"], _AREA)
+    assert editor.problems() == {}
+
+
+@pytest.mark.parametrize("manifest", [None, _MANIFEST])
+def test_problems_found_from_a_document_go_when_it_closes(tmp_path, manifest) -> None:
+    paths = _project(tmp_path, manifest, Main=_USES_AREA, Util=_BAD_AREA)
+    editor = _Editor(_USES_AREA, paths["Main"].as_uri())
+    assert list(editor.problems()) == ["Util.geno"]
+    editor.close(editor.uri)
+    assert editor.problems() == {}
+
+
+def test_problems_go_when_the_import_that_showed_them_goes(tmp_path) -> None:
+    paths = _project(tmp_path, None, Main=_USES_AREA, Util=_BAD_AREA)
+    editor = _Editor(_USES_AREA, paths["Main"].as_uri())
+    assert list(editor.problems()) == ["Util.geno"]
+    editor.edit("func main() -> Unit\n    print(1)\nend func\n")
+    assert editor.problems() == {}
+
+
+def test_a_file_that_does_not_parse_hides_no_other_problems(tmp_path) -> None:
+    """Each open document is still checked with the modules it imports."""
+    bad = "func {0}() -> Int\n    example () -> 1\n    return missing_{0}\nend func\n"
+    files = {name: bad.format(name) for name in ("one", "two")}
+    broken = "func broken( -> Int\n"
+    paths = _project(
+        tmp_path, _MANIFEST, Main=_USES_AREA, Util=_AREA, broken=broken, **files
+    )
+    editor = _Editor(_USES_AREA, paths["Main"].as_uri())
+    assert list(editor.problems()) == ["broken.geno"]
+    for name, source in files.items():
+        editor.open(paths[name].as_uri(), source)
+    problems = editor.problems()
+    assert sorted(problems) == ["broken.geno", "one.geno", "two.geno"]
+    for name in files:
+        [(line, message)] = problems[f"{name}.geno"]
+        assert (line, f"missing_{name}" in message) == (2, True)
