@@ -1,4 +1,4 @@
-"""Strict TypeScript consumers of Geno's actual JavaScript Option values."""
+"""Strict TypeScript consumers of the declarations Geno generates."""
 
 from __future__ import annotations
 
@@ -95,7 +95,7 @@ def test_option_declarations_describe_tags_and_payload_types():
 
 
 @pytest.fixture
-def typescript_library(tmp_path):
+def typescript():
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is required for the TypeScript consumer test")
@@ -109,8 +109,12 @@ def typescript_library(tmp_path):
             "TypeScript is not installed; run npm ci in vscode-geno or set "
             "GENO_TEST_TSC to its bin/tsc JavaScript entrypoint"
         )
+    return node, tsc
+
+
+def _compile_library(tmp_path, library):
     source = tmp_path / "Library.geno"
-    source.write_text(LIBRARY, encoding="utf-8")
+    source.write_text(library, encoding="utf-8")
     (tmp_path / "package.json").write_text('{"type":"module"}', encoding="utf-8")
     compiled = subprocess.run(
         [
@@ -132,7 +136,12 @@ def typescript_library(tmp_path):
     )
     assert compiled.returncode == 0, compiled.stderr
     assert (tmp_path / "library.d.ts").is_file()
-    return tmp_path, node, tsc
+
+
+@pytest.fixture
+def typescript_library(tmp_path, typescript):
+    _compile_library(tmp_path, LIBRARY)
+    return tmp_path, *typescript
 
 
 def _typecheck(directory, node, tsc, filename):
@@ -245,3 +254,117 @@ def test_option_declarations_reject_scalar_and_null_misuse(typescript_library, m
     assert "invalid.ts(2," in diagnostics
     assert "error TS" in diagnostics
     assert not (directory / "invalid.js").exists()
+
+
+DECLARATIONS = """
+type P = Pt(x: Int)
+type Shape = Shape(r: Float, inner: Option[Shape]) | Dot
+type Tree[K, V] = Leaf | Node(key: K, value: V, kids: List[Tree[K, V]])
+type Pair[T] = (T, T)
+type Promise = Promise(kept: Bool, unit: Unit)
+
+@untested("declaration")
+func point(x: Int) -> P
+    return Pt(x)
+end func
+
+@untested("declaration")
+func shape(function: Int, delete: Int = 3) -> Shape
+    return Shape(int_to_float(function + delete), Some(Dot))
+end func
+
+@untested("declaration")
+func tree() -> Tree[String, Int]
+    return Node(key: "a", value: 1, kids: [Leaf])
+end func
+
+@untested("declaration")
+func swap[T](pair: Pair[T]) -> Pair[T]
+    return (pair.1, pair.0)
+end func
+
+@untested("declaration")
+func total(items: Set[Int]) -> Int
+    return set_size(items)
+end func
+
+@untested("declaration")
+func one_item() -> Set[Int]
+    return set_from_list([1])
+end func
+
+@untested("declaration")
+func half(n: Int) -> Result[Int, String]
+    if n % 2 == 0 then
+        return Ok(n / 2)
+    end if
+    return Err("odd")
+end func
+
+@untested("declaration")
+func json(value: JsonValue) -> JsonValue
+    return value
+end func
+
+@untested("declaration")
+async func later(x: Int) -> Int
+    return x
+end func
+"""
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        "export type P = Pt;",
+        "export type Shape = { readonly _tag: 'Shape'; readonly r: number; ",
+        "export interface Node<K, V> {",
+        "export declare function Leaf(): Leaf;",
+        "export type Tree<K, V> = Leaf | Node<K, V>;",
+        "export type Pair<T> = [T, T];",
+        "  readonly unit: null;",
+        "export declare function shape(function_kw: number, delete_kw?: number): Shape;",
+        "export declare function tree(): Tree<string, number>;",
+        "export declare function json(value: unknown): unknown;",
+        "export declare function later(x: number): globalThis.Promise<number>;",
+    ],
+)
+def test_declarations_describe_the_emitted_definitions(declaration):
+    assert declaration in generate_dts(parse(DECLARATIONS))
+
+
+def test_declared_types_typecheck_and_execute(tmp_path, typescript):
+    _compile_library(tmp_path, DECLARATIONS)
+    (tmp_path / "consumer.ts").write_text(
+        """
+import {
+    P, Shape, Dot, Promise_g as Kept, point, shape, tree, swap, total, one_item, half, later
+} from "./library.js";
+
+const p: P = point(1);
+const s: Shape = shape(1);
+const outer: Shape = Shape(2, { _tag: "Some", value: Dot() });
+const words: [string, string] = swap(["a", "b"]);
+const root = tree();
+const result = half(3);
+console.log(p.x, s._tag === "Shape" ? s.r : "dot", outer._tag, words.join());
+console.log(root._tag === "Node" ? root.key + root.value + root.kids[0]._tag : "leaf");
+console.log(result._tag === "Ok" ? result.value : result.error.toUpperCase());
+console.log(total(one_item()), Kept(true, null).kept);
+later(4).then((n: number) => console.log(n));
+""",
+        encoding="utf-8",
+    )
+    checked = _typecheck(tmp_path, *typescript, "consumer.ts")
+    assert checked.returncode == 0, checked.stdout + checked.stderr
+    executed = subprocess.run(
+        [typescript[0], "consumer.js"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=GENERATED_PROGRAM_TIMEOUT,
+    )
+    assert (executed.stdout, executed.stderr) == (
+        "1 4 Shape b,a\na1Leaf\nODD\n1 true\n4\n",
+        "",
+    )

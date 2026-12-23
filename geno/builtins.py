@@ -1060,10 +1060,8 @@ def format_value(value: Any, _seen: set[int] | None = None) -> str:
             for key, field_value in value.fields.items()
         )
         return f"{value.constructor}({field_strs})"
-    if isinstance(value, Closure):
-        return repr(value)
-    if isinstance(value, BuiltinFunction):
-        return repr(value)
+    if isinstance(value, (Closure, BuiltinFunction)) or callable(value):
+        return "<function>"
     if isinstance(value, str):
         return _format_string_literal(value)
     if isinstance(value, bytes):
@@ -1103,10 +1101,6 @@ def format_value_bounded(value: Any, limit: int) -> str:
     are written, so the cost depends on the limit and not on the value's
     size. Contract failures render argument and result values with it
     (proposal 0018); property checks raise and discard many of them.
-
-    One deliberate difference from ``format_value``: a function value
-    renders as ``<function>``, which is what the compiled backends can show
-    too.
     """
     writer = _BoundedDisplayWriter(limit)
     try:
@@ -1392,11 +1386,8 @@ def _write_stringify_value(
             _write_stringify_value(field_value, writer, seen)
         writer.append(")")
         return
-    if isinstance(value, Closure):
-        writer.append(repr(value))
-        return
-    if isinstance(value, BuiltinFunction):
-        writer.append(repr(value))
+    if isinstance(value, (Closure, BuiltinFunction)) or callable(value):
+        writer.append("<function>")
         return
     writer.append(_scalar_text(value))
 
@@ -2966,6 +2957,13 @@ def _geno_value_to_python(
     return converted
 
 
+def _json_key_text(key: Any) -> str:
+    """The JSON object key for a Map key: its display text, unless a scalar."""
+    if isinstance(key, (str, bool, int, float)):
+        return _scalar_text(key)
+    return format_value(key)
+
+
 def _convert_geno_value_for_json(
     value: Any, limit: int | None, memo: dict[int, tuple[Any, Any]]
 ) -> Any:
@@ -3005,7 +3003,7 @@ def _convert_geno_value_for_json(
         if limit is not None:
             _check_collection_size("Map", len(value), limit)
         return {
-            _scalar_text(k): _geno_value_to_python(v, limit, memo)
+            _json_key_text(k): _geno_value_to_python(v, limit, memo)
             for k, v in value.items()
         }
     if value == ():  # Unit
@@ -3029,7 +3027,7 @@ def _convert_geno_value_for_json(
         return value
     if value is None:
         return None
-    return str(value)
+    return format_value(value)
 
 
 def builtin_json_to_string(

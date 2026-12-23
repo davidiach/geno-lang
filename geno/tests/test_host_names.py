@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -10,7 +11,7 @@ import pytest
 
 from geno.capabilities import ISOLATED_HOST_PRIVATE_NAMES
 from geno.compiler import CompileError, compile_to_python
-from geno.js_compiler import JSCompileError, compile_to_js
+from geno.js_compiler import JSCompileError, compile_to_html, compile_to_js
 from geno.tests.test_backend_parity import (
     HAS_NODE,
     _assert_expected_backend_outputs,
@@ -150,6 +151,107 @@ end func
 """,
         "6\n[2]\nRec(id: 1, list: [2])\n2\n[2, 4]\n[4]\n10\n3\n",
     )
+
+
+def test_a_js_literal_name_is_an_ordinary_name() -> None:
+    _assert_parity(
+        """let null = 1
+
+@untested("t")
+func add_null(null: Int) -> Int
+    let f = fn(null: Int) -> null + 1
+    return f(null)
+end func
+
+func main() -> Unit
+    print(null)
+    print(add_null(2))
+    match Some(4) with
+        | Some(null) -> print(null)
+        | None -> print(0)
+    end match
+end func
+""",
+        "1\n3\n4\n",
+    )
+
+
+@pytest.mark.skipif(not HAS_NODE, reason="Node.js not available")
+@pytest.mark.parametrize(
+    "definition", ["let exports = 3", "let __filename = 3", "let __dirname = 3"]
+)
+def test_a_node_global_name_leaves_the_runtime_intact(
+    tmp_path: Path, definition: str
+) -> None:
+    """`exports` made Node load the file as an ES module, without `require`."""
+    path = tmp_path / "data.txt"
+    path.write_text("hi", encoding="utf-8")
+    source = f"""{definition}
+func main() -> Unit
+    print(fs_read_text({json.dumps(str(path))}))
+end func
+"""
+    assert _compiled_js_output(source, {"print", "fs"}) == 'Ok(value: "hi")\n'
+
+
+@pytest.mark.skipif(not HAS_NODE, reason="Node.js not available")
+def test_a_constructor_named_infinity_keeps_the_stack_trace() -> None:
+    source = """type Bound = Infinity | At(n: Int)
+func main() -> Unit
+    print([Infinity, At(1)])
+    print(1 / length([Infinity].filter(fn(b: Bound) -> b != Infinity)))
+end func
+"""
+    with pytest.raises(RuntimeError, match=r"Stack trace[^$]*:4:\d+ in main"):
+        _compiled_js_output(source)
+
+
+_PAGE_HOST = """
+const vm = require("vm");
+const lines = [];
+const page = vm.createContext({ console: { log: (line) => lines.push(line) } });
+vm.runInContext(`for (const name of ["top", "location"]) {
+    Object.defineProperty(globalThis, name, { value: 1, configurable: false });
+}
+globalThis.document = { addEventListener() {}, getElementById: () => ({ getContext: () => null, addEventListener() {} }) };`, page);
+vm.runInContext(SCRIPT, page);
+process.stdout.write(lines.join("\\n"));
+"""
+
+
+@pytest.mark.skipif(not HAS_NODE, reason="Node.js not available")
+def test_a_page_may_define_names_the_browser_reserves() -> None:
+    """A classic script cannot redeclare the page's own `top` or `location`."""
+    html = compile_to_html(
+        """let top = 5
+
+@untested("t")
+func location() -> Int
+    return top + 1
+end func
+
+@untested("t")
+func window() -> Int
+    return 2
+end func
+
+func main() -> Unit
+    print(location() * window())
+    print(is_key_down("a"))
+end func
+"""
+    )
+    script = html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
+    completed = subprocess.run(
+        ["node", "-"],
+        input=_PAGE_HOST.replace("SCRIPT", json.dumps(script)),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert completed.stderr == ""
+    assert completed.stdout == "12\nfalse"
 
 
 def test_top_level_definitions_shadow_builtins_on_every_backend() -> None:

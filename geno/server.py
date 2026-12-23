@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import collections
 import http.client
+import io
 import ipaddress
 import json
 import logging
@@ -2289,12 +2290,13 @@ def create_handler(
                 if declared.isdecimal() and len(declared) < 20:
                     remaining = min(remaining, int(declared))
             deadline = time.monotonic() + _DISCARDED_BODY_SECONDS
+            stream = cast(io.BufferedReader, self.rfile)
             try:
                 if remaining and not isinstance(self.connection, ssl.SSLSocket):
                     self.connection.shutdown(socket.SHUT_WR)
                 while remaining > 0:
                     self.connection.settimeout(max(deadline - time.monotonic(), 0.001))
-                    chunk = self.rfile.read1(min(remaining, 65_536))  # type: ignore[attr-defined]
+                    chunk = stream.read1(min(remaining, 65_536))
                     if not chunk:
                         return
                     remaining -= len(chunk)
