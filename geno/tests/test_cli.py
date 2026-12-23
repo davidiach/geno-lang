@@ -3268,6 +3268,20 @@ class TestGenoDevServerBuild:
         assert "Module: Utils" in html
         assert "Test App" in html
 
+    @pytest.mark.parametrize("target", [".", "Main.geno"])
+    def test_build_helper_follows_the_projects_example_policy(self, tmp_path, target):
+        from geno.__main__ import _build_dev_server_html
+
+        (tmp_path / "geno.toml").write_text('[checks]\nexamples = "off"\n')
+        (tmp_path / "Main.geno").write_text(
+            "func double(x: Int) -> Int\n    return x * 2\nend func\n\n"
+            "func main() -> Int\n    return double(21)\nend func\n"
+        )
+
+        _html, build_error = _build_dev_server_html(tmp_path / target)
+
+        assert build_error is None
+
     def test_build_helper_typechecks_multi_module_browser_project(self, tmp_path):
         from geno.__main__ import _build_dev_server_html
 
