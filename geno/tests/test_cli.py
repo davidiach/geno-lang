@@ -3023,6 +3023,36 @@ class TestRewriteDiffs:
         assert path.read_bytes().decode() == rewritten
 
 
+class TestStartupMistakes:
+    """A bad port or path is reported in one line, before anything is served."""
+
+    @pytest.mark.parametrize("command", ["dev", "serve", "lsp"])
+    @pytest.mark.parametrize("port", ["99999", "-1", "http"])
+    def test_port_out_of_range(self, capsys, command, port):
+        assert _exit_status([command, "--port", port]) == 2
+        assert "must be a port number from 0 to 65535" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("command", [["dev"], ["watch"], ["watch", "--test"]])
+    def test_missing_target(self, tmp_path, capsys, command):
+        assert _exit_status([*command, str(tmp_path / "nosuch")]) == 1
+        assert "File not found" in capsys.readouterr().err
+
+    def test_hosted_runtime_reports_a_port_in_use(self, monkeypatch):
+        import socket
+
+        from geno import server
+
+        monkeypatch.setattr(server, "_run_startup_checks", lambda: [])
+        with socket.socket() as taken:
+            taken.bind(("127.0.0.1", 0))
+            taken.listen()
+            port = taken.getsockname()[1]
+            with pytest.raises(SystemExit, match=f"cannot bind to 127.0.0.1:{port}"):
+                server.serve_forever(port=port)
+        with pytest.raises(SystemExit, match=r"cannot bind to 127\.0\.0\.1:99999"):
+            server.serve_forever(port=99999)
+
+
 class TestGenoServe:
     """Test the hosted runtime CLI surface."""
 
@@ -3662,6 +3692,27 @@ class TestCliWatchResolution:
             assert name in watched
             assert _snapshot_watch_mtimes(bad)
             bad.unlink()
+
+    @pytest.mark.parametrize(
+        ("name", "content"),
+        [
+            ("geno.toml", b"entrypoint = \n"),
+            ("Main.geno", b"import Util\n"),
+            ("Main.geno", b"\xff"),
+            ("my-script.geno", b""),
+        ],
+        ids=["toml", "import cycle", "not utf-8", "module name"],
+    )
+    def test_watch_files_survive_an_invalid_project(self, tmp_path, name, content):
+        from geno.cli.watch import _resolve_watch_files
+
+        (tmp_path / "geno.toml").write_text('entrypoint = "Main"\n')
+        (tmp_path / "Main.geno").write_text(MAIN_SOURCE)
+        (tmp_path / "Util.geno").write_text("import Main\n")
+        (tmp_path / name).write_bytes(content)
+
+        watched = {path.name for path in _resolve_watch_files(tmp_path)}
+        assert watched >= {"geno.toml", "Main.geno", "Util.geno", name}
 
     def test_watch_files_include_project_and_dependency_manifests(self, tmp_path):
         from geno.__main__ import _resolve_watch_files

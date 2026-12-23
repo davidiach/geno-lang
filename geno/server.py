@@ -2986,26 +2986,29 @@ def serve_forever(
             "reverse proxy in front."
         )
 
-    server = create_server(
-        host,
-        port,
-        service=service,
-        revision=revision,
-        allowed_capabilities=allowed_capabilities,
-        default_request_capabilities=default_request_capabilities,
-        api_key=api_key,
-        allowed_hosts=allowed_hosts,
-        allowed_env_names=allowed_env_names,
-        allowed_env_prefixes=allowed_env_prefixes,
-        require_auth_for_metrics=require_auth_for_metrics,
-        require_auth_for_playground=require_auth_for_playground,
-        rate_limit_requests=rate_limit_requests,
-        rate_limit_window_seconds=rate_limit_window_seconds,
-        rate_limit_max_buckets=rate_limit_max_buckets,
-        trusted_proxy=trusted_proxy,
-        allow_insecure=allow_insecure,
-        startup_errors=errors,
-    )
+    try:
+        server = create_server(
+            host,
+            port,
+            service=service,
+            revision=revision,
+            allowed_capabilities=allowed_capabilities,
+            default_request_capabilities=default_request_capabilities,
+            api_key=api_key,
+            allowed_hosts=allowed_hosts,
+            allowed_env_names=allowed_env_names,
+            allowed_env_prefixes=allowed_env_prefixes,
+            require_auth_for_metrics=require_auth_for_metrics,
+            require_auth_for_playground=require_auth_for_playground,
+            rate_limit_requests=rate_limit_requests,
+            rate_limit_window_seconds=rate_limit_window_seconds,
+            rate_limit_max_buckets=rate_limit_max_buckets,
+            trusted_proxy=trusted_proxy,
+            allow_insecure=allow_insecure,
+            startup_errors=errors,
+        )
+    except (OSError, OverflowError) as exc:
+        raise SystemExit(f"Error: cannot bind to {host}:{port}: {exc}") from exc
     logger.info("Serving Geno runtime on http://%s:%s", host, port)
 
     def _graceful_shutdown(signum: int, _frame: object) -> None:
