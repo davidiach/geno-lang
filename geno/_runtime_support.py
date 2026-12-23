@@ -2687,7 +2687,7 @@ class _GenoAsync:
         self._result = None
         self._error = None
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return "<async>"
 
     def __await__(self):
