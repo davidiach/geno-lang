@@ -3420,11 +3420,19 @@ function fs_read_text(path) {
         return { _tag: "Err", error: "fs_read_text is not available in browser context" };
     }
     const fs = require("fs");
-    let result;
+    let raw;
     try {
-        result = _genoQuietly(() => fs.readFileSync(path, "utf-8")).replace(/\r\n?/g, "\n");
+        raw = _genoQuietly(() => fs.readFileSync(path));
     } catch (e) {
         return { _tag: "Err", error: e.message };
+    }
+    let result;
+    try {
+        // Reading as "utf-8" would replace invalid bytes with U+FFFD.
+        result = new globalThis.TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+            .decode(raw).replace(/\r\n?/g, "\n");
+    } catch (e) {
+        return Err("fs_read_text: invalid UTF-8 encoding");
     }
     _checkStringResultSize("fs_read_text", _stringLength(result));
     return Ok(result);
@@ -6441,11 +6449,6 @@ function json_to_string(value) {
 // CSV/TOML Builtins
 // =============================================================================
 
-function _csvAppendFieldChar(funcName, field, ch) {
-    _checkStringResultSize(funcName, _stringLength(field) + _stringLength(ch));
-    return field + ch;
-}
-
 function _csvPushField(funcName, row, field) {
     _checkStringResultSize(funcName, _stringLength(field));
     _checkCollectionKind("List", row.length + 1);
@@ -6455,53 +6458,55 @@ function _csvPushField(funcName, row, field) {
 function _forEachCsvRow(text, funcName, onRow) {
     let row = [];
     let field = "";
+    let fieldSize = 0;
     let inQuotes = false;
     let fieldStarted = false;
     const chars = _stringCodePoints(text);
+    const append = (ch) => {
+        fieldSize += 1;
+        _checkStringResultSize(funcName, fieldSize);
+        field += ch;
+    };
+    const endField = () => {
+        _csvPushField(funcName, row, field);
+        field = "";
+        fieldSize = 0;
+        fieldStarted = false;
+    };
     for (let i = 0; i < chars.length; i++) {
         const ch = chars[i];
         if (inQuotes) {
             if (ch === '"' && i + 1 < chars.length && chars[i + 1] === '"') {
-                field = _csvAppendFieldChar(funcName, field, '"');
+                append('"');
                 i++;
             } else if (ch === '"') {
                 inQuotes = false;
             } else {
-                field = _csvAppendFieldChar(funcName, field, ch);
+                append(ch);
             }
         } else if (ch === '"' && !fieldStarted) {
             fieldStarted = true;
             inQuotes = true;
         } else if (ch === ',') {
-            _csvPushField(funcName, row, field);
-            field = "";
-            fieldStarted = false;
+            endField();
         } else if (ch === '\n' || (ch === '\r' && i + 1 < chars.length && chars[i + 1] === '\n')) {
-            if (fieldStarted || row.length > 0) {
-                _csvPushField(funcName, row, field);
-            }
-            field = "";
-            fieldStarted = false;
+            if (fieldStarted || row.length > 0) endField();
             _checkCollectionKind("List", row.length);
             onRow(row);
             row = [];
             if (ch === '\r') i++;
         } else if (ch === '\r') {
-            if (fieldStarted || row.length > 0) {
-                _csvPushField(funcName, row, field);
-            }
-            field = "";
-            fieldStarted = false;
+            if (fieldStarted || row.length > 0) endField();
             _checkCollectionKind("List", row.length);
             onRow(row);
             row = [];
         } else {
             fieldStarted = true;
-            field = _csvAppendFieldChar(funcName, field, ch);
+            append(ch);
         }
     }
     if (fieldStarted || row.length > 0) {
-        _csvPushField(funcName, row, field);
+        endField();
         _checkCollectionKind("List", row.length);
         onRow(row);
     }
