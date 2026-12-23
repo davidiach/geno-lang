@@ -799,6 +799,34 @@ def test_pipeline_stages_instantiate_generic_functions(tmp_path: Path) -> None:
     assert outputs == dict.fromkeys(outputs, expected)
 
 
+@pytest.mark.parametrize(
+    "expression, expected",
+    [
+        ("to_string |> at_four", "4.0"),
+        ("show |> at_four", "4.0"),
+        ("shower() |> at_four", "4.0"),
+        ("to_string |> used_at(4.0)", "4.0"),
+        ("to_string |> same |> same |> at_four", "4.0"),
+        ("to_string |> chain(to_upper) |> at_four", "4.0"),
+        ("(to_string |> same)(4.0)", "4.0"),
+        ("(shower() |> chain(_, to_upper) |> same)([4.0])", "[4.0]"),
+        ("at_four(to_string |> same)", "4.0"),
+        ("4.0 |> (to_string |> same)", "4.0"),
+    ],
+)
+def test_a_piped_function_is_typed_by_the_stage_that_takes_it(
+    expression: str, expected: str
+) -> None:
+    _assert_parity(
+        SHOW + CALLED_AT_ONCE + '@untested("takes a function")\n'
+        "func at_four(f: (Float) -> String) -> String\n    return f(4.0)\nend func\n"
+        '@untested("takes a function")\n'
+        "func used_at[A, B](f: (A) -> B, x: A) -> B\n    return f(x)\nend func\n"
+        f"func main() -> Unit\n    print({expression})\nend func\n",
+        f"{expected}\n",
+    )
+
+
 # ---------------------------------------------------------------------------
 # JavaScript specialization and tooling surfaces
 # ---------------------------------------------------------------------------

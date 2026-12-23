@@ -7073,6 +7073,9 @@ class TypeChecker(ExhaustivenessMixin):
                             )
                     self._settle_callee(expr.function, substitutions)
             return
+        if isinstance(expr, Pipeline):
+            self._settle_pipeline(expr, len(expr.stages), expected)
+            return
         if isinstance(expr, MatchExpr):
             for arm in expr.arms:
                 if len(arm.body) == 1 and isinstance(arm.body[0], ReturnStatement):
@@ -7253,7 +7256,9 @@ class TypeChecker(ExhaustivenessMixin):
             return
         expr._generic_instance = instance
 
-    def _settle_generic_call(self, call: FunctionCall, expected: Type) -> None:
+    def _settle_generic_call(
+        self, call: FunctionCall | PipelineStage, expected: Type
+    ) -> None:
         """Settle the type arguments of a generic call from its result context.
 
         In `let f: (String) -> String = incrementer()` only the annotation
@@ -8770,6 +8775,34 @@ class TypeChecker(ExhaustivenessMixin):
             )
             callee._float_promotion = None  # the call widens its arguments
 
+    def _settle_pipeline(self, expr: Pipeline, stages: int, expected: Type) -> None:
+        """Settle what the first *stages* stages of *expr* left open.
+
+        *expected* is the type their value is used at. A stage is a call, and
+        the value piped into it is one of its arguments.
+        """
+        if stages == 0:
+            if self._has_type_vars(cast(Type, expr.initial._resolved_type)):
+                self._record_expected_runtime_type(expr.initial, expected)
+                expr.initial._float_promotion = None  # the stage widens it
+            return
+        stage = expr.stages[stages - 1]
+        result = stage._resolved_type
+        substitutions: dict[str, Type] = {}
+        if (
+            isinstance(result, Type)
+            and self._has_type_vars(result)
+            and self._types_compatible_with_subs(result, expected, substitutions)
+        ):
+            self._settle_generic_call(stage, expected)
+            self._settle_callee(stage.function, substitutions)
+            self._settle_call_argument_types(stage.arguments, substitutions)
+            self._settle_pipeline(
+                expr,
+                stages - 1,
+                self._apply_substitutions(stage._piped_type, substitutions),
+            )
+
     def _settle_call_argument_types(
         self, arguments: Iterable[Expression], substitutions: dict[str, Type]
     ) -> None:
@@ -9626,7 +9659,7 @@ class TypeChecker(ExhaustivenessMixin):
         # receives one; a later stage receives what the stage before returns.
         piped_value: Expression | None = expr.initial
 
-        for stage in expr.stages:
+        for index, stage in enumerate(expr.stages):
             self._stage_checked = stage.function
             stage._trait_method_type = self._resolve_trait_stage(
                 stage, current_type, env
@@ -9834,6 +9867,11 @@ class TypeChecker(ExhaustivenessMixin):
                 if use_subs and subs
                 else func_type.return_type
             )
+            stage._resolved_type = current_type
+            stage._piped_type = self._apply_substitutions(
+                func_type.param_types[min(placeholder_positions or {0})], subs
+            )
+            self._settle_pipeline(expr, index, stage._piped_type)
             piped_value = None
 
         return current_type

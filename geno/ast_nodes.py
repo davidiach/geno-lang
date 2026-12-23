@@ -503,6 +503,9 @@ class PipelineStage:
     )
     # The type of the trait method the stage calls, for its receiver's type.
     _trait_method_type: Any = field(default=None, init=False, repr=False, compare=False)
+    # The types of the piped value it takes and of the value it returns.
+    _piped_type: Any = field(default=None, init=False, repr=False, compare=False)
+    _resolved_type: Any = field(default=None, init=False, repr=False, compare=False)
 
 
 @dataclass
