@@ -253,6 +253,11 @@ class Identifier(Expression):
     """Variable or function reference: x, foo"""
 
     name: str
+    # Set on the value of a shorthand `name:`: just past its colon, where a fix
+    # writes another value. The name itself is the label, which stays.
+    _shorthand_end: SourceLocation | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_identifier(self)
@@ -377,6 +382,11 @@ class CallArg:
 
     value: Expression
     name: str | None = None  # None for positional args
+    # Where the argument's text starts, for fixes that insert before it. The
+    # value's location is past a leading `-`, `~`, `not`, `(` or f-string `f`.
+    _start: SourceLocation | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
 
 @dataclass

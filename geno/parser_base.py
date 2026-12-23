@@ -677,7 +677,7 @@ class ParserBase:
             ):
                 self._advance()
                 self._advance()
-                base_start = self._current().location
+                base_start = self._token_start(self._current())
                 self._parse_expression()
                 base = self._source_between(base_start, self._current().location)
             else:
@@ -689,7 +689,7 @@ class ParserBase:
                 else:
                     if not self._match(TokenType.ASSIGN):
                         self._expect(TokenType.COLON)
-                    value_start = self._current().location
+                    value_start = self._token_start(self._current())
                     self._parse_expression()
                     fields.append(
                         (

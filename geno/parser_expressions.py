@@ -477,6 +477,12 @@ class ExpressionParserMixin(ParserBase):
                 break
         return expr
 
+    def _shorthand_value(self, name: Token) -> Identifier:
+        """The value of the shorthand ``name:``, whose ``:`` was just read."""
+        value = Identifier(location=name.location, name=name.value)
+        value._shorthand_end = self._token_end(self.tokens[self.pos - 1])
+        return value
+
     def _parse_function_call(
         self, callee: Expression, type_argument: TypeAnnotation | None = None
     ) -> FunctionCall:
@@ -492,9 +498,7 @@ class ExpressionParserMixin(ParserBase):
                     name = name_tok.value
                     self._expect(TokenType.COLON)
                     if self._current_type in (TokenType.COMMA, TokenType.RPAREN):
-                        value: Expression = Identifier(
-                            location=name_tok.location, name=name
-                        )
+                        value: Expression = self._shorthand_value(name_tok)
                     else:
                         if self._current_type is TokenType.BAR:
                             self._reject_closure_bars()
@@ -507,7 +511,10 @@ class ExpressionParserMixin(ParserBase):
                     if self._current_type is TokenType.BAR:
                         self._reject_closure_bars()
                     argument_start = self.pos
-                    args.append(CallArg(value=self._parse_expression()))
+                    first_token = self._current_token
+                    argument = CallArg(value=self._parse_expression())
+                    argument._start = self._token_start(first_token)
+                    args.append(argument)
                     if self._current_type is TokenType.ARROW:
                         self._reject_arrow_lambda(argument_start)
                 if self._current_type is not TokenType.COMMA:
@@ -608,9 +615,7 @@ class ExpressionParserMixin(ParserBase):
                 field_tok = self._expect(TokenType.IDENTIFIER)
                 self._expect(TokenType.COLON)
                 if self._current_type in (TokenType.COMMA, TokenType.RPAREN):
-                    value: Expression = Identifier(
-                        location=field_tok.location, name=field_tok.value
-                    )
+                    value: Expression = self._shorthand_value(field_tok)
                 else:
                     value = self._parse_expression()
                 updates.append((field_tok.value, value))
@@ -896,11 +901,7 @@ class ExpressionParserMixin(ParserBase):
                                 TokenType.COMMA,
                                 TokenType.RPAREN,
                             ):
-                                args.append(
-                                    Identifier(
-                                        location=name_tok.location, name=name_tok.value
-                                    )
-                                )
+                                args.append(self._shorthand_value(name_tok))
                             else:
                                 args.append(self._parse_expression())
                         else:
@@ -1133,7 +1134,7 @@ class ExpressionParserMixin(ParserBase):
             self._reject_braced_record_update(location, spread=True)
         entries: list[MapEntry] = []
         while not self._check(TokenType.RBRACE):
-            key_start = self._current().location
+            key_start = self._token_start(self._current())
             key = self._parse_expression()
             if not entries and self._check(TokenType.WITH):
                 self._reject_braced_record_update(location, target_start=key_start)
@@ -1163,7 +1164,7 @@ class ExpressionParserMixin(ParserBase):
         if spread or target_start is None:
             for _dot in range(3):
                 self._advance()
-            target_start = self._current().location
+            target_start = self._token_start(self._current())
             self._parse_expression()
             target_end = self._current().location
             self._match(TokenType.COMMA)
