@@ -2101,25 +2101,25 @@ _REGEX_REDOS_BYPASSES = [
     r"\N{LATIN SMALL LETTER A}*a*X",
 ]
 _REGEX_SAFETY_ERROR = (
-    "advanced or encoded|nested quantifiers|adjacent repeated atoms|"
-    "multiple variable quantifiers"
+    "matching could take too long|Python and JavaScript may read it differently|"
+    "an empty group matches nothing"
 )
 _REGEX_NONPORTABLE_PATTERNS = [
-    r"\w+",
-    r"\d+",
-    r"\s+",
-    r"\bword",
-    ".",
-    r"\_",
-    "$",
-    "a*|b",
-    "{",
-    "a{b",
-    "a{10001}",
-    "a{2,1}",
-    "]",
-    "a]",
-    "(])",
+    (r"\w+", r"'\w' is not supported, because Python and JavaScript may read"),
+    (r"\d+", r"'\d' is not supported, because Python and JavaScript may read"),
+    (r"\s+", r"'\s' is not supported, because Python and JavaScript may read"),
+    (r"\bword", r"'\b' is not supported, because Python and JavaScript may read"),
+    (".", "'.' is not supported, because Python and JavaScript may read"),
+    (r"\_", r"'\_' is not supported, because Python and JavaScript may read"),
+    ("$", "'$' is not supported, because Python and JavaScript may read"),
+    ("a*|b", "'|' together with '^' or a quantifier is not supported"),
+    ("{", "'{' must start a count such as {2}"),
+    ("a{b", "'{' must start a count such as {2}"),
+    ("a{10001}", "of at most 10000"),
+    ("a{2,1}", "'{' must start a count such as {2}"),
+    ("]", "']' is not supported, because Python and JavaScript may read"),
+    ("a]", "']' is not supported, because Python and JavaScript may read"),
+    ("(])", "']' is not supported, because Python and JavaScript may read"),
 ]
 
 
@@ -2267,40 +2267,42 @@ class TestRegexBuiltins:
     def test_regex_match_rejects_nested_quantifiers(self):
         from geno.builtins import builtin_regex_match
 
-        with pytest.raises(Exception, match="nested quantifiers"):
-            builtin_regex_match("(a+)+$", "a" * 24 + "!")
+        with pytest.raises(
+            Exception, match=r"repeating '\(a\+\)', which has a quantifier"
+        ):
+            builtin_regex_match("(a+)+", "a" * 24 + "!")
 
     def test_regex_match_rejects_identical_alternation_with_quantifier(self):
         from geno.builtins import builtin_regex_match
 
-        with pytest.raises(Exception, match="overlapping alternation"):
-            builtin_regex_match("(a|a)+$", "aaaa")
+        with pytest.raises(Exception, match=r"which has '\|' inside"):
+            builtin_regex_match("(a|a)+", "aaaa")
 
     def test_regex_match_rejects_prefix_overlapping_alternation(self):
         from geno.builtins import builtin_regex_match
 
-        with pytest.raises(Exception, match="overlapping alternation"):
-            builtin_regex_match("(a|aa)+$", "a" * 24 + "!")
+        with pytest.raises(Exception, match=r"which has '\|' inside"):
+            builtin_regex_match("(a|aa)+", "a" * 24 + "!")
 
-    @pytest.mark.parametrize("pattern", ["(a|[a])+$", "(?:a|aa)+$"])
+    @pytest.mark.parametrize("pattern", ["(a|[a])+", "(?:a|aa)+"])
     def test_regex_match_rejects_semantically_overlapping_alternation(self, pattern):
         from geno.builtins import builtin_regex_match
 
         with pytest.raises(
-            Exception, match=r"overlapping alternation|advanced or encoded"
+            Exception, match=r"which has '.' inside|'\(\?' is not supported"
         ):
             builtin_regex_match(pattern, "a" * 24 + "!")
 
     def test_regex_match_rejects_sequential_quantified_literals(self):
         from geno.builtins import builtin_regex_match
 
-        with pytest.raises(Exception, match="adjacent repeated atoms"):
+        with pytest.raises(Exception, match=r"'a\*' after 'a\*' is not supported"):
             builtin_regex_match("a*a*a*a*b", "aaaa!")
 
     def test_regex_match_rejects_sequential_quantified_char_classes(self):
         from geno.builtins import builtin_regex_match
 
-        with pytest.raises(Exception, match="adjacent repeated atoms"):
+        with pytest.raises(Exception, match=r"'\[a\]\*' after '\[a\]\*' is not"):
             builtin_regex_match("[a]*[a]*b", "aaaa!")
 
     @pytest.mark.parametrize(
@@ -2312,14 +2314,14 @@ class TestRegexBuiltins:
 
         with pytest.raises(
             Exception,
-            match=r"backreferences|adjacent repeated atoms|advanced or encoded",
+            match=r"the backreference '\(\?P=x\)'|'\.' is not supported",
         ):
             builtin_regex_match(pattern, "a" * 100 + "!")
 
     def test_regex_match_rejects_multiple_variable_quantifiers(self):
         from geno.builtins import builtin_regex_match
 
-        with pytest.raises(Exception, match="multiple variable quantifiers"):
+        with pytest.raises(Exception, match="more than one variable quantifier"):
             builtin_regex_match("a*b*c", "aaabbbc")
 
     @pytest.mark.parametrize("pattern", _REGEX_REDOS_BYPASSES)
@@ -2329,11 +2331,13 @@ class TestRegexBuiltins:
         with pytest.raises(Exception, match=_REGEX_SAFETY_ERROR):
             builtin_regex_match(pattern, "a" * 100 + "!")
 
-    @pytest.mark.parametrize("pattern", _REGEX_NONPORTABLE_PATTERNS)
-    def test_regex_match_rejects_cross_backend_semantic_differences(self, pattern):
+    @pytest.mark.parametrize(("pattern", "message"), _REGEX_NONPORTABLE_PATTERNS)
+    def test_regex_match_rejects_cross_backend_semantic_differences(
+        self, pattern, message
+    ):
         from geno.builtins import builtin_regex_match
 
-        with pytest.raises(Exception, match="advanced or encoded"):
+        with pytest.raises(Exception, match=re.escape(message)):
             builtin_regex_match(pattern, "é١\r_word")
 
     def test_regex_match_allows_escaped_literal_group_text(self):
@@ -2347,8 +2351,8 @@ class TestRegexBuiltins:
         from geno._runtime_support import regex_match
 
         with _runtime_caps("regex"):
-            with pytest.raises(Exception, match="overlapping alternation"):
-                regex_match("(a|aa)+$", "a" * 24 + "!")
+            with pytest.raises(Exception, match=r"which has '\|' inside"):
+                regex_match("(a|aa)+", "a" * 24 + "!")
 
 
 class TestCompiledRegexValidation:
@@ -2362,13 +2366,15 @@ class TestCompiledRegexValidation:
     def test_compiled_regex_rejects_nested_quantifiers(self):
         from geno._runtime_support import regex_match as compiled_regex_match
 
-        with pytest.raises(Exception, match="nested quantifiers"):
-            compiled_regex_match("(a+)+$", "a" * 24 + "!")
+        with pytest.raises(
+            Exception, match=r"repeating '\(a\+\)', which has a quantifier"
+        ):
+            compiled_regex_match("(a+)+", "a" * 24 + "!")
 
     def test_compiled_regex_rejects_backreferences(self):
         from geno._runtime_support import regex_find_all as compiled_regex_find_all
 
-        with pytest.raises(Exception, match="backreferences"):
+        with pytest.raises(Exception, match=r"the backreference '\\1'"):
             compiled_regex_find_all(r"(a)\1", "aa")
 
     def test_compiled_regex_replace_does_not_use_unbounded_re_sub(self):
@@ -2393,22 +2399,22 @@ class TestCompiledRegexValidation:
     def test_compiled_regex_rejects_identical_alternation_with_quantifier(self):
         from geno._runtime_support import regex_replace as compiled_regex_replace
 
-        with pytest.raises(Exception, match="overlapping alternation"):
+        with pytest.raises(Exception, match=r"which has '\|' inside"):
             compiled_regex_replace("(a|a)+", "x", "aaaa")
 
-    @pytest.mark.parametrize("pattern", ["(a|[a])+$", "(?:a|aa)+$"])
+    @pytest.mark.parametrize("pattern", ["(a|[a])+", "(?:a|aa)+"])
     def test_compiled_regex_rejects_semantically_overlapping_alternation(self, pattern):
         from geno._runtime_support import regex_match as compiled_regex_match
 
         with pytest.raises(
-            Exception, match=r"overlapping alternation|advanced or encoded"
+            Exception, match=r"which has '.' inside|'\(\?' is not supported"
         ):
             compiled_regex_match(pattern, "a" * 24 + "!")
 
     def test_compiled_regex_rejects_sequential_quantified_atoms(self):
         from geno._runtime_support import regex_match as compiled_regex_match
 
-        with pytest.raises(Exception, match="adjacent repeated atoms"):
+        with pytest.raises(Exception, match=r"'a\*' after 'a\*' is not supported"):
             compiled_regex_match("a*a*a*a*b", "aaaa!")
 
     @pytest.mark.parametrize(
@@ -2420,7 +2426,7 @@ class TestCompiledRegexValidation:
 
         with pytest.raises(
             Exception,
-            match=r"backreferences|adjacent repeated atoms|advanced or encoded",
+            match=r"the backreference '\(\?P=x\)'|'\.' is not supported",
         ):
             compiled_regex_match(pattern, "a" * 100 + "!")
 
@@ -2431,11 +2437,13 @@ class TestCompiledRegexValidation:
         with pytest.raises(Exception, match=_REGEX_SAFETY_ERROR):
             compiled_regex_match(pattern, "a" * 100 + "!")
 
-    @pytest.mark.parametrize("pattern", _REGEX_NONPORTABLE_PATTERNS)
-    def test_compiled_regex_rejects_cross_backend_semantic_differences(self, pattern):
+    @pytest.mark.parametrize(("pattern", "message"), _REGEX_NONPORTABLE_PATTERNS)
+    def test_compiled_regex_rejects_cross_backend_semantic_differences(
+        self, pattern, message
+    ):
         from geno._runtime_support import regex_match as compiled_regex_match
 
-        with pytest.raises(Exception, match="advanced or encoded"):
+        with pytest.raises(Exception, match=re.escape(message)):
             compiled_regex_match(pattern, "é١\r_word")
 
     def test_compiled_regex_rejects_oversize_text(self):
@@ -2470,16 +2478,16 @@ class TestCompiledJSRegexValidation:
 
     def test_js_regex_rejects_backreferences(self):
         _, out = self._run_js_expect_error('regex_find_all("(a)\\\\1", "aa")')
-        assert "backreferences" in out
+        assert "the backreference '\\1' is not supported" in out
 
     def test_js_regex_rejects_nested_quantifiers(self):
-        _, out = self._run_js_expect_error('regex_match("(a+)+$", "aaaa!")')
-        assert "nested quantifiers" in out
+        _, out = self._run_js_expect_error('regex_match("(a+)+", "aaaa!")')
+        assert "repeating '(a+)', which has a quantifier inside" in out
 
     @pytest.mark.parametrize("escape", ["\\u0661", "\\u00b2"])
     def test_js_regex_rejects_non_ascii_quantifier_digits(self, escape):
         _, out = self._run_js_expect_error(f'regex_match("a{{{escape}}}", "a")')
-        assert "advanced or encoded" in out
+        assert "'{' must start a count such as {2}" in out
 
     @pytest.mark.parametrize("pattern", ["a{000001}", "a{000001,000002}"])
     def test_js_regex_allows_zero_padded_bounded_quantifiers(self, pattern):
@@ -2498,19 +2506,19 @@ class TestCompiledJSRegexValidation:
         assert "group nesting too deep" in excessive
 
     def test_js_regex_rejects_overlapping_alternation_identical(self):
-        _, out = self._run_js_expect_error('regex_match("(a|a)+$", "aaaa")')
-        assert "overlapping alternation" in out
+        _, out = self._run_js_expect_error('regex_match("(a|a)+", "aaaa")')
+        assert "repeating '(a|a)', which has '|' inside" in out
 
     def test_js_regex_rejects_overlapping_alternation_prefix(self):
-        _, out = self._run_js_expect_error('regex_match("(a|aa)+$", "aaaa")')
-        assert "overlapping alternation" in out
+        _, out = self._run_js_expect_error('regex_match("(a|aa)+", "aaaa")')
+        assert "repeating '(a|aa)', which has '|' inside" in out
 
-    @pytest.mark.parametrize("pattern", ["(a|[a])+$", "(?:a|aa)+$"])
+    @pytest.mark.parametrize("pattern", ["(a|[a])+", "(?:a|aa)+"])
     def test_js_regex_rejects_semantically_overlapping_alternation(self, pattern):
         _, out = self._run_js_expect_error(
             f'regex_match("{pattern}", "aaaaaaaaaaaaaaaaaaaaaaaa!")'
         )
-        assert "overlapping alternation" in out or "advanced or encoded" in out
+        assert "which has '|' inside" in out or "'(?' is not supported" in out
 
     @pytest.mark.parametrize("pattern", _REGEX_REDOS_BYPASSES[:9])
     def test_js_regex_rejects_portable_subset_bypasses(self, pattern):
@@ -2520,19 +2528,21 @@ class TestCompiledJSRegexValidation:
         )
         assert re.search(_REGEX_SAFETY_ERROR, out)
 
-    @pytest.mark.parametrize("pattern", _REGEX_NONPORTABLE_PATTERNS)
-    def test_js_regex_rejects_cross_backend_semantic_differences(self, pattern):
+    @pytest.mark.parametrize(("pattern", "message"), _REGEX_NONPORTABLE_PATTERNS)
+    def test_js_regex_rejects_cross_backend_semantic_differences(
+        self, pattern, message
+    ):
         escaped = pattern.replace("\\", "\\\\").replace('"', '\\"')
         _, out = self._run_js_expect_error(f'regex_match("{escaped}", "é١\\r_word")')
-        assert "advanced or encoded" in out
+        assert message in out
 
     def test_js_regex_rejects_sequential_quantified_atoms(self):
         _, out = self._run_js_expect_error('regex_match("a*a*a*a*b", "aaaa!")')
-        assert "adjacent repeated atoms" in out
+        assert "'a*' after 'a*' is not supported" in out
 
     def test_js_regex_rejects_wildcard_overlap(self):
         _, out = self._run_js_expect_error('regex_match("a*.*X", "aaaaaaaa!")')
-        assert "adjacent repeated atoms" in out or "advanced or encoded" in out
+        assert "'.' is not supported" in out
 
     def test_js_regex_allows_astral_literal_character_class(self):
         _, out = self._run_js_expect_error(
@@ -2544,7 +2554,7 @@ class TestCompiledJSRegexValidation:
         _, out = self._run_js_expect_error(
             'regex_match("(?<x>a+)\\\\k<x>+X", "aaaaaaaa!")'
         )
-        assert "backreferences" in out
+        assert "'(?' is not supported" in out
 
     def test_js_regex_rejects_oversize_text(self):
         _, out = self._run_js_expect_error('regex_match("a", "a".repeat(10001))')

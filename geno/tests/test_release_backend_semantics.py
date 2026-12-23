@@ -159,10 +159,7 @@ end func
 
     with pytest.raises(RuntimeError) as failure:
         _compiled_js_output(source, {"print", "regex"})
-    assert any(
-        message in str(failure.value)
-        for message in ("overlapping alternation", "advanced or encoded")
-    )
+    assert "'(?' is not supported" in str(failure.value)
     assert "accepted" not in str(failure.value)
 
 
@@ -315,7 +312,7 @@ end func
 
     with pytest.raises(RuntimeError) as failure:
         _compiled_js_output(source, {"print", "regex"})
-    assert "overlapping alternation" in str(failure.value)
+    assert "repeating '(a|[a])', which has '|' inside" in str(failure.value)
     assert "accepted" not in str(failure.value)
 
 
@@ -350,7 +347,7 @@ end func
 
     with pytest.raises(RuntimeError) as failure:
         _compiled_js_output(source, {"print", "regex"})
-    assert "nested quantifiers" in str(failure.value)
+    assert "repeating '(a?)', which has a quantifier inside" in str(failure.value)
     assert "accepted" not in str(failure.value)
 
 

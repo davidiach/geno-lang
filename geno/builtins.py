@@ -1767,6 +1767,11 @@ _MAX_REGEX_TEXT_LEN = 10_000
 _MAX_REGEX_REPEAT = _MAX_REGEX_TEXT_LEN
 _MAX_REGEX_GROUP_DEPTH = 128
 _BACKREF_RE = re.compile(r"\\[1-9]|\(\?P=[A-Za-z_][A-Za-z0-9_]*\)")
+# Why the validator refuses a construct; the JavaScript runtime says the same.
+_REGEX_DIFFERS = (
+    "is not supported, because Python and JavaScript may read it differently"
+)
+_REGEX_TOO_SLOW = "is not supported, because matching could take too long"
 
 _PORTABLE_REGEX_LITERAL_ESCAPES = frozenset(r"\.^$|?*+()[]{}")
 _PORTABLE_REGEX_CLASS_ESCAPES = frozenset(r"\^-]")
@@ -1825,80 +1830,87 @@ def _portable_regex_quantifier_end(pattern: str, start: int) -> int | None:
     end = i + 1
     if end < len(pattern) and pattern[end] == "?":
         end += 1
-    # Python 3.11 reads a second quantifier as possessive (`a{2}+`); Python 3.10
-    # and JavaScript refuse it.
-    if end < len(pattern) and pattern[end] in "*+?{":
-        return None
     return end
 
 
-def _has_unsupported_regex_construct(pattern: str) -> bool:
-    """Reject syntax whose meaning differs across the Python and JS engines."""
+def _unsupported_regex_construct(pattern: str) -> str | None:
+    """Name a construct whose meaning differs across the Python and JS engines."""
     i = 0
     in_class = False
-    has_alternation = False
-    has_quantifier = False
-    has_start_anchor = False
     while i < len(pattern):
         ch = pattern[i]
         if ch == "\\":
             if i + 1 >= len(pattern):
-                return True
+                return "a '\\' at the end of the pattern escapes nothing"
             escaped = pattern[i + 1]
-            allowed = (
-                _PORTABLE_REGEX_CLASS_ESCAPES
-                if in_class
-                else _PORTABLE_REGEX_LITERAL_ESCAPES
-            )
-            if escaped not in allowed:
-                return True
+            if in_class and escaped not in _PORTABLE_REGEX_CLASS_ESCAPES:
+                return (
+                    f"'\\{escaped}' in a character class {_REGEX_DIFFERS}; "
+                    "only \\ ^ - ] can be escaped there"
+                )
+            if not in_class and escaped not in _PORTABLE_REGEX_LITERAL_ESCAPES:
+                return (
+                    f"'\\{escaped}' {_REGEX_DIFFERS}; escape only "
+                    "\\ . ^ $ | ? * + ( ) [ ] { } and write a character class "
+                    "such as [0-9] for a set of characters"
+                )
             i += 2
             continue
-        if ch == "[" and not in_class:
+        if in_class:
+            in_class = ch != "]"
+            i += 1
+            continue
+        if ch == "[":
             member = i + 1
             if member < len(pattern) and pattern[member] == "^":
                 member += 1
             if member < len(pattern) and pattern[member] == "]":
-                return True
+                return (
+                    f"'{pattern[i : member + 1]}' {_REGEX_DIFFERS}; "
+                    "write '\\]' for a ']' in a character class"
+                )
             in_class = True
-            i += 1
-            continue
-        if ch == "]" and in_class:
-            in_class = False
-            i += 1
-            continue
-        if ch == "]":
-            return True
-        if not in_class and ch == "$":
-            return True
-        if not in_class and ch == "^":
-            has_start_anchor = True
-        if not in_class and ch == "|":
-            if i == 0 or i + 1 == len(pattern):
-                return True
-            if pattern[i - 1] in "(|" or pattern[i + 1] in ")|":
-                return True
-            has_alternation = True
-        if not in_class and ch == "{":
+        elif ch in "].$}":
+            return f"'{ch}' {_REGEX_DIFFERS}; write '\\{ch}' for the character itself"
+        elif ch == "|":
+            if (
+                i == 0
+                or i + 1 == len(pattern)
+                or pattern[i - 1] in "(|"
+                or pattern[i + 1] in ")|"
+            ):
+                return (
+                    "'|' directly after '(' or '|', directly before ')' or '|', or "
+                    "at an end of the pattern is not supported, because an "
+                    "alternative may not be empty"
+                )
+        elif ch == "{":
             end = _portable_regex_quantifier_end(pattern, i)
             if end is None:
-                return True
-            has_quantifier = True
+                return (
+                    "'{' must start a count such as {2}, {2,} or {2,5} of at most "
+                    f"{_MAX_REGEX_REPEAT}; write '\\{{' for the character itself"
+                )
+            # Python 3.11 reads a second quantifier as possessive (`a{2}+`);
+            # Python 3.10 and JavaScript refuse it.
+            if end < len(pattern) and pattern[end] in "*+?{":
+                return (
+                    f"'{pattern[i : end + 1]}' {_REGEX_DIFFERS}; "
+                    "a quantifier cannot follow another"
+                )
             i = end
             continue
-        if not in_class and ch == "}":
-            return True
-        if ch == "." and not in_class:
-            return True
-        if ch == "(" and not in_class:
-            if i + 1 < len(pattern) and pattern[i + 1] in ("?", ")"):
-                return True
-        if not in_class and ch in ("*", "+", "?"):
-            has_quantifier = True
-            if i + 1 < len(pattern) and pattern[i + 1] == "+":
-                return True
+        elif ch == "(":
+            if pattern[i + 1 : i + 2] == "?":
+                return f"'(?' {_REGEX_DIFFERS}; only plain groups '(...)' are supported"
+            if pattern[i + 1 : i + 2] == ")":
+                return "'()' is not supported, because an empty group matches nothing"
+        elif ch in "*+?" and pattern[i + 1 : i + 2] == "+":
+            return f"'{ch}+' {_REGEX_DIFFERS}; a quantifier cannot follow another"
         i += 1
-    return in_class or (has_alternation and (has_quantifier or has_start_anchor))
+    if in_class:
+        return "'[' has no closing ']'; write '\\[' for the character itself"
+    return None
 
 
 def _count_variable_regex_quantifiers(pattern: str) -> int:
@@ -1967,8 +1979,8 @@ def _count_regex_alternation_sites(pattern: str) -> int:
     return len(sites)
 
 
-def _has_nested_quantifier(pattern: str) -> bool:
-    """Detect quantified groups that contain inner quantifiers (ReDoS risk).
+def _nested_quantifier(pattern: str) -> str | None:
+    """Find a quantified group that contains inner quantifiers (ReDoS risk).
 
     Handles arbitrary nesting depth — e.g. ``((a+))+`` is caught even
     though the inner ``+`` is two levels deep.
@@ -1995,6 +2007,7 @@ def _has_nested_quantifier(pattern: str) -> bool:
                         depth -= 1
                     k -= 1
                 group_start = k + 2  # first char after '('
+                group = pattern[group_start - 1 : i + 1]
                 # Scan interior for any unescaped quantifier
                 m = group_start
                 while m < i:
@@ -2002,22 +2015,22 @@ def _has_nested_quantifier(pattern: str) -> bool:
                         m += 2
                         continue
                     if pattern[m] in ("+", "*"):
-                        return True
+                        return group
                     if pattern[m] == "?" and m > group_start and pattern[m - 1] != "(":
-                        return True
+                        return group
                     if (
                         pattern[m] == "{"
                         and m + 1 < i
                         and _is_ascii_regex_digit(pattern[m + 1])
                     ):
-                        return True
+                        return group
                     m += 1
         i += 1
-    return False
+    return None
 
 
-def _has_overlapping_alternation(pattern: str) -> bool:
-    """Conservatively reject alternation anywhere inside a repeated group.
+def _repeated_alternation(pattern: str) -> str | None:
+    """Conservatively find alternation anywhere inside a repeated group.
 
     Source-level branch comparison is not sufficient because equivalent atoms can
     be spelled differently (for example ``a`` and ``[a]``). Repeated alternation
@@ -2074,7 +2087,7 @@ def _has_overlapping_alternation(pattern: str) -> bool:
             j += 1
 
         if depth != 0:
-            return False
+            return None
 
         quant_idx = j + 1
         while quant_idx < n and pattern[quant_idx] in (" ", "\t"):
@@ -2084,13 +2097,13 @@ def _has_overlapping_alternation(pattern: str) -> bool:
             and quant_idx < n
             and pattern[quant_idx] in ("+", "*", "?", "{")
         ):
-            return True
+            return pattern[group_start : j + 1]
 
         # Continue inside this group so a quantified nested group is checked even
         # when its parent group is not itself repeated.
         i = group_start + 1
 
-    return False
+    return None
 
 
 def _regex_char_class_end(pattern: str, start: int) -> int | None:
@@ -2183,12 +2196,13 @@ def _regex_quantified_atoms_overlap(
     return left[0] != "literal" or right[0] != "literal"
 
 
-def _has_sequential_quantified_atoms(pattern: str) -> bool:
-    """Detect a variable repetition followed by a potentially overlapping atom.
+def _followed_regex_repeat(pattern: str) -> tuple[str, str] | None:
+    """Find a variable repetition followed by a potentially overlapping atom.
 
     Even an unquantified or exact-count suffix can multiply backtracking work.
     """
     previous_key: tuple[str, str] | None = None
+    previous_text = ""
     i = 0
     while i < len(pattern):
         ch = pattern[i]
@@ -2198,21 +2212,22 @@ def _has_sequential_quantified_atoms(pattern: str) -> bool:
             continue
         if ch == "\\":
             if i + 1 >= len(pattern):
-                return False
+                return None
             key = ("escape", pattern[i + 1])
             atom_end = i + 2
         elif ch == "[":
             class_end = _regex_char_class_end(pattern, i)
             if class_end is None:
-                return False
+                return None
             key = _regex_char_class_key(pattern, i, class_end)
             atom_end = class_end + 1
         elif ch == "(":
             group_end = _regex_group_end(pattern, i)
             if group_end is None:
-                return False
-            if _has_sequential_quantified_atoms(pattern[i + 1 : group_end]):
-                return True
+                return None
+            followed = _followed_regex_repeat(pattern[i + 1 : group_end])
+            if followed is not None:
+                return followed
             key = ("group", pattern[i + 1 : group_end])
             atom_end = group_end + 1
         elif ch in (")", "^", "$"):
@@ -2235,14 +2250,33 @@ def _has_sequential_quantified_atoms(pattern: str) -> bool:
             and can_consume
             and _regex_quantified_atoms_overlap(previous_key, key)
         ):
-            return True
+            return previous_text, pattern[i:quantifier_end]
         if previous_key is not None and required:
             previous_key = None
         if is_ambiguous and can_consume:
             previous_key = key
+            previous_text = pattern[i:quantifier_end]
         i = quantifier_end
 
-    return False
+    return None
+
+
+def _has_regex_alternation_with_quantifier(pattern: str) -> bool:
+    has_alternation = False
+    has_quantifier = False
+    i = 0
+    while i < len(pattern):
+        if pattern[i] == "\\":
+            i += 2
+            continue
+        if pattern[i] == "[":
+            i = _regex_char_class_end(pattern, i) or len(pattern)
+        elif pattern[i] == "|":
+            has_alternation = True
+        elif pattern[i] in "^*+?{":
+            has_quantifier = True
+        i += 1
+    return has_alternation and has_quantifier
 
 
 def _validate_regex_pattern(pattern: str, func_name: str) -> None:
@@ -2252,36 +2286,47 @@ def _validate_regex_pattern(pattern: str, func_name: str) -> None:
         raise RuntimeError(
             f"{func_name}: pattern too long (max {_MAX_REGEX_PATTERN_LEN} chars)"
         )
-    if _BACKREF_RE.search(pattern):
-        raise RuntimeError(f"{func_name}: backreferences are not supported for safety")
+    backreference = _BACKREF_RE.search(pattern)
+    if backreference:
+        raise RuntimeError(
+            f"{func_name}: the backreference '{backreference.group()}' {_REGEX_TOO_SLOW}"
+        )
     if _regex_group_depth_exceeds_limit(pattern):
         raise RuntimeError(
             f"{func_name}: group nesting too deep (max {_MAX_REGEX_GROUP_DEPTH})"
         )
-    if _has_nested_quantifier(pattern):
+    problem = _unsupported_regex_construct(pattern)
+    if problem is not None:
+        raise RuntimeError(f"{func_name}: {problem}")
+    repeated = _nested_quantifier(pattern)
+    if repeated is not None:
         raise RuntimeError(
-            f"{func_name}: nested quantifiers are not supported for safety"
+            f"{func_name}: repeating '{repeated}', which has a quantifier inside, "
+            f"{_REGEX_TOO_SLOW}"
         )
-    if _has_overlapping_alternation(pattern):
+    repeated = _repeated_alternation(pattern)
+    if repeated is not None:
         raise RuntimeError(
-            f"{func_name}: overlapping alternation branches are not supported for safety"
+            f"{func_name}: repeating '{repeated}', which has '|' inside, "
+            f"{_REGEX_TOO_SLOW}"
         )
-    if _has_sequential_quantified_atoms(pattern):
+    followed = _followed_regex_repeat(pattern)
+    if followed is not None:
         raise RuntimeError(
-            f"{func_name}: adjacent repeated atoms are not supported for safety"
+            f"{func_name}: '{followed[1]}' after '{followed[0]}' {_REGEX_TOO_SLOW}; "
+            "a repeated part must end the pattern or its group, unless it and the "
+            "next part are different plain characters, as in 'a*b'"
         )
     if _count_variable_regex_quantifiers(pattern) > 1:
         raise RuntimeError(
-            f"{func_name}: multiple variable quantifiers are not supported for safety"
+            f"{func_name}: more than one variable quantifier "
+            f"(*, +, ?, {{m,}} or {{m,n}}) {_REGEX_TOO_SLOW}"
         )
     if _count_regex_alternation_sites(pattern) > 1:
+        raise RuntimeError(f"{func_name}: '|' in more than one place {_REGEX_TOO_SLOW}")
+    if _has_regex_alternation_with_quantifier(pattern):
         raise RuntimeError(
-            f"{func_name}: multiple alternation sites are not supported for safety"
-        )
-    if _has_unsupported_regex_construct(pattern):
-        raise RuntimeError(
-            f"{func_name}: advanced or encoded regex constructs are not supported "
-            "for safety"
+            f"{func_name}: '|' together with '^' or a quantifier {_REGEX_TOO_SLOW}"
         )
 
 

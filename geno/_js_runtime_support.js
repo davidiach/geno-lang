@@ -4531,7 +4531,11 @@ const _MAX_REGEX_PATTERN_LEN = 1000;
 const _MAX_REGEX_TEXT_LEN = 10000;
 const _MAX_REGEX_REPEAT = _MAX_REGEX_TEXT_LEN;
 const _MAX_REGEX_GROUP_DEPTH = 128;
-const _BACKREF_RE = /\\[1-9]|\(\?P=[A-Za-z_][A-Za-z0-9_]*\)|\\k<[A-Za-z_][A-Za-z0-9_]*>/;
+// Why the validator refuses a construct; the Python runtimes say the same.
+const _REGEX_DIFFERS =
+    "is not supported, because Python and JavaScript may read it differently";
+const _REGEX_TOO_SLOW = "is not supported, because matching could take too long";
+const _BACKREF_RE = /\\[1-9]|\(\?P=[A-Za-z_][A-Za-z0-9_]*\)/;
 
 const _PORTABLE_REGEX_LITERAL_ESCAPES = new _GENO_SET("\\.^$|?*+()[]{}");
 const _PORTABLE_REGEX_CLASS_ESCAPES = new _GENO_SET("\\^-]");
@@ -4592,70 +4596,84 @@ function _portableRegexQuantifierEnd(pattern, start) {
     ) return null;
     let end = i + 1;
     if (end < pattern.length && pattern[end] === "?") end++;
-    // Python 3.11 reads a second quantifier as possessive (`a{2}+`); Python
-    // 3.10 and JavaScript refuse it.
-    if (end < pattern.length && "*+?{".includes(pattern[end])) return null;
     return end;
 }
 
-function _hasUnsupportedRegexConstruct(pattern) {
+function _unsupportedRegexConstruct(pattern) {
     let i = 0;
     let inClass = false;
-    let hasAlternation = false;
-    let hasQuantifier = false;
-    let hasStartAnchor = false;
     while (i < pattern.length) {
         const ch = pattern[i];
         if (ch === "\\") {
-            if (i + 1 >= pattern.length) return true;
-            const escaped = pattern[i + 1];
-            const allowed = inClass
-                ? _PORTABLE_REGEX_CLASS_ESCAPES
-                : _PORTABLE_REGEX_LITERAL_ESCAPES;
-            if (!allowed.has(escaped)) return true;
+            if (i + 1 >= pattern.length) {
+                return "a '\\' at the end of the pattern escapes nothing";
+            }
+            const escaped = String.fromCodePoint(pattern.codePointAt(i + 1));
+            if (inClass && !_PORTABLE_REGEX_CLASS_ESCAPES.has(escaped)) {
+                return "'\\" + escaped + "' in a character class " + _REGEX_DIFFERS +
+                    "; only \\ ^ - ] can be escaped there";
+            }
+            if (!inClass && !_PORTABLE_REGEX_LITERAL_ESCAPES.has(escaped)) {
+                return "'\\" + escaped + "' " + _REGEX_DIFFERS + "; escape only " +
+                    "\\ . ^ $ | ? * + ( ) [ ] { } and write a character class " +
+                    "such as [0-9] for a set of characters";
+            }
             i += 2;
             continue;
         }
-        if (ch === "[" && !inClass) {
-            let member = i + 1;
-            if (member < pattern.length && pattern[member] === "^") member++;
-            if (member < pattern.length && pattern[member] === "]") return true;
+        if (inClass) {
+            inClass = ch !== "]";
+            i++;
+            continue;
+        }
+        if (ch === "[") {
+            const member = pattern[i + 1] === "^" ? i + 2 : i + 1;
+            if (pattern[member] === "]") {
+                return "'" + pattern.slice(i, member + 1) + "' " + _REGEX_DIFFERS +
+                    "; write '\\]' for a ']' in a character class";
+            }
             inClass = true;
-            i++;
-            continue;
-        }
-        if (ch === "]" && inClass) {
-            inClass = false;
-            i++;
-            continue;
-        }
-        if (ch === "]") return true;
-        if (!inClass && ch === "$") return true;
-        if (!inClass && ch === "^") hasStartAnchor = true;
-        if (!inClass && ch === "|") {
-            if (i === 0 || i + 1 === pattern.length) return true;
-            if ("(|".includes(pattern[i - 1]) || ")|".includes(pattern[i + 1])) return true;
-            hasAlternation = true;
-        }
-        if (!inClass && ch === "{") {
+        } else if ("].$}".includes(ch)) {
+            return "'" + ch + "' " + _REGEX_DIFFERS + "; write '\\" + ch +
+                "' for the character itself";
+        } else if (ch === "|") {
+            if (
+                i === 0 || i + 1 === pattern.length ||
+                "(|".includes(pattern[i - 1]) || ")|".includes(pattern[i + 1])
+            ) {
+                return "'|' directly after '(' or '|', directly before ')' or '|', or " +
+                    "at an end of the pattern is not supported, because an " +
+                    "alternative may not be empty";
+            }
+        } else if (ch === "{") {
             const end = _portableRegexQuantifierEnd(pattern, i);
-            if (end === null) return true;
-            hasQuantifier = true;
+            if (end === null) {
+                return "'{' must start a count such as {2}, {2,} or {2,5} of at most " +
+                    _MAX_REGEX_REPEAT + "; write '\\{' for the character itself";
+            }
+            // Python 3.11 reads a second quantifier as possessive (`a{2}+`);
+            // Python 3.10 and JavaScript refuse it.
+            if (end < pattern.length && "*+?{".includes(pattern[end])) {
+                return "'" + pattern.slice(i, end + 1) + "' " + _REGEX_DIFFERS +
+                    "; a quantifier cannot follow another";
+            }
             i = end;
             continue;
-        }
-        if (!inClass && ch === "}") return true;
-        if (ch === "." && !inClass) return true;
-        if (ch === "(" && !inClass && i + 1 < pattern.length) {
-            if (pattern[i + 1] === "?" || pattern[i + 1] === ")") return true;
-        }
-        if (!inClass && (ch === "*" || ch === "+" || ch === "?")) {
-            hasQuantifier = true;
-            if (i + 1 < pattern.length && pattern[i + 1] === "+") return true;
+        } else if (ch === "(") {
+            if (pattern[i + 1] === "?") {
+                return "'(?' " + _REGEX_DIFFERS + "; only plain groups '(...)' are supported";
+            }
+            if (pattern[i + 1] === ")") {
+                return "'()' is not supported, because an empty group matches nothing";
+            }
+        } else if ("*+?".includes(ch) && pattern[i + 1] === "+") {
+            return "'" + ch + "+' " + _REGEX_DIFFERS + "; a quantifier cannot follow another";
         }
         i++;
     }
-    return inClass || (hasAlternation && (hasQuantifier || hasStartAnchor));
+    return inClass
+        ? "'[' has no closing ']'; write '\\[' for the character itself"
+        : null;
 }
 
 function _countVariableRegexQuantifiers(pattern) {
@@ -4720,9 +4738,9 @@ function _countRegexAlternationSites(pattern) {
     return sites.size;
 }
 
-// Detect quantified groups that contain inner quantifiers (ReDoS risk).
-// Mirrors Python's `_has_nested_quantifier` in geno/_runtime_support.py.
-function _hasNestedQuantifier(pattern) {
+// Find a quantified group that contains inner quantifiers (ReDoS risk).
+// Mirrors Python's `_nested_quantifier` in geno/_runtime_support.py.
+function _nestedQuantifier(pattern) {
     const n = pattern.length;
     let i = 0;
     while (i < n) {
@@ -4740,31 +4758,32 @@ function _hasNestedQuantifier(pattern) {
                     k--;
                 }
                 const groupStart = k + 2;
+                const group = pattern.slice(groupStart - 1, i + 1);
                 let m = groupStart;
                 while (m < i) {
                     if (pattern[m] === "\\") { m += 2; continue; }
-                    if (pattern[m] === "+" || pattern[m] === "*") return true;
+                    if (pattern[m] === "+" || pattern[m] === "*") return group;
                     if (
                         pattern[m] === "?" &&
                         m > groupStart &&
                         pattern[m - 1] !== "("
-                    ) return true;
-                    if (pattern[m] === "{" && m + 1 < i && _isAsciiRegexDigit(pattern[m + 1])) return true;
+                    ) return group;
+                    if (pattern[m] === "{" && m + 1 < i && _isAsciiRegexDigit(pattern[m + 1])) return group;
                     m++;
                 }
             }
         }
         i++;
     }
-    return false;
+    return null;
 }
 
-// Detect repeated groups with overlapping top-level alternation branches.
-// Mirrors Python's `_has_overlapping_alternation`.
+// Find a repeated group with overlapping top-level alternation branches.
+// Mirrors Python's `_repeated_alternation`.
 // Repeated alternation is outside Geno's safe regex subset. Equivalent atoms
 // can be spelled differently (for example `a` and `[a]`), so comparing branch
 // source text cannot prove that a backtracking expression is safe.
-function _hasOverlappingAlternation(pattern) {
+function _repeatedAlternation(pattern) {
     const n = pattern.length;
     let i = 0;
     while (i < n) {
@@ -4802,7 +4821,7 @@ function _hasOverlappingAlternation(pattern) {
             j++;
         }
 
-        if (depth !== 0) return false;
+        if (depth !== 0) return null;
 
         let quantIdx = j + 1;
         while (quantIdx < n && (pattern[quantIdx] === " " || pattern[quantIdx] === "\t")) quantIdx++;
@@ -4811,12 +4830,12 @@ function _hasOverlappingAlternation(pattern) {
             quantIdx < n &&
             (pattern[quantIdx] === "+" || pattern[quantIdx] === "*" ||
                 pattern[quantIdx] === "?" || pattern[quantIdx] === "{")
-        ) return true;
+        ) return pattern.slice(groupStart, j + 1);
 
         // Continue inside this group so quantified nested groups are checked.
         i = groupStart + 1;
     }
-    return false;
+    return null;
 }
 
 function _regexCharClassEnd(pattern, start) {
@@ -4894,8 +4913,9 @@ function _regexQuantifiedAtomsOverlap(left, right) {
 }
 
 
-function _hasSequentialQuantifiedAtoms(pattern) {
+function _followedRegexRepeat(pattern) {
     let previousKey = null;
+    let previousText = "";
     let i = 0;
     while (i < pattern.length) {
         const ch = pattern[i];
@@ -4908,20 +4928,19 @@ function _hasSequentialQuantifiedAtoms(pattern) {
             continue;
         }
         if (ch === "\\") {
-            if (i + 1 >= pattern.length) return false;
+            if (i + 1 >= pattern.length) return null;
             key = "escape:" + pattern[i + 1];
             atomEnd = i + 2;
         } else if (ch === "[") {
             const classEnd = _regexCharClassEnd(pattern, i);
-            if (classEnd === null) return false;
+            if (classEnd === null) return null;
             key = _regexCharClassKey(pattern, i, classEnd);
             atomEnd = classEnd + 1;
         } else if (ch === "(") {
             const groupEnd = _regexGroupEnd(pattern, i);
-            if (groupEnd === null) return false;
-            if (_hasSequentialQuantifiedAtoms(pattern.slice(i + 1, groupEnd))) {
-                return true;
-            }
+            if (groupEnd === null) return null;
+            const followed = _followedRegexRepeat(pattern.slice(i + 1, groupEnd));
+            if (followed !== null) return followed;
             key = "group:" + pattern.slice(i + 1, groupEnd);
             atomEnd = groupEnd + 1;
         } else if (ch === ")" || ch === "^" || ch === "$") {
@@ -4953,15 +4972,30 @@ function _hasSequentialQuantifiedAtoms(pattern) {
             && canConsume
             && _regexQuantifiedAtomsOverlap(previousKey, key)
         ) {
-            return true;
+            return [previousText, pattern.slice(i, quantifierEnd)];
         }
         if (previousKey !== null && required) previousKey = null;
         if (ambiguous && canConsume) {
             previousKey = key;
+            previousText = pattern.slice(i, quantifierEnd);
         }
         i = quantifierEnd;
     }
-    return false;
+    return null;
+}
+
+function _hasRegexAlternationWithQuantifier(pattern) {
+    let hasAlternation = false;
+    let hasQuantifier = false;
+    let i = 0;
+    while (i < pattern.length) {
+        if (pattern[i] === "\\") { i += 2; continue; }
+        if (pattern[i] === "[") i = _regexCharClassEnd(pattern, i) || pattern.length;
+        else if (pattern[i] === "|") hasAlternation = true;
+        else if ("^*+?{".includes(pattern[i])) hasQuantifier = true;
+        i++;
+    }
+    return hasAlternation && hasQuantifier;
 }
 
 function _validateRegexPattern(pattern, funcName) {
@@ -4973,40 +5007,53 @@ function _validateRegexPattern(pattern, funcName) {
             funcName + ": pattern too long (max " + _MAX_REGEX_PATTERN_LEN + " chars)"
         );
     }
-    if (_BACKREF_RE.test(pattern)) {
-        throw new Error(funcName + ": backreferences are not supported for safety");
+    const backreference = pattern.match(_BACKREF_RE);
+    if (backreference !== null) {
+        throw new Error(
+            funcName + ": the backreference '" + backreference[0] + "' " + _REGEX_TOO_SLOW
+        );
     }
     if (_regexGroupDepthExceedsLimit(pattern)) {
         throw new Error(
             funcName + ": group nesting too deep (max " + _MAX_REGEX_GROUP_DEPTH + ")"
         );
     }
-    if (_hasNestedQuantifier(pattern)) {
-        throw new Error(funcName + ": nested quantifiers are not supported for safety");
-    }
-    if (_hasOverlappingAlternation(pattern)) {
+    const problem = _unsupportedRegexConstruct(pattern);
+    if (problem !== null) throw new Error(funcName + ": " + problem);
+    let repeated = _nestedQuantifier(pattern);
+    if (repeated !== null) {
         throw new Error(
-            funcName + ": overlapping alternation branches are not supported for safety"
+            funcName + ": repeating '" + repeated + "', which has a quantifier inside, " +
+            _REGEX_TOO_SLOW
         );
     }
-    if (_hasSequentialQuantifiedAtoms(pattern)) {
+    repeated = _repeatedAlternation(pattern);
+    if (repeated !== null) {
         throw new Error(
-            funcName + ": adjacent repeated atoms are not supported for safety"
+            funcName + ": repeating '" + repeated + "', which has '|' inside, " +
+            _REGEX_TOO_SLOW
+        );
+    }
+    const followed = _followedRegexRepeat(pattern);
+    if (followed !== null) {
+        throw new Error(
+            funcName + ": '" + followed[1] + "' after '" + followed[0] + "' " +
+            _REGEX_TOO_SLOW + "; a repeated part must end the pattern or its group, " +
+            "unless it and the next part are different plain characters, as in 'a*b'"
         );
     }
     if (_countVariableRegexQuantifiers(pattern) > 1) {
         throw new Error(
-            funcName + ": multiple variable quantifiers are not supported for safety"
+            funcName + ": more than one variable quantifier " +
+            "(*, +, ?, {m,} or {m,n}) " + _REGEX_TOO_SLOW
         );
     }
     if (_countRegexAlternationSites(pattern) > 1) {
-        throw new Error(
-            funcName + ": multiple alternation sites are not supported for safety"
-        );
+        throw new Error(funcName + ": '|' in more than one place " + _REGEX_TOO_SLOW);
     }
-    if (_hasUnsupportedRegexConstruct(pattern)) {
+    if (_hasRegexAlternationWithQuantifier(pattern)) {
         throw new Error(
-            funcName + ": advanced or encoded regex constructs are not supported for safety"
+            funcName + ": '|' together with '^' or a quantifier " + _REGEX_TOO_SLOW
         );
     }
 }

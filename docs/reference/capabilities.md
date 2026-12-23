@@ -389,6 +389,34 @@ recognizes canonical Windows drive paths such as `C:/work/file`.
 **Character operations:**
 `char_code`, `from_char_code`
 
+## Regular Expression Patterns
+
+`regex_match`, `regex_find_all` and `regex_replace` accept a small dialect that
+reads the same on every backend and cannot take excessively long to match. A
+pattern outside it fails at run time with an error that names the construct,
+for example:
+
+```text
+Runtime Error: regex_find_all: '-' after '[0-9]+' is not supported, because
+matching could take too long; a repeated part must end the pattern or its group,
+unless it and the next part are different plain characters, as in 'a*b'
+```
+
+[Section 9.11 of the specification](../spec/v0.7.md) states the dialect in full.
+Common patterns, and what to write instead:
+
+| Refused | Why | Write |
+|---------|-----|-------|
+| `\d`, `\w`, `\s` | Python and JavaScript read them differently | `[0-9]`, `[A-Za-z0-9_]`, `[ ]` |
+| `\b`, `$`, `.` | as above | a character class such as `[^,]` for `.`; `ends_with` for `$` |
+| `(?:...)`, `(?i)`, lookaheads | as above | a plain group `(...)` |
+| `[a-z]+@` | something follows a variable quantifier | `([a-z]+)@` |
+| `[0-9]+-[0-9]+` | two variable quantifiers | exact counts, `[0-9]{4}-[0-9]{2}`, or two calls |
+| `(cat\|dog)+`, `^(a\|b)` | `\|` with a quantifier or `^` | `(cat\|dog)`, and check the rest in Geno |
+| `(a+)+`, `(a)\1` | matching could take too long | |
+
+A `\` in a string literal is written `\\`, so the pattern `\.` is `"\\."`.
+
 ## Browser Graphics and Input Builtins
 
 Graphics and input builtins require no capability grant, but they are available
