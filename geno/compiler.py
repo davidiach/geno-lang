@@ -1309,7 +1309,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             ):
                 self._writeln(
                     f"{self._mangle_name(local_name)} = "
-                    f"getattr({module_bindings[imported_module]}, {src_name!r})"
+                    f"get_field({module_bindings[imported_module]}, {src_name!r})"
                 )
 
             # First pass: collect definitions
@@ -1484,9 +1484,8 @@ class Compiler(BaseCompiler, ASTVisitor):
     ) -> None:
         """Compile a type variant to a Python dataclass with __slots__."""
         for field_name, _field_type in variant.fields:
-            if field_name in _PYTHON_KEYWORDS or (
-                field_name.startswith("__") and field_name.endswith("__")
-            ):
+            # Python renames an attribute `__x` to `_Class__x`.
+            if field_name in _PYTHON_KEYWORDS or field_name.startswith("__"):
                 raise CompileError(
                     f"Record field '{field_name}' cannot be represented safely "
                     "by the Python backend"

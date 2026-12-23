@@ -1,4 +1,9 @@
-"""A record field named with one leading underscore works everywhere (#142)."""
+"""Names Python code must not read are still Geno names (#142).
+
+A record field or an exported function may start with an underscore or be
+called ``format``, which ``get_field`` and the sandbox's ``getattr`` refuse on
+Python objects.
+"""
 
 from __future__ import annotations
 
@@ -16,6 +21,7 @@ from geno.tests.test_backend_parity import (
     _compiled_python_output,
     _interpreter_output,
 )
+from geno.tests.test_deep_review_backends import BACKENDS
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -83,6 +89,70 @@ def test_get_field_still_refuses_private_attributes() -> None:
     for value, name in [(plain, "_hidden"), (vec, "_elements"), (plain, "__class__")]:
         with pytest.raises(RuntimeError, match="not allowed"):
             get_field(value, name)
+
+
+HOST_NAMED_FIELDS = """
+type D = D(format: String, format_map: Int, f_code: Int, tb_next: P)
+type P = P(gi_frame: Int)
+
+func main() -> Unit
+    var d = D(format: "a", format_map: 1, f_code: 2, tb_next: P(gi_frame: 3))
+    d.format = "b"
+    d.tb_next.gi_frame = 4
+    let e = d with (format: "c")
+    print((d.format, d.format_map, d.f_code, d.tb_next.gi_frame))
+    match e with
+        | D(format: f, ..) -> print(f)
+    end match
+    return ()
+end func
+"""
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_field_may_have_the_name_of_a_python_attribute(backend) -> None:
+    assert backend(HOST_NAMED_FIELDS) == '("b", 1, 2, 4)\nc\n'
+
+
+def test_import_of_a_function_with_the_name_of_a_python_attribute(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "Lib.geno").write_text(
+        """
+export func format(x: Int) -> String
+    example 1 -> "<1>"
+    return f"<{x}>"
+end func
+
+export func _twice(x: Int) -> Int
+    example 1 -> 2
+    return x * 2
+end func
+""",
+        encoding="utf-8",
+    )
+    program = tmp_path / "main.geno"
+    program.write_text(
+        """
+import Lib (format, _twice)
+import Lib as L
+
+func main() -> Unit with io
+    print((format(1), _twice(2), L.format(3), L._twice(4)))
+end func
+""",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "geno", "run", str(program)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr[-400:]
+    assert result.stdout == '("<1>", 4, "<3>", 8)\n'
 
 
 NESTED_SOURCE = """

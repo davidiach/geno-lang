@@ -1658,15 +1658,13 @@ def get_field(value, field_name: str):
     Security: Rejects private attributes and blocked attribute names
     to prevent sandbox escape via attribute access.
     """
-    if field_name in _BLOCKED_FIELD_NAMES or field_name.startswith("__"):
-        raise RuntimeError(
-            f"Access to field '{field_name}' is not allowed (private attribute)"
-        )
     import dataclasses as _dc
 
-    if field_name.startswith("_"):
-        # A Geno record may declare `_x`; nothing else with a leading
-        # underscore is reachable as a field.
+    if field_name in _BLOCKED_FIELD_NAMES or field_name.startswith("_"):
+        # A Geno record may declare `_x` or `format`, and a module may export
+        # one; nothing else by such a name is reachable as a field.
+        if isinstance(value, _SimpleNamespace) and field_name in value.__dict__:
+            return value.__dict__[field_name]
         try:
             declared = isinstance(value, Constructor) and any(
                 field.name == field_name for field in _dataclasses_fields(value)
