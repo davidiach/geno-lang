@@ -106,6 +106,7 @@ def compile_file(
                     code,
                     dg.parsed[entrypoint_mod],
                     include_node_preamble=include_node_preamble,
+                    entry_module=compiler.entry_module if is_multi else None,
                 )
 
             if output:

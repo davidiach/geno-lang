@@ -749,6 +749,9 @@ class JSCompiler(BaseCompiler):
         # Every type definition of the program or project, by its scope
         # (``UserType.definition_scope``): two modules can share a type name.
         self._scoped_type_defs: dict[str, TypeDef] = {}
+        # After ``compile_project``: the entry module's object and the names
+        # it holds, for the ES module exports.
+        self.entry_module: tuple[str, tuple[str, ...]] | None = None
         self._type_subst: dict[str, Type] = {}
         self._function_name_override: str | None = None
         # Proposal 0022: the self tail calls of the function being compiled,
@@ -1500,6 +1503,9 @@ class JSCompiler(BaseCompiler):
             members = self._module_members(
                 mod_name, module_bindings, is_entry=mod_name == entrypoint
             )
+            if mod_name == entrypoint:
+                exported = tuple(key for key in members if "$" not in key)
+                self.entry_module = (module_bindings[mod_name], exported)
             attrs = ", ".join(f"{key}: {value}" for key, value in members.items())
             self._writeln(f"return {{{attrs}}};" if attrs else "return {};")
             self._dedent()
@@ -5190,12 +5196,22 @@ _ESM_NODE_PREAMBLE = (
 _ESM_SOURCE_MAP_LINE_DELTA = _ESM_NODE_PREAMBLE.count("\n") - 1
 
 
-def _to_esm(js_code: str, program: Program, *, include_node_preamble: bool) -> str:
+def _to_esm(
+    js_code: str,
+    program: Program,
+    *,
+    include_node_preamble: bool,
+    entry_module: tuple[str, tuple[str, ...]] | None = None,
+) -> str:
     """Convert compiled JS to ES module format.
 
     Appends exports for user definitions. Node ESM replaces "use strict" with
     its compatibility preamble; browser ESM retains the harmless directive so
     existing source-map line positions remain stable.
+
+    A project's definitions live inside its modules' functions, so its entry
+    module *program* is exported through *entry_module*, the module's object
+    and the names in it (``JSCompiler.entry_module``).
     """
     from .ast_nodes import FunctionDef, TypeDef
 
@@ -5207,6 +5223,18 @@ def _to_esm(js_code: str, program: Program, *, include_node_preamble: bool) -> s
     # Collect exported names
     exports: list[str] = []
     shadows = top_level_runtime_shadows(program)
+    if entry_module is not None:
+        module_object, names = entry_module
+        js_code += "\n"
+        for index, name in enumerate(names):
+            js_code += f"const _geno_export_{index} = {module_object}[{name!r}];\n"
+            exports.append(
+                f"_geno_export_{index} as {_top_level_js_name(name, shadows)}"
+            )
+        if exports:
+            js_code += "export { " + ", ".join(exports) + " };\n"
+        return js_code
+
     for defn in program.definitions:
         if isinstance(defn, FunctionDef):
             exports.append(_top_level_js_name(defn.name, shadows))

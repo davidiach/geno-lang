@@ -6,11 +6,16 @@ re-export them (spec 6.10); compiled code must bind what the checker resolved.
 
 from __future__ import annotations
 
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 
 from geno._module_names import resolve_module_names
 from geno.parser import parse
 from geno.stdlib_scope import STDLIB_DIR
+from geno.tests.test_backend_parity import HAS_NODE
 from geno.tests.test_trait_dispatch import _outputs
 
 
@@ -260,3 +265,45 @@ def test_a_facade_of_a_standard_module_leaves_builtins_alone() -> None:
     assert names["F"].exports.keys() == {"length", "other"}
     assert names["Main"].imports.keys() == {"other"}
     assert names["Named"].imports.keys() == {"length"}
+
+
+@pytest.mark.skipif(not HAS_NODE, reason="node is not installed")
+def test_a_multi_module_es_module_runs_and_exports(tmp_path: Path) -> None:
+    (tmp_path / "Utils.geno").write_text(
+        _func("twice", "x * 2", "x: Int") + _func("unused", "0", export=False)
+    )
+    (tmp_path / "Main.geno").write_text(
+        "import Utils\nexport import Utils (twice as double)\n"
+        "type Point = Point(x: Int)\n"
+        + _func("max", "twice(4)", export=False)
+        + "func main() -> Unit\n    print(max())\nend func\n"
+    )
+    target = tmp_path / "app.mjs"
+    subprocess.run(
+        [
+            sys.executable,
+            *("-m", "geno", "compile", str(tmp_path / "Main.geno")),
+            *("--target", "js", "--esm", "-o", str(target)),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=60,
+    )
+    (tmp_path / "use.mjs").write_text(
+        'import * as app from "./app.mjs";\n'
+        "console.log(Object.keys(app).join(), app.double(3), app.Point(1).x);\n"
+    )
+
+    def node(*args: str) -> str:
+        run = subprocess.run(
+            ["node", *args], cwd=tmp_path, capture_output=True, text=True, timeout=60
+        )
+        assert run.returncode == 0, run.stderr
+        return run.stdout
+
+    assert node("app.mjs", "--cap", "print") == "8\n"
+    # As in a single-file build, the entry module's own definitions, under the
+    # names its declaration file gives them, and what it re-exports.
+    assert node("use.mjs") == "Point,double,main,max_g 6 1\n"
+    declared = (tmp_path / "app.mjs.d.ts").read_text()
+    assert "export declare function max_g(): number;" in declared
