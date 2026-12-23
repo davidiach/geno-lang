@@ -8255,6 +8255,7 @@ class TypeChecker(ExhaustivenessMixin):
             self._check_instance_bounds(
                 generic_target, instance.type_args, expr.location
             )
+        self._record_builtin_callee_type(func_expr, func_type, subs)
         # A later argument can settle the type an earlier argument expects,
         # as in `apply(show, 2.0)` or `pick(json_decode(text), fallback)`.
         self._settle_call_argument_types((arg.value for arg in arguments), subs)
@@ -8275,6 +8276,19 @@ class TypeChecker(ExhaustivenessMixin):
                     self._apply_substitutions(param_type, subs), location
                 )
         return result_type
+
+    def _record_builtin_callee_type(
+        self, callee: Expression, func_type: FuncType, substitutions: dict[str, Type]
+    ) -> None:
+        """Record the types a polymorphic builtin is called at.
+
+        A backend whose numbers do not tell Int from Float needs them to pick
+        the arithmetic for `add(a, b)` or `x |> divide(y)`.
+        """
+        if callee._resolved_builtin_name is not None and substitutions:
+            callee._expected_runtime_type = self._apply_substitutions(
+                func_type, substitutions
+            )
 
     def _settle_call_argument_types(
         self, arguments: Iterable[Expression], substitutions: dict[str, Type]
@@ -9276,6 +9290,7 @@ class TypeChecker(ExhaustivenessMixin):
                 self._check_instance_bounds(
                     generic_target, instance.type_args, stage.location
                 )
+            self._record_builtin_callee_type(stage.function, func_type, subs)
             self._settle_call_argument_types(stage.arguments, subs)
 
             current_type = (

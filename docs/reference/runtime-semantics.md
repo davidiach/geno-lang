@@ -32,8 +32,20 @@ Ordered comparisons with a `nan` Float operand (`<`, `<=`, `>`, and `>=`)
 are always `false`, including comparisons between two NaN values. `nan` equals
 nothing, itself included, and neither does a collection, tuple or constructor
 value that contains one: `xs == xs` is `false` for `[nan]`, and `contains`,
-`list_index_of` and `in` on a list do not find it. Do not use `nan` as a map key
-or set element: whether a lookup finds it differs between the backends.
+`list_index_of` and `in` on a list do not find it.
+
+`sort`, `sort_by`, `list_max`, `list_min` and the display order of a `Set` place
+`nan` after every other number.
+
+`math_min(a, b)` and `math_max(a, b)` return `a` unless `b` is strictly smaller
+or larger, so with a `nan` operand they return `a`. `min(a, b)` and `max(a, b)`
+return `b` in that case. `clamp` and `math_clamp` turn a `nan` value into the
+upper bound. `math_sin` and `math_cos` of an infinity are runtime errors.
+
+As a `Set` element or `Map` key, `0.0` and `-0.0` are equal, and `inf`, `-inf`
+and `nan` are three distinct values. Two exceptions depend on the backend, so
+do not rely on them: whether a lookup finds a `nan` element or key, and the
+sign of a `-0.0` Map key, which JavaScript stores as `0.0`.
 
 ## Strings and UTF-8
 

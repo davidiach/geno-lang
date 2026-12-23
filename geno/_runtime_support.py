@@ -210,7 +210,8 @@ def _geno_sort_key(value: Any, _seen: tuple[Any, ...] | None = None) -> tuple[An
     if isinstance(value, bool):
         return (1, value)
     if isinstance(value, (int, float)):
-        return (2, value)
+        # nan sorts after every other number: nothing compares less or greater.
+        return (2, value) if value == value else (3,)
     if isinstance(value, str):
         return (4, value)
     if isinstance(value, _GenoBytes):
@@ -2819,7 +2820,7 @@ def _safe_index(target, index):
     except IndexError:
         raise RuntimeError(_index_out_of_bounds(target, index)) from None
     except KeyError:
-        raise RuntimeError(f"Key not found: {_geno_scalar_text(index)}") from None
+        raise RuntimeError(f"Key not found: {_geno_format(index)}") from None
     except TypeError:
         raise RuntimeError(
             f"Cannot index {type(target).__name__} with {type(index).__name__}"
@@ -3169,6 +3170,10 @@ def _portable_regex_quantifier_end(pattern: str, start: int) -> int | None:
     end = i + 1
     if end < len(pattern) and pattern[end] == "?":
         end += 1
+    # Python 3.11 reads a second quantifier as possessive (`a{2}+`); Python 3.10
+    # and JavaScript refuse it.
+    if end < len(pattern) and pattern[end] in "*+?{":
+        return None
     return end
 
 
@@ -3619,13 +3624,41 @@ def _validate_regex_text(text: str, func_name: str, arg_name: str = "text") -> N
         )
 
 
+# `re` prints a FutureWarning, with the host's source line, for a class member
+# it may one day read as a set operator: `[[a]`, `[a&&b]`, `[a--b]`.
+_REGEX_SET_WARNING_RE = _re.compile(r"\[\^?\[|--|&&|~~|\|\|")
+_REGEX_CLASS_RE = _re.compile(r"\\.|(\[\^?)((?:\\.|[^\\\]])*)\]", _re.DOTALL)
+_REGEX_CLASS_ITEM_RE = _re.compile(r"(\\.|.)(?:-(\\.|.))?", _re.DOTALL)
+
+
+def _compile_regex(pattern: str) -> Any:
+    """Compile a validated pattern, escaping class members `re` warns about."""
+
+    def member(text: str) -> str:
+        return "\\" + text if text in ("[", "-", "&", "~", "|") else text
+
+    def item(match: Any) -> str:
+        low, high = match.groups()
+        return member(low) if high is None else f"{member(low)}-{member(high)}"
+
+    def char_class(match: Any) -> str:
+        start, members = match.groups()
+        if start is None:
+            return str(match.group())
+        return f"{start}{_REGEX_CLASS_ITEM_RE.sub(item, members)}]"
+
+    if _REGEX_SET_WARNING_RE.search(pattern):
+        pattern = _REGEX_CLASS_RE.sub(char_class, pattern)
+    return _re.compile(pattern)
+
+
 def regex_match(pattern: str, text: str):
     """Return first match or None_."""
     _require_cap("regex", "regex_match")
     _validate_regex_pattern(pattern, "regex_match")
     _validate_regex_text(text, "regex_match")
     try:
-        m = _re.search(pattern, text)
+        m = _compile_regex(pattern).search(text)
     except (_re.error, OverflowError) as e:
         raise RuntimeError(f"regex_match: invalid pattern: {e}")
     if m is None:
@@ -3640,7 +3673,7 @@ def regex_find_all(pattern: str, text: str) -> list:
     _validate_regex_text(text, "regex_find_all")
     try:
         result: list[str] = []
-        for match in _re.finditer(pattern, text):
+        for match in _compile_regex(pattern).finditer(text):
             value = match.group()
             _check_string_result_size("regex_find_all", len(value))
             _check_collection_kind("List", len(result) + 1)
@@ -3705,7 +3738,7 @@ def _expand_regex_replacement(
 
 
 def _bounded_regex_replace(pattern: str, replacement: str, text: str) -> str:
-    compiled = _re.compile(pattern)
+    compiled = _compile_regex(pattern)
     pieces: list[str] = []
     total = 0
     last_end = 0
@@ -4153,6 +4186,25 @@ def _geno_int_from_digits(digits: str) -> int:
     )
 
 
+def _json_error_text(error: Exception) -> str:
+    """The text of a JSON parse error, the same on every Python version.
+
+    Python 3.13 names a trailing comma where 3.12 reports the missing value.
+    """
+    import json as _json
+
+    if isinstance(error, _json.JSONDecodeError):
+        close, kind = {
+            "Expecting value": ("]", "array"),
+            "Expecting property name enclosed in double quotes": ("}", "object"),
+        }.get(error.msg, ("", ""))
+        before = error.doc[: error.pos].rstrip(" \t\n\r")
+        if close and error.doc.startswith(close, error.pos) and before.endswith(","):
+            message = f"Illegal trailing comma before end of {kind}"
+            error = _json.JSONDecodeError(message, error.doc, len(before) - 1)
+    return str(error)
+
+
 def json_parse(text: str):
     """Parse a JSON string into a JsonValue."""
     import json as _json
@@ -4171,7 +4223,7 @@ def json_parse(text: str):
             )
         value = _python_to_json_value(obj)
     except (ValueError, RecursionError) as e:
-        return _check_collection_size(Err(str(e)))
+        return _check_collection_size(Err(_json_error_text(e)))
     return _check_collection_size(Ok(value))
 
 
@@ -5980,10 +6032,14 @@ def math_log(x):
 
 
 def math_sin(x):
+    if math.isinf(x):
+        raise RuntimeError("math_sin: argument must be finite")
     return math.sin(x)
 
 
 def math_cos(x):
+    if math.isinf(x):
+        raise RuntimeError("math_cos: argument must be finite")
     return math.cos(x)
 
 

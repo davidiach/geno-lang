@@ -924,7 +924,8 @@ def _geno_sort_key(value: Any, _seen: set[int] | None = None) -> tuple[Any, ...]
     if isinstance(value, bool):
         return (1, value)
     if isinstance(value, (int, float)):
-        return (2, value)
+        # nan sorts after every other number: nothing compares less or greater.
+        return (2, value) if value == value else (3,)
     if isinstance(value, str):
         return (4, value)
     if isinstance(value, bytes):
@@ -1826,6 +1827,10 @@ def _portable_regex_quantifier_end(pattern: str, start: int) -> int | None:
     end = i + 1
     if end < len(pattern) and pattern[end] == "?":
         end += 1
+    # Python 3.11 reads a second quantifier as possessive (`a{2}+`); Python 3.10
+    # and JavaScript refuse it.
+    if end < len(pattern) and pattern[end] in "*+?{":
+        return None
     return end
 
 
@@ -2291,12 +2296,40 @@ def _validate_regex_text(text: str, func_name: str, arg_name: str = "text") -> N
         )
 
 
+# `re` prints a FutureWarning, with the host's source line, for a class member
+# it may one day read as a set operator: `[[a]`, `[a&&b]`, `[a--b]`.
+_REGEX_SET_WARNING_RE = re.compile(r"\[\^?\[|--|&&|~~|\|\|")
+_REGEX_CLASS_RE = re.compile(r"\\.|(\[\^?)((?:\\.|[^\\\]])*)\]", re.DOTALL)
+_REGEX_CLASS_ITEM_RE = re.compile(r"(\\.|.)(?:-(\\.|.))?", re.DOTALL)
+
+
+def _compile_regex(pattern: str) -> Any:
+    """Compile a validated pattern, escaping class members `re` warns about."""
+
+    def member(text: str) -> str:
+        return "\\" + text if text in ("[", "-", "&", "~", "|") else text
+
+    def item(match: Any) -> str:
+        low, high = match.groups()
+        return member(low) if high is None else f"{member(low)}-{member(high)}"
+
+    def char_class(match: Any) -> str:
+        start, members = match.groups()
+        if start is None:
+            return str(match.group())
+        return f"{start}{_REGEX_CLASS_ITEM_RE.sub(item, members)}]"
+
+    if _REGEX_SET_WARNING_RE.search(pattern):
+        pattern = _REGEX_CLASS_RE.sub(char_class, pattern)
+    return re.compile(pattern)
+
+
 def builtin_regex_match(pattern: str, text: str) -> ConstructorValue:
     """Return first match or None."""
     _validate_regex_pattern(pattern, "regex_match")
     _validate_regex_text(text, "regex_match")
     try:
-        m = re.search(pattern, text)
+        m = _compile_regex(pattern).search(text)
     except (re.error, OverflowError) as e:
         raise RuntimeError(f"regex_match: invalid pattern: {e}")
     if m is None:
@@ -2313,7 +2346,7 @@ def builtin_regex_find_all(
     limit = _effective_max_collection_size(max_collection_size)
     try:
         result: list[str] = []
-        for match in re.finditer(pattern, text):
+        for match in _compile_regex(pattern).finditer(text):
             value = match.group()
             _check_result_string_size("regex_find_all", len(value), limit)
             _check_collection_size("List", len(result) + 1, limit)
@@ -2388,7 +2421,7 @@ def _bounded_regex_replace(
     text: str,
     max_collection_size: int,
 ) -> str:
-    compiled = re.compile(pattern)
+    compiled = _compile_regex(pattern)
     pieces: list[str] = []
     total = 0
     last_end = 0
@@ -2820,6 +2853,25 @@ def _json_int(text: str, max_integer_bits: int) -> int:
     return value
 
 
+def _json_error_text(error: Exception) -> str:
+    """The text of a JSON parse error, the same on every Python version.
+
+    Python 3.13 names a trailing comma where 3.12 reports the missing value.
+    """
+    import json
+
+    if isinstance(error, json.JSONDecodeError):
+        close, kind = {
+            "Expecting value": ("]", "array"),
+            "Expecting property name enclosed in double quotes": ("}", "object"),
+        }.get(error.msg, ("", ""))
+        before = error.doc[: error.pos].rstrip(" \t\n\r")
+        if close and error.doc.startswith(close, error.pos) and before.endswith(","):
+            message = f"Illegal trailing comma before end of {kind}"
+            error = json.JSONDecodeError(message, error.doc, len(before) - 1)
+    return str(error)
+
+
 def builtin_json_parse(
     text: str,
     *,
@@ -2848,7 +2900,7 @@ def builtin_json_parse(
             )
         value = _python_to_json_value(obj, limit, max_integer_bits)
     except (ValueError, RecursionError) as e:
-        return ConstructorValue("Err", {"error": str(e)})
+        return ConstructorValue("Err", {"error": _json_error_text(e)})
     return ConstructorValue("Ok", {"value": value})
 
 
@@ -3861,6 +3913,8 @@ def builtin_math_sin(x: int | float) -> float:
 
     if not isinstance(x, (int, float)):
         raise RuntimeError(f"math_sin: expected number, got {type(x).__name__}")
+    if math.isinf(x):
+        raise RuntimeError("math_sin: argument must be finite")
     return math.sin(x)
 
 
@@ -3870,6 +3924,8 @@ def builtin_math_cos(x: int | float) -> float:
 
     if not isinstance(x, (int, float)):
         raise RuntimeError(f"math_cos: expected number, got {type(x).__name__}")
+    if math.isinf(x):
+        raise RuntimeError("math_cos: argument must be finite")
     return math.cos(x)
 
 
