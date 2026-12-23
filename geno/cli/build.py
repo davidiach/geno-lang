@@ -6,6 +6,8 @@ import sys
 from pathlib import Path
 
 from ._util import (
+    _format_source_snippet,
+    _print_error,
     refuse_to_overwrite_source,
     report_deep_nesting_error,
     report_unreadable_source,
@@ -196,18 +198,19 @@ def build_app(
     except RecursionError:
         report_deep_nesting_error(filename)
     except LexerError as e:
-        print(f"Lexer Error: {e}", file=sys.stderr)
+        _print_error("Lexer Error", e)
         sys.exit(1)
     except ParseErrors as e:
         print(f"Parse Errors ({len(e.errors)} errors):", file=sys.stderr)
         for err in e.errors:
-            print(f"  {err}", file=sys.stderr)
+            snippet = _format_source_snippet(getattr(err, "location", None))
+            print(f"  {err}{snippet}", file=sys.stderr)
         sys.exit(1)
     except ParseError as e:
-        print(f"Parse Error: {e}", file=sys.stderr)
+        _print_error("Parse Error", e)
         sys.exit(1)
     except TypeError as e:
-        print(f"Type Error: {e}", file=sys.stderr)
+        _print_error("Type Error", e)
         sys.exit(1)
 
 

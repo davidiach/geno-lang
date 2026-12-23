@@ -198,3 +198,18 @@ def test_a_program_runs_with_stdout_closed(tmp_path: Path, flags: list[str]):
         check=False,
     )
     assert (result.returncode, result.stderr) == (7, "")
+
+
+def test_a_timeout_longer_than_a_thread_can_wait(tmp_path: Path):
+    (tmp_path / "prog.geno").write_text(
+        'func main() -> Unit\n    print("hi")\nend func\n'
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "geno", "run", "--timeout", "1e30", "prog.geno"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert (result.returncode, result.stdout, result.stderr) == (0, "hi\n", "")

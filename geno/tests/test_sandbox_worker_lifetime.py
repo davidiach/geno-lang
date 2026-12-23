@@ -30,7 +30,9 @@ end func
 # `geno run` with the worker pid reported, and one of the two guards removed,
 # so that each is shown to end the worker without the other.
 LAUNCHER = """
-import subprocess, sys
+import signal, subprocess, sys
+if hasattr(signal, "SIGHUP"):  # ignored when the test run itself is under nohup
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)
 import geno.sandbox as sandbox
 if {no_worker_guard}:
     script = sandbox.ProcessSandbox._WORKER_SCRIPT

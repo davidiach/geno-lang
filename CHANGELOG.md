@@ -911,6 +911,11 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   closed (`>&-`). It now runs and drops the output, as the default lane does.
 - The `geno-serve` command prints one `Error:` line for an invalid `GENO_*`
   setting, as `geno serve` does.
+- `geno run --timeout` accepts a limit longer than a thread can wait for,
+  instead of printing a Python traceback.
+- `geno build` names a type error once and shows its source line, as `geno
+  compile` does.
+- A malformed `geno.toml` in a dependency is reported in one line.
 
 #### Benchmark reports
 
