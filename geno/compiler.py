@@ -3638,17 +3638,13 @@ class Compiler(BaseCompiler, ASTVisitor):
         if expr._resolved_builtin_name == "concat":
             # List + List: concat's arguments, widened like any Int list
             # passed where a Float list is expected.
-            concat = self._BUILTIN_NAME_MAP.get("concat", "concat")
+            concat = self._builtin_reference("concat")
             left = self._compile_call_argument(expr.left)
             right = self._compile_call_argument(expr.right)
             return f"{concat}({left}, {right})"
         if expr.operator == "in":
             member = expr._resolved_builtin_name
-            runtime = (
-                self._BUILTIN_NAME_MAP.get(member, member)
-                if member is not None
-                else "None"
-            )
+            runtime = "None" if member is None else self._builtin_reference(member)
             left = self._compile_expr(expr.left)
             right = self._compile_expr(expr.right)
             return f"_geno_in({left}, {right}, {runtime})"

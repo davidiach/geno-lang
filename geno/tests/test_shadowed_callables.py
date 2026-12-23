@@ -639,6 +639,28 @@ def test_a_function_hides_a_builtin_only_from_what_it_accepts(
     assert outputs == dict.fromkeys(outputs, expected)
 
 
+def test_an_operator_ignores_a_local_named_like_its_builtin() -> None:
+    outputs = _outputs("""@untested("t")
+func joined(concat: List[Int]) -> List[Int]
+    let more = fn(ys: List[Int]) -> concat + ys
+    return concat + more([2])
+end func
+@untested("t")
+func found(map_contains_key: Int, xs: List[Int]) -> Bool
+    let first = 1 in xs
+    let contains = 2
+    let second = fn() -> contains in xs
+    return first and second() and map_contains_key in {1: "a"}
+end func
+func main() -> Unit
+    print(joined([1]))
+    print([concat + [0] for concat in [[3], [4]]])
+    print(found(1, [1, 2]))
+end func
+""")
+    assert outputs == dict.fromkeys(outputs, "[1, 1, 2]\n[[3, 0], [4, 0]]\ntrue\n")
+
+
 def _exports(function: str, result: str) -> str:
     return (
         f'export @untested("t")\nfunc {function}(n: Int) -> Int\n'
