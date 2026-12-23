@@ -186,6 +186,13 @@ _PRELUDE_NAME_DEF_RE = _re.compile(
 )
 _MAX_SAFE_JS_INT = 9_007_199_254_740_991
 
+# Ends the runtime in every build, as the Python prelude's last lines do.
+_JS_GENERATED_CODE_MARKER = f"""\
+// {"=" * 77}
+// Generated Code Follows
+// {"=" * 77}
+"""
+
 # Proposal 0018: a Node entry build starts its user code with an anchor
 # function and the runtime trace table (geno/runtime_report.py documents the
 # format). The anchor's definition line is the table's host line 0; the
@@ -1315,6 +1322,7 @@ class JSCompiler(BaseCompiler):
             self._write(shared_shapes)
         if shared_formatters:
             self._write(shared_formatters)
+        self._write(_JS_GENERATED_CODE_MARKER)
 
         # Offset all recorded source mappings by the prelude line count
         if self._track_source_map:
@@ -1659,6 +1667,7 @@ class JSCompiler(BaseCompiler):
             self._write(shared_shapes)
         if shared_formatters:
             self._write(shared_formatters)
+        self._write(_JS_GENERATED_CODE_MARKER)
 
         if self._track_source_map:
             prelude_lines = self._out_line
