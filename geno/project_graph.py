@@ -104,16 +104,27 @@ _DEPENDENCY_PRIVATE_NAME = re.compile(
 )
 
 
-def describe_module(graph_key: str) -> str:
-    """Name a module for a diagnostic as its source does."""
+def _source_names(graph_key: str) -> tuple[str, str | None]:
+    """A module's name in its source, and its package if private to one."""
     match = _DEPENDENCY_PRIVATE_NAME.fullmatch(graph_key)
     if match is None:
-        return f"module '{graph_key}'"
+        return graph_key, None
     package, module = (
         "".join(chr(int(code, 16)) for code in part.split("_"))
         for part in match.groups()
     )
-    return f"module '{module}' of package '{package}'"
+    return module, package
+
+
+def source_module_name(graph_key: str) -> str:
+    """The name an `import` of the module writes."""
+    return _source_names(graph_key)[0]
+
+
+def describe_module(graph_key: str) -> str:
+    """Name a module for a diagnostic as its source does."""
+    module, package = _source_names(graph_key)
+    return f"module '{module}'" + (f" of package '{package}'" if package else "")
 
 
 @dataclass

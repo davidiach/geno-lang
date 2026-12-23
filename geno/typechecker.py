@@ -131,7 +131,7 @@ from .mutation_ownership import (
     mutated_stage_argument,
 )
 from .parser_patterns import pattern_bound_names
-from .project_graph import describe_module
+from .project_graph import describe_module, source_module_name
 from .stdlib_scope import binds_unqualified
 from .tokens import SourceLocation
 from .typechecker_calls import resolve_call_parameter_info
@@ -2784,21 +2784,24 @@ class TypeChecker(ExhaustivenessMixin):
             scope = scope.parent
         if scope is not self.global_env:
             return False  # A local binding shadows the imports.
+        sources: list[tuple[str, str]] = []
         qualified: list[str] = []
         rename = ""
         for owner in owners:
             module, _, exported = owner.rpartition(".")
+            written = source_module_name(module)
+            sources.append((written, exported))
             if module in self._imported_module_names:
-                namespace = self._imported_module_names[module] or module
+                namespace = self._imported_module_names[module] or written
                 qualified.append(f"{namespace}.{exported}")
             else:
                 # `import A (f)` does not make `A.f` a name.
-                rename = f", as in `import {module} ({exported} as other_name)`"
-        if all(owner.endswith(f".{name}") for owner in owners):
-            described = [owner[: -len(name) - 1] for owner in owners]
+                rename = f", as in `import {written} ({exported} as other_name)`"
+        if all(exported == name for _module, exported in sources):
+            described = [module for module, _exported in sources]
             relation = "is exported by"
         else:
-            described = list(owners)
+            described = [f"{module}.{exported}" for module, exported in sources]
             relation = "stands for"
         if not qualified:
             advice = f"Import one of them under another name{rename}"

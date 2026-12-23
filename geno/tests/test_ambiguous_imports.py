@@ -163,6 +163,31 @@ def test_project_graph_rejects_the_ambiguous_name(tmp_path):
         TypeChecker().check_project_graph(graph)
 
 
+def test_modules_private_to_a_package_are_named_as_its_source_names_them(tmp_path):
+    from geno.api import check_path
+
+    package = tmp_path / "geno_modules" / "dep"
+    package.mkdir(parents=True)
+    (package / "geno.toml").write_text(
+        'entrypoint = "Dep"\nfiles = ["Dep", "Utils", "Other"]\n'
+    )
+    (package / "Utils.geno").write_text(UTILS)
+    (package / "Other.geno").write_text(OTHER)
+    (package / "Dep.geno").write_text(
+        "import Utils\nimport Other (double)\n\nexport func twice(n: Int) -> Int\n"
+        "  example 1 -> 2\n  return double(n)\nend func\n"
+    )
+    (tmp_path / "geno.toml").write_text('files = ["App"]\n')
+    app = tmp_path / "App.geno"
+    app.write_text("import Dep\n\nfunc main() -> Unit\n  print(twice(1))\nend func\n")
+    (error,) = check_path(str(app)).diagnostics
+    assert error.message == (
+        "'double' is ambiguous: it is exported by both Utils and Other. "
+        "Qualify it as Utils.double, or import it under another name, "
+        "as in `import Other (double as other_name)`"
+    )
+
+
 def test_local_trait_method_wins_over_both_imports():
     _check(
         "import Utils\nimport Other\n\n"
