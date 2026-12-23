@@ -3380,6 +3380,34 @@ class JSCompiler(BaseCompiler):
             value_ref, mode=mode, top_level=top_level, seen_ref=seen_ref
         )
 
+    def _formatter_argument(self, type_: Type | None) -> str:
+        """A trailing argument that formats a *type_* value in a runtime error.
+
+        Empty for a type whose values the runtime formats without help.
+        """
+        if type_ is None or isinstance(type_, (IntType, StringType, BoolType)):
+            return ""
+        if isinstance(type_, UserType) and not type_.type_args:
+            return ""  # its constructors carry their formatter
+        value = self._fresh_temp()
+        formatted = self._compile_formatted_value(
+            value, type_, mode="stringify", top_level=True
+        )
+        return f", ({value}) => {formatted}"
+
+    def _err_formatter_argument(self, callee: Expression) -> str:
+        """The `_formatter_argument` for a call that panics with an Err payload."""
+        type_ = self._static_type(callee._expected_runtime_type)
+        if callee._resolved_builtin_name not in (
+            "result_unwrap",
+            "result_expect",
+        ) or not isinstance(type_, FuncType):
+            return ""
+        result_type = type_.param_types[0]
+        if not isinstance(result_type, ResultType):
+            return ""
+        return self._formatter_argument(result_type.err_type)
+
     def _compile_formatted_expr(self, expr: Expression, *, mode: str) -> str:
         value = self._compile_expr(expr)
         temp = self._fresh_temp()
@@ -4141,7 +4169,13 @@ class JSCompiler(BaseCompiler):
             target = self._compile_expr(expr.target)
             index = self._compile_expr(expr.index)
             self._trace_candidate("_safe_index", expr.location)
-            return f"_safe_index({target}, {index})"
+            target_type = self._expr_static_type(expr.target)
+            show_key = (
+                self._formatter_argument(target_type.key_type)
+                if isinstance(target_type, MapType)
+                else ""
+            )
+            return f"_safe_index({target}, {index}{show_key})"
 
         if isinstance(expr, FieldAccess):
             target = self._compile_expr(expr.target)
@@ -4407,7 +4441,7 @@ class JSCompiler(BaseCompiler):
         self._trace_candidate(self._trace_callee(func), expr.location)
         self._trace_indirect_call(expr.function, expr.location)
 
-        return f"{func}({args})"
+        return f"{func}({args}{self._err_formatter_argument(expr.function)})"
 
     def _compile_builtin_fast_path(
         self, expr: FunctionCall, call_args: list[CallArg]
@@ -4717,6 +4751,7 @@ class JSCompiler(BaseCompiler):
                 self._trace_callee(func), stage.location or expr.location
             )
             self._trace_indirect_call(stage.function, stage.location or expr.location)
+            arg_str += self._err_formatter_argument(stage.function)
             current = f"(({current_temp}) => {func}({arg_str}))({current})"
 
             current_expr = None

@@ -2766,7 +2766,7 @@ def _safe_index(target, index):
     except IndexError:
         raise RuntimeError(_index_out_of_bounds(target, index)) from None
     except KeyError:
-        raise RuntimeError(f"Key not found: {_geno_scalar_text(index)}") from None
+        raise RuntimeError(f"Key not found: {_geno_format(index)}") from None
     except TypeError:
         raise RuntimeError(
             f"Cannot index {type(target).__name__} with {type(index).__name__}"

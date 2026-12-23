@@ -1299,7 +1299,9 @@ function _safe_neg(a) {
     return -a;
 }
 
-function _safe_index(target, index) {
+// `showKey` formats a Map key by its static type: a number alone does not say
+// that it is a Float.
+function _safe_index(target, index, showKey = _stringifyValue) {
     // An out-of-bounds message names the index as written, as the other
     // backends do: `xs[-5]` is "Index -5", not the position it counted to.
     if (Array.isArray(target)) {
@@ -1329,7 +1331,7 @@ function _safe_index(target, index) {
     }
     if (target instanceof _GENO_MAP) {
         const value = _mapGetValue(target, index);
-        if (value === _MAP_MISSING) throw new Error("Key not found: " + index);
+        if (value === _MAP_MISSING) throw new Error("Key not found: " + showKey(index));
         return value;
     }
     throw new Error("Cannot index into " + typeof target);
@@ -1549,11 +1551,11 @@ function set_at(lst, index, value) {
 }
 
 function filter_(lst, pred) {
-    return lst.filter(pred);
+    return lst.filter((x) => pred(x));
 }
 
 function map_(lst, func) {
-    const result = lst.map(func);
+    const result = lst.map((x) => func(x));
     _checkCollectionSize(result);
     return result;
 }
@@ -1636,7 +1638,7 @@ function take_while(lst, pred) {
 }
 
 function all_(lst, pred) {
-    return lst.every(pred);
+    return lst.every((x) => pred(x));
 }
 
 function sort(lst, cmp) {
@@ -6936,14 +6938,15 @@ function result_unwrap_or(result, defaultVal) {
     return defaultVal;
 }
 
-function result_unwrap(result) {
+// `showError` formats the payload by its static type, as in _safe_index.
+function result_unwrap(result, showError = _stringifyValue) {
     if (result._tag === 'Ok') return result.value;
-    throw new Error("unwrap called on Err: " + _stringifyValue(result.error));
+    throw new Error("unwrap called on Err: " + showError(result.error));
 }
 
-function result_expect(result, message) {
+function result_expect(result, message, showError = _stringifyValue) {
     if (result._tag === 'Ok') return result.value;
-    throw _genoPanicError(message + ": " + _stringifyValue(result.error));
+    throw _genoPanicError(message + ": " + showError(result.error));
 }
 
 function result_is_ok(result) {
@@ -7240,11 +7243,11 @@ function list_group_by(xs, key_fn) {
 
 function list_length(xs) { return _requireSafeJsInt(xs.length, "list_length result"); }
 function list_map(xs, transform) {
-    const result = xs.map(transform);
+    const result = xs.map((x) => transform(x));
     _checkCollectionSize(result);
     return result;
 }
-function list_filter(xs, predicate) { return xs.filter(predicate); }
+function list_filter(xs, predicate) { return xs.filter((x) => predicate(x)); }
 
 function clamp(value, min_val, max_val) {
     return math_clamp(value, min_val, max_val);

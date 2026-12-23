@@ -3597,7 +3597,7 @@ class Interpreter:
         elif isinstance(target, dict):
             if index not in target:
                 raise RuntimeError(
-                    f"Key not found: {_builtins._scalar_text(index)}", expr.location
+                    f"Key not found: {_builtins.stringify_value(index)}", expr.location
                 )
             return target[index]
         elif isinstance(target, tuple) and isinstance(index, int):
