@@ -922,3 +922,17 @@ def test_definition_checks_types_only_for_a_member(tmp_path, monkeypatch) -> Non
     assert checked == []
     assert target("point.east", 6) == (0, 19)
     assert len(checked) == 1
+
+
+def test_completion_lists_the_fields_of_a_type_only_an_import_uses(tmp_path) -> None:
+    main = "import Util\n\nfunc main() -> Unit\n    let p = mk()\n    print(p.x)\nend func\n"
+    paths = _project(
+        tmp_path,
+        _MANIFEST,
+        Core="export type Pt = Pt(x: Int)\n",
+        Util="import Core\n\nexport func mk() -> Pt\n"
+        "    example () -> Pt(1)\n    return Pt(1)\nend func\n",
+        Main=main,
+    )
+    editor = _Editor(main, paths["Main"].as_uri())
+    assert "x" in editor.completion("p.x", 2)

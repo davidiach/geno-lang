@@ -885,8 +885,7 @@ def _expected(interp: Interpreter, checker: TypeChecker, sample: Sample) -> Any:
         return ConstructorValue("Err", {"error": items[0]})
     if sample.name == "None":
         return ConstructorValue("None", {})
-    type_name = checker._constructor_to_type[sample.name]
-    fields = checker.type_defs[type_name].variants[sample.name]
+    fields = checker._constructors[sample.name].owner.variants[sample.name]
     return ConstructorValue(
         sample.name, {name: value for (name, _type), value in zip(fields, items)}
     )
@@ -1697,6 +1696,38 @@ class TestProjectMode:
         assert result.status == "failed"
         assert result.counterexample is not None
         assert result.counterexample.arguments == "Sq(0, Inner(Leaf(0)))"
+
+    def test_a_field_whose_type_is_not_imported_is_generated(self, tmp_path):
+        from geno.project_resolution import resolve_project_context
+
+        files = {
+            "Core": "export type Pt = Pt(x: Int)\n",
+            "Api": "import Core\n\nexport type Pin = Pin(at: Pt)\n\n"
+            "export func origin() -> Pin\n"
+            "    example () -> Pin(Pt(0))\n    return Pin(Pt(0))\nend func\n",
+            "App": "import Api\n\n"
+            "func same(p: Pin) -> Pin\n"
+            "    ensures result.at.x == p.at.x\n"
+            "    example origin() -> origin()\n"
+            "    return p\nend func\n\n"
+            "func main() -> Int\n    return 1\nend func\n",
+        }
+        names = ", ".join(f'"{name}"' for name in files)
+        (tmp_path / "geno.toml").write_text(f'entrypoint = "App"\nfiles = [{names}]\n')
+        for name, source in files.items():
+            (tmp_path / f"{name}.geno").write_text(source)
+        graph = resolve_project_context(tmp_path).dependency_graph
+        checker = TypeChecker()
+        checker.check_project_graph(graph, retain_module_checkers=True)
+        results = check_module_properties(
+            graph.parsed["App"],
+            checker.module_checkers["App"],
+            module="App",
+            path="App.geno",
+            modules=dict(graph.parsed),
+            source=files["App"],
+        )
+        assert [(r.function, r.status) for r in results] == [("same", "passed")]
 
     def test_module_checkers_are_not_kept_by_default(self, tmp_path):
         from geno.project_resolution import resolve_project_context

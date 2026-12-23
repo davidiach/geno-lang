@@ -417,6 +417,10 @@ class _ModuleImportSummary:
     module_symbols: dict[str, Type]
     module_param_names: dict[str, list[str]]
     module_default_counts: dict[str, int]
+    # The module defining each exported function, and its name there.
+    function_origins: dict[str, tuple[str, str]] = dataclasses.field(
+        default_factory=dict
+    )
     # The exported generic functions, recorded with no defining module; the
     # importer fills that in when it applies the summary.
     generic_functions: dict[str, GenericSignature] = dataclasses.field(
@@ -427,6 +431,32 @@ class _ModuleImportSummary:
     # for constructors re-exported individually or under an alias.
     reexported_constructors: dict[str, tuple[str, str, TypeDefInfo]] = (
         dataclasses.field(default_factory=dict)
+    )
+    # Exported function names that `export import`s define differently -> the
+    # modules they come from, each with the function's name there. The other
+    # tables hold one of the functions.
+    ambiguous_functions: dict[str, tuple[tuple[str, str], ...]] = dataclasses.field(
+        default_factory=dict
+    )
+
+
+@dataclass(frozen=True)
+class _ConstructorBinding:
+    """What a constructor name means in the module being checked."""
+
+    owner: TypeDefInfo
+    # Its name in *owner*, which differs when an import renamed it.
+    name: str
+    # Whether the definition or import of *owner* brought it in, rather than
+    # an import of the constructor alone.
+    with_type: bool = True
+
+
+def _same_type_def(left: TypeDefInfo, right: TypeDefInfo) -> bool:
+    """Whether two entries describe one definition, not just one name."""
+    return (left.json_constructor_scope, left.name) == (
+        right.json_constructor_scope,
+        right.name,
     )
 
 
@@ -568,7 +598,6 @@ class _BuiltinCheckerState:
     """Reusable builtin state for newly constructed type checkers."""
 
     type_defs: dict[str, TypeDefInfo]
-    constructor_to_type: dict[str, str]
     builtin_types: dict[str, tuple[FuncType, tuple[str, ...]]]
     global_env_bindings: dict[str, Type]
     func_param_names: dict[str, tuple[str, ...]]
@@ -1461,8 +1490,7 @@ class TypeChecker(ExhaustivenessMixin):
         self._user_defined_names: set[str] = set()
         # Module-level constants: name -> type, rebuilt per check_program.
         self._module_constants: dict[str, Type] = {}
-        self._constructor_to_type: dict[str, str] = {}
-        self._constructor_aliases: dict[str, tuple[TypeDefInfo, str]] = {}
+        self._constructors: dict[str, _ConstructorBinding] = {}
         self._import_summaries: dict[str, _ModuleImportSummary] = {}
         self._loop_depth: int = 0
         self._is_app_mode: bool = False
@@ -1481,6 +1509,9 @@ class TypeChecker(ExhaustivenessMixin):
         self._imported_module_names: dict[str, str | None] = {}
         # Unqualified names that two directly imported modules both export.
         self._ambiguous_imported_names: dict[str, tuple[str, ...]] = {}
+        # Unqualified names that one imported module re-exports with different
+        # definitions -> what to report where they are used.
+        self._ambiguous_reexports: dict[str, str] = {}
         self._project_module_index: dict[str, dict[str, tuple[str, ...]]] = {}
         self._fresh_tv_counter: int = 0
 
@@ -1489,6 +1520,8 @@ class TypeChecker(ExhaustivenessMixin):
         # Module param names for qualified calls: alias/name → {func: [param_names]}
         self._module_param_names: dict[str, dict[str, list[str]]] = {}
         self._module_default_counts: dict[str, dict[str, int]] = {}
+        # Names unusable as Module.name -> what to report where they are used.
+        self._module_ambiguous_names: dict[str, dict[str, str]] = {}
         # Generic functions visible unqualified, and reachable as Module.name.
         self._generic_functions: dict[str, GenericSignature] = {}
         self._module_generic_functions: dict[str, dict[str, GenericSignature]] = {}
@@ -1526,7 +1559,7 @@ class TypeChecker(ExhaustivenessMixin):
                 name: _clone_type_def_info(info)
                 for name, info in cached.type_defs.items()
             }
-            self._constructor_to_type = dict(cached.constructor_to_type)
+            self._bind_builtin_constructors()
             self.builtin_types = {
                 name: (func_type, list(param_names))
                 for name, (func_type, param_names) in cached.builtin_types.items()
@@ -1650,10 +1683,7 @@ class TypeChecker(ExhaustivenessMixin):
             },
         )
 
-        # Build constructor→type reverse index for built-in types
-        for type_name, type_info in self.type_defs.items():
-            for constructor_name in type_info.variants:
-                self._constructor_to_type[constructor_name] = type_name
+        self._bind_builtin_constructors()
 
         # Built-in functions: source name -> FuncType
         resolved_builtin_types = {
@@ -1684,7 +1714,6 @@ class TypeChecker(ExhaustivenessMixin):
                     name: _clone_type_def_info(info)
                     for name, info in self.type_defs.items()
                 },
-                constructor_to_type=dict(self._constructor_to_type),
                 builtin_types={
                     name: (func_type, tuple(param_names))
                     for name, (func_type, param_names) in resolved_builtin_types.items()
@@ -1695,6 +1724,14 @@ class TypeChecker(ExhaustivenessMixin):
                     for name, param_names in self.func_param_names.items()
                 },
             )
+
+    def _bind_builtin_constructors(self) -> None:
+        """Bind the constructors of the built-in types."""
+        for type_info in self.type_defs.values():
+            for constructor_name in type_info.variants:
+                self._constructors[constructor_name] = _ConstructorBinding(
+                    type_info, constructor_name
+                )
 
     def _error(
         self,
@@ -1721,6 +1758,9 @@ class TypeChecker(ExhaustivenessMixin):
         declared = {defn.name: defn for defn in type_defs}
         for name, defn in declared.items():
             defn._json_constructor_scope = f"{module_name or ''}.{name}"
+            # An alias resolves before a type: the module's own type hides an
+            # alias it imports under the same name.
+            self.type_aliases.pop(name, None)
         if not declared:
             yield
             return
@@ -2455,8 +2495,8 @@ class TypeChecker(ExhaustivenessMixin):
 
         A *direct* import is one the program being checked wrote. The modules
         it imports in turn are loaded only for the types their exports
-        mention: their functions and namespaces stay out of this program's
-        scope, as every backend keeps them out at run time.
+        mention: the names they define stay out of this program's scope, as
+        every backend keeps them out at run time.
         """
         name = import_stmt.module_name
         if name in resolved:
@@ -2529,7 +2569,8 @@ class TypeChecker(ExhaustivenessMixin):
         for item in mod_program.definitions:
             if isinstance(item, ImportStatement):
                 checker._resolve_import(item, import_summaries, dependencies, applied)
-            elif isinstance(item, TypeAlias):
+        for item in mod_program.definitions:
+            if isinstance(item, TypeAlias):
                 checker._collect_type_alias(item)
         checker._import_summaries = applied
 
@@ -2626,13 +2667,39 @@ class TypeChecker(ExhaustivenessMixin):
             name: tuple(owners) for name, owners in sources.items() if len(owners) > 1
         }
 
+    @staticmethod
+    def _ambiguous_reexport_message(
+        name: str, module: str, sources: tuple[tuple[str, str], ...]
+    ) -> str:
+        source, original = sources[0]
+        item = name if original == name else f"{original} as {name}"
+        return (
+            f"'{name}' is ambiguous: {module} re-exports it from "
+            f"{' and '.join(source for source, _name in sources)}. Import it "
+            f"from one of them, as in `import {source} ({item})`"
+        )
+
+    def _reject_ambiguous_reexport_use(
+        self, name: str, env: TypeEnv, location: SourceLocation
+    ) -> bool:
+        """Report a bare use of a name one imported module gives two meanings."""
+        message = self._ambiguous_reexports.get(name)
+        if (
+            message is None
+            or name in self.trait_methods
+            or env.binding_scope(name) is not self.global_env
+        ):
+            return False
+        self._error(message, location, ErrorCode.TYPE_UNDEFINED_FUNC)
+        return True
+
     def _reject_ambiguous_import_use(
         self, name: str, env: TypeEnv, location: SourceLocation
     ) -> bool:
         """Report a bare use of a name two imported modules export."""
         owners = self._ambiguous_imported_names.get(name)
         if not owners:
-            return False
+            return self._reject_ambiguous_reexport_use(name, env, location)
         scope: TypeEnv | None = env
         while scope is not None and name not in scope.bindings:
             scope = scope.parent
@@ -2676,9 +2743,28 @@ class TypeChecker(ExhaustivenessMixin):
         module_symbols: dict[str, Type] = {}
         module_param_names: dict[str, list[str]] = {}
         module_default_counts: dict[str, int] = {}
+        function_origins: dict[str, tuple[str, str]] = {}
         generic_functions: dict[str, GenericSignature] = {}
         private_names: set[str] = set()
         reexported_constructors: dict[str, tuple[str, str, TypeDefInfo]] = {}
+        function_sources: dict[str, tuple[str, str]] = {}
+        ambiguous_functions: dict[str, tuple[tuple[str, str], ...]] = {}
+
+        def note_reexported_function(
+            exported: str, source: str, src: _ModuleImportSummary, name: str
+        ) -> None:
+            """Record where a re-exported function is defined."""
+            origin = src.function_origins.get(name, (source, name))
+            known = function_origins.setdefault(exported, origin)
+            first = function_sources.setdefault(exported, (source, name))
+            if name in src.ambiguous_functions:
+                ambiguous_functions[exported] = src.ambiguous_functions[name]
+            elif known != origin:
+                ambiguous_functions[exported] = (
+                    *ambiguous_functions.get(exported, (first,)),
+                    (source, name),
+                )
+
         module_type_defs = [
             defn for defn in program.definitions if isinstance(defn, TypeDef)
         ]
@@ -2696,7 +2782,11 @@ class TypeChecker(ExhaustivenessMixin):
         )
 
         with self._with_declared_type_defs(module_type_defs, module_name):
-            for defn in program.definitions:
+            # The module's own definitions win over its re-exports, wherever
+            # they are written.
+            for defn in sorted(
+                program.definitions, key=lambda d: not isinstance(d, ImportStatement)
+            ):
                 if isinstance(defn, ImportStatement):
                     imports.append(defn)
                     if not defn.exported:
@@ -2723,6 +2813,9 @@ class TypeChecker(ExhaustivenessMixin):
                             module_symbols[sname] = stype
                         for pname, pnames in src.module_param_names.items():
                             module_param_names[pname] = list(pnames)
+                            note_reexported_function(
+                                pname, defn.module_name, src, pname
+                            )
                         for dname, dcount in src.module_default_counts.items():
                             module_default_counts[dname] = dcount
                         for gname, gsig in src.generic_functions.items():
@@ -2734,6 +2827,9 @@ class TypeChecker(ExhaustivenessMixin):
                             orig = item.name
                             exp = item.local_name
                             if orig in src.module_param_names:
+                                note_reexported_function(
+                                    exp, defn.module_name, src, orig
+                                )
                                 fn_type = cast(FuncType, src.module_symbols[orig])
                                 functions[exp] = fn_type
                                 func_param_names[exp] = list(
@@ -2833,9 +2929,11 @@ class TypeChecker(ExhaustivenessMixin):
                         for variant in defn.variants:
                             private_names.add(variant.name)
                         continue
+                    type_aliases.pop(defn.name, None)
                     type_defs[defn.name] = self._build_type_def_info(defn)
                     type_def_locations[defn.name] = defn.location
                     for variant in defn.variants:
+                        reexported_constructors.pop(variant.name, None)
                         fields = []
                         for field_name, field_type in variant.fields:
                             fields.append(
@@ -2863,11 +2961,13 @@ class TypeChecker(ExhaustivenessMixin):
                     if binds_unqualified(program, defn.name):
                         functions[defn.name] = func_type
                     func_param_names[defn.name] = param_names
-                    if num_defaults > 0:
-                        func_default_counts[defn.name] = num_defaults
-                        module_default_counts[defn.name] = num_defaults
+                    func_default_counts[defn.name] = num_defaults
+                    module_default_counts[defn.name] = num_defaults
                     module_symbols[defn.name] = func_type
                     module_param_names[defn.name] = param_names
+                    function_origins[defn.name] = (module_name, defn.name)
+                    ambiguous_functions.pop(defn.name, None)
+                    generic_functions.pop(defn.name, None)
                     generic = self._generic_signature(defn, None)
                     if generic is not None:
                         generic_functions[defn.name] = generic
@@ -2884,9 +2984,11 @@ class TypeChecker(ExhaustivenessMixin):
             module_symbols=module_symbols,
             module_param_names=module_param_names,
             module_default_counts=module_default_counts,
+            function_origins=function_origins,
             generic_functions=generic_functions,
             private_names=frozenset(private_names),
             reexported_constructors=reexported_constructors,
+            ambiguous_functions=ambiguous_functions,
         )
 
     @staticmethod
@@ -2909,18 +3011,34 @@ class TypeChecker(ExhaustivenessMixin):
         """Register a selectively imported or aliased constructor."""
         self._scoped_type_defs[type_info.json_constructor_scope] = type_info
         self.type_defs.setdefault(type_info.name, type_info)
-        if local_name == orig_ctor:
-            existing_type = self._constructor_to_type.get(orig_ctor)
-            if existing_type is not None and existing_type != type_info.name:
-                self._error(
-                    f"Constructor '{orig_ctor}' is already defined "
-                    f"by type '{existing_type}'",
-                    location,
-                    ErrorCode.TYPE_DUPLICATE_DEFINITION,
-                )
-            self._constructor_to_type[orig_ctor] = type_info.name
-        else:
-            self._constructor_aliases[local_name] = (type_info, orig_ctor)
+        self._bind_constructor(
+            local_name,
+            _ConstructorBinding(type_info, orig_ctor, with_type=False),
+            location,
+        )
+
+    def _bind_constructor(
+        self, name: str, binding: _ConstructorBinding, location: SourceLocation
+    ) -> None:
+        """Give constructor *name* its meaning, which must be its only one."""
+        existing = self._constructors.get(name)
+        if existing is not None and (
+            existing.name != binding.name
+            or not _same_type_def(existing.owner, binding.owner)
+        ):
+            owner = existing.owner
+            module = owner.json_constructor_scope.rpartition(".")[0]
+            self._error(
+                f"Constructor '{name}' is already defined by type '{owner.name}'"
+                + (
+                    f" of module '{module}'"
+                    if module and owner.name == binding.owner.name
+                    else ""
+                ),
+                location,
+                ErrorCode.TYPE_DUPLICATE_DEFINITION,
+            )
+        self._constructors[name] = binding
 
     def _apply_module_import_summary(
         self,
@@ -2932,16 +3050,18 @@ class TypeChecker(ExhaustivenessMixin):
     ) -> None:
         """Merge a precomputed module summary into the current checker.
 
-        An indirect import contributes its types only (see ``_resolve_import``).
+        An indirect import binds no names. It only makes its type definitions
+        known, for the values that reach this program (see ``_resolve_import``).
         """
         for info in summary.type_defs.values():
             self._scoped_type_defs[info.json_constructor_scope] = info
         for _tname, _orig_ctor, info in summary.reexported_constructors.values():
             self._scoped_type_defs[info.json_constructor_scope] = info
 
+        if not direct:
+            return
+
         if import_stmt.items is not None:
-            if not direct:
-                return
             for item in import_stmt.items:
                 self._apply_selective_import_item(
                     module_name, item, summary, import_stmt.location
@@ -2964,7 +3084,7 @@ class TypeChecker(ExhaustivenessMixin):
                 self._register_imported_constructor(
                     ctor_name, orig_ctor, type_info, import_stmt.location
                 )
-            for func_name, func_type in summary.functions.items() if direct else ():
+            for func_name, func_type in summary.functions.items():
                 generic = summary.generic_functions.get(func_name)
                 self._register_function_signature(
                     func_name,
@@ -2979,9 +3099,14 @@ class TypeChecker(ExhaustivenessMixin):
                         )
                     ),
                 )
+                sources = summary.ambiguous_functions.get(func_name)
+                if sources is not None:
+                    self._ambiguous_reexports[func_name] = (
+                        self._ambiguous_reexport_message(
+                            func_name, module_name, sources
+                        )
+                    )
 
-        if not direct:
-            return
         ns_name = alias or module_name
         self._module_generic_functions[ns_name] = {
             func_name: dataclasses.replace(
@@ -2995,6 +3120,10 @@ class TypeChecker(ExhaustivenessMixin):
             for name, param_names in summary.module_param_names.items()
         }
         self._module_default_counts[ns_name] = dict(summary.module_default_counts)
+        self._module_ambiguous_names[ns_name] = {
+            name: self._ambiguous_reexport_message(name, module_name, sources)
+            for name, sources in summary.ambiguous_functions.items()
+        }
         self.global_env.bind(ns_name, ModuleType(module_name))
 
     def _apply_selective_import_item(
@@ -3010,6 +3139,13 @@ class TypeChecker(ExhaustivenessMixin):
         loc = item.location or fallback_location
 
         if orig in summary.module_param_names:
+            sources = summary.ambiguous_functions.get(orig)
+            if sources is not None:
+                self._error(
+                    self._ambiguous_reexport_message(orig, module_name, sources),
+                    loc,
+                    ErrorCode.TYPE_UNDEFINED_FUNC,
+                )
             generic = summary.generic_functions.get(orig)
             self._register_function_signature(
                 local,
@@ -3271,13 +3407,9 @@ class TypeChecker(ExhaustivenessMixin):
                         if isinstance(node, (list, tuple)):
                             stack.extend(node)
                         elif isinstance(node, ConstructorCall):
-                            callee_type = self._constructor_to_type.get(
-                                node.constructor
-                            )
-                            if callee_type is not None and node.argument_order:
-                                callee_fields = self.type_defs[callee_type].variants[
-                                    node.constructor
-                                ]
+                            callee = self._constructors.get(node.constructor)
+                            if callee is not None and node.argument_order:
+                                callee_fields = callee.owner.variants[callee.name]
                                 for (cf_name, _), idx in zip(
                                     callee_fields, node.argument_order
                                 ):
@@ -3452,30 +3584,39 @@ class TypeChecker(ExhaustivenessMixin):
 
     def _collect_type_def(self, defn: TypeDef) -> None:
         """Collect a type definition."""
-        self._register_type_def_info(self._build_type_def_info(defn), defn.location)
+        info = self._build_type_def_info(defn)
+        self._hide_constructors(info)
+        self._register_type_def_info(info, defn.location)
+
+    def _hide_constructors(self, info: TypeDefInfo) -> None:
+        """Drop the constructors that the program's own type *info* hides.
+
+        It replaces an earlier type of its name, with the constructors that
+        came with it. Its own constructors also win over one imported under
+        another name, and over one of an imported type of its name.
+        """
+        replaced = self.type_defs.get(info.name)
+        for name in {*info.variants, *(replaced.variants if replaced else ())}:
+            bound = self._constructors.get(name)
+            if bound is None:
+                continue
+            if name in info.variants:
+                hidden = bound.name != name or bound.owner.name == info.name
+            else:
+                hidden = bound.with_type and bound.owner is replaced
+            if hidden:
+                del self._constructors[name]
 
     def _register_type_def_info(
         self, info: TypeDefInfo, location: SourceLocation
     ) -> None:
         """Register local or imported types with the same constructor checks."""
-        # Remove stale constructor entries if this type name is being redefined
-        old_info = self.type_defs.get(info.name)
-        if old_info is not None:
-            for old_ctor in old_info.variants:
-                self._constructor_to_type.pop(old_ctor, None)
-
         self.type_defs[info.name] = info
         self._scoped_type_defs[info.json_constructor_scope] = info
         for constructor_name in info.variants:
-            existing_type = self._constructor_to_type.get(constructor_name)
-            if existing_type is not None and existing_type != info.name:
-                self._error(
-                    f"Constructor '{constructor_name}' is already defined "
-                    f"by type '{existing_type}'",
-                    location,
-                    ErrorCode.TYPE_DUPLICATE_DEFINITION,
-                )
-            self._constructor_to_type[constructor_name] = info.name
+            self._bind_constructor(
+                constructor_name, _ConstructorBinding(info, constructor_name), location
+            )
 
     def _with_settled_effects(self, defn: FunctionDef, func_type: FuncType) -> FuncType:
         """*func_type* with the effects inferred for *defn*, if it declares none.
@@ -3566,6 +3707,7 @@ class TypeChecker(ExhaustivenessMixin):
         """Register a function signature into the global environment."""
         self.global_env.bind(name, func_type)
         self._user_defined_names.add(name)
+        self._ambiguous_reexports.pop(name, None)
         self.func_param_names[name] = list(param_names)
         if num_defaults > 0:
             self.func_default_counts[name] = num_defaults
@@ -3673,7 +3815,12 @@ class TypeChecker(ExhaustivenessMixin):
 
         # Verify target type exists
         if defn.target_type not in self.type_defs:
-            hint = _suggest_name(defn.target_type, self.type_defs.keys())
+            missing = self._missing_import_hint(defn.target_type, constructor=False)
+            hint = (
+                f".{missing}"
+                if missing
+                else _suggest_name(defn.target_type, self.type_defs.keys())
+            )
             self._error(
                 f"Unknown type: '{defn.target_type}'{hint}",
                 defn.location,
@@ -5831,6 +5978,8 @@ class TypeChecker(ExhaustivenessMixin):
         # or defaults merely because the constant has the same spelling.
         self.func_param_names.pop(defn.name, None)
         self.func_default_counts.pop(defn.name, None)
+        self._ambiguous_reexports.pop(defn.name, None)
+        self._generic_functions.pop(defn.name, None)
         self._user_defined_names.add(defn.name)
 
     def _check_var_statement(self, stmt: VarStatement, env: TypeEnv) -> None:
@@ -6013,20 +6162,7 @@ class TypeChecker(ExhaustivenessMixin):
 
             if type_info is None:
                 return
-            ctor_name = pattern.constructor
-            alias_target = self._constructor_aliases.get(ctor_name)
-            if alias_target is not None and (
-                (
-                    alias_target[0].json_constructor_scope
-                    and alias_target[0].json_constructor_scope
-                    == type_info.json_constructor_scope
-                )
-                or (
-                    not alias_target[0].json_constructor_scope
-                    and alias_target[0].name == type_info.name
-                )
-            ):
-                ctor_name = alias_target[1]
+            ctor_name, _in_scope = self._pattern_constructor(pattern, type_info)
             if ctor_name not in type_info.variants:
                 return
             if len(type_info.variants) != 1:
@@ -7164,9 +7300,27 @@ class TypeChecker(ExhaustivenessMixin):
 
     def _all_constructors(self) -> set[str]:
         """Collect all known constructor names."""
-        names = set(self._constructor_to_type.keys())
+        names = set(self._constructors)
         names.update(self._module_exports.keys())
         return names
+
+    def _missing_import_hint(self, name: str, *, constructor: bool) -> str:
+        """Suggest importing a module that exports the type or constructor *name*.
+
+        Only the modules that this program's imports load are known here.
+        """
+        modules = [
+            module
+            for module, summary in self._import_summaries.items()
+            if module not in self._imported_module_names
+            and (
+                name in summary.reexported_constructors
+                or self._find_constructor_owner(summary, name) is not None
+                if constructor
+                else name in summary.type_defs or name in summary.type_aliases
+            )
+        ]
+        return _import_hint(name, {}, modules)
 
     def _member_read_from(self, expr: Expression) -> str | None:
         """The name read from ``expr`` when it is written before a ``.``."""
@@ -7308,16 +7462,13 @@ class TypeChecker(ExhaustivenessMixin):
         """Type check a type identifier (constructor with no args or module ref)."""
         # Check if it's a nullary constructor (O(1) lookup via reverse index)
         ctor_name = expr.name
-        type_info: TypeDefInfo | None = None
-        type_name = self._constructor_to_type.get(ctor_name)
-        if type_name is not None:
-            type_info = self.type_defs[type_name]
-        elif ctor_name in self._constructor_aliases:
-            type_info, ctor_name = self._constructor_aliases[ctor_name]
+        bound = self._constructors.get(ctor_name)
+        if bound is not None:
+            type_info = bound.owner
             type_name = type_info.name
-            expr._resolved_constructor = ctor_name
-        if type_info is not None and type_name is not None:
-            fields = type_info.variants[ctor_name]
+            if bound.name != ctor_name:
+                expr._resolved_constructor = bound.name
+            fields = type_info.variants[bound.name]
             if len(fields) == 0:
                 # Return the parent type (e.g., Option for None). For a
                 # generic ADT, emit a fresh TypeVar per parameter so later
@@ -7371,7 +7522,12 @@ class TypeChecker(ExhaustivenessMixin):
                 ),
             )
             return _ANY_TYPE
-        hint, fixes = _rename_fixes(expr.name, self._all_constructors(), expr.location)
+        hint = self._missing_import_hint(expr.name, constructor=True)
+        fixes: tuple[Fix, ...] = ()
+        if not hint:
+            hint, fixes = _rename_fixes(
+                expr.name, self._all_constructors(), expr.location
+            )
         self._error(
             f"Unknown constructor: {expr.name}{'.' if hint else ''}{hint}",
             expr.location,
@@ -8602,6 +8758,7 @@ class TypeChecker(ExhaustivenessMixin):
         if (
             method_name in self._user_defined_names
             and method_name not in self._ambiguous_imported_names
+            and method_name not in self._ambiguous_reexports
             and self._first_param_accepts(env.lookup(method_name), receiver_type)
         ):
             return method_name
@@ -8872,6 +9029,9 @@ class TypeChecker(ExhaustivenessMixin):
                 else target_type.module_name
             )
             if ns_name in self._module_exports:
+                ambiguous = self._module_ambiguous_names[ns_name].get(expr.field_name)
+                if ambiguous is not None:
+                    self._error(ambiguous, expr.location, ErrorCode.TYPE_UNDEFINED_FUNC)
                 sym_type = self._module_exports[ns_name].get(expr.field_name)
                 if isinstance(sym_type, FuncType) and sym_type.unavailable is not None:
                     self._error(sym_type.unavailable, expr.location)
@@ -9683,16 +9843,13 @@ class TypeChecker(ExhaustivenessMixin):
 
     def _check_constructor_call(self, expr: ConstructorCall, env: TypeEnv) -> Type:
         """Type check a constructor call."""
-        ctor_name = expr.constructor
-        type_info: TypeDefInfo | None = None
-        type_name = self._constructor_to_type.get(ctor_name)
-        if type_name is not None:
-            type_info = self.type_defs[type_name]
-        elif ctor_name in self._constructor_aliases:
-            type_info, ctor_name = self._constructor_aliases[ctor_name]
+        bound = self._constructors.get(expr.constructor)
+        if bound is not None:
+            type_info = bound.owner
             type_name = type_info.name
-            expr._resolved_constructor = ctor_name
-        if type_info is not None and type_name is not None:
+            ctor_name = bound.name
+            if ctor_name != expr.constructor:
+                expr._resolved_constructor = ctor_name
             fields = type_info.variants[ctor_name]
             expr._constructor_scope = type_info.json_constructor_scope
             expr._constructor_field_names = tuple(
@@ -9863,6 +10020,7 @@ class TypeChecker(ExhaustivenessMixin):
             hint, fixes = self._conversion_hint(
                 expr.constructor, expr.arguments[0], expr.location, env
             )
+        hint = hint or self._missing_import_hint(expr.constructor, constructor=True)
         if not hint:
             hint, fixes = _rename_fixes(
                 expr.constructor, self._all_constructors(), expr.location
@@ -10050,6 +10208,20 @@ class TypeChecker(ExhaustivenessMixin):
                 mutable=mutable,
             )
 
+    def _pattern_constructor(
+        self, pattern: ConstructorPattern, type_info: TypeDefInfo
+    ) -> tuple[str, bool]:
+        """The constructor of *type_info* that *pattern* names, and whether the
+        name means that constructor in expressions too.
+
+        A type's own constructor names can be matched without importing them:
+        the scrutinee's type settles which constructors they are.
+        """
+        bound = self._constructors.get(pattern.constructor)
+        if bound is not None and _same_type_def(bound.owner, type_info):
+            return bound.name, True
+        return pattern.constructor, False
+
     def _check_pattern(
         self,
         pattern: Pattern,
@@ -10102,22 +10274,10 @@ class TypeChecker(ExhaustivenessMixin):
                 )
                 return
 
-            ctor_name = pattern.constructor
-            if ctor_name not in type_info.variants:
-                alias_target = self._constructor_aliases.get(ctor_name)
-                if alias_target is not None and (
-                    (
-                        alias_target[0].json_constructor_scope
-                        and alias_target[0].json_constructor_scope
-                        == type_info.json_constructor_scope
-                    )
-                    or (
-                        not alias_target[0].json_constructor_scope
-                        and alias_target[0].name == type_info.name
-                    )
-                ):
-                    ctor_name = alias_target[1]
-                    pattern._resolved_constructor = ctor_name
+            ctor_name, in_scope = self._pattern_constructor(pattern, type_info)
+            if ctor_name != pattern.constructor:
+                pattern._resolved_constructor = ctor_name
+            pattern._constructor_not_in_scope = not in_scope
             if ctor_name not in type_info.variants:
                 self._error(
                     f"Constructor {pattern.constructor} does not belong to type {type_name}",
@@ -10462,7 +10622,9 @@ class TypeChecker(ExhaustivenessMixin):
                 )
                 hint = " " + hint
             else:
-                hint, fixes = _rename_fixes(name, known_types, type_annot.location)
+                hint, fixes = self._missing_import_hint(name, constructor=False), ()
+                if not hint:
+                    hint, fixes = _rename_fixes(name, known_types, type_annot.location)
             raise TypeError(
                 f"Unknown type: '{name}'{'.' if hint else ''}{hint}",
                 type_annot.location,

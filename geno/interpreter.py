@@ -1986,7 +1986,10 @@ class Interpreter:
         # the namespace and unqualified bindings offered to the importer.
         module_ns: dict[str, Closure] = {}
         module_functions: dict[str, FunctionDef] = {}
-        for defn in mod_program.definitions:
+        # The module's own functions win over its re-exports.
+        for defn in sorted(
+            mod_program.definitions, key=lambda d: not isinstance(d, ImportStatement)
+        ):
             if isinstance(defn, ImportStatement) and defn.exported:
                 src_import = module_imports.get(defn.module_name)
                 if src_import is None:

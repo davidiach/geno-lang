@@ -848,7 +848,8 @@ An import makes a module's exports available. To bind just one function,
 write `import Utils (helper)` or give it an alias with
 `import Utils (helper as increment)`. A module can expose a dependency's
 exports with `export import Utils`, or just selected names with
-`export import Utils (helper)`. Ordinary imports stay private.
+`export import Utils (helper)`. Ordinary imports stay private: to name a type
+or function of `Utils`, import `Utils` itself or a module that re-exports it.
 
 ```geno
 // Utils.geno

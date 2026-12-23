@@ -455,19 +455,11 @@ def _entry_key(entry: Sample) -> object:
 
 
 class Generators:
-    """Generate, minimize and shrink samples of a module's types.
+    """Generate, minimize and shrink samples of a module's types."""
 
-    *type_defs* are the types the module names; *scoped_type_defs* also holds
-    the ones it reaches without importing them, by definition scope.
-    """
-
-    def __init__(
-        self,
-        type_defs: Mapping[str, TypeDefInfo],
-        scoped_type_defs: Mapping[str, TypeDefInfo] | None = None,
-    ) -> None:
+    def __init__(self, type_defs: Mapping[str, TypeDefInfo]) -> None:
+        # By defining scope (``Module.Type``) or, without one, by name.
         self._type_defs = type_defs
-        self._scoped_type_defs = scoped_type_defs or {}
         self._depths: dict[Type, float] = {}
         self._variant_cache: dict[UserType, list[tuple[str, list[Type]]]] = {}
         self._choice_cache: dict[
@@ -475,13 +467,14 @@ class Generators:
         ] = {}
 
     @classmethod
-    def for_module(cls, checker: TypeChecker) -> Generators:
-        """The generators for the module *checker* checked."""
-        return cls(checker.type_defs, checker._scoped_type_defs)
+    def for_checker(cls, checker: TypeChecker) -> Generators:
+        """Generators for every type a value in *checker*'s module can have."""
+        return cls({**checker.type_defs, **checker._scoped_type_defs})
 
-    def _type_info(self, type_: UserType) -> TypeDefInfo | None:
-        scoped = self._scoped_type_defs.get(type_.definition_scope)
-        return scoped or self._type_defs.get(type_.name)
+    def _type_def(self, type_: UserType) -> TypeDefInfo | None:
+        return self._type_defs.get(type_.definition_scope) or self._type_defs.get(
+            type_.name
+        )
 
     # -- which types have a generator -------------------------------------
 
@@ -534,7 +527,7 @@ class Generators:
                     return missing
             return None
         if isinstance(type_, UserType):
-            return type_ if self._type_info(type_) is None else None
+            return type_ if self._type_def(type_) is None else None
         # Function types, Async, MutableMap, Any, Never, modules and type
         # variables have no generator.
         return type_
@@ -578,8 +571,8 @@ class Generators:
             return cached
         from .typechecker import TypeChecker
 
-        info = self._type_info(type_)
-        assert info is not None  # callers ask about known types only
+        info = self._type_def(type_)
+        assert info is not None
         substitutions: dict[str, Type] = dict(zip(info.type_params, type_.type_args))
         variants = [
             (
@@ -628,7 +621,7 @@ class Generators:
                 continue
             seen.add(current)
             if isinstance(current, UserType):
-                if self._type_info(current) is None or current in self._depths:
+                if self._type_def(current) is None or current in self._depths:
                     continue
                 reachable.append(current)
                 for _name, fields in self._variants(current):
@@ -695,7 +688,7 @@ class Generators:
         if isinstance(type_, UserType):
             if type_ in depths:
                 return depths[type_]
-            if explore and self._type_info(type_) is not None:
+            if explore and self._type_def(type_) is not None:
                 return self.min_depth(type_)
             return _INFINITY
         return _INFINITY
@@ -1194,7 +1187,7 @@ def property_targets(
     generator, or whose type parameters ``Int`` cannot instantiate, is
     returned with a ``note`` saying why it is skipped.
     """
-    generators = generators or Generators.for_module(checker)
+    generators = generators or Generators.for_checker(checker)
     targets: list[PropertyTarget] = []
     for definition in program.definitions:
         if isinstance(definition, FunctionDef):
@@ -1630,7 +1623,7 @@ class PropertyRunner:
         self.path = path
         self.config = config
         self.source = source
-        self.generators = Generators.for_module(checker)
+        self.generators = Generators.for_checker(checker)
 
     def check(self, program: Program) -> list[PropertyResult]:
         targets = property_targets(
@@ -1859,7 +1852,7 @@ def check_module_properties(
         )
     except CALL_FAILURES as exc:
         message = getattr(exc, "message", None) or str(exc)
-        generators = Generators.for_module(checker)
+        generators = Generators.for_checker(checker)
         return [
             PropertyResult(
                 path=path,
