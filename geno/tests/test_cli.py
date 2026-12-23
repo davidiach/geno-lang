@@ -3546,6 +3546,7 @@ class TestGenoDevServerBuild:
 
     def test_dev_rejects_a_request_line_without_a_version(self, tmp_path):
         import socket
+        import struct
 
         app = tmp_path / "App.geno"
         app.write_text("func main() -> Unit\n    print(1)\nend func\n")
@@ -3558,6 +3559,11 @@ class TestGenoDevServerBuild:
         try:
             assert server.stdout is not None
             port = int(server.stdout.readline().rstrip().rpartition(":")[2])
+            with socket.create_connection(("127.0.0.1", port)) as client:
+                # A client that goes away, here with a reset, is not logged.
+                client.setsockopt(
+                    socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+                )
             with socket.create_connection(("127.0.0.1", port), timeout=30) as client:
                 client.sendall(b"GET /\r\n\r\n")
                 response = client.recv(65536)

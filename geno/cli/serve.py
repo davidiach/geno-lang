@@ -442,6 +442,12 @@ def dev_server(
                 reload_event.set()
 
     class DevHandler(http.server.BaseHTTPRequestHandler):
+        def handle(self) -> None:
+            try:
+                super().handle()
+            except ConnectionError:
+                pass  # The client went away, which is no failure of the server.
+
         def do_GET(self):
             active_server = self.server
             assert isinstance(active_server, _BoundedDevHTTPServer)

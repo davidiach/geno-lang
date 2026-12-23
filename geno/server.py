@@ -2321,6 +2321,12 @@ def create_handler(
             except (OSError, ValueError):
                 return
 
+        def handle(self) -> None:
+            try:
+                super().handle()
+            except ConnectionError:
+                pass  # The client went away, which is no failure of the server.
+
         def finish(self) -> None:
             try:
                 self._discard_unread_body()

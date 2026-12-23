@@ -11,6 +11,7 @@ import pickle
 import queue
 import re
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -258,6 +259,25 @@ class TestRequestTargets:
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
+
+    def test_a_client_that_goes_away_is_not_logged(self, capsys):
+        """Each reset connection logged some 30 lines of Python traceback."""
+        server = create_server("127.0.0.1", 0, bind_and_activate=True)
+        thread = _start_test_server(server)
+        try:
+            for request in (b"", b"GET /livez HTTP/1.1\r\n"):
+                with socket.create_connection(server.server_address) as conn:
+                    conn.sendall(request)
+                    # Closing with a linger time of zero sends a reset.
+                    conn.setsockopt(
+                        socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+                    )
+            time.sleep(0.3)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+        assert "Traceback" not in capsys.readouterr().err
 
     def test_a_query_does_not_change_the_endpoint(self, client):
         _skip_if_worker_processes_unavailable()
