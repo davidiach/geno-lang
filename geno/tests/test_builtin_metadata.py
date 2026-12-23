@@ -1,11 +1,13 @@
 import pytest
 
-from geno import builtin_manifest
+from geno import RunConfig, builtin_manifest, run
 from geno.builtin_manifest import (
     BORROWED_COLLECTION_PARAMS,
     BUILTIN_MANIFEST,
+    MUTATED_COLLECTION_PARAMS,
     manifest_borrowed_collection_params,
     manifest_fresh_collection_builtins,
+    manifest_mutated_collection_params,
 )
 from geno.builtin_metadata import (
     builtin_param_name_lists as compat_builtin_param_name_lists,
@@ -22,6 +24,7 @@ from geno.builtin_registry import (
     CAPABILITY_MAP,
     DEFAULT_ALLOWED_CAPABILITIES,
     FRESH_COLLECTION_BUILTINS,
+    MUTATED_ARGUMENTS,
     SOURCE_BUILTIN_NAME_OVERRIDES,
     all_builtin_names,
     allowed_gated_builtins,
@@ -40,7 +43,7 @@ from geno.interpreter import Interpreter
 from geno.js_compiler import JS_RESERVED_PRELUDE_NAMES, JSCompiler
 from geno.parser import parse
 from geno.typechecker import TypeChecker
-from geno.types import ArrayType, MutableMapType, SetType, VecType
+from geno.types import ArrayType, IntType, MutableMapType, SetType, VecType
 from geno.values import BuiltinFunction
 
 
@@ -339,6 +342,72 @@ def test_borrowed_argument_views_are_derived_from_manifest():
     assert BORROWED_ARGUMENT_POSITIONS["set_union"] == {0, 1}
 
 
+_SAMPLE_COLLECTIONS = {
+    ArrayType: "array_from_list([1, 2, 3])",
+    VecType: "vec_from_list([1, 2, 3])",
+    SetType: "set_from_list([1, 2, 3])",
+}
+
+
+def _changes_its_collection(name: str, item: int) -> bool:
+    """Run builtin *name* on a small collection and compare it before and after."""
+    spec = source_builtin_specs()[name]
+    setup, args = [], []
+    for position, param_type in enumerate(spec.signature.param_types):
+        if isinstance(param_type, MutableMapType):
+            setup += [
+                f"let c{position}: MutableMap[Int, Int] = mutable_map_new()",
+                f"mutable_map_set(map: c{position}, key: 1, value: 1)",
+            ]
+            args.append(f"c{position}")
+        elif type(param_type) in _SAMPLE_COLLECTIONS:
+            sample = _SAMPLE_COLLECTIONS[type(param_type)]
+            setup.append(f"let c{position} = {sample}")
+            args.append(f"c{position}")
+        else:
+            args.append("1" if isinstance(param_type, IntType) else str(item))
+    named = zip(spec.source_param_names, args)
+    call = f"{name}({', '.join(f'{param}: {arg}' for param, arg in named)})"
+    shown = [f"print({arg})" for arg in args if arg.startswith("c")]
+    body = "\n    ".join([*setup, *shown, call, 'print("--")', *shown])
+    result = run(
+        f"func main() -> Unit with io, mutation\n    {body}\nend func\n",
+        config=RunConfig(capabilities={"print"}),
+    )
+    assert result.ok, (name, [d.message for d in result.diagnostics])
+    before, after = result.output.split("--\n")
+    return before != after
+
+
+def test_mutating_builtins_are_the_ones_that_change_their_argument():
+    # An item the collection holds (1) shows a removal, a new one (9) an addition.
+    borrowing = set(BORROWED_ARGUMENT_NAMES) - {"length"}
+    writers = {
+        name
+        for name in borrowing
+        if any(_changes_its_collection(name, item) for item in (1, 9))
+    }
+    assert writers == set(MUTATED_ARGUMENTS)
+
+
+def test_mutated_argument_view_is_derived_from_manifest():
+    assert {name: param for name, (param, _) in MUTATED_ARGUMENTS.items()} == {
+        SOURCE_BUILTIN_NAME_OVERRIDES.get(name, name): param
+        for name, param in MUTATED_COLLECTION_PARAMS.items()
+    }
+    for name, (param, position) in MUTATED_ARGUMENTS.items():
+        assert source_builtin_specs()[name].source_param_names[position] == param
+
+
+def test_only_mutating_builtins_carry_the_mutation_effect():
+    carriers = {
+        name
+        for name, signature in build_builtin_signatures().items()
+        if "mutation" in signature.effects
+    }
+    assert carriers == set(MUTATED_ARGUMENTS)
+
+
 def test_ownership_tables_reject_unknown_names(monkeypatch):
     monkeypatch.setattr(
         builtin_manifest,
@@ -361,3 +430,5 @@ def test_ownership_tables_reject_unknown_names(monkeypatch):
     )
     with pytest.raises(ValueError, match="vec_shove"):
         manifest_borrowed_collection_params(SOURCE_BUILTIN_NAME_OVERRIDES)
+    with pytest.raises(ValueError, match="array_set"):
+        manifest_mutated_collection_params(SOURCE_BUILTIN_NAME_OVERRIDES)

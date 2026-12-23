@@ -156,7 +156,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed (breaking)
 
-The entries below correct the checker and the runtime
+- A builtin that changes a collection the caller can reach is now charged
+  `mutation`, as an index write is: `vec_push`, `vec_set`, `vec_pop`,
+  `array_set`, `array_fill`, `set_add`, `set_remove`, `mutable_map_set` and
+  `mutable_map_delete`, called directly, as methods or as pipeline stages
+  ([#244](https://github.com/davidiach/geno-lang/issues/244),
+  [proposal 0030](docs/proposals/0030-charge-mutating-builtins.md)). A function
+  that pushed onto its caller's `Vec` was inferred pure and accepted as a pure
+  callback. Filling a collection the function allocated itself stays pure,
+  now also when a `let` holds it and when it is printed, rendered or compared.
+
+  A caller that declares its effects adds the new one, which
+  `geno check --fix` does:
+
+  ```geno
+  // before
+  func main() -> Unit with io
+  // after
+  func main() -> Unit with io, mutation
+  ```
+
+  A callback parameter that should accept such a function says so:
+  `f: (Vec[Int]) -> Unit with mutation`.
+
+The other entries correct the checker and the runtime
 where they accepted programs that the specification excludes. The
 [compatibility policy](docs/operations/compatibility-policy.md#after-070-programs-the-07-specification-already-excluded)
 lists the ones that could still run on 0.7.0 and what to write instead.

@@ -107,7 +107,7 @@ from .ast_nodes import (  # Types; Expressions; Patterns; Statements; Definition
     WithExpr,
     slice_bounds,
 )
-from .builtin_registry import VALID_EFFECTS, source_builtin_specs
+from .builtin_registry import MUTATED_ARGUMENTS, VALID_EFFECTS, source_builtin_specs
 from .constructor_args import constructor_argument_order
 from .diagnostics import ErrorCode, Fix, TextEdit, insert_fix, replace_fix
 from .entrypoint import find_entrypoint_main
@@ -117,7 +117,13 @@ from .float_promotion import Variants, float_shape, promotion_shape
 from .format_spec import FormatSpecError, parse_format_spec, value_kind
 from .json_shape import JsonTypeError, build_codec, validate_type_json_mapping
 from .manifest import VALID_EXAMPLE_POLICIES, module_example_policy
-from .mutation_ownership import function_owned_names, lambda_owned_names
+from .mutation_ownership import (
+    function_owned_names,
+    is_fresh_expression,
+    lambda_owned_names,
+    mutated_argument,
+    mutated_stage_argument,
+)
 from .parser_patterns import pattern_bound_names
 from .stdlib_scope import binds_unqualified
 from .tokens import SourceLocation
@@ -454,8 +460,8 @@ def _same_type_def(left: TypeDefInfo, right: TypeDefInfo) -> bool:
     )
 
 
-# Proposal 0019: where a write statement's root binding lives, relative to the
-# unit (function or lambda body) that contains the statement.
+# Proposal 0019: where a write's root binding lives, relative to the unit
+# (function or lambda body) that contains the write.
 _WriteLocality = Literal["unit-local", "captured", "unresolved"]
 
 # Containers with value semantics (spec 3.2.1): writing into one writes back
@@ -475,7 +481,8 @@ class _WriteClassification:
     index or field write, *root_is_reference* says whether the root's own
     value ``c0`` is a reference collection (or of unknown type), and
     *later_hops_are_values* whether every later container ``c1 ... ck`` the
-    write steps into has a value type.
+    write steps into has a value type. A mutating builtin's call or pipeline
+    stage is classified as an index write into its collection argument.
     """
 
     root: str | None
@@ -1441,7 +1448,7 @@ class TypeChecker(ExhaustivenessMixin):
             int, tuple[FunctionDef | LambdaExpr, frozenset[str]]
         ] = {}
         self._write_classifications: dict[
-            int, tuple[Statement, _WriteClassification]
+            int, tuple[Statement | FunctionCall | PipelineStage, _WriteClassification]
         ] = {}
         # Above zero while effect inference re-checks expressions in its own
         # approximate environment; those re-checks record no ownership or
@@ -4818,17 +4825,30 @@ class TypeChecker(ExhaustivenessMixin):
 
     def _describe_call(self, call: FunctionCall) -> str:
         """Name what *call* calls, as written, for an effect origin."""
+        written = self._describe_written_collection(call, mutated_argument(call))
         if call._method_call:
-            return f"calling method '{call._method_call}'"
+            return f"calling method '{call._method_call}'{written}"
         callee = call.function
         if isinstance(callee, Identifier):
-            return f"calling '{callee.name}'"
+            return f"calling '{callee.name}'{written}"
         if isinstance(callee, FieldAccess) and isinstance(
             callee.target, (Identifier, TypeIdentifier)
         ):
             # A module-qualified call: `Util.shout(...)`.
             return f"calling '{callee.target.name}.{callee.field_name}'"
         return "calling a function value"
+
+    def _describe_written_collection(
+        self, write: FunctionCall | PipelineStage, collection: Expression | None
+    ) -> str:
+        """`` on 'v'``, for a mutating builtin's write into the name ``v``."""
+        if not isinstance(collection, Identifier):
+            return ""
+        entry = self._write_classifications.get(id(write))
+        captured = (
+            entry is not None and entry[0] is write and entry[1].locality == "captured"
+        )
+        return f" on {'captured variable ' if captured else ''}'{collection.name}'"
 
     def _describe_write(
         self, stmt: AssignStatement | FieldAssignStatement | IndexAssignStatement
@@ -4877,33 +4897,82 @@ class TypeChecker(ExhaustivenessMixin):
         return entry[1]
 
     def _set_write_classification(
-        self, stmt: Statement, classification: _WriteClassification | None
+        self,
+        write: Statement | FunctionCall | PipelineStage,
+        classification: _WriteClassification | None,
     ) -> None:
-        """Record (or, with None, forget) what a write statement's check found."""
+        """Record (or, with None, forget) what a write's check found."""
         if self._effect_inference_depth:
             return
         if classification is None:
-            self._write_classifications.pop(id(stmt), None)
+            self._write_classifications.pop(id(write), None)
         else:
-            self._write_classifications[id(stmt)] = (stmt, classification)
+            self._write_classifications[id(write)] = (write, classification)
+
+    def _classify_builtin_write(
+        self,
+        write: FunctionCall | PipelineStage,
+        collection: Expression | None,
+        env: TypeEnv,
+    ) -> None:
+        """Classify a mutating builtin's write into its *collection* argument.
+
+        Only a name can be owned. A path (``grid[0]``, ``box.items``) ends in a
+        collection some other storage holds, and anything else is unknown, so
+        both stay charged. A collection allocated in the argument itself is
+        gone after the call.
+        """
+        if isinstance(collection, Identifier):
+            classification = _WriteClassification(
+                root=collection.name,
+                locality=self._binding_locality(collection.name, env),
+                root_is_reference=True,
+            )
+        elif collection is not None and is_fresh_expression(collection):
+            classification = _WriteClassification(root=None, locality="unit-local")
+        else:
+            classification = _WriteClassification(root=None, locality="unresolved")
+        self._set_write_classification(write, classification)
+
+    def _charged_call_effects(
+        self,
+        write: FunctionCall | PipelineStage,
+        collection: Expression | None,
+        effects: frozenset[str],
+    ) -> frozenset[str]:
+        """*effects* without the ``mutation`` of a builtin write nobody can see.
+
+        *collection* is what a mutating builtin writes, None for other callees.
+        """
+        if (
+            collection is None
+            or "mutation" not in effects
+            or self._write_is_observable(write)
+        ):
+            return effects
+        return effects - {"mutation"}
 
     def _write_is_observable(
         self,
-        stmt: AssignStatement | FieldAssignStatement | IndexAssignStatement,
+        write: AssignStatement
+        | FieldAssignStatement
+        | IndexAssignStatement
+        | FunctionCall
+        | PipelineStage,
     ) -> bool:
         """Do masking rules L2 and L3 of proposal 0019 leave this write charged?
 
-        Reads only the classification the statement's check recorded. A write
+        Reads only the classification the write's check recorded. A write
         with none (its check stopped at an error, or never ran) is charged, and
         so is one whose root is captured or does not resolve.
         """
-        entry = self._write_classifications.get(id(stmt))
-        if entry is None or entry[0] is not stmt:
+        entry = self._write_classifications.get(id(write))
+        if entry is None or entry[0] is not write:
             return True
         classification = entry[1]
         if classification.locality != "unit-local":
             return True
-        if isinstance(stmt, AssignStatement):
+        if isinstance(write, AssignStatement):
             return False  # L2: the unit's own cell.
         if not classification.later_hops_are_values:
             return True  # L3: the write reaches a reference below the root.
@@ -5239,10 +5308,15 @@ class TypeChecker(ExhaustivenessMixin):
             return f"passing {passed} to {callee}"
         return f"passing {passed}"
 
-    def _describe_stage(self, stage: PipelineStage) -> str:
+    def _describe_stage(
+        self, stage: PipelineStage, piped: Expression | None = None
+    ) -> str:
         """Name what a pipeline stage calls, for an effect origin."""
         if isinstance(stage.function, Identifier):
-            return f"calling '{stage.function.name}'"
+            written = self._describe_written_collection(
+                stage, mutated_stage_argument(stage, piped)
+            )
+            return f"calling '{stage.function.name}'{written}"
         return "calling a pipeline stage"
 
     def _infer_expr_effects(self, expr: Expression, env: TypeEnv) -> set[str]:
@@ -5279,6 +5353,9 @@ class TypeChecker(ExhaustivenessMixin):
                         module_callee_type = mod_exports.get(callee.field_name)
                         if isinstance(module_callee_type, FuncType):
                             call_effects |= module_callee_type.effects
+            call_effects = self._charged_call_effects(
+                expr, mutated_argument(expr), call_effects
+            )
             effects |= call_effects
             if self._effect_origins is not None:
                 self._note_call_origin(expr, call_effects, env)
@@ -5308,17 +5385,21 @@ class TypeChecker(ExhaustivenessMixin):
 
         elif isinstance(expr, Pipeline):
             effects |= self._infer_expr_effects(expr.initial, env)
+            piped: Expression | None = expr.initial
             for stage in expr.stages:
                 effects |= self._infer_expr_effects(stage.function, env)
                 callee_type = stage._trait_method_type or self._check_expression(
                     stage.function, env
                 )
                 if isinstance(callee_type, FuncType):
-                    effects |= callee_type.effects
+                    stage_effects = self._charged_call_effects(
+                        stage, mutated_stage_argument(stage, piped), callee_type.effects
+                    )
+                    effects |= stage_effects
                     self._note_effect_origin(
-                        callee_type.effects,
+                        stage_effects,
                         stage.location,
-                        partial(self._describe_stage, stage),
+                        partial(self._describe_stage, stage, piped),
                     )
                     if callee_type.effect_polymorphic:
                         effects |= self._callback_expr_effects(expr.initial, env, stage)
@@ -5328,6 +5409,7 @@ class TypeChecker(ExhaustivenessMixin):
                             )
                 for stage_arg in stage.arguments:
                     effects |= self._infer_expr_effects(stage_arg, env)
+                piped = None
 
         elif isinstance(expr, ConstructorCall):
             for ctor_arg in expr.arguments:
@@ -8045,6 +8127,8 @@ class TypeChecker(ExhaustivenessMixin):
             expr._resolved_builtin_name = builtin_name
             if callee_env is env:
                 self._record_captured_binding(identifier_func.name, env)
+            if builtin_name in MUTATED_ARGUMENTS:
+                self._classify_builtin_write(expr, mutated_argument(expr), env)
 
         if builtin_name in TYPED_JSON_BUILTINS:
             assert identifier_func is not None
@@ -9368,6 +9452,13 @@ class TypeChecker(ExhaustivenessMixin):
             func_type = stage._trait_method_type or self._check_expression(
                 stage.function, env
             )
+            if (
+                isinstance(stage.function, Identifier)
+                and stage.function._resolved_builtin_name in MUTATED_ARGUMENTS
+            ):
+                self._classify_builtin_write(
+                    stage, mutated_stage_argument(stage, piped_value), env
+                )
             if self._already_reported(func_type):
                 for arg_expr in stage.arguments:
                     if not isinstance(arg_expr, PlaceholderExpr):

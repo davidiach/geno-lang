@@ -643,11 +643,12 @@ so leave them inferred or declare it:
   Builtins that only read or fill it are fine, called directly or as a
   pipeline stage: `array_to_list(counts)`, `counts |> array_to_list`.
 
-Mutating builtins (`vec_push`, `array_set`, `set_add`, `mutable_map_set`)
-add no effect in the current checker, even on a parameter. That is a known
-limitation, not the rule: declare `with mutation` on a function that changes
-a caller's collection through them, even when it also has a local loop
-counter (0.6 charged the counter; 0.7 does not).
+Mutating builtins (`vec_push`, `vec_set`, `vec_pop`, `array_set`,
+`array_fill`, `set_add`, `set_remove`, `mutable_map_set`,
+`mutable_map_delete`) follow the same rule, also as methods (`v.push(x)`): a
+`let v: Vec[Int] = vec_new()` the function fills itself needs no effect, and
+filling a parameter's collection carries `mutation`. So does every caller of
+such a helper, including `main`: `func main() -> Unit with io, mutation`.
 
 ## Prompting Patterns
 

@@ -369,13 +369,15 @@ an element of 'alias' at 5:5`). An E300 for a lambda whose effects the expected
 function type lacks names the site inside the lambda (`The lambda carries
 'mutation' from assigning captured variable 'total' at 4:9`).
 
-The current checker infers no effect for mutating builtins (`vec_push`,
-`array_set`, `set_add`, `mutable_map_set`), even on a parameter. That is a
-known limitation, not the rule, so declare `with mutation` on a function that
-changes a caller's collection through them. This matters more in 0.7: a
-function such as `fill(grid: Array[Int]) -> Unit` that loops with a local
-`var i` and calls `array_set(array: grid, ...)` was charged in 0.6 because of
-the counter, and is now inferred pure unless it declares the effect.
+Mutating builtins (`vec_push`, `array_set`, `set_add`, `mutable_map_set` and
+the others) follow the same rule: filling a collection the function allocated
+is not an effect, and changing a parameter's collection is a `mutation`, as in
+`fill(grid: Array[Int]) -> Unit` calling `array_set(array: grid, ...)`. The
+effect reaches every caller, so a `main` that passes its own `Vec` to such a
+helper declares `with io, mutation`. Geno 0.7.0 did not charge these builtins;
+`geno check --fix` adds the effect to a declared `with` list. A lambda that
+pushes onto a captured `Vec` cannot be passed to `map` or `filter`, which take
+pure functions: use a `for` loop.
 
 ## 14. A String That Was Meant to Be an F-String
 
