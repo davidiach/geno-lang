@@ -15,6 +15,7 @@ from datetime import datetime
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from analysis import ReportGenerator, ResultsAnalyzer
+from benchmark import load_all_problems
 
 
 def parse_args():
@@ -154,7 +155,7 @@ def main():
 
 def generate_demo_report():
     """Generate a demo report with placeholder data."""
-    return """# Geno Experiment Results (Demo)
+    return f"""# Geno Experiment Results (Demo)
 
 ## Overview
 
@@ -162,7 +163,7 @@ This is a demo report. Run the experiment with LLM integration to get real resul
 
 ## Experiment Design
 
-- **Problems**: 77 benchmark problems
+- **Problems**: {len(load_all_problems())} benchmark problems
 - **Languages**: Geno vs Python
 - **Metrics**: Pass rate, parse success, type check success, error distribution
 
