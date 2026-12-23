@@ -203,6 +203,8 @@ class ProjectGraph:
     application_modules: FrozenSet[str] = frozenset()
     # Old import name of a package (old_package_import_name) -> its import name
     import_aliases: Dict[str, str] = field(default_factory=dict)
+    # The targets that geno.toml declares, as it writes them
+    targets: List[str] = field(default_factory=list)
 
     @property
     def file_paths(self) -> List[Path]:
@@ -483,6 +485,7 @@ class ProjectGraph:
                 for old_name, import_name in import_aliases.items()
                 if old_name not in seen_modules
             },
+            targets=manifest.targets,
         )
 
 

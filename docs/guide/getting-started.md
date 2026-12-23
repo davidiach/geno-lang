@@ -58,8 +58,9 @@ for the named-argument and example rules.
 `geno run` invokes `main` in the entry module. The manifest's `entrypoint`
 selects a module. Without it, the entry module is the only module of the
 project that defines `main`, or the `init`, `update` and `render` of a browser
-app, or `Main` when several do and it is one of them. Every command uses the
-same rule. A `main` with parameters is an ordinary function in a module that
+app, or `Main` when several do and it is one of them. In a project with targets
+that do not include `browser`, only `main` counts. Every command uses the same
+rule. A `main` with parameters is an ordinary function in a module that
 another one of the project imports. If a module with exports imports the only
 module with a `main`, the project is a library and that `main` does not run,
 unless its module is `Main`. Selecting another function such as `cli_main` is

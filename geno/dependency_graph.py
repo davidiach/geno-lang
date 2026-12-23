@@ -435,15 +435,18 @@ class DependencyGraph:
         """The module that every command runs, bundles or compiles.
 
         The manifest's ``entrypoint``; else the only module of the project
-        itself that defines ``main`` or an app; else ``Main``, unless only
-        others define one. None when the project has none of them. A ``main`` or
-        ``init`` with parameters in a module that another one of the project
-        imports is an ordinary function (spec 4.1.1). So is the only one, outside
-        ``Main``, when a module with exports imports it: the project is a library."""
+        itself that defines ``main`` or, if it may target the browser, an app;
+        else ``Main``, unless only others define one. None when the project has
+        none of them. A ``main`` or ``init`` with parameters in a module that
+        another one of the project imports is an ordinary function (spec 4.1.1).
+        So is the only one, outside ``Main``, when a module with exports imports
+        it: the project is a library."""
         if self.project.entrypoint:
             return self.project.entrypoint
+        targets = self.project.targets
+        browser = not targets or "browser" in targets
         starts = {
-            name: find_start_function(self.parsed[name])
+            name: find_start_function(self.parsed[name], browser=browser)
             for name, resolved_file in self.file_map.items()
             if _is_application_file(resolved_file)
         }

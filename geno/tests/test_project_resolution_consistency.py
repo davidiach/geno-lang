@@ -2465,6 +2465,54 @@ def test_a_library_is_not_replaced_by_the_part_that_could_run(tmp_path, part):
         assert host.stdout == "1.5\n", host.stderr
 
 
+COUNTER = (
+    "export func init() -> Int\n    example () -> 0\n    return 0\nend func\n"
+    "export func update(x: Int) -> Int\n    example 0 -> 1\n    return x + 1\nend func\n"
+    "export func render(x: Int) -> Unit\n    print(x)\nend func\n"
+)
+
+
+@pytest.mark.parametrize("target", ["python-cli", "node-cli"])
+class TestAnAppLifecycleWithoutTheBrowser:
+    """`init`, `update` and `render` start nothing in a project for other targets."""
+
+    @pytest.fixture(autouse=True)
+    def counter(self, tmp_path, target):
+        (tmp_path / "geno.toml").write_text(f'target = "{target}"\n', encoding="utf-8")
+        (tmp_path / "Counter.geno").write_text(COUNTER, encoding="utf-8")
+
+    def test_a_library_keeps_its_entry_module(self, tmp_path):
+        (tmp_path / "Half.geno").write_text(
+            APP_MATH.replace("sqrt", "half"), encoding="utf-8"
+        )
+        output = str(tmp_path / "lib.mjs")
+        compiled = _run_cli(
+            "compile", str(tmp_path), "--target", "js", "--esm", "-o", output
+        )
+        assert compiled.returncode == 0, compiled.stderr
+        host = subprocess.run(
+            ["node", "-e", "import('./lib.mjs').then((m) => console.log(m.half(3.0)))"],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert host.stdout == "1.5\n", host.stderr
+
+    def test_the_module_with_main_runs(self, tmp_path):
+        (tmp_path / "App.geno").write_text(
+            "import Counter\nfunc main() -> Unit\n"
+            "    Counter.render(Counter.update(1))\nend func\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "CounterTest.geno").write_text(
+            'import Counter\ntest "init"\n    assert Counter.init() == 0\nend test\n',
+            encoding="utf-8",
+        )
+        for flags in ([], ["--unsafe"]):
+            assert _run_cli("run", *flags, str(tmp_path)).stdout == "2\n"
+
+
 class TestAnImportOfTheEntryModule:
     """A project may hold modules that import the one it runs, such as tests."""
 
