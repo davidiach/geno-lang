@@ -55,6 +55,45 @@ from .parser_base import REMOVED_THROW, ParseError, ParserBase
 from .parser_patterns import first_await
 from .tokens import SourceLocation, Token, TokenType, token_type_to_str
 
+# Tokens an expression can start with.
+_OPERAND_STARTS = frozenset(
+    {
+        TokenType.IDENTIFIER,
+        TokenType.TYPE_IDENTIFIER,
+        TokenType.INTEGER,
+        TokenType.FLOAT,
+        TokenType.STRING,
+        TokenType.FSTRING,
+        TokenType.TRUE,
+        TokenType.FALSE,
+        TokenType.LPAREN,
+        TokenType.LBRACKET,
+        TokenType.LBRACE,
+        TokenType.MINUS,
+        TokenType.TILDE,
+        TokenType.IF,
+        TokenType.MATCH,
+        TokenType.FN,
+        TokenType.AWAIT,
+    }
+)
+
+_OPENING_BRACKETS = frozenset({TokenType.LPAREN, TokenType.LBRACKET, TokenType.LBRACE})
+_CLOSING_BRACKETS = frozenset({TokenType.RPAREN, TokenType.RBRACKET, TokenType.RBRACE})
+# The keyword a block's condition or value follows, and what ends one.
+_HEADER_KEYWORDS = frozenset(
+    {TokenType.IF, TokenType.WHILE, TokenType.FOR, TokenType.MATCH}
+)
+_BLOCK_OPENERS = frozenset(
+    {TokenType.THEN, TokenType.DO, TokenType.WITH, TokenType.LBRACE}
+)
+_HEADER_ENDS = _BLOCK_OPENERS | {
+    TokenType.ELSE,
+    TokenType.ARROW,
+    TokenType.RETURN,
+    TokenType.END,
+}
+
 
 def _format_spec_start(expr_text: str) -> int | None:
     """Where an interpolation's format spec starts, or None without one.
@@ -636,7 +675,9 @@ class ExpressionParserMixin(ParserBase):
             tokens = lexer.tokenize()
         except LexerError as e:
             raise ParseError(
-                f"Invalid expression in f-string: {e.message}", e.location
+                f"Invalid expression in f-string: {e.message}",
+                e.location,
+                fixes=e.fixes,
             ) from e
         # Import here to avoid circular import; at runtime the final Parser class exists.
         from .parser import Parser
@@ -652,6 +693,9 @@ class ExpressionParserMixin(ParserBase):
             expr = sub_parser._parse_expression()
         except ParseError as e:
             raise ParseError(e.message, e.location, e.error_code, e.fixes) from e
+        finally:
+            for error in sub_parser.errors:
+                self._record_error(error)
         if not sub_parser._check(TokenType.EOF):
             current = sub_parser._current()
             raise ParseError(
@@ -832,6 +876,7 @@ class ExpressionParserMixin(ParserBase):
             if (
                 self._current_type is TokenType.LBRACE
                 and self._current().location.line == location.line
+                and not self._brace_opens_block()
             ):
                 self._reject_struct_literal(name_token)
             if self._current_type is TokenType.LPAREN:
@@ -1048,20 +1093,28 @@ class ExpressionParserMixin(ParserBase):
                 self._expect(TokenType.RPAREN)
                 return first
 
-        current = self._current()
-        previous = self.tokens[self.pos - 1] if self.pos > 0 else None
-        if (
-            current.type is TokenType.PLUS
-            and previous is not None
-            and previous.type is TokenType.PLUS
-            and previous.location.line == current.location.line
-            and previous.location.column + 1 == current.location.column
-        ):
+        infix = self.pos > 0 and self._at_double_plus(-1)
+        if infix or self._at_double_plus(0):
+            operator = self._peek(-1 if infix else 0).location
+            operand = self._peek(1)
+            # At the start or end of its line it may be `++i` or `i++`.
+            if (
+                infix
+                and self._peek(-2).location.line == operator.line
+                and operand.type in _OPERAND_STARTS
+                and operand.location.line == operator.line
+            ):
+                raise ParseError(
+                    "Geno concatenates with '+'; '++' is not an operator",
+                    operator,
+                    ErrorCode.PARSE_INVALID_SYNTAX,
+                    (replace_fix(operator, "++", "+"),),
+                )
             raise ParseError(
-                "Geno concatenates with '+'; '++' is not an operator",
-                previous.location,
+                "Geno has no '++': add 1 in a statement of its own, i += 1, or "
+                "concatenate with '+'",
+                operator,
                 ErrorCode.PARSE_INVALID_SYNTAX,
-                (replace_fix(previous.location, "++", "+"),),
             )
         raise self._error(
             f"Expected expression (e.g., a value, variable, or function call), "
@@ -1132,6 +1185,47 @@ class ExpressionParserMixin(ParserBase):
             ErrorCode.PARSE_INVALID_SYNTAX,
             self._rewrite_fix("Write it with 'with (...)'", open_location, close, text),
         )
+
+    def _brace_opens_block(self) -> bool:
+        """The ``{`` after a type name opens the block of ``if x == Done {``.
+
+        That is, it ends the condition or value of an `if`, `while`, `for` or
+        `match`, outside brackets. ``{ field: value`` and ``{ ..base`` start no
+        block, and neither does a ``{`` whose ``}`` the block's opening follows.
+        """
+        first, second = self._peek(1).type, self._peek(2).type
+        if (first is TokenType.IDENTIFIER and second is TokenType.COLON) or (
+            first is TokenType.DOT and second is TokenType.DOT
+        ):
+            return False
+        depth = 0
+        for index in range(self.pos, self._tokens_len):
+            kind = self.tokens[index].type
+            if kind is TokenType.LBRACE:
+                depth += 1
+            elif kind is TokenType.RBRACE:
+                depth -= 1
+                if depth == 0:
+                    if self.tokens[index + 1].type in _BLOCK_OPENERS:
+                        return False
+                    break
+        depth = 0
+        for index in range(self.pos - 1, -1, -1):
+            kind = self.tokens[index].type
+            if kind in _CLOSING_BRACKETS:
+                depth += 1
+            elif kind in _OPENING_BRACKETS:
+                depth -= 1
+                if depth < 0:
+                    return False
+            elif depth == 0:
+                if kind in _HEADER_KEYWORDS:
+                    return index == 0 or self.tokens[index - 1].type is not (
+                        TokenType.END
+                    )
+                if kind in _HEADER_ENDS:
+                    return False
+        return False
 
     def _reject_struct_literal(self, name: Token) -> NoReturn:
         """``Point { x: 1, y: 2 }`` (Rust, Swift) builds a record; Geno calls

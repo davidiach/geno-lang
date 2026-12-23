@@ -61,6 +61,18 @@ _ONE_WORD_VALUES = frozenset(
     }
 )
 
+# What can follow a statement on its line.
+_STATEMENT_ENDS = frozenset(
+    {
+        TokenType.EOF,
+        TokenType.SEMICOLON,
+        TokenType.END,
+        TokenType.ELSE,
+        TokenType.BAR,
+        TokenType.RBRACE,
+    }
+)
+
 
 class StatementParserMixin(ParserBase):
     """Mixin providing statement parsing methods for the Parser."""
@@ -644,9 +656,51 @@ class StatementParserMixin(ParserBase):
         self._expect(TokenType.CONTINUE)
         return ContinueStatement(location=location)
 
+    def _reject_increment(self) -> None:
+        """``i++`` or ``++i`` as a statement (C, JavaScript): Geno writes ``i += 1``."""
+        first = self._current()
+        postfix = first.type is TokenType.IDENTIFIER
+        plus = 1 if postfix else 0
+        if not self._at_double_plus(plus):
+            return
+        name = first if postfix else self._peek(2)
+        last = self._peek(2) if postfix else name
+        following = self._peek(3)
+        if (
+            name.type is not TokenType.IDENTIFIER
+            or last.location.line != first.location.line
+            or not (
+                following.location.line > last.location.line
+                or following.type in _STATEMENT_ENDS
+            )
+        ):
+            return
+        end = self._token_end(last)
+        text = f"{name.value} += 1"
+        raise ParseError(
+            f"Geno has no '++': write {text}",
+            self._peek(plus).location,
+            ErrorCode.PARSE_INVALID_SYNTAX,
+            (
+                Fix(
+                    f"Write '{text}'",
+                    (
+                        TextEdit(
+                            first.location.line,
+                            first.location.column,
+                            end.line,
+                            end.column,
+                            text,
+                        ),
+                    ),
+                ),
+            ),
+        )
+
     def _parse_expression_statement(self) -> Statement:
         """Parse an expression statement, or a compound assignment ``x += v``."""
-        location = self._current().location
+        self._reject_increment()
+        location = self._token_start(self._current())
         expr = self._parse_expression()
         operator = self._compound_assign_operator()
         if operator is not None:

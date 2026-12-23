@@ -639,6 +639,15 @@ class ParserBase:
         )
 
     @staticmethod
+    def _token_start(token: Token) -> SourceLocation:
+        """Where a token's text starts: an f-string is located at its quote,
+        after the ``f``."""
+        location = token.location
+        if token.type is not TokenType.FSTRING:
+            return location
+        return SourceLocation(location.line, location.column - 1, location.filename)
+
+    @staticmethod
     def _token_end(token: Token) -> SourceLocation:
         """Where a name's or a one-character token's text ends."""
         location = token.location
@@ -907,6 +916,16 @@ class ParserBase:
                         TokenType.COLON,
                     )
             offset += 1
+
+    def _at_double_plus(self, offset: int) -> bool:
+        """``++``, two tokens in Geno, starts ``offset`` tokens ahead."""
+        plus, second = self._peek(offset), self._peek(offset + 1)
+        return (
+            plus.type is TokenType.PLUS
+            and second.type is TokenType.PLUS
+            and plus.location.line == second.location.line
+            and plus.location.column + 1 == second.location.column
+        )
 
     def _reject_diamond_operator(self, less: Token) -> None:
         """``a <> b`` (SQL, Pascal, BASIC): Geno writes ``a != b``."""

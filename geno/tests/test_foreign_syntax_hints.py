@@ -340,6 +340,108 @@ def test_braced_blocks_are_rewritten_to_end_keywords() -> None:
     assert result.source.rstrip().endswith("end func")
 
 
+_VARIANTS = """\
+type State = Ready | Done | At(x: Int)
+
+func f(s: State, o: Option[Int], n: Int) -> Int
+    example Done, None, 1 -> 1
+    var count = 0
+    {body}
+    return count
+end func
+"""
+
+
+@pytest.mark.parametrize(
+    ("header", "fixed"),
+    [
+        ("if s == Done {", "if s == Done then"),
+        ("if o == None {", "if o == None then"),
+        ("if n > 0 and\n        s != Ready {", "if n > 0 and\n        s != Ready then"),
+        ("while count < 1 and s == Done {", "while count < 1 and s == Done do"),
+        # A record literal in the header still becomes a constructor call.
+        ("if s == At { x: 1 } {", "if s == At(x: 1) then"),
+        ("if s == At { x = 1 } then", "if s == At(x: 1) then"),
+        ("if [s].contains(At { x = 1 }) {", "if [s].contains(At(x: 1)) then"),
+    ],
+)
+def test_a_brace_after_a_variant_opens_the_block(header: str, fixed: str) -> None:
+    body = f"{header}\n        count = 1\n    }}"
+    result = geno.fix(_VARIANTS.replace("{body}", body))
+    assert result.check.ok, result.source
+    assert f"    {fixed}\n        count = 1\n    end " in result.source
+
+
+@pytest.mark.parametrize(
+    ("body", "fixed"),
+    [
+        ("n++", "n += 1"),
+        ("n ++  // next", "n += 1  // next"),
+        ("n++;", "n += 1"),
+        ("if n > 0 then n++ end if", "if n > 0 then n += 1 end if"),
+        ("if n > 0 then\n        ++n\n    end if", "if n > 0 then\n        n += 1\n"),
+        # No fix: `+` alone would read the next line, or drop the increment.
+        ("++n", None),
+        ("print(n++)", None),
+        ("print(++n)", None),
+        ("xs[0]++", None),
+        ("let m = n++", None),
+    ],
+)
+def test_an_increment_never_becomes_an_addition(body: str, fixed) -> None:
+    source = (
+        "func main() -> Unit\n    let xs = array_new(1, 0)\n    var n = 0\n"
+        f"    {body}\n    print(n)\nend func\n"
+    )
+    assert "Geno has no '++'" in _first(source).message
+    result = geno.fix(source)
+    if fixed is None:
+        assert result.source == source
+    else:
+        assert result.check.ok, result.source
+        assert f"    {fixed}" in result.source
+
+
+@pytest.mark.parametrize(
+    ("literal", "fixed"),
+    [
+        ("f'v {m[\"a\"]}'", 'f"v {m["a"]}"'),
+        ("f'{{x}} {name}'", 'f"{"{"}x} {name}"'),
+        ("f'say \"{name}\"'", 'f"say \\"{name}\\""'),
+        ("'{\"a\"} {name}'", '"{\\"a\\"} {name}"'),
+        ('`v ${m["a"]}`', 'f"v {m["a"]}"'),
+        ("`${m['a']}`", 'f"{m["a"]}"'),
+        ("`{name} is ${name}`", 'f"{"{"}name} is {name}"'),
+        ('`{"id": ${name}}`', 'f"{"{"}\\"id\\": {name}}"'),
+        # Not split into text and expressions with certainty: no fix.
+        ("`${`x`}`", None),
+        ("`\\${name}`", None),
+        ('`${ {"a": 1}["a"] }`', None),
+        ("f'{m['a']}'", None),
+        ("tag`x`", None),
+    ],
+)
+def test_a_foreign_quote_keeps_its_expressions_and_braces(literal: str, fixed) -> None:
+    source = (
+        'func main() -> Unit\n    let m = {"a": 1}\n    let name = "Al"\n'
+        f"    print({literal})\nend func\n"
+    )
+    result = geno.fix(source)
+    if fixed is None:
+        assert result.source == source
+    else:
+        assert result.check.ok, result.source
+        assert f"    print({fixed})\n" in result.source
+
+
+def test_a_literal_brace_prints_as_the_template_did() -> None:
+    source = (
+        'func main() -> String\n    let name = "Al"\n    return `{name} is ${name}`\n'
+        "end func\n"
+    )
+    assert geno.run(geno.fix(source).source).value == "{name} is Al"
+
+
 @pytest.mark.parametrize(
     ("body", "message", "title"),
     [
