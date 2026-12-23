@@ -1470,12 +1470,23 @@ class TestFullStdoutDevice:
     def test_a_full_device_is_reported_once(self, tmp_path, command, buffered):
         app = tmp_path / "app.geno"
         app.write_text(self._SOURCE)
+        self._assert_reported([*command, str(app)], buffered)
+
+    @pytest.mark.parametrize("buffered", [True, False], ids=["buffered", "unbuffered"])
+    @pytest.mark.parametrize(
+        "args", [["--version"], ["--help"], ["constrain", "--help"]], ids=" ".join
+    )
+    def test_help_and_version_report_a_full_device(self, args, buffered):
+        self._assert_reported(args, buffered)
+
+    @staticmethod
+    def _assert_reported(args, buffered):
         env = {k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"}
         if not buffered:
             env["PYTHONUNBUFFERED"] = "1"
         with open("/dev/full", "wb") as full:
             result = subprocess.run(
-                [sys.executable, "-m", "geno", *command, str(app)],
+                [sys.executable, "-m", "geno", *args],
                 stdout=full,
                 stderr=subprocess.PIPE,
                 env=env,

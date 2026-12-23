@@ -176,11 +176,22 @@ def _positive_float_arg(value: str) -> float:
     return parsed
 
 
+class _ArgumentParser(argparse.ArgumentParser):
+    """A parser whose ``--help`` and ``--version`` can fail as commands do."""
+
+    def _print_message(self, message: str, file: Any = None) -> None:
+        # argparse ignores an error in writing it, as on unbuffered stdout.
+        if file is not None and file is sys.stdout:
+            file.write(message)
+        else:
+            super()._print_message(message, file)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the Geno command-line parser without executing a command."""
     from . import __version__
 
-    parser = argparse.ArgumentParser(
+    parser = _ArgumentParser(
         description="Geno - LLM-Native Programming Language", prog="geno"
     )
     parser.add_argument(
