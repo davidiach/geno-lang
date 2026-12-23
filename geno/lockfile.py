@@ -17,6 +17,8 @@ from typing import Any, Dict
 
 from .manifest import (
     _read_bounded_regular_text,
+    _serialize_toml_key,
+    _toml_escape,
     atomic_write_text,
     validate_dependency_name,
 )
@@ -172,21 +174,6 @@ def parse_lockfile(path: Path) -> Lockfile:
         )
 
     return Lockfile(dependencies=deps)
-
-
-def _toml_escape(value: str) -> str:
-    """Escape a string for use in a TOML quoted value."""
-    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
-
-
-_BARE_TOML_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
-
-
-def _serialize_toml_key(key: str) -> str:
-    """Serialize a TOML key, quoting it when required."""
-    if _BARE_TOML_KEY_RE.fullmatch(key):
-        return key
-    return f'"{_toml_escape(key)}"'
 
 
 def save_lockfile(lockfile: Lockfile, path: Path) -> None:

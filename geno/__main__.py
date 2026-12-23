@@ -134,6 +134,17 @@ def _non_negative_int_arg(value: str) -> int:
     return parsed
 
 
+def _port_arg(value: str) -> int:
+    message = "must be a port number from 0 to 65535"
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(message) from exc
+    if not 0 <= parsed <= 65535:
+        raise argparse.ArgumentTypeError(message)
+    return parsed
+
+
 def _allow_env_name_arg(value: str) -> str:
     problem = isolated_env_name_error(value)
     if problem is not None:
@@ -479,7 +490,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--watch",
         "-w",
         action="store_true",
-        help="Re-run tests on file changes",
+        help="Re-run tests on file changes (not with --json)",
     )
     test_parser.add_argument(
         "--properties",
@@ -585,7 +596,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--tcp", action="store_true", help="Use TCP instead of stdio"
     )
     lsp_parser.add_argument(
-        "--port", type=int, default=2087, help="TCP port (default: 2087)"
+        "--port", type=_port_arg, default=2087, help="TCP port (default: 2087)"
     )
 
     # MCP server command
@@ -643,7 +654,11 @@ def build_parser() -> argparse.ArgumentParser:
         "path", nargs="?", default=".", help="File or directory (default: .)"
     )
     dev_parser.add_argument(
-        "--port", "-p", type=int, default=3000, help="Server port (default: 3000)"
+        "--port",
+        "-p",
+        type=_port_arg,
+        default=3000,
+        help="Server port (default: 3000)",
     )
     dev_parser.add_argument(
         "--width", type=int, default=800, help="Canvas width (default: 800)"
@@ -682,7 +697,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     serve_parser.add_argument("--host", default="127.0.0.1")
-    serve_parser.add_argument("--port", type=int, default=8000)
+    serve_parser.add_argument("--port", type=_port_arg, default=8000)
     serve_parser.add_argument(
         "--service", default=os.getenv("GENO_SERVICE", "geno-api")
     )

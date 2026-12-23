@@ -1195,7 +1195,7 @@ def run_path(path: str, config: RunConfig | None = None) -> RunResult:
             ),
         )
     except (
-        FileNotFoundError,
+        OSError,
         DependencyGraphError,
         ProjectGraphError,
         ProjectResolutionError,
@@ -1571,7 +1571,7 @@ def check_path(
             timing=timing,
         )
     except (
-        FileNotFoundError,
+        OSError,
         DependencyGraphError,
         ProjectGraphError,
         ProjectResolutionError,

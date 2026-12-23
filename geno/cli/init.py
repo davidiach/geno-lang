@@ -12,7 +12,8 @@ def init_project(name: str, template: str = "minimal"):
 
     is_current_directory = name == "."
     if (
-        ("/" in name and not is_current_directory)
+        not name.strip()
+        or ("/" in name and not is_current_directory)
         or "\\" in name
         or (name.startswith(".") and not is_current_directory)
         or name.startswith("~")

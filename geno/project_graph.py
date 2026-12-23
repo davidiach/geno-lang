@@ -53,6 +53,11 @@ def _validated_module_name(name: str, *, source: str) -> str:
     return name
 
 
+def _source_files_in(directory: Path) -> List[Path]:
+    """The ``.geno`` files of *directory*; a folder may end in ``.geno`` too."""
+    return sorted(path for path in directory.glob("*.geno") if path.is_file())
+
+
 def _file_entry_to_path(root: Path, file_name: str) -> Path:
     """Resolve a manifest file entry to its candidate ``.geno`` path."""
     if not file_name.endswith(".geno"):
@@ -147,7 +152,7 @@ class ProjectGraph:
                 )
             if start_path.is_dir():
                 # Look for .geno files in the directory
-                geno_files = sorted(start_path.glob("*.geno"))
+                geno_files = _source_files_in(start_path)
                 if geno_files:
                     files = []
                     for geno_file in geno_files:
@@ -195,7 +200,7 @@ class ProjectGraph:
                     raise ProjectGraphError(
                         f"File '{file_name}' escapes the project root"
                     )
-                if not file_path.exists():
+                if not file_path.is_file():
                     raise ProjectGraphError(
                         f"File '{file_name}' declared in geno.toml not found "
                         f"at {file_path}"
@@ -208,7 +213,7 @@ class ProjectGraph:
                 )
         else:
             # No explicit files: discover all .geno files in root
-            for geno_file in sorted(root.glob("*.geno")):
+            for geno_file in _source_files_in(root):
                 resolved = _resolve_contained_path(geno_file, root)
                 if resolved is None:
                     raise ProjectGraphError(
@@ -277,7 +282,7 @@ class ProjectGraph:
                             f"Dependency '{dep_name}' file '{file_name}' escapes "
                             "the package root"
                         )
-                    if not file_path.exists():
+                    if not file_path.is_file():
                         raise ProjectGraphError(
                             f"File '{file_name}' declared in dependency "
                             f"'{dep_name}' geno.toml not found at {file_path}"
@@ -302,7 +307,7 @@ class ProjectGraph:
                     registered_paths.add(resolved_file)
 
             # Pull in sibling .geno files so intra-dependency imports resolve
-            for sibling in sorted(resolved_dep_dir.glob("*.geno")):
+            for sibling in _source_files_in(resolved_dep_dir):
                 if sibling.stem not in registered_stems:
                     resolved_sibling = _resolve_contained_path(
                         sibling, resolved_dep_dir
@@ -412,7 +417,7 @@ def _resolve_dependency_entry(
         ("default entrypoint", dep_dir / f"{pascal_name}.geno"),
         ("package-name entrypoint", dep_dir / f"{dep_name}.geno"),
     ):
-        if candidate.exists():
+        if candidate.is_file():
             resolved = _resolve_contained_path(candidate, dep_root)
             if resolved is not None:
                 return resolved
@@ -433,7 +438,7 @@ def _resolve_dependency_entry(
                 dep_manifest.entrypoint,
             )
             return None
-        if candidate.exists():
+        if candidate.is_file():
             return resolved
 
     return None
