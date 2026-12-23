@@ -56,7 +56,7 @@ def test_compile_project_rejects_unsafe_module_name(module_name):
     graph = SimpleNamespace(
         parsed={module_name: program},
         sorted_modules=[module_name],
-        entry_module=module_name,
+        start_module=module_name,
     )
 
     with pytest.raises(JSCompileError, match=r"module name|reserved keyword"):

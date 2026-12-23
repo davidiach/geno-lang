@@ -59,7 +59,7 @@ def test_imported_function_cannot_alias_a_module_constant(compiler_type, error_t
             ),
         },
         sorted_modules=["Lib", "App"],
-        entry_module="App",
+        start_module="App",
     )
     with pytest.raises(error_type, match=r"[Mm]odule constant.*conflicts"):
         compiler_type().compile_project(graph)
