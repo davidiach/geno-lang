@@ -1697,6 +1697,24 @@ class TestProjectMode:
         assert result.counterexample is not None
         assert result.counterexample.arguments == "Sq(0, Inner(Leaf(0)))"
 
+    def test_an_absent_option_does_not_shift_the_constructors_after_it(self, tmp_path):
+        """``None`` parses as a constructor call without arguments."""
+        from geno.test_runner import run_test_suite
+
+        main = tmp_path / "Main.geno"
+        main.write_text(
+            "type Row = Row(note: Option[Int])\n"
+            "func two_rows(rows: List[Row]) -> Bool\n"
+            "    requires length(rows) == 2\n"
+            "    ensures result\n"
+            "    example [Row(None), Row(None)] -> true\n"
+            "    return length(rows) == 2\n"
+            "end func\n"
+        )
+        [result] = run_test_suite([main], properties=PropertyConfig()).property_results
+
+        assert (result.status, result.note, result.trials_run) == ("passed", None, 100)
+
     def test_a_field_whose_type_is_not_imported_is_generated(self, tmp_path):
         from geno.project_resolution import resolve_project_context
 

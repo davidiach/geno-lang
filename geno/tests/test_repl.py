@@ -567,6 +567,8 @@ class TestReplBlockCompletion:
             'test "works"\nassert true\nend test',
             'impl Show for Int\nfunc show(x: Int) -> String\nreturn "ok"\nend func\nend impl',
             "let xs = [x for x: Int in [1, 2] if x > 0]",
+            # A syntax error that no later line can mend.
+            "[if x > 1 then x else 0 for x in [1, 2]]",
         ],
     )
     def test_complete_blocks_and_literals_return_input(self, source):

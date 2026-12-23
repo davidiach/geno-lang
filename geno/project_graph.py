@@ -54,8 +54,10 @@ def _validated_module_name(name: str, *, source: str) -> str:
 
 
 def _source_files_in(directory: Path) -> List[Path]:
-    """The ``.geno`` files of *directory*; a folder may end in ``.geno`` too."""
-    return sorted(path for path in directory.glob("*.geno") if path.is_file())
+    """The ``.geno`` files of *directory*; a folder may end in ``.geno`` too.
+
+    A dangling link is kept, so that it is reported and not passed over."""
+    return sorted(path for path in directory.glob("*.geno") if not path.is_dir())
 
 
 def _file_entry_to_path(root: Path, file_name: str) -> Path:

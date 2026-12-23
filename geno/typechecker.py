@@ -2779,10 +2779,10 @@ class TypeChecker(ExhaustivenessMixin):
             if name in src.ambiguous_functions:
                 ambiguous_functions[exported] = src.ambiguous_functions[name]
             elif known != origin:
-                ambiguous_functions[exported] = (
-                    *ambiguous_functions.get(exported, (first,)),
-                    (source, name),
-                )
+                sources = ambiguous_functions.get(exported, (first,))
+                if (source, name) not in sources:
+                    sources = (*sources, (source, name))
+                ambiguous_functions[exported] = sources
 
         module_type_defs = [
             defn for defn in program.definitions if isinstance(defn, TypeDef)

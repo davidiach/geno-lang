@@ -745,7 +745,8 @@ def discover_files(target: Path) -> List[Path]:
         if target.suffix in {".geno", ".gen"}:
             return [target]
         return []
-    return sorted(path for path in target.rglob("*.geno") if path.is_file())
+    # A folder may end in .geno too. A dangling link is kept: reading it reports it.
+    return sorted(path for path in target.rglob("*.geno") if not path.is_dir())
 
 
 def _suite_property_config(
