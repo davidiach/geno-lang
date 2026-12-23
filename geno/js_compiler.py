@@ -1495,7 +1495,7 @@ class JSCompiler(BaseCompiler):
             ),
             examples=self.test_cases is not None,
         )
-        if self._shares_trait_names(dep_graph.parsed.values()):
+        if self._needs_impl_table(dep_graph.parsed.values()):
             self._shared_impl_table = self._fresh_temp()
             self._writeln(f"const {self._shared_impl_table} = new Map();")
         self._scoped_type_defs = _type_defs_by_scope(dep_graph.parsed.values())

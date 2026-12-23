@@ -38,10 +38,10 @@ def _geno(*args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def _stop(picked: str, names: str, example: str) -> str:
+def _stop(picked: str, names: str, example: str, manifest: str = "geno.toml") -> str:
     return (
         f"No `entrypoint` is set, so Geno picked {picked}, but {names} can start; a "
-        "later release will stop and ask. Choose one in geno.toml, for example "
+        f"later release will stop and ask. Choose one in {manifest}, for example "
         f'`entrypoint = "{example}"`.'
     )
 
@@ -80,6 +80,8 @@ ORDINARY_MAIN = (
         pytest.param({"Lib": HELPER, "ZTests": TESTS}, id="a tested library"),
         pytest.param({"Lib": HELPER, "Main": TESTS}, id="tests in Main"),
         pytest.param({"Lib": ORDINARY_MAIN, "Use": "import Lib\n" + HELPER}, id="an ordinary main"),
+        pytest.param({"App": MAIN, "ZTests": "import App\n" + HELPER.removeprefix("export ") + TESTS.split("\n", 1)[1]}, id="a tested main"),
+        pytest.param({"Main": MAIN, "Use": "import Main\n" + HELPER}, id="an imported Main"),
         pytest.param({"Model": "export func init() -> Int\n    return 1\nend func\n", "View": HELPER}, id="part of an app"),
     ],
 )  # fmt: skip
@@ -118,6 +120,11 @@ def test_a_project_with_a_clear_choice_or_nothing_to_start_has_no_notice(
             _change("Use", "Tool"),
             id="an imported main",
         ),
+        pytest.param(
+            {"App": ORDINARY_MAIN, "Tool": MAIN, "Zlib": HELPER},
+            _change("Zlib", "Tool"),
+            id="a main that takes an argument",
+        ),
     ],
 )  # fmt: skip
 def test_the_notice_says_what_will_change_and_its_advice_works(
@@ -127,7 +134,7 @@ def test_the_notice_says_what_will_change_and_its_advice_works(
     assert _deprecations(root) == [notice]
     before = _run(root)
     for name, text in files.items():
-        if text is HELPER:
+        if text in (HELPER, ORDINARY_MAIN):
             continue
         _project(root, {}, f'entrypoint = "{name}"\n')
         assert _deprecations(root) == []
@@ -165,9 +172,11 @@ def test_every_command_that_starts_a_module_warns(tmp_path: Path) -> None:
 
 def test_bundle_warns_when_it_falls_back_to_main(tmp_path: Path) -> None:
     root = _project(tmp_path, {"App": MAIN, "Main": HELPER, "Zed": MAIN})
-    result = _geno("bundle", "--config", str(root / "geno.toml"))
+    (root / "geno.toml").rename(root / "prod.toml")
+    result = _geno("bundle", "--config", str(root / "prod.toml"))
     assert json.loads(result.stdout)["entrypoint"] == "Main"
-    assert result.stderr == f"Warning: {_stop('Main', 'App and Zed', 'App')}\n"
+    notice = _stop("Main", "App and Zed", "App", "prod.toml")
+    assert result.stderr == f"Warning: {notice}\n"
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="closes standard error in sh")

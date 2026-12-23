@@ -51,7 +51,14 @@ from typing import (
     Sequence,
 )
 
-from .ast_nodes import ConstructorCall, Expression, FunctionDef, ImplDef, Program
+from .ast_nodes import (
+    ConstructorCall,
+    Expression,
+    FunctionDef,
+    ImplDef,
+    Program,
+    TypeIdentifier,
+)
 from .builtins import _format_string_literal
 from .execution_limits import (
     DEFAULT_PROPERTY_SEED,
@@ -387,24 +394,25 @@ def _resolve_constructors(expression: Expression, sample: Sample) -> None:
     they came from: the module may not import a type, or have its own type or
     constructor of the same name.
 
-    Only a constructor with arguments needs it: ``None`` parses as a call without
-    any, and every other bare constructor as a ``TypeIdentifier``."""
-    calls = sorted(
+    ``None`` is the only one without: it parses as a call without arguments, and
+    every other bare constructor as a ``TypeIdentifier``."""
+    constructors = sorted(
         (
             node
             for node in _walk(expression)
-            if isinstance(node, ConstructorCall) and node.arguments
+            if isinstance(node, TypeIdentifier)
+            or (isinstance(node, ConstructorCall) and node.arguments)
         ),
-        key=lambda call: call.location.column,
+        key=lambda node: node.location.column,
     )
     pending = [sample]
-    ordered = iter(calls)
+    ordered = iter(constructors)
     while pending:
         current = pending.pop()
-        if current.kind == "ctor" and current.items:
-            call = next(ordered)
+        if current.kind == "ctor" and (current.items or current.name != "None"):
+            node = next(ordered)
             if isinstance(current.type_, UserType):
-                call._constructor_scope = current.type_.definition_scope
+                node._constructor_scope = current.type_.definition_scope
         pending.extend(reversed(current.items))
 
 

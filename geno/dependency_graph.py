@@ -496,26 +496,33 @@ class DependencyGraph:
         ]
         return (own_modules or self.sorted_modules)[-1]
 
-    def start_notice(self, picked: str) -> str | None:
+    def start_notice(self, picked: str, manifest: str = "geno.toml") -> str | None:
         """The warning for a project that proposal 0032 will treat differently.
 
-        *picked* is the module that the command starts now. A later release
-        starts the only module that can, or stops when several can and none is
-        ``Main``. A project in which none can is a library, and stays as is."""
-        starts = [name for name, start in self._start_functions.items() if start]
-        if self.entry_module is not None or not starts:
+        *picked* is the module that the command starts now, and *manifest* the
+        name of the file it reads. A later release starts the only module that
+        can, or stops when several can and none is ``Main``. A project in which
+        none can is a library, and stays as is."""
+        starts = [
+            name
+            for name, start in self._start_functions.items()
+            if start and not start.params
+        ]
+        if self.project.entrypoint or not starts:
+            return None
+        if "Main" in starts or starts == [picked]:
             return None
         notice = f"No `entrypoint` is set, so Geno picked {picked}"
         if len(starts) == 1:
             return (
                 f"{notice}; a later release will pick {starts[0]}, the only module "
-                "that can start. Set `entrypoint` in geno.toml to choose."
+                f"that can start. Set `entrypoint` in {manifest} to choose."
             )
         names = starts if len(starts) < 5 else [*starts[:3], f"{len(starts) - 3} more"]
         example = picked if picked in starts else starts[0]
         return (
             f"{notice}, but {', '.join(names[:-1])} and {names[-1]} can start; a later "
-            "release will stop and ask. Choose one in geno.toml, for example "
+            f"release will stop and ask. Choose one in {manifest}, for example "
             f'`entrypoint = "{example}"`.'
         )
 

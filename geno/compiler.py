@@ -1287,7 +1287,7 @@ class Compiler(BaseCompiler, ASTVisitor):
         )
         self._copy_elision_plan = CopyElisionPlan.analyze(dep_graph.parsed.values())
         main_defn = None
-        if self._shares_trait_names(dep_graph.parsed.values()):
+        if self._needs_impl_table(dep_graph.parsed.values()):
             self._shared_impl_table = self._fresh_temp()
             self._writeln(f"{self._shared_impl_table} = {{}}")
         self._module_names = resolve_module_names(

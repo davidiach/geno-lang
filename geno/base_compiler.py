@@ -1809,15 +1809,22 @@ class BaseCompiler(ABC):
         self._module_function_names = function_names
 
     @staticmethod
-    def _shares_trait_names(programs: Iterable[Program]) -> bool:
-        """Whether two of a project's modules declare a trait of one name."""
-        names = [
-            defn.name
-            for program in programs
-            for defn in program.definitions
-            if isinstance(defn, TraitDef)
+    def _needs_impl_table(programs: Iterable[Program]) -> bool:
+        """Whether a project has impls that names alone don't tell apart.
+
+        Two of its modules declare a trait of one name, or types that have a
+        constructor of one name."""
+        definitions = [defn for program in programs for defn in program.definitions]
+        traits = [defn.name for defn in definitions if isinstance(defn, TraitDef)]
+        constructors = [
+            variant.name
+            for defn in definitions
+            if isinstance(defn, TypeDef)
+            for variant in defn.variants
         ]
-        return len(set(names)) < len(names)
+        return any(isinstance(defn, ImplDef) for defn in definitions) and any(
+            len(set(names)) < len(names) for names in (traits, constructors)
+        )
 
     def _emit_global_aliases(self) -> None:
         """Define the second names handed out by ``_global_reference``."""

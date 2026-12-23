@@ -3437,12 +3437,17 @@ class TestGenoDevServerBuild:
         assert "Module: Utils" in html
         assert "Test App" in html
 
-    @pytest.mark.parametrize("target", [".", "Main.geno"])
-    def test_build_helper_compiles_what_the_check_resolved(self, tmp_path, target):
-        """One module was parsed again: named constructor arguments failed."""
+    @pytest.mark.parametrize(
+        ("name", "target"),
+        [("Main", "."), ("Main", "Main.geno"), ("get_field", "get_field.geno")],
+    )
+    def test_build_helper_compiles_the_checked_module(self, tmp_path, name, target):
+        """One module was parsed again: named constructor arguments failed.
+
+        Its name is free: only a project has a namespace for each module."""
         from geno.__main__ import _build_dev_server_html
 
-        (tmp_path / "Main.geno").write_text(
+        (tmp_path / f"{name}.geno").write_text(
             "type State = State(x: Int, y: Int)\n"
             "func init() -> State\n    return State(y: 2, x: 1)\nend func\n"
             "func update(s: State, dt: Float) -> State\n    return s\nend func\n"

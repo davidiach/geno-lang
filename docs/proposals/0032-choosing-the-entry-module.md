@@ -55,24 +55,24 @@ The rule for a project path without `entrypoint`:
 
 1. A module can start if it is one of the project's own and defines `main`, or
    the `init`, `update` and `render` of an app if the project may target the
-   browser. A `main` or `init` with parameters does not count in a module that
-   another module of the project imports: it is an ordinary function there.
+   browser. A `main` or `init` with parameters does not count, because no
+   command can pass it arguments.
 2. If one module can start, it is the entry module.
 3. If several can, `Main` is the entry module when it is one of them. Otherwise
    the command stops with a project error that names them.
-4. If none can, the project is a library. Nothing changes: `geno run` does
-   nothing and exits 0. `compile` and `build` take `Main` as the entry module,
-   else the last module in dependency order, and `bundle` needs a `Main`.
+4. If none can, the project is a library, and nothing changes. `geno run` does
+   nothing and exits 0, or reports a `main` with parameters as it does today.
 
 It applies to the commands that start or compile a module: `geno run`,
 `compile`, `build`, `bundle` and `dev`, and `geno.run_path()`. `geno check`,
 `geno test`, `geno.check_path()` and the editor keep working on a project
 without a clear entry module. A command given a file starts that file.
 
-Until then these commands print one line on standard error when the later rule
-gives another result. `geno run` prints it before the program's output; in the
-default lane, not when an error or a panic ends the run. `geno run --json`
-leaves its JSON unchanged. `geno.run_path()` issues a Python
+Until then these commands print one line on standard error when they pick a
+module that the later rule would not start. `geno bundle` without a `Main`
+module stops already, and still does. `geno run` prints it before the program's
+output; in the default lane, not when an error or a panic ends the run. `geno
+run --json` leaves its JSON unchanged. `geno.run_path()` issues a Python
 `DeprecationWarning`.
 
 ## Backend And Target Parity
@@ -94,7 +94,8 @@ entrypoint = "Zed"
 ```
 
 A project with `entrypoint`, a library, and a project whose only `main` is in
-`Main` or is imported by no module but a test module are not affected. None of the repository's projects is.
+`Main` or is imported by no module but a test module are not affected. None of
+the repository's projects is.
 
 ## Security And Resource Limits
 

@@ -100,8 +100,8 @@ examples.
   it. Raise the limit, or check examples in `geno test` and run with
   `--no-check-examples`.
 
-`geno test .` reports the false examples of a project before an upgrade, in
-0.7.0 as well.
+`geno test --verbose .` names the false examples of a project before an
+upgrade, in 0.7.0 as well.
 
 A false example in an installed package no longer stops a program that uses it.
 A program that imports standard modules starts a little sooner.
