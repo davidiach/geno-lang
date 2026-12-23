@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
 from io import StringIO
-from typing import TYPE_CHECKING, Optional, Tuple, Union, cast
+from typing import TYPE_CHECKING, Any, Optional, Tuple, Union, cast
 
 from ._backend_fastpath import (
     APPEND_FAST_PATH_BUILTIN,
@@ -4848,122 +4848,178 @@ def _top_level_js_name(name: str, shadows: frozenset[str]) -> str:
 
 def generate_dts(program: Program) -> str:
     """Generate TypeScript declaration file (.d.ts) from a Geno program."""
-    from .ast_nodes import FunctionDef, TypeDef
-
-    lines: list[str] = []
-    shadows = top_level_runtime_shadows(program)
-
-    for defn in program.definitions:
-        if isinstance(defn, TypeDef):
-            # Emit interface for each variant
-            for variant in defn.variants:
-                if variant.fields:
-                    lines.append(f"export interface {variant.name} {{")
-                    lines.append(f"  readonly _tag: '{variant.name}';")
-                    for fname, ftype in variant.fields:
-                        ts_type = _geno_type_to_ts(ftype)
-                        lines.append(f"  readonly {fname}: {ts_type};")
-                    lines.append("}")
-                else:
-                    lines.append(f"export interface {variant.name} {{")
-                    lines.append(f"  readonly _tag: '{variant.name}';")
-                    lines.append("}")
-                # Constructor function
-                constructor = JSCompiler._target_name(variant.name)
-                if variant.fields:
-                    params = ", ".join(
-                        f"{fn}: {_geno_type_to_ts(ft)}" for fn, ft in variant.fields
-                    )
-                    lines.append(
-                        f"export declare function {constructor}({params}): "
-                        f"{variant.name};"
-                    )
-                else:
-                    lines.append(
-                        f"export declare function {constructor}(): {variant.name};"
-                    )
-                lines.append("")
-
-            # Union type
-            variant_names = [v.name for v in defn.variants]
-            if len(variant_names) > 1:
-                lines.append(f"export type {defn.name} = {' | '.join(variant_names)};")
-                lines.append("")
-
-        elif isinstance(defn, FunctionDef):
-            params = ", ".join(
-                f"{p.name}: {_geno_type_to_ts(p.param_type)}" for p in defn.params
-            )
-            ret = _geno_type_to_ts(defn.return_type)
-            mangled = _top_level_js_name(defn.name, shadows)
-            generics = f"<{', '.join(defn.type_params)}>" if defn.type_params else ""
-            lines.append(
-                f"export declare function {mangled}{generics}({params}): {ret};"
-            )
-            lines.append("")
-
-    return "\n".join(lines) + "\n" if lines else ""
+    return _TypeScriptDeclarations(program).generate()
 
 
-def _geno_type_to_ts(type_annot, *, unit_as_null: bool = False) -> str:
-    """Map a Geno type annotation to a TypeScript type string."""
-    from .ast_nodes import FunctionType, SimpleType
+class _TypeScriptDeclarations:
+    """Writes the TypeScript declarations of a program's top-level definitions."""
 
-    if type_annot is None:
-        return "void"
-    if isinstance(type_annot, SimpleType):
-        name = type_annot.name
-        params = type_annot.type_params
-        type_map = {
-            "Int": "number",
-            "Float": "number",
-            "Bool": "boolean",
-            "String": "string",
-            "Bytes": "Uint8Array",
-            "Unit": "null" if unit_as_null else "void",
+    _TEMPLATES = {
+        "Int": "number",
+        "Float": "number",
+        "Bool": "boolean",
+        "String": "string",
+        "Unit": "null",
+        "Bytes": "{Uint8Array}",
+        "List": "{Array}<{0}>",
+        "Map": "{Map}<{0}, {1}>",
+        # Instances of the runtime's own classes, not of JavaScript's.
+        "Array": "{{ readonly _elements: {Array}<{0}> }}",
+        "Vec": "{{ readonly _elements: {Array}<{0}> }}",
+        "Set": "{{ readonly _data: {Map}<string, {0}> }}",
+        "MutableMap": "{{ readonly _data: {Map}<{0}, {1}> }}",
+        "Async": "{Promise}<{0}>",
+        "Option": (
+            "{{ readonly _tag: 'Some'; readonly value: {0} }}"
+            " | {{ readonly _tag: 'None' }}"
+        ),
+        "Result": (
+            "{{ readonly _tag: 'Ok'; readonly value: {0} }}"
+            " | {{ readonly _tag: 'Err'; readonly error: {1} }}"
+        ),
+    }
+
+    def __init__(self, program: Program) -> None:
+        self._program = program
+        self._shadows = top_level_runtime_shadows(program)
+        self._types = {
+            defn.name
+            for defn in program.definitions
+            if isinstance(defn, (TypeDef, TypeAlias))
         }
-        if name in type_map and not params:
-            return type_map[name]
-        if name == "List":
-            if params:
-                inner = _geno_type_to_ts(params[0], unit_as_null=unit_as_null)
-                return f"Array<{inner}>"
-            return "Array<unknown>"
-        if name == "Tuple":
-            if params:
-                elems = ", ".join(
-                    _geno_type_to_ts(t, unit_as_null=unit_as_null) for t in params
+        # A Geno type may be named like one of TypeScript's.
+        declared = self._types | {
+            variant.name
+            for defn in program.definitions
+            if isinstance(defn, TypeDef)
+            for variant in defn.variants
+        }
+        self._host = {
+            name: f"globalThis.{name}" if name in declared else name
+            for name in ("Array", "Map", "Promise", "Uint8Array")
+        }
+
+    def generate(self) -> str:
+        blocks: list[str] = []
+        for defn in self._program.definitions:
+            if isinstance(defn, TypeDef):
+                blocks.extend(self._type_def(defn))
+            elif isinstance(defn, TypeAlias):
+                scope = frozenset(defn.type_params)
+                blocks.append(
+                    f"export type {self._generic(defn.name, defn.type_params)} = "
+                    f"{self._value(defn.target_type, scope)};"
                 )
-                return f"[{elems}]"
-            return "[unknown, unknown]"
-        if name == "Option":
-            # Unit is stored as null in a Some payload, including collections
-            # nested in it; a standalone Unit-returning function remains void.
-            inner = (
-                _geno_type_to_ts(params[0], unit_as_null=True) if params else "unknown"
+            elif isinstance(defn, FunctionDef):
+                blocks.append(self._function(defn))
+        return "".join(f"{block}\n\n" for block in blocks)
+
+    def _type_def(self, defn: TypeDef) -> Iterator[str]:
+        members: list[str] = []
+        for variant in defn.variants:
+            fields = [
+                (name, self._value(annotation, frozenset(defn.type_params)))
+                for name, annotation in variant.fields
+            ]
+            is_the_type = variant.name == defn.name and len(defn.variants) == 1
+            used = _type_names([annotation for _, annotation in variant.fields])
+            type_params = [
+                name for name in defn.type_params if is_the_type or name in used
+            ]
+            properties = [f"readonly _tag: '{variant.name}';"]
+            properties += [f"readonly {name}: {ts_type};" for name, ts_type in fields]
+            if variant.name in self._types and not is_the_type:
+                # `type Shape = Shape(r: Float) | Dot`: the name is the type's.
+                member = f"{{ {' '.join(properties)} }}"
+            else:
+                member = self._generic(variant.name, type_params)
+                body = "".join(f"  {line}\n" for line in properties)
+                yield f"export interface {member} {{\n{body}}}"
+            constructor = JSCompiler._target_name(variant.name)
+            params = ", ".join(
+                f"{JSCompiler._target_name(name)}: {ts_type}"
+                for name, ts_type in fields
             )
-            return (
-                f"{{ readonly _tag: 'Some'; readonly value: {inner} }}"
-                " | { readonly _tag: 'None' }"
+            yield (
+                f"export declare function {self._generic(constructor, type_params)}"
+                f"({params}): {member};"
             )
-        if name == "Result":
-            return "{ _tag: 'Ok'; value: unknown } | { _tag: 'Err'; error: unknown }"
-        if name == "Map":
-            if len(params) >= 2:
-                k = _geno_type_to_ts(params[0], unit_as_null=unit_as_null)
-                v = _geno_type_to_ts(params[1], unit_as_null=unit_as_null)
-                return f"Map<{k}, {v}>"
-            return "Map<unknown, unknown>"
-        # User-defined type or type variable
-        return cast(str, name)
-    if isinstance(type_annot, FunctionType):
-        fn_params = ", ".join(
-            f"arg{i}: {_geno_type_to_ts(t, unit_as_null=unit_as_null)}"
-            for i, t in enumerate(type_annot.param_types)
+            if not is_the_type:
+                members.append(member)
+        if members:
+            name = self._generic(defn.name, defn.type_params)
+            yield f"export type {name} = {' | '.join(members)};"
+
+    def _function(self, defn: FunctionDef) -> str:
+        scope = frozenset(defn.type_params)
+        params = ", ".join(
+            f"{JSCompiler._target_name(param.name)}"
+            f"{'' if param.default_value is None else '?'}: "
+            f"{self._value(param.param_type, scope)}"
+            for param in defn.params
         )
-        ret = _geno_type_to_ts(type_annot.return_type)
-        return f"({fn_params}) => {ret}"
-    return "unknown"
+        result = self._result(defn.return_type, scope)
+        if is_async_execution_form(defn):
+            result = f"{self._host['Promise']}<{result}>"
+        name = _top_level_js_name(defn.name, self._shadows)
+        return (
+            f"export declare function {self._generic(name, defn.type_params)}"
+            f"({params}): {result};"
+        )
+
+    @staticmethod
+    def _generic(name: str, type_args: Sequence[str]) -> str:
+        return f"{name}<{', '.join(type_args)}>" if type_args else name
+
+    def _result(self, annotation: Any, scope: frozenset[str]) -> str:
+        """A function's result: one that returns Unit may return nothing."""
+        if annotation is None or (
+            isinstance(annotation, SimpleType) and annotation.name == "Unit"
+        ):
+            return "void"
+        return self._value(annotation, scope)
+
+    def _value(self, annotation: Any, scope: frozenset[str]) -> str:
+        """The TypeScript type of a value; *scope* holds the type parameters."""
+        if isinstance(annotation, ASTFunctionType):
+            params = ", ".join(
+                f"arg{index}: {self._value(param, scope)}"
+                for index, param in enumerate(annotation.param_types)
+            )
+            return f"({params}) => {self._result(annotation.return_type, scope)}"
+        if not isinstance(annotation, SimpleType):
+            return "unknown"
+        name = annotation.name
+        args = [self._value(arg, scope) for arg in annotation.type_params]
+        if name in scope:
+            return name
+        if name in self._types:
+            return self._generic(name, args)
+        if name == "Tuple":
+            return f"[{', '.join(args)}]"
+        if name == "Async" and args:
+            args = [self._result(annotation.type_params[0], scope)]
+        if name in self._TEMPLATES:
+            return self._TEMPLATES[name].format(
+                *args, "unknown", "unknown", **self._host
+            )
+        # A builtin record or another module's type, which this file does not
+        # declare.
+        return "unknown"
+
+
+def _type_names(annotations: Iterable[Any]) -> set[str]:
+    """Every type name the annotations mention."""
+    names: set[str] = set()
+    pending = list(annotations)
+    while pending:
+        annotation = pending.pop()
+        if isinstance(annotation, SimpleType):
+            names.add(annotation.name)
+            pending.extend(annotation.type_params)
+        elif isinstance(annotation, ASTFunctionType):
+            pending.extend([*annotation.param_types, annotation.return_type])
+    return names
 
 
 _ESM_NODE_PREAMBLE = (
@@ -4980,8 +5036,6 @@ def _to_esm(js_code: str, program: Program, *, include_node_preamble: bool) -> s
     its compatibility preamble; browser ESM retains the harmless directive so
     existing source-map line positions remain stable.
     """
-    from .ast_nodes import FunctionDef, TypeDef
-
     if include_node_preamble:
         # ESM is implicitly strict; the two-line preamble replaces this line.
         js_code = js_code.replace('"use strict";\n', "", 1)

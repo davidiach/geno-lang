@@ -24,7 +24,7 @@ EXCLUDED_DEBT_PREFIXES = (("geno", "tests"),)
 RUFF_GLOBAL_IGNORE_BUDGET = 22
 RUFF_PER_FILE_IGNORE_BUDGET = 24
 TYPE_IGNORE_BUDGET = 41
-UNTYPED_FUNCTION_BUDGET = 421
+UNTYPED_FUNCTION_BUDGET = 420
 # +1 for the compiled http_listen handler boundary (H-03): a compiled Geno
 # route handler can raise anything, so a broad `except Exception` that returns
 # a generic 500 (and never leaks a traceback to the client) is required.
