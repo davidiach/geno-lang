@@ -186,6 +186,10 @@ class AllowedNext:
     # Stack of blocks that need to be closed (for reference)
     expected_end_stack: List[str] = field(default_factory=list)
 
+    # The prefix ends inside a string, number, operator or comment, which must
+    # be finished before one of the tokens above can follow
+    unfinished_token: bool = False
+
     def __repr__(self) -> str:
         parts = []
         if self.keywords:
@@ -206,6 +210,8 @@ class AllowedNext:
             parts.append(f"punct={self.allow_punct}")
         if self.expected_end_stack:
             parts.append(f"need_to_close={self.expected_end_stack}")
+        if self.unfinished_token:
+            parts.append("UNFINISHED_TOKEN")
         return f"AllowedNext({', '.join(parts)})"
 
 
@@ -559,6 +565,17 @@ def allowed_next(state: ConstraintState) -> AllowedNext:
 # =============================================================================
 
 
+def _tokenize_prefix(prefix: str) -> Tuple[List[Token], bool]:
+    """The complete tokens of ``prefix``, and whether it ends inside another one."""
+    lexer = Lexer(prefix)
+    try:
+        return lexer.tokenize(), False
+    except LexerError as error:
+        if not error.at_end:
+            raise
+        return lexer.tokens, True
+
+
 def allowed_next_for_prefix(prefix: str) -> AllowedNext:
     """
     Given a partial program prefix, compute what tokens are allowed next.
@@ -579,8 +596,7 @@ def allowed_next_for_prefix(prefix: str) -> AllowedNext:
     state = start_state()
 
     try:
-        lexer = Lexer(prefix)
-        tokens = lexer.tokenize()
+        tokens, unfinished = _tokenize_prefix(prefix)
     except LexerError:
         logger.debug("Constraint lexing failed for prefix", exc_info=True)
         return AllowedNext(expected_end_stack=[])
@@ -599,7 +615,9 @@ def allowed_next_for_prefix(prefix: str) -> AllowedNext:
         state = result
         prev_token = token
 
-    return allowed_next(state)
+    allowed = allowed_next(state)
+    allowed.unfinished_token = unfinished
+    return allowed
 
 
 def validate_prefix(prefix: str) -> Tuple[bool, str | None]:
@@ -612,8 +630,7 @@ def validate_prefix(prefix: str) -> Tuple[bool, str | None]:
     state = start_state()
 
     try:
-        lexer = Lexer(prefix)
-        tokens = lexer.tokenize()
+        tokens, _ = _tokenize_prefix(prefix)
     except LexerError as e:
         return False, f"Lexer error: {e}"
 

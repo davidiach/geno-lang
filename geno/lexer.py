@@ -85,6 +85,11 @@ def _is_ascii_alnum(ch: str) -> bool:
     return _is_ascii_digit(ch) or _is_ascii_alpha(ch)
 
 
+def _more_digits_may_follow(digits: str) -> bool:
+    """Whether a malformed run of digits is only unfinished, as ``1_`` is."""
+    return not digits.startswith("_") and "__" not in digits
+
+
 def _scan_numeric_literal(
     source: str,
     source_len: int,
@@ -129,11 +134,13 @@ def _scan_numeric_literal(
             raise LexerError(
                 f"Expected digits after '0{prefix_char}' in {label} integer literal",
                 start_loc,
+                at_end=pos == source_len,
             )
         if raw_digits.startswith("_") or raw_digits.endswith("_") or "__" in raw_digits:
             raise LexerError(
                 f"Invalid underscore placement in {label} integer literal",
                 start_loc,
+                at_end=pos == source_len and _more_digits_may_follow(raw_digits),
             )
         clean_digits = raw_digits.replace("_", "")
         if len(clean_digits) > 1000:
@@ -153,6 +160,7 @@ def _scan_numeric_literal(
         raise LexerError(
             "Invalid underscore placement in numeric literal",
             start_loc,
+            at_end=pos == source_len and _more_digits_may_follow(int_part),
         )
 
     is_float = False
@@ -170,6 +178,7 @@ def _scan_numeric_literal(
             raise LexerError(
                 "Invalid underscore placement in float literal",
                 start_loc,
+                at_end=pos == source_len and _more_digits_may_follow(frac_part),
             )
 
     exp_part = ""
@@ -191,6 +200,7 @@ def _scan_numeric_literal(
             raise LexerError(
                 "Invalid exponent in float literal",
                 start_loc,
+                at_end=pos == source_len and _more_digits_may_follow(exp_part),
             )
 
     # A numeric literal cannot run directly into an identifier.
@@ -268,7 +278,11 @@ def string_literal_end(text: str, start: int) -> int:
 
 
 class LexerError(Exception):
-    """Exception raised for lexical analysis errors."""
+    """Exception raised for lexical analysis errors.
+
+    ``at_end`` marks an error that is there only because the source ends inside
+    a token or a comment: more text could still complete it.
+    """
 
     def __init__(
         self,
@@ -276,9 +290,12 @@ class LexerError(Exception):
         location: SourceLocation,
         error_code=None,
         fixes: Sequence[Fix] = (),
+        *,
+        at_end: bool = False,
     ):
         self.message = message
         self.location = location
+        self.at_end = at_end
         self.fixes = tuple(fixes)
         if error_code is None:
             if message.startswith("Unterminated block comment"):
@@ -404,7 +421,14 @@ def _foreign_operator_error(
             fixes = (replace_fix(location, written, text, "Write 'fn() ->'"),)
     elif written != "&&" or follows_value:
         fixes = (replace_fix(location, written, word, title),)
-    return LexerError(message, location, ErrorCode.LEX_UNEXPECTED_CHAR, fixes)
+    return LexerError(
+        message,
+        location,
+        ErrorCode.LEX_UNEXPECTED_CHAR,
+        fixes,
+        # `!=` starts the same way.
+        at_end=written == "!" and pos + 1 == len(source),
+    )
 
 
 def _foreign_quote_error(source: str, pos: int, location: SourceLocation) -> LexerError:
@@ -550,6 +574,10 @@ class Lexer:
         """Get the current source location."""
         return _make_location(self.line, self.column, self.filename)
 
+    def _at_end(self) -> bool:
+        """Whether the whole source is read."""
+        return self.pos >= self._source_len
+
     def _peek(self, offset: int = 0) -> str:
         """Look at a character without consuming it."""
         pos = self.pos + offset
@@ -610,12 +638,14 @@ class Lexer:
                     'Write \\n for a line break, or use a """triple-quoted""" '
                     "string for text over several lines",
                     start_loc,
+                    at_end=self._at_end(),
                 )
             if char == '"':
                 self._advance()
                 break
             if char == "\\":
                 self._advance()
+                at_end = self._at_end()
                 escaped = self._advance()
                 if escaped in _STRING_ESCAPE_MAP:
                     chars.append(_STRING_ESCAPE_MAP[escaped])
@@ -623,6 +653,7 @@ class Lexer:
                     raise LexerError(
                         f"Invalid escape sequence: \\{escaped}",
                         self._current_location(),
+                        at_end=at_end,
                     )
             else:
                 chars.append(self._advance())
@@ -636,7 +667,9 @@ class Lexer:
         end = source.find('"""', body_start)
         nul = source.find("\0", body_start, None if end == -1 else end)
         if end == -1 or nul != -1:
-            raise LexerError("Unterminated multi-line string", start_loc)
+            raise LexerError(
+                "Unterminated multi-line string", start_loc, at_end=nul == -1
+            )
         value = source[body_start:end]
         newlines = value.count("\n")
         if newlines:
@@ -668,8 +701,14 @@ class Lexer:
             if char == "\0":
                 if in_expr:
                     location = interp_locations[-1] if interp_locations else start_loc
-                    raise LexerError("Unterminated f-string expression", location)
-                raise LexerError("Unterminated f-string literal", start_loc)
+                    raise LexerError(
+                        "Unterminated f-string expression",
+                        location,
+                        at_end=self._at_end(),
+                    )
+                raise LexerError(
+                    "Unterminated f-string literal", start_loc, at_end=self._at_end()
+                )
             if char == "\n" and not in_expr:
                 raise LexerError("Unterminated f-string literal", start_loc)
             if char == "{" and not in_expr:
@@ -711,6 +750,7 @@ class Lexer:
                 break
             if char == "\\" and not in_expr:
                 self._advance()
+                at_end = self._at_end()
                 escaped = self._advance()
                 if escaped in _STRING_ESCAPE_MAP:
                     chars.append(_STRING_ESCAPE_MAP[escaped])
@@ -718,6 +758,7 @@ class Lexer:
                     raise LexerError(
                         f"Invalid escape sequence: \\{escaped}",
                         self._current_location(),
+                        at_end=at_end,
                     )
                 continue
             chars.append(self._advance())
@@ -747,11 +788,15 @@ class Lexer:
         while True:
             char = self._peek()
             if char == "\0" or char == "\n":
-                raise LexerError("Unterminated string literal", start_loc)
+                raise LexerError(
+                    "Unterminated string literal", start_loc, at_end=self._at_end()
+                )
             if char == "\\" and not in_expr:
                 chars.append(self._advance())
                 if self._peek() in ("\0", "\n"):
-                    raise LexerError("Unterminated string literal", start_loc)
+                    raise LexerError(
+                        "Unterminated string literal", start_loc, at_end=self._at_end()
+                    )
                 chars.append(self._advance())
                 continue
             if fstring and char == "{" and not in_expr:
@@ -778,9 +823,11 @@ class Lexer:
             List of tokens, ending with EOF token.
 
         Raises:
-            LexerError: If an invalid token is encountered.
+            LexerError: If an invalid token is encountered. ``self.tokens``
+                then holds the tokens before it.
         """
         tokens: list[Token] = []
+        self.tokens = tokens
         append_token = tokens.append
 
         source = self.source
@@ -928,7 +975,9 @@ class Lexer:
                     start_loc = make_location(line, column, filename)
                     close = source.find("*/", pos + 2)
                     if close == -1:
-                        raise LexerError("Unterminated block comment", start_loc)
+                        raise LexerError(
+                            "Unterminated block comment", start_loc, at_end=True
+                        )
                     newlines = source.count("\n", pos + 2, close)
                     if newlines:
                         line += newlines

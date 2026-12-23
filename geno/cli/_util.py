@@ -285,6 +285,7 @@ def _emit_unsupported_python_error(
                             "allow_bool": False,
                             "allow_punct": [],
                             "expected_end_stack": [],
+                            "unfinished_token": False,
                         },
                     },
                     indent=2,

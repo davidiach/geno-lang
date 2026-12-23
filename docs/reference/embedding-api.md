@@ -87,9 +87,20 @@ print(result.allowed_next)
 # AllowedNext(TYPE_IDENT, punct=['('], need_to_close=['func'])
 ```
 
-`allowed_next` names the kinds of token that can follow the last complete token
-of the prefix. It is approximate in one direction only: it may allow a token
-that cannot follow, and it never leaves out one that can.
+`allowed_next` names the kinds of token that can follow the last token of the
+prefix. It is approximate in one direction only: it may allow a token that
+cannot follow, and it never leaves out one that can.
+
+A prefix may end inside a string, a number, an operator or a comment. It is
+still valid, and `allowed_next.unfinished_token` is true: finish that token
+first, and then one of the named tokens can follow. A word at the end of the
+prefix counts as complete.
+
+```python
+result = geno.constrain_prefix('func main() -> Unit\n    print("hel')
+print(result.valid)  # True
+print(result.allowed_next.unfinished_token)  # True
+```
 
 ## Configuration: RunConfig
 

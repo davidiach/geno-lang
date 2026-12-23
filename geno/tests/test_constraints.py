@@ -242,6 +242,77 @@ class TestMaskIsComplete:
         )
 
 
+class TestUnfinishedToken:
+    """A prefix may stop inside a token that more text can complete."""
+
+    @pytest.mark.parametrize(
+        ("unfinished", "rest"),
+        [
+            ('"hel', 'lo"'),
+            ('"tab\\', 't"'),
+            ('"""two\nli', 'nes"""'),
+            ('f"a {x', '}"'),
+            ('f"a {x} b', '"'),
+            ('f"a \\', 'n"'),
+            ('f"{f("a', '")}"'),
+            ('f"{f("a\\', 'n")}"'),
+            ('f"{f(f"{x', '}")}"'),
+            ("/* note", " */ 1"),
+            ("0x", "ff"),
+            ("0xf_", "f"),
+            ("1_", "000"),
+            ("1.5_", "5"),
+            ("1e", "5"),
+            ("1e-", "5"),
+            ("1e1_", "0"),
+            ("x !", "= 1"),
+        ],
+    )
+    def test_the_prefix_is_valid(self, unfinished, rest) -> None:
+        prefix = f"func main() -> Unit\n    print({unfinished}"
+        Parser(Lexer(f"{prefix}{rest})\nend func").tokenize()).parse_program()
+
+        assert validate_prefix(prefix) == (True, None)
+        allowed = allowed_next_for_prefix(prefix)
+        assert allowed.unfinished_token
+        assert allowed.expected_end_stack == ["func"]
+        assert ")" in allowed.allow_punct
+        assert "UNFINISHED_TOKEN" in repr(allowed)
+
+        finished = allowed_next_for_prefix(prefix + rest)
+        assert not finished.unfinished_token
+        assert set(finished.allow_punct) == set(allowed.allow_punct)
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            '"hel\n',
+            '"a\\q',
+            'f"hel\n',
+            'f"{f("a\n',
+            'f"{a {',
+            "0x_",
+            "0xg",
+            "1__",
+            "1e_",
+            "12ab",
+            "!x",
+            "$",
+            '"nul\0',
+            '"a\\\0',
+        ],
+    )
+    def test_text_that_nothing_completes_is_invalid(self, text) -> None:
+        valid, error = validate_prefix(f"func main() -> Unit\n    print({text}")
+        assert not valid
+        assert error is not None and error.startswith("Lexer error: ")
+
+    def test_the_tokens_before_it_are_checked(self) -> None:
+        prefix = 'func main() -> Unit\nend if\n    print("hel'
+        assert not validate_prefix(prefix)[0]
+        assert not allowed_next_for_prefix(prefix).allow_identifier
+
+
 class TestValidatePrefix:
     """Test prefix validation."""
 

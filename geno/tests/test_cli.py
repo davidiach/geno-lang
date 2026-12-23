@@ -1618,6 +1618,26 @@ class TestGenoConstrain:
         assert "func" in data["unclosed_blocks"]
         assert data["allowed_next"]["allow_identifier"] is True
 
+    def test_constrain_accepts_a_prefix_that_ends_inside_a_string(self):
+        import json
+
+        prefix = 'func main() -> Unit\n    print("hel'
+        for option, expected in (("--validate", "valid"), ("--json", None)):
+            result = subprocess.run(
+                [sys.executable, "-m", "geno", "constrain", option],
+                input=prefix,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            assert result.returncode == 0, result.stderr
+            if expected is not None:
+                assert result.stdout.strip() == expected
+        data = json.loads(result.stdout)
+        assert data["valid"] is True
+        assert data["unclosed_blocks"] == ["func"]
+        assert data["allowed_next"]["unfinished_token"] is True
+
     def test_constrain_invalid_prefix_returns_nonzero_json(self):
         import json
 
