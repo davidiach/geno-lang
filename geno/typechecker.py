@@ -5256,6 +5256,17 @@ class TypeChecker(ExhaustivenessMixin):
         resolved = self._resolve_trait_call(expr, env)
         return resolved[0].effects if resolved is not None else frozenset()
 
+    def _may_name_trait_method(self, callee: Identifier, env: TypeEnv) -> bool:
+        """Whether *callee* names a trait's method unless a local hides it.
+
+        The first impl binds the name. Until then it is bound nowhere, or to a
+        builtin, and a call through a type parameter's bound still means it.
+        """
+        if callee.name not in self.trait_methods:
+            return False
+        scope = self._name_env(callee, env).binding_scope(callee.name)
+        return scope is None or scope is self.global_env
+
     def _resolve_trait_call(
         self, expr: FunctionCall, env: TypeEnv
     ) -> tuple[FuncType, list[str], list[CallArg | None]] | None:
@@ -5263,9 +5274,7 @@ class TypeChecker(ExhaustivenessMixin):
         callee = expr.function
         if (
             not isinstance(callee, Identifier)
-            or callee.name not in self.trait_methods
-            or self._name_env(callee, env).binding_scope(callee.name)
-            is not self.global_env
+            or not self._may_name_trait_method(callee, env)
             or not expr.arguments
         ):
             return None
@@ -5310,10 +5319,8 @@ class TypeChecker(ExhaustivenessMixin):
         unless the stage writes another argument first.
         """
         callee = stage.function
-        if (
-            not isinstance(callee, Identifier)
-            or callee.name not in self.trait_methods
-            or env.binding_scope(callee.name) is not self.global_env
+        if not isinstance(callee, Identifier) or not self._may_name_trait_method(
+            callee, env
         ):
             return None
         receiver_type = piped_type
@@ -5455,7 +5462,15 @@ class TypeChecker(ExhaustivenessMixin):
             # identifiers and inline lambdas.
             callee = expr.function
             effects |= self._infer_expr_effects(callee, env)
-            callee_type = self._check_expression(callee, env)
+            callee_type: Type | None = None
+            if (
+                not isinstance(callee, Identifier)
+                or callee._trait is None
+                or callee.name in self._user_defined_names
+            ):
+                # The name of a trait method that no type implements yet is
+                # unbound, or a builtin's.
+                callee_type = self._check_expression(callee, env)
             call_effects: frozenset[str] = frozenset()
             if isinstance(callee_type, FuncType):
                 call_effects = callee_type.effects
@@ -8383,9 +8398,13 @@ class TypeChecker(ExhaustivenessMixin):
         )
         arguments = expr.arguments
         callee_env = self._name_env(func_expr, env)
+        # Type checking and effect inference resolve the same lexical receiver.
+        trait_call = self._resolve_trait_call(expr, env)
         builtin_name = None
-        if identifier_func is not None and self._identifier_resolves_to_builtin(
-            identifier_func.name, callee_env
+        if (
+            identifier_func is not None
+            and trait_call is None
+            and self._identifier_resolves_to_builtin(identifier_func.name, callee_env)
         ):
             builtin_name = identifier_func.name
             expr._resolved_builtin_name = builtin_name
@@ -8462,8 +8481,6 @@ class TypeChecker(ExhaustivenessMixin):
                 )
             return ListType(_ANY_TYPE)
 
-        # Type checking and effect inference resolve the same lexical receiver.
-        trait_call = self._resolve_trait_call(expr, env)
         if trait_call is not None:
             impl_func_type, trait_param_names, ordered_trait_args = trait_call
             assert identifier_func is not None

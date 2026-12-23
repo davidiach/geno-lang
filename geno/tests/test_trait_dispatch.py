@@ -672,6 +672,85 @@ end func
 ]
 
 
+# No type implements Priced in Lib. `length`, `sort` and `starts_with` are also
+# builtins, which every other call there still means.
+NO_IMPL_TRAIT = """trait Priced
+    func price(self) -> Int
+    func length(self) -> Int
+    func sort(self, by: Int) -> Int
+    func starts_with(self, text: String) -> String
+end trait
+"""
+NO_IMPL_LIB = f"""{NO_IMPL_TRAIT}
+export @untested("no implementation here yet")
+func total[T: Priced](xs: List[T]) -> Int
+    var n = 0
+    for x in xs do
+        let again = fn(y: T) -> y.price() + price(y)
+        n += price(x) + x.price() + (x |> price) + (x |> price()) + again(x)
+        n += length(x) + x.length() + length(self: x) + (x |> length())
+        n += sort(x, 2) + x.sort(2) + (x |> sort(2))
+    end for
+    return n + length([1, 2]) + xs.length() + length([3, 1].sort())
+end func
+export @untested("no implementation here yet")
+func label[T: Priced](x: T) -> String
+    return starts_with(x, "a") + x.starts_with("b") + f"{{starts_with("ab", "a")}}"
+end func
+"""
+NO_IMPL_MAIN = f"""import Lib
+{NO_IMPL_TRAIT}type Cup = Cup(cents: Int)
+impl Priced for Cup
+    func price(self) -> Int
+        example Cup(3) -> 3
+        return self.cents
+    end func
+    func length(self) -> Int
+        example Cup(3) -> 30
+        return self.cents * 10
+    end func
+    func sort(self, by: Int) -> Int
+        example Cup(3), 2 -> 600
+        return self.cents * by * 100
+    end func
+    func starts_with(self, text: String) -> String
+        example Cup(3), "a" -> "<a>"
+        return f"<{{text}}>"
+    end func
+end impl
+func main() -> Unit
+    print(Lib.total([Cup(1)]))
+    print(Lib.label(Cup(1)))
+end func
+"""
+
+
+def test_a_bound_permits_calls_of_a_trait_nothing_implements_yet() -> None:
+    empty = NO_IMPL_LIB.replace("export ", "") + (
+        "func main() -> Unit\n    print(total([]))\nend func\n"
+    )
+    outputs = _outputs(empty)
+    assert outputs == dict.fromkeys(outputs, "4\n")
+    outputs = _outputs({"Lib": NO_IMPL_LIB, "Main": NO_IMPL_MAIN})
+    assert outputs == dict.fromkeys(outputs, "651\n<a><b>true\n")
+
+
+@pytest.mark.parametrize(
+    ("statement", "message"),
+    [
+        ("print(price(5))", "Undefined function: price"),
+        ("print(5 |> price())", "Undefined variable: price"),
+        ("let f = price", "Undefined variable: price"),
+    ],
+)
+def test_a_method_nothing_implements_is_undefined_without_the_bound(
+    statement: str, message: str
+) -> None:
+    source = f"{NO_IMPL_TRAIT}func main() -> Unit\n    {statement}\nend func\n"
+    (error,) = check(source).diagnostics
+    assert error.message.startswith(message)
+
+
 @pytest.mark.parametrize(("program", "expected"), DISPATCH)
 def test_trait_call_runs_the_checked_impl(
     program: str | dict[str, str], expected: str
