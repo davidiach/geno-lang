@@ -859,6 +859,42 @@ def test_a_compile_error_is_reported_for_the_file(tmp_path, backend):
     )
 
 
+GOOD = "func f(n: Int) -> Int\n    example 1 -> 1\n    return n\nend func\n"
+
+
+@pytest.mark.parametrize("project", [False, True], ids=["file", "project"])
+@pytest.mark.parametrize(
+    ("files", "error"),
+    [
+        ({"Main.geno": "let x = 'a\n"}, "Lexer Error: "),
+        ({"Main.geno": "func f(\n"}, "Parse Error: "),
+        ({"Main.geno": "import Bad\n" + GOOD, "Bad.geno": "let\n"}, "Parse Error: "),
+        ({"Main.geno": GOOD, "geno.toml": "entrypoint =\n"}, "Manifest Error: "),
+    ],
+    ids=["lexer", "parser", "imported", "manifest"],
+)
+def test_every_backend_reports_a_load_failure_alike(
+    tmp_path, capsys, files, error, project
+):
+    """One ERROR result, with the label the other backends give it."""
+    if project:
+        (tmp_path / "geno.toml").write_text('entrypoint = "Main"\n')
+    for name, text in files.items():
+        (tmp_path / name).write_text(text)
+    target = tmp_path if project else tmp_path / "Main.geno"
+    reports = []
+    for backend in ("interpreter", "python"):
+        with pytest.raises(SystemExit) as exit_info:
+            run_tests(str(target), json_output=True, backend=backend)
+        assert exit_info.value.code == 1
+        payload = json.loads(capsys.readouterr().out)
+        reports.append([entry["error"] for entry in payload["files"]])
+
+    assert reports[0] == reports[1]
+    [message] = reports[0]
+    assert message.startswith(error), message
+
+
 @pytest.mark.parametrize("backend", COMPILED)
 def test_a_program_that_fails_while_loading_is_one_error(
     tmp_path, backend, monkeypatch

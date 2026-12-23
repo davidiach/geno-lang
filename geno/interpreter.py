@@ -2099,15 +2099,6 @@ class Interpreter:
         with self._execution_deadline(timeout):
             return self._call_function(func, args, location)
 
-    def get_output(self) -> str:
-        """Get captured output."""
-        return "".join(self.output_buffer)
-
-    def clear_output(self) -> None:
-        """Clear the output buffer."""
-        self.output_buffer.clear()
-        self._output_length = 0
-
     def call_example(self, func: Any, args: list[Any]) -> Any:
         """Make an example's call. An ``Async`` it returns is awaited: an
         example states the value a call resolves to."""
@@ -2119,6 +2110,15 @@ class Interpreter:
         return self._execute_async_value(
             self.eval_expr(example.output_expr, env), example.location
         )
+
+    def get_output(self) -> str:
+        """Get captured output."""
+        return "".join(self.output_buffer)
+
+    def clear_output(self) -> None:
+        """Clear the output buffer."""
+        self.output_buffer.clear()
+        self._output_length = 0
 
     def _verify_examples(self) -> None:
         """Verify all example clauses in function definitions."""

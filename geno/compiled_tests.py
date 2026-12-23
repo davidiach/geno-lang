@@ -989,7 +989,7 @@ def run_compiled_project(
         TargetProfile,
         resolve_manifest_targets,
     )
-    from .test_runner import FileTestResult
+    from .test_runner import FileTestResult, source_error_message
     from .typechecker import TypeChecker, TypeError
 
     started = time.monotonic()
@@ -1011,15 +1011,19 @@ def run_compiled_project(
     try:
         context = resolve_project_context(project_path)
     except (LexerError, ParseError, ParseErrors) as exc:
-        return error_result(f"Parse Error: {exc}")
+        return error_result(source_error_message(exc))
     except (
         FileNotFoundError,
         DependencyGraphError,
         ProjectGraphError,
         ProjectResolutionError,
     ) as exc:
-        label = "Module Error" if entry_only else "Project Error"
+        # As the interpreter's runners label the same failure.
+        graph_error = isinstance(exc, (DependencyGraphError, ProjectGraphError))
+        label = "Project Error" if graph_error or not entry_only else "Module Error"
         return error_result(f"{label}: {describe_project_resolution_error(exc)}")
+    except ValueError as exc:
+        return error_result(source_error_message(exc))
     dep_graph = context.dependency_graph
 
     try:
