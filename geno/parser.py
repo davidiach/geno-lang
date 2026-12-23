@@ -817,15 +817,7 @@ class Parser(
 
         # Closing: end func [name]
         self._expect_end(TokenType.FUNC)
-        closing_name = None
-        closing_location = None
-        if self._check(TokenType.IDENTIFIER) and not self._at_extern_def():
-            closing_location = self._current().location
-            closing_name = self._advance().value
-            if closing_name != name:
-                raise self._error(
-                    f"Function closing name '{closing_name}' doesn't match '{name}'"
-                )
+        closing = self._parse_function_closing_name(name)
 
         function = FunctionDef(
             location=location,
@@ -834,7 +826,7 @@ class Parser(
             return_type=return_type,
             specs=specs,
             body=body,
-            closing_name=closing_name,
+            closing_name=str(closing.value) if closing else None,
             is_async=is_async,
             effects=effects,
             type_params=type_params,
@@ -842,10 +834,23 @@ class Parser(
         )
         function._effects_end = effects_end
         function._name_location = name_token.location
-        function._closing_location = closing_location
+        function._closing_location = closing.location if closing else None
         function._type_param_locations = tuple(type_param_locations)
         function._bound_locations = bound_locations
         return function
+
+    def _parse_function_closing_name(self, name: str) -> Token | None:
+        """Parse the optional name after ``end func``, which must be ``name``."""
+        if not self._check(TokenType.IDENTIFIER) or self._at_extern_def():
+            return None
+        closing = self._advance()
+        if closing.value != name:
+            raise ParseError(
+                f"Function closing name '{closing.value}' doesn't match '{name}'",
+                closing.location,
+                ErrorCode.PARSE_INVALID_SYNTAX,
+            )
+        return closing
 
     def _at_extern_def(self) -> bool:
         """Whether an extern declaration starts here (``extern func``).
@@ -955,15 +960,7 @@ class Parser(
                 f'python "module:function" or js "module#export"'
             )
         self._expect_end(TokenType.FUNC)
-        closing_name = None
-        closing_location = None
-        if self._check(TokenType.IDENTIFIER) and not self._at_extern_def():
-            closing_location = self._current().location
-            closing_name = self._advance().value
-            if closing_name != name:
-                raise self._error(
-                    f"Function closing name '{closing_name}' doesn't match '{name}'"
-                )
+        closing = self._parse_function_closing_name(name)
         function = FunctionDef(
             location=location,
             name=name,
@@ -971,13 +968,13 @@ class Parser(
             return_type=return_type,
             specs=SpecBlock(),
             body=[],
-            closing_name=closing_name,
+            closing_name=str(closing.value) if closing else None,
             is_async=is_async,
             effects=effects,
             extern_bindings=bindings,
         )
         function._name_location = name_token.location
-        function._closing_location = closing_location
+        function._closing_location = closing.location if closing else None
         return function
 
     def _expect_type_parameter_name(self) -> Token:

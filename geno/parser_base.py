@@ -9,7 +9,7 @@ and the ParseError/ParseErrors exception classes.
 from __future__ import annotations
 
 import re
-from collections.abc import Collection
+from collections.abc import Callable, Collection, Sequence
 from typing import TYPE_CHECKING, TypeVar
 
 from .ast_nodes import BinaryOp, StringLiteral
@@ -37,16 +37,45 @@ if TYPE_CHECKING:
 _LINE_BREAK_RUN = re.compile(r"\s*\n\s*")
 
 
+def skip_annotations(tokens: Sequence[Token], index: int) -> int:
+    """The index of the first token after the annotations at *index*."""
+    last = len(tokens) - 1
+    while index < last and tokens[index].type is TokenType.AT:
+        index = min(index + 2, last)  # `@` and the annotation's name
+        depth = 0
+        while index < last:
+            if tokens[index].type is TokenType.LPAREN:
+                depth += 1
+            elif tokens[index].type is TokenType.RPAREN:
+                depth -= 1
+            elif depth == 0:
+                break
+            index += 1
+    return index
+
+
 def contract_clause_text(raw: str) -> str | None:
     """The text a contract failure quotes for a clause written as *raw*.
 
     *raw* runs from the end of the ``requires``/``ensures`` keyword to the
-    first token after the condition (proposal 0018, section 6). Comments
-    outside string literals are removed (a removed comment counts as a line
-    break, so ``a/* c */b`` keeps its two tokens apart), every whitespace run
-    that contains a line break becomes one space, the result is trimmed, and
-    a text longer than ``CLAUSE_TEXT_LIMIT`` code points is cut with
-    ``...``. ``None`` when nothing is left.
+    first token after the condition (proposal 0018, section 6). The text is
+    put on one line (see ``code_on_one_line``), and one longer than
+    ``CLAUSE_TEXT_LIMIT`` code points is cut with ``...``. ``None`` when
+    nothing is left.
+    """
+    text = code_on_one_line(raw)
+    if not text:
+        return None
+    return truncate_display(text, CLAUSE_TEXT_LIMIT)
+
+
+def code_on_one_line(raw: str, show_string: Callable[[str], str] = str) -> str:
+    """The code *raw* on one line, without its comments.
+
+    Comments outside string literals are removed (a removed comment counts as
+    a line break, so ``a/* c */b`` keeps its two tokens apart), every
+    whitespace run that contains a line break becomes one space, and the
+    result is trimmed. *show_string* rewrites each string literal first.
     """
     parts: list[str] = []
     index = 0
@@ -55,11 +84,11 @@ def contract_clause_text(raw: str) -> str | None:
         if raw.startswith('"""', index):
             end = raw.find('"""', index + 3)
             end = length if end == -1 else end + 3
-            parts.append(raw[index:end])
+            parts.append(show_string(raw[index:end]))
             index = end
         elif raw[index] == '"':
             end = string_literal_end(raw, index)
-            parts.append(raw[index:end])
+            parts.append(show_string(raw[index:end]))
             index = end
         elif raw.startswith("//", index):
             end = raw.find("\n", index)
@@ -77,10 +106,7 @@ def contract_clause_text(raw: str) -> str | None:
                 end += 1
             parts.append(raw[index:end])
             index = end
-    text = _LINE_BREAK_RUN.sub(" ", "".join(parts)).strip()
-    if not text:
-        return None
-    return truncate_display(text, CLAUSE_TEXT_LIMIT)
+    return _LINE_BREAK_RUN.sub(" ", "".join(parts)).strip()
 
 
 class ParseError(Exception):
@@ -848,7 +874,7 @@ class ParserBase:
         if lines is None:
             return None
         start = keyword.location
-        end = self._current().location
+        end = self._token_start(self._current())
         start_line, start_column = start.line, start.column + len(str(keyword.value))
         if not 0 < start_line <= end.line <= len(lines):
             return None
@@ -880,8 +906,7 @@ class ParserBase:
 
     @staticmethod
     def _token_start(token: Token) -> SourceLocation:
-        """Where a token's text starts: an f-string is located at its quote,
-        after the ``f``."""
+        """Where a token's text starts: an f-string is located at its quote."""
         location = token.location
         if token.type is not TokenType.FSTRING:
             return location

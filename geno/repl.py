@@ -13,16 +13,27 @@ Features:
 
 import sys
 import traceback
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
 
 from . import __version__
-from .ast_nodes import FunctionDef, ReturnStatement, TestBlock
+from .ast_nodes import (
+    Expression,
+    FunctionDef,
+    ImportStatement,
+    Program,
+    ReturnStatement,
+    TestBlock,
+)
 from .builtin_registry import DEFAULT_ALLOWED_CAPABILITIES, all_builtin_names
 from .interpreter import Interpreter
 from .interpreter import RuntimeError as GenoRuntimeError
 from .lexer import Lexer, LexerError
-from .parser import ParseError, Parser
+from .parser import ParseError, ParseErrors, Parser
+from .parser_base import skip_annotations
+from .tokens import Token, TokenType
 from .typechecker import TypeChecker, TypeError
 
 
@@ -45,7 +56,99 @@ _DEFINITION_STARTERS = {
     # diagnostic instead of being read as an expression.
     "LET",
     "VAR",
+    "IMPORT",
 }
+
+
+def _is_definition(tokens: Sequence[Token]) -> bool:
+    """Whether an input holds definitions, as opposed to an expression."""
+    return tokens[0].type.name in _DEFINITION_STARTERS or (
+        # `extern` is a keyword only here (see Parser._at_extern_def).
+        tokens[0].value == "extern" and tokens[1].type is TokenType.FUNC
+    )
+
+
+def _parse_expression(tokens: list[Token]) -> Program:
+    """Parse an expression as the body of a function called ``__repl_eval__``.
+
+    Its tokens are lexed on their own and spliced in, so diagnostics point at
+    the line and column the user typed. The ``-> Int`` return type and example
+    are parser-required placeholders: the expression itself is type-checked,
+    and the annotation is never enforced.
+    """
+    wrapper = "<repl-wrapper>"
+    header = Lexer(
+        "func __repl_eval__() -> Int\n    example () -> 0\n    return ", wrapper
+    ).tokenize()[:-1]
+    footer = Lexer("\nend func __repl_eval__\n", wrapper).tokenize()
+    try:
+        return Parser(header + tokens[:-1] + footer).parse_program()
+    except (ParseError, ParseErrors) as exc:
+        errors = exc.errors if isinstance(exc, ParseErrors) else [exc]
+        for error in errors:
+            if error.location.filename != wrapper:
+                raise error from None
+        raise ParseError("Unexpected end of input", tokens[-1].location) from None
+
+
+def _parse_input(tokens: list[Token], source: str) -> Program:
+    """Parse one input: definitions, or an expression in its wrapper."""
+    if _is_definition(tokens):
+        return Parser(tokens, source).parse_program()
+    return _parse_expression(tokens)
+
+
+def _wrapped_expression(program: Program) -> Expression | None:
+    """The expression that ``_parse_expression`` wrapped."""
+    wrapper = program.definitions[0]
+    statement = wrapper.body[-1] if isinstance(wrapper, FunctionDef) else None
+    return statement.value if isinstance(statement, ReturnStatement) else None
+
+
+def _is_comprehension_filter(tokens: Sequence[Token], index: int) -> bool:
+    """Whether the ``if`` at *index*, inside brackets, has no ``then``."""
+    unmatched = 0  # each `if` seen in these brackets, less each `then`
+    enclosing: list[int] = []
+    for token in tokens[index:]:
+        if token.type is TokenType.IF:
+            unmatched += 1
+        elif token.type is TokenType.THEN:
+            unmatched -= 1
+            if unmatched == 0:
+                return False
+        elif token.type is TokenType.LBRACKET:
+            enclosing.append(unmatched)
+        elif token.type is TokenType.RBRACKET:
+            if not enclosing:
+                return True
+            unmatched = enclosing.pop()
+    return False
+
+
+def _copied(value: Any, depth: int = 2) -> Any:
+    """A copy of a container and the containers in it; anything else as it is."""
+    if depth and type(value) is dict:
+        return {key: _copied(item, depth - 1) for key, item in value.items()}
+    return type(value)(value) if type(value) in (list, set) else value
+
+
+@contextmanager
+def _undone_on_error(checker: TypeChecker) -> Iterator[None]:
+    """Put the checker's definitions back when the program checked is rejected.
+
+    It records every signature before it checks the first body.
+    """
+    saved = [
+        (holder, {name: _copied(value) for name, value in vars(holder).items()})
+        for holder in (checker, checker.global_env)
+    ]
+    try:
+        yield
+    except BaseException:
+        for holder, attributes in saved:
+            vars(holder).update(attributes)
+        raise
+
 
 BANNER = f"""
 ╔═══════════════════════════════════════════════════════════════════╗
@@ -76,6 +179,7 @@ You can enter:
   - Type definitions: type Option[T] = Some(value: T) | None
   - Expressions: 1 + 2, quicksort([3, 1, 2])
   - Statements: let x: Int = 5
+  - Imports: import Math (a standard module, or one in the current directory)
 
 Multi-line input:
   End a line with \\ to continue on the next line.
@@ -322,7 +426,8 @@ class REPL:
                 "Unterminated multi-line string",
                 "Unterminated block comment",
             }
-        blocks: list[str] = []
+        # Each open block's keyword, and how many brackets were open around it.
+        blocks: list[tuple[str, int]] = []
         brackets = 0
         closing_keyword = False
         impl_header = False
@@ -337,7 +442,7 @@ class REPL:
                 continue
             if word == "end":
                 if blocks:
-                    blocks.pop()
+                    _, brackets = blocks.pop()
                 closing_keyword = True
             elif word == "fn":
                 # Only block lambdas need an end fn; expression lambdas use ->.
@@ -351,27 +456,49 @@ class REPL:
                         parentheses -= 1
                     elif parentheses == 0:
                         if kind == "DO":
-                            blocks.append("fn")
+                            blocks.append(("fn", brackets))
                         break
             elif word in REPL._BLOCK_OPENERS:
                 if word == "if" and index and tokens[index - 1].type.name == "ELSE":
-                    continue  # An else-if chain shares its final end if.
+                    # An else-if chain shares its final end if. An `if` indented
+                    # on the line below is nested, as in _parse_if_statement.
+                    here, before = token.location, tokens[index - 1].location
+                    if here.line == before.line or here.column <= before.column:
+                        continue
                 if word == "impl":
                     impl_header = True
                 elif word == "for" and impl_header:
                     impl_header = False
                     continue  # The type in an impl header follows `for`.
-                if word == "func" and blocks and blocks[-1] == "trait":
+                if word == "func" and blocks and blocks[-1][0] == "trait":
                     continue  # Trait methods are signatures, with no end func.
-                if brackets and word in {"for", "if"}:
-                    continue  # List comprehension clauses do not open blocks.
-                blocks.append(word)
-        leading = [token.type.name for token in tokens]
-        if leading and leading[0] == "EXPORT":
-            leading = leading[1:]
-        if leading and leading[0] == "AT" and "FUNC" not in leading:
-            return True  # @untested belongs to the following function definition.
-        return bool(blocks)
+                # List comprehension clauses do not open blocks.
+                if brackets > (blocks[-1][1] if blocks else 0) and (
+                    word == "for"
+                    or (word == "if" and _is_comprehension_filter(tokens, index))
+                ):
+                    continue
+                blocks.append((word, brackets))
+        if not blocks:
+            # An annotation belongs to the definition that follows it.
+            start = 1 if tokens[0].type is TokenType.EXPORT else 0
+            following = tokens[skip_annotations(tokens, start)]
+            return tokens[start].type is TokenType.AT and (
+                following.type is TokenType.EOF
+            )
+        # In an `if` expression, an `else` and an `if` on the next line are a
+        # chain however they are indented. Ask the parser at a closing line.
+        last_line = tokens[-2].location.line
+        if any(
+            token.type is TokenType.END and token.location.line == last_line
+            for token in tokens
+        ):
+            try:
+                _parse_input(tokens, source)
+                return False
+            except (LexerError, ParseError, ParseErrors):
+                pass
+        return True
 
     def _process_input(self, line: str) -> None:
         """Process a line of input."""
@@ -440,19 +567,17 @@ class REPL:
         self.interpreter.output_buffer.clear()
         try:
             # Try parsing as a program (definitions)
-            lexer = Lexer(source, "<repl>")
-            tokens = lexer.tokenize()
-            parser = Parser(tokens, source)
+            tokens = Lexer(source, "<repl>").tokenize()
+            program = _parse_input(tokens, source)
 
             # Check if it looks like a definition
-            if tokens and tokens[0].type.name in _DEFINITION_STARTERS:
-                program = parser.parse_program()
+            if _is_definition(tokens):
+                from .api import _parse_modules
+                from .module_resolver import resolve_modules
 
-                # Type check
-                self.type_checker.check_program(program)
-
-                # Execute
-                result = self.interpreter.run(program)
+                # An import is resolved as in a file of the current directory.
+                modules = resolve_modules(Path.cwd() / "<repl>", program)
+                result = self._define(program, _parse_modules(modules))
                 for definition in program.definitions:
                     if isinstance(definition, TestBlock):
                         test_env = self.interpreter.global_env.child()
@@ -466,23 +591,25 @@ class REPL:
                 self._flush_output()
                 if not _is_unit_result(result):
                     print(f"=> {self.interpreter.format_display_value(result)}")
+                elif all(isinstance(d, ImportStatement) for d in program.definitions):
+                    print("Imported.")
                 else:
                     print("Defined.")
 
             else:
                 # Try as expression
-                result = self._eval_expression(source)
+                result = self._eval_expression(program)
                 self._flush_output()
                 if not _is_unit_result(result):
                     print(f"=> {self.interpreter.format_display_value(result)}")
 
             self.history.append(source)
 
-        except (LexerError, ParseError) as e:
+        except (LexerError, ParseError, ParseErrors) as e:
             self._flush_output()
-            print(f"Syntax Error: {e.message}")
-            if hasattr(e, "location"):
-                print(f"  at {e.location}")
+            for error in e.errors if isinstance(e, ParseErrors) else [e]:
+                print(f"Syntax Error: {error.message}")
+                print(f"  at {error.location}")
 
         except TypeError as e:
             self._flush_output()
@@ -521,33 +648,31 @@ class REPL:
         if output:
             print(output, end="")
 
-    def _eval_expression(self, source: str) -> Any:
-        """Evaluate a single expression.
+    def _define(self, program: Program, modules: dict[str, Program]) -> Any:
+        """Check *program* and its imports, then run it."""
+        from .api import _check_modules
 
-        The expression is wrapped in a function so the parser accepts it. Its
-        tokens are lexed on their own and spliced in, so diagnostics point at
-        the line and column the user typed. The ``-> Int`` return type and
-        example are parser-required placeholders: the expression itself is
-        type-checked, and the annotation is never enforced.
-        """
-        header = Lexer(
-            "func __repl_eval__() -> Int\n    example () -> 0\n    return ",
-            "<repl-wrapper>",
-        ).tokenize()[:-1]
-        body = Lexer(source, "<repl>").tokenize()[:-1]
-        footer = Lexer("\nend func __repl_eval__\n", "<repl-wrapper>").tokenize()
-        parser = Parser(header + body + footer)
-        program = parser.parse_program()
+        summaries = _check_modules(modules, None, "all")
+        with _undone_on_error(self.type_checker):
+            self.type_checker.check_program(program, modules=summaries)
+        return self.interpreter.run(program, modules=modules)
 
-        func_def = program.definitions[0]
-        statement = func_def.body[-1] if isinstance(func_def, FunctionDef) else None
-        if isinstance(statement, ReturnStatement) and statement.value is not None:
-            self.type_checker.errors = []
-            self.type_checker._check_expression(
-                statement.value, self.type_checker.global_env
-            )
-            if self.type_checker.errors:
-                raise self.type_checker.errors[0]
+    def _type_of(self, expression: Expression) -> Any:
+        """Type check an expression typed at the prompt."""
+        checker = self.type_checker
+        checker.errors = []
+        inferred = checker._check_expression(expression, checker.global_env)
+        checker._check_generic_value_refs()
+        checker._settle_typed_json_calls()
+        if checker.errors:
+            raise checker.errors[0]
+        return inferred
+
+    def _eval_expression(self, program: Program) -> Any:
+        """Evaluate an expression parsed by ``_parse_expression``."""
+        expression = _wrapped_expression(program)
+        if expression is not None:
+            self._type_of(expression)
 
         # Execute
         result = self.interpreter.run(program)
@@ -572,13 +697,15 @@ class REPL:
 
             print(f"Loading {filename}...")
 
-            lexer = Lexer(source, filename)
-            tokens = lexer.tokenize()
-            parser = Parser(tokens, source)
-            program = parser.parse_program()
+            tokens = Lexer(source, filename).tokenize()
+            program = Parser(tokens, source).parse_program()
+            modules: dict[str, Program] = {}
+            if any(isinstance(d, ImportStatement) for d in program.definitions):
+                from .project_resolution import resolve_project_context
 
-            self.type_checker.check_program(program)
-            result = self.interpreter.run(program)
+                modules = resolve_project_context(filename).parsed_modules
+
+            result = self._define(program, modules)
             self._flush_output()
 
             print(f"Loaded {len(program.definitions)} definitions.")
@@ -599,31 +726,12 @@ class REPL:
             return
 
         try:
-            # Wrap in a dummy function so the parser can handle bare expressions.
-            # The return type annotation is ignored — we only parse, then run
-            # _check_expression on the extracted expression directly.
-            wrapped = f"func __type_query__() -> Int\n    example () -> 0\n    return {source}\nend func __type_query__\n"
-            lexer = Lexer(wrapped, "<repl>")
-            tokens = lexer.tokenize()
-            parser = Parser(tokens)
-            program = parser.parse_program()
-
-            # Extract the return expression from the dummy function
-            func_def = program.definitions[0]
-            assert hasattr(func_def, "body"), "Expected FunctionDef"
-            for stmt in reversed(func_def.body):  # type: ignore[attr-defined]
-                if isinstance(stmt, ReturnStatement):
-                    expr = stmt.value
-                    break
-            else:
+            program = _parse_expression(Lexer(source, "<repl>").tokenize())
+            expression = _wrapped_expression(program)
+            if expression is None:
                 print("Error: could not extract expression")
                 return
-
-            # Use the type checker's environment to infer the type
-            inferred = self.type_checker._check_expression(
-                expr, self.type_checker.global_env
-            )
-            print(f"{source} : {inferred}")
+            print(f"{source} : {self._type_of(expression)}")
 
         except (LexerError, ParseError) as e:
             print(f"Syntax Error: {e.message}")
@@ -639,25 +747,18 @@ class REPL:
             return
 
         try:
-            lexer = Lexer(source, "<repl>")
-            tokens = lexer.tokenize()
+            tokens = Lexer(source, "<repl>").tokenize()
 
             print("Tokens:")
             for tok in tokens:
                 print(f"  {tok}")
 
-            parser = Parser(tokens)
-            if tokens[0].type.name in _DEFINITION_STARTERS:
-                tree = parser.parse_program()
-            else:
-                # Wrap bare expression so the parser can handle it
-                wrapped = f"func __ast_query__() -> Int\n    example () -> 0\n    return {source}\nend func __ast_query__\n"
-                tree = Parser(Lexer(wrapped, "<repl>").tokenize()).parse_program()
+            tree = _parse_input(tokens, source)
 
             print("\nAST:")
             self._print_ast(tree, indent=0)
 
-        except Exception as e:
+        except (LexerError, ParseError, ParseErrors, RecursionError) as e:
             print(f"Error: {e}")
 
     def _print_ast(self, node, indent: int = 0) -> None:

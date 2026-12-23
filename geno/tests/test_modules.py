@@ -223,6 +223,20 @@ class TestModuleTypecheck:
         result = check(main_source, modules={})
         assert result.ok is False
 
+    def test_a_local_function_does_not_take_an_imported_ones_defaults(self):
+        main = (
+            "import Utils\n\n"
+            "func f(x: Int) -> Int\n    example 2 -> 2\n    return x\nend func\n\n"
+            "func main() -> Int\n    return f()\nend func\n"
+        )
+        utils = (
+            "func f(x: Int = 1) -> Int\n    example 1 -> 1\n    return x\nend func\n"
+        )
+        result = check(main, modules={"Utils": utils})
+        assert [d.message for d in result.diagnostics] == [
+            "'f' expects 1 argument, but 0 were given"
+        ]
+
     def test_exported_type_alias_cannot_reference_private_type(self):
         """Transparent exported aliases must not expose hidden target types."""
         main_source = """

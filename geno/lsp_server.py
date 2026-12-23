@@ -1847,7 +1847,7 @@ class GenoLanguageServer:
         except _PROJECT_SYNTAX_ERRORS as e:
             # Some file of the project does not parse. This document may not
             # import it, so check it on its own below.
-            syntax_errors = _diagnostics_by_file(_project_parse_diagnostics(e), uri)
+            syntax_errors = _diagnostics_by_file(_project_parse_diagnostics(e, {}), uri)
 
         try:
             context = resolve_file_context(
@@ -1861,7 +1861,7 @@ class GenoLanguageServer:
         except _PROJECT_SYNTAX_ERRORS as e:
             return {
                 **syntax_errors,
-                **_diagnostics_by_file(_project_parse_diagnostics(e), uri),
+                **_diagnostics_by_file(_project_parse_diagnostics(e, {}), uri),
             }
         if len(context.project.files) > 1 and _has_manifest_project(
             context.project.root

@@ -677,6 +677,23 @@ class TestProjectResolutionApi:
             for diag in result.diagnostics
         )
 
+    def test_paths_accept_a_module_that_exists_only_in_memory(self, tmp_path):
+        app = tmp_path / "App.geno"
+        app.write_text(
+            "import Extra\nfunc main() -> Int\n  return Extra.twice(4)\nend func\n"
+        )
+        extra = (
+            "export func twice(x: Int) -> Int\n"
+            "  example 1 -> 2\n"
+            "  return x * 2\n"
+            "end func\n"
+        )
+
+        assert check_path(str(app), modules={"Extra": extra}).ok is True
+        result = run_path(str(app), RunConfig(modules={"Extra": extra}))
+        assert (result.ok, result.value) == (True, 8)
+        assert check_path(str(app)).ok is False
+
     def test_run_path_missing_file_reports_clear_resolution_error(self):
         result = run_path("/nonexistent/path.geno")
 
