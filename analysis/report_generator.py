@@ -6,6 +6,7 @@ Generates comprehensive reports from benchmark analysis results.
 """
 
 import sys
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
@@ -13,9 +14,14 @@ from pathlib import Path
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from analysis.analyzer import AnalysisResults, ResultsAnalyzer
-from analysis.statistics import StatisticalTests
+from analysis.analyzer import (
+    AnalysisResults,
+    ResultsAnalyzer,
+    ordered_difficulties,
+)
+from analysis.statistics import StatisticalTests, format_relative_change
 from analysis.visualizations import Visualizer
+from benchmark.loader import load_all_problems
 
 
 class ReportGenerator:
@@ -109,13 +115,13 @@ class ReportGenerator:
             g_rate = comparison["geno_pass_rate"]
             p_rate = comparison["python_pass_rate"]
             diff = comparison["difference"]
-            rel_imp = comparison["relative_improvement"]
+            rel_imp = format_relative_change(comparison["relative_improvement"])
 
             lines.append(f"\nModel: {model}")
             lines.append(f"  • Geno pass rate: {g_rate:.1%}")
             lines.append(f"  • Python pass rate: {p_rate:.1%}")
             lines.append(f"  • Absolute improvement: {diff:+.1%}")
-            lines.append(f"  • Relative improvement: {rel_imp:+.1%}")
+            lines.append(f"  • Relative improvement: {rel_imp}")
 
             # Statistical significance
             cont = comparison["contingency"]
@@ -258,10 +264,7 @@ Statistical Tests:
         lines.append("-" * 40)
 
         if self.results.difficulty_analysis:
-            for difficulty in ["trivial", "easy", "medium", "hard", "expert"]:
-                if difficulty not in self.results.difficulty_analysis:
-                    continue
-
+            for difficulty in ordered_difficulties(self.results.difficulty_analysis):
                 lines.append(f"\n{difficulty.upper()}")
                 stats = self.results.difficulty_analysis[difficulty]
 
@@ -356,7 +359,7 @@ Test: Chi-square test of independence
                 p_counts = self.results.error_analysis["counts"][p_key]
 
                 # Build observed matrix
-                categories = ["syntax", "type", "runtime", "wrong_answer", "none"]
+                categories = list(dict.fromkeys([*g_counts, *p_counts]))
                 observed = [
                     [g_counts.get(cat, 0) for cat in categories],
                     [p_counts.get(cat, 0) for cat in categories],
@@ -379,7 +382,7 @@ Test: Chi-square test of independence
 
         for condition, stats in self.results.summary_stats.items():
             n = stats["n"]
-            successes = int(stats["all_pass_rate"] * n)
+            successes = round(stats["all_pass_rate"] * n)
             ci = self.stats.wilson_confidence_interval(successes, n)
             lines.append(
                 f"{condition}: {stats['all_pass_rate']:.1%} (95% CI: {ci[0]:.1%} - {ci[1]:.1%})"
@@ -463,13 +466,15 @@ For {model}:
 
         lines.append("A. BENCHMARK PROBLEM SUMMARY")
         lines.append("-" * 40)
-        lines.append("""
-The benchmark consists of 77 problems across multiple difficulty levels:
-• Trivial: 12 problems (basic operations)
-• Easy: 32 problems (simple algorithms)
-• Medium: 23 problems (moderate complexity)
-• Hard: 7 problems (advanced algorithms)
-• Expert: 3 problems (system-level challenges)
+        problems = load_all_problems()
+        sizes = Counter(problem.difficulty.value for problem in problems)
+        lines.append(f"""
+The benchmark consists of {len(problems)} problems across multiple difficulty levels:
+• Trivial: {sizes["trivial"]} problems (basic operations)
+• Easy: {sizes["easy"]} problems (simple algorithms)
+• Medium: {sizes["medium"]} problems (moderate complexity)
+• Hard: {sizes["hard"]} problems (advanced algorithms)
+• Expert: {sizes["expert"]} problems (system-level challenges)
 
 Problems cover domains including:
 • Arrays and lists
@@ -487,7 +492,7 @@ McNemar's Test:
 • Used for paired binary data
 • Compares discordant pairs (where outcomes differ)
 • Chi-square approximation with continuity correction
-• Effect size: Cohen's g = (b-c)/(b+c)
+• Effect size: Cohen's g = (b-c)/(2(b+c)), from -0.5 to 0.5
 
 Chi-Square Test:
 • Tests independence of categorical variables
@@ -520,6 +525,22 @@ Complete data files are available in the results directory:
     # Alternative Output Formats
     # ==========================================================================
 
+    @staticmethod
+    def _pass_rate_table(heading: str, groups: dict[str, dict]) -> list[str]:
+        """Markdown rows of pass rates, one column per model and language."""
+        conditions = sorted({name for stats in groups.values() for name in stats})
+        lines = [
+            f"| {heading} | " + " | ".join(conditions) + " |",
+            f"|{'-' * (len(heading) + 2)}|" + "--------|" * len(conditions),
+        ]
+        for label, stats in groups.items():
+            rates = [
+                f"{stats[name]['pass_rate']:.1%}" if name in stats else "N/A"
+                for name in conditions
+            ]
+            lines.append(f"| {label} | " + " | ".join(rates) + " |")
+        return lines
+
     def generate_markdown_report(self, output_path: str | None = None) -> str:
         """Generate report in Markdown format."""
         lines = []
@@ -549,44 +570,26 @@ Complete data files are available in the results directory:
         lines.append("")
 
         if self.results and self.results.difficulty_analysis:
-            lines.append("| Difficulty | Geno | Python |")
-            lines.append("|------------|----------|--------|")
-
-            for difficulty in ["trivial", "easy", "medium", "hard"]:
-                if difficulty in self.results.difficulty_analysis:
-                    stats = self.results.difficulty_analysis[difficulty]
-                    g_rate = p_rate = "N/A"
-                    for condition, data in stats.items():
-                        if "geno" in condition:
-                            g_rate = f"{data['pass_rate']:.1%}"
-                        elif "python" in condition:
-                            p_rate = f"{data['pass_rate']:.1%}"
-                    lines.append(f"| {difficulty.capitalize()} | {g_rate} | {p_rate} |")
+            by_difficulty = self.results.difficulty_analysis
+            order = ordered_difficulties(by_difficulty)
+            lines.extend(
+                self._pass_rate_table(
+                    "Difficulty",
+                    {name.capitalize(): by_difficulty[name] for name in order},
+                )
+            )
 
         lines.append("")
         lines.append("## Results by Domain")
         lines.append("")
 
         if self.results and self.results.domain_analysis:
-            conditions = sorted(
-                {
-                    condition
-                    for stats in self.results.domain_analysis.values()
-                    for condition in stats
-                }
+            by_domain = self.results.domain_analysis
+            lines.extend(
+                self._pass_rate_table(
+                    "Domain", {name: by_domain[name] for name in sorted(by_domain)}
+                )
             )
-            lines.append("| Domain | " + " | ".join(conditions) + " |")
-            lines.append("|--------|" + "|".join(["--------"] * len(conditions)) + "|")
-
-            for domain in sorted(self.results.domain_analysis):
-                stats = self.results.domain_analysis[domain]
-                rates = [
-                    f"{stats[condition]['pass_rate']:.1%}"
-                    if condition in stats
-                    else "N/A"
-                    for condition in conditions
-                ]
-                lines.append(f"| {domain} | " + " | ".join(rates) + " |")
 
         report = "\n".join(lines)
 

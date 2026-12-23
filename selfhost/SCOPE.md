@@ -39,8 +39,11 @@ The canonical Python frontend also supports these forms that the experimental
 selfhost parser does not yet implement:
 
 - Bare zero-argument examples (`example -> value`); use `example () -> value`.
-- Tuple patterns in match arms, including nested tuple patterns. Tuple `let`
-  destructuring is also outside the current selfhost parser subset.
+- Tuple patterns in match arms, including nested tuple patterns.
+- Inferred types: every `let`, `var`, tuple `let` and `for` variable needs its
+  type annotation.
+- Named arguments in constructor calls (`Point(x: 1, y: 2)`).
+- Number literals in hexadecimal, with `_` separators or with an exponent.
 - Generic functions (`func first_or[T](xs: List[T], fallback: T) -> T`), from
   the 0.6 draft specification.
 - Panic examples (`example 1, 0 panics "division"`, `example () panics`), from
@@ -117,7 +120,8 @@ tests are unchanged.
 
 The intended end state is a self-hosted frontend + interpreter that can:
 
-1. Parse its own source files, including `@untested` annotations (#403, done)
+1. Parse and type-check its own source files, including `@untested` annotations
+   (#403, done; `test_selfhost_reference_agreement.py` checks it)
 2. Produce structured diagnostics with file/line/column spans (#405)
 3. Expand parity/drift coverage against the Python implementation (#406)
 4. Gain a dedicated selfhost CI/parity job beyond the existing host-side smoke
