@@ -55,6 +55,15 @@ _VALUE_CASES = [
     ("[0.1, 0.2, 0.3].sum()", "0.6000000000000001"),
     ("float_sum([1.0e16, 1.0, -1.0e16])", "0.0"),
     ("float_sum([])", "0.0"),
+    # An astral character is one character, not two UTF-16 units.
+    (
+        'bytes_from_hex("😀b")',
+        'Err(error: "bytes_from_hex: invalid hex character")',
+    ),
+    (
+        'bytes_from_hex("😀")',
+        'Err(error: "bytes_from_hex: hex string must have even length")',
+    ),
     ("json_to_string(())", "null"),
     ("json_to_string([(), ()])", "[null,null]"),
     ("json_to_string((1, ()))", "[1,null]"),
@@ -98,6 +107,19 @@ _SURROGATE = ": text contains the unpaired surrogate U+D800, which UTF-8 cannot 
         ('datetime_parse("2024 01 2024", "%Y %m %Y")', _CLOCK_REPEAT),
         ('"a" + from_char_code(55296)', "print" + _SURROGATE),
         ("bytes_from_utf8(from_char_code(55296))", "bytes_from_utf8" + _SURROGATE),
+        *(
+            (f"{function}({value})", f"cannot convert float {name} to integer")
+            for function in (
+                "floor",
+                "ceil",
+                "round",
+                "float_to_int",
+                "math_floor",
+                "math_ceil",
+                "math_round",
+            )
+            for value, name in (("nan", "NaN"), ("0.0 - inf", "infinity"))
+        ),
     ],
 )
 def test_builtin_errors_agree(expression: str, message: str) -> None:
