@@ -35,10 +35,12 @@ from typing import (
 from urllib.parse import unquote, urlparse
 
 if TYPE_CHECKING:
+    from geno.lsp_rename import ProjectSymbols
     from geno.symbol_table import SymbolDef, SymbolTable
 
 try:
     from lsprotocol import types
+    from pygls.exceptions import JsonRpcException
     from pygls.server import LanguageServer
 
     HAS_PYGLS = True
@@ -300,6 +302,8 @@ def _top_level_symbol_defs(table: SymbolTable, filename: str) -> list[SymbolDef]
         if defn.location.filename != filename:
             continue
         if defn.kind not in {"function", "type", "constructor", "trait"}:
+            continue
+        if defn.alias_of is not None:
             continue
         key = (defn.name, defn.location.line, defn.location.column, defn.kind)
         if key in seen:
@@ -1030,6 +1034,66 @@ def _build_symbol_table_for_document(
                 "Single-file symbol table fallback also failed", exc_info=True
             )
             return None
+
+
+def _load_project_symbols(
+    file_path: Path, source: str, source_overrides: Mapping[Path, str]
+) -> ProjectSymbols:
+    """Resolve and check every name in the document's project.
+
+    A project that does not load leaves the document on its own, which still
+    resolves its local names. A document that does not parse raises.
+    """
+    from geno.dependency_graph import DependencyGraph, DependencyGraphError
+    from geno.lexer import Lexer, LexerError
+    from geno.lsp_rename import load_document_symbols, load_project_symbols
+    from geno.package_manager import PackageLockSetupError
+    from geno.parser import Parser
+    from geno.parser_base import ParseError, ParseErrors
+    from geno.project_graph import ProjectGraph, ProjectGraphError, ResolvedFile
+    from geno.project_resolution import ProjectResolutionError, resolve_file_context
+
+    program = Parser(Lexer(source, str(file_path)).tokenize()).parse_program()
+    path = file_path.resolve()
+    try:
+        _project, _overrides, graph = _load_validation_project(
+            file_path, source, source_overrides
+        )
+        if graph is None or all(
+            resolved.path.resolve() != path for resolved in graph.file_map.values()
+        ):
+            if path.exists():
+                graph = resolve_file_context(
+                    file_path,
+                    source_override=source,
+                    source_overrides=cast(
+                        Mapping[Union[str, Path], str], source_overrides
+                    ),
+                ).dependency_graph
+            else:
+                graph = DependencyGraph.resolve(
+                    ProjectGraph(
+                        root=None,
+                        entrypoint=path.stem,
+                        files=[ResolvedFile(module_name=path.stem, path=path)],
+                        dependencies={},
+                    ),
+                    source_overrides={path: source},
+                )
+        return load_project_symbols(graph, path)
+    except (
+        LexerError,
+        ParseError,
+        ParseErrors,
+        ProjectGraphError,
+        DependencyGraphError,
+        ProjectResolutionError,
+        PackageLockSetupError,
+        OSError,
+        ValueError,  # Manifest validation/TOML and Unicode decoding failures.
+    ) as error:
+        _logger.debug("The project does not load", exc_info=True)
+        return load_document_symbols(program, path, source, str(error))
 
 
 _DOC_CACHE_MAX = 512
@@ -2238,8 +2302,6 @@ class GenoLanguageServer:
         lines = _source_lines(doc.source)
         if not _has_lsp_line(lines, line):
             return None
-        if _position_is_in_comment_or_string(doc.source, line, char):
-            return None
         word = _word_at(lines[line], char)
         if not word:
             return None
@@ -2248,9 +2310,9 @@ class GenoLanguageServer:
         if method_location is not None:
             return method_location
 
-        result = self._semantic_locations(uri, doc.source, line, char, word=word)
+        result = self._checked_occurrences(uri, doc.source, line, char, word)
         if result:
-            defn, _locs = result
+            defn = result[0].origin
             def_path = self._resolved_path_for_symbol_filename(
                 uri, defn.location.filename
             )
@@ -2274,10 +2336,12 @@ class GenoLanguageServer:
                     range=_symbol_range_from_lines(
                         lines if def_uri == uri else _source_lines(def_source),
                         defn.name,
-                        defn.location.line,
-                        defn.location.column,
+                        defn.written_at.line,
+                        defn.written_at.column,
                     ),
                 )
+        if _position_is_in_comment_or_string(doc.source, line, char):
+            return None
 
         # Search current document first
         for i, src_line in enumerate(lines):
@@ -2977,25 +3041,62 @@ class GenoLanguageServer:
             _logger.debug("Symbol table resolution failed", exc_info=True)
             return None
 
+    def _project_symbols(self, uri: str, source: str) -> ProjectSymbols | None:
+        """The document's project with its fields and methods resolved, cached.
+
+        None when the document does not parse.
+        """
+        path = _uri_to_path_or_none(uri)
+        if path is None:
+            return None
+        cache_key = (*self._symbol_table_cache_key(uri), "checked")
+        cached: ProjectSymbols | None = self._symbol_table_cache.get(cache_key)
+        if cached is None:
+            try:
+                cached = _load_project_symbols(
+                    path, source, self._source_overrides_from_open_documents()
+                )
+            except Exception:
+                _logger.debug("Project symbol resolution failed", exc_info=True)
+                return None
+            self._symbol_table_cache[cache_key] = cached
+        return cached
+
     def _semantic_locations(
-        self, uri: str, source: str, line: int, char: int, word: str | None = None
+        self, uri: str, source: str, line: int, char: int, word: str
     ) -> tuple | None:
         """Find the symbol at cursor and all its locations via the symbol table."""
         table = self._build_symbol_table(uri, source)
         if not table:
             return None
-
-        file_path = _uri_to_path(uri)
-        filename = str(file_path)
-
-        # LSP lines are 0-based, Geno locations are 1-based
-        if _position_is_in_comment_or_string(source, line, char):
-            return None
-        defn = table.symbol_at(filename, line + 1, char + 1, name=word)
+        defn = _symbol_named_at(
+            table, str(_uri_to_path(uri)), _source_lines(source)[line], line, char, word
+        )
         if not defn:
             return None
 
-        return defn, table.all_locations(defn)
+        return defn.origin, table.all_locations(defn)
+
+    def _checked_occurrences(
+        self, uri: str, source: str, line: int, char: int, word: str
+    ) -> tuple[SymbolDef, list[tuple[str, SourceLocation]]] | None:
+        """The symbol at the cursor, and each name used for it and where.
+
+        Unlike :meth:`_semantic_locations`, this knows fields and methods.
+        """
+        path = _uri_to_path_or_none(uri)
+        if path is None:
+            return None
+        project = self._project_symbols(uri, source)
+        filename = project.filename_of(path) if project is not None else None
+        # What can be read of a document with a syntax error still helps.
+        table = project.table if project else self._build_symbol_table(uri, source)
+        if table is None:
+            return None
+        defn = _symbol_named_at(
+            table, filename or str(path), _source_lines(source)[line], line, char, word
+        )
+        return (defn, table.occurrences(defn)) if defn is not None else None
 
     def _semantic_location_target(
         self,
@@ -3045,126 +3146,84 @@ class GenoLanguageServer:
             )
         return loc_uri, location_range
 
-    def _rename_project_is_complete(self, uri: str, source: str) -> bool:
-        """Refuse project edits when unresolved files could hide references.
-
-        Semantic lookup deliberately falls back to a single document while a
-        project has parse errors. That view remains useful for local symbols,
-        but cannot establish all references to a potentially exported symbol.
-        """
-        from geno.dependency_graph import DependencyGraphError
-        from geno.lexer import LexerError
-        from geno.package_manager import PackageLockSetupError
-        from geno.parser_base import ParseError, ParseErrors
-        from geno.project_graph import ProjectGraphError
-
-        file_path = _uri_to_path_or_none(uri)
-        if file_path is None:
-            return True
-        try:
-            _load_validation_project(
-                file_path, source, self._source_overrides_from_open_documents()
-            )
-        except (
-            LexerError,
-            ParseError,
-            ParseErrors,
-            ProjectGraphError,
-            DependencyGraphError,
-            PackageLockSetupError,
-            OSError,
-            ValueError,  # Manifest validation/TOML and Unicode decoding failures.
-        ):
-            _logger.debug("Project rename index is incomplete", exc_info=True)
-            return False
-        return True
-
     def rename(self, params: types.RenameParams) -> types.WorkspaceEdit | None:
+        """Rename the symbol at the cursor wherever the project names it.
+
+        Without a name at the cursor there is nothing to rename. A rename that
+        would change what the program means is an error that says why.
+        """
+        from geno.lexer import LexerError
+        from geno.lsp_rename import RenameRefused, plan_rename
+        from geno.parser_base import ParseError, ParseErrors
+
         uri = params.text_document.uri
-        doc = self.server.workspace.get_text_document(uri)
-        project_modules = self._project_view_for_uri(uri).project_modules
+        source = self.server.workspace.get_text_document(uri).source
         line = params.position.line
         char = params.position.character
-        new_name = params.new_name
 
-        lines = _source_lines(doc.source)
+        lines = _source_lines(source)
         if not _has_lsp_line(lines, line):
-            return None
-        if _position_is_in_comment_or_string(doc.source, line, char):
             return None
         old_name = _word_at(lines[line], char)
         if not old_name:
             return None
 
-        if old_name in _KEYWORDS:
-            return None
-        # Validate new name is a valid identifier that is not a keyword
-        if not new_name or not re.match(r"^[a-zA-Z_]\w*$", new_name):
-            return None
-        if new_name in _KEYWORDS:
-            return None
-        builtin_names = _get_builtin_names()
+        # A buffer that is not a file yet is a program of its own.
+        path = (_uri_to_path_or_none(uri) or Path("Untitled.geno")).resolve()
+        opened = {path: source, **self._source_overrides_from_open_documents()}
 
-        # Try semantic rename first. A program's own binding may share a
-        # builtin's name (proposal 0011), so the symbol decides, not the name:
-        # a local may take a builtin's name, which it shadows only in its scope.
-        result = self._semantic_locations(uri, doc.source, line, char, word=old_name)
-        if result:
-            defn, locs = result
-            if new_name in builtin_names and defn.kind not in {"variable", "parameter"}:
+        def read(file: Path) -> str:
+            return opened[file] if file in opened else _read_package_source(file)
+
+        def load(focus: Path, edited: Mapping[Path, str]) -> ProjectSymbols:
+            text = edited[focus] if focus in edited else read(focus)
+            return _load_project_symbols(focus, text, {**opened, **edited})
+
+        def refuse(reason: str) -> JsonRpcException:
+            return JsonRpcException(
+                reason, code=types.LSPErrorCodes.RequestFailed.value
+            )
+
+        skipped = _position_is_in_comment_or_string(source, line, char)
+        try:
+            project = load(path, {})
+        except (LexerError, ParseError, ParseErrors) as error:
+            if skipped or old_name in _KEYWORDS:
                 return None
-            if defn.kind not in {"variable", "parameter"} and not (
-                self._rename_project_is_complete(uri, doc.source)
-            ):
-                return None
-            changes: dict[str, list[types.TextEdit]] = {}
-            # The LSP forbids overlapping edits in one rename.
-            seen: set[tuple[str, int, int, int, int]] = set()
-            for loc in locs:
-                target = self._semantic_location_target(uri, lines, defn.name, loc)
-                if target is None:
-                    continue
-                loc_uri, location_range = target
-                key = _range_key(loc_uri, location_range)
-                if key in seen:
-                    continue
-                seen.add(key)
-                edit = types.TextEdit(
-                    range=location_range,
-                    new_text=new_name,
+            raise refuse(
+                f"Cannot rename '{old_name}' while the file has a syntax error: {error}"
+            ) from error
+        at = SourceLocation(
+            line + 1,
+            _word_start(lines[line], char) + 1,
+            project.filename_of(path) or str(path),
+        )
+        if not project.table.has_name_at(at) and (skipped or old_name in _KEYWORDS):
+            return None
+        try:
+            edits = plan_rename(
+                project, load, read, at, old_name, params.new_name, _get_builtin_names()
+            )
+        except RenameRefused as refusal:
+            raise refuse(str(refusal)) from refusal
+        changes = {
+            (uri if edited_path == path else self._project_uri_for_path(edited_path)): [
+                types.TextEdit(
+                    range=types.Range(
+                        start=types.Position(
+                            line=edit.line - 1, character=edit.column - 1
+                        ),
+                        end=types.Position(
+                            line=edit.line - 1, character=edit.end_column - 1
+                        ),
+                    ),
+                    new_text=edit.text,
                 )
-                changes.setdefault(loc_uri, []).append(edit)
-            return types.WorkspaceEdit(changes=changes) if changes else None
-
-        # Fallback to text-based rename, which cannot tell a builtin's uses apart
-        if old_name in builtin_names or new_name in builtin_names:
-            return None
-        if not self._rename_project_is_complete(uri, doc.source):
-            return None
-        changes = {}
-        edits = _find_word_occurrences(doc.source, old_name, new_name)
-        if edits:
-            changes[uri] = edits
-
-        for _mod_name, (mod_path, _all, _exported) in project_modules.items():
-            try:
-                mod_file = Path(mod_path)
-                mod_source = self._read_project_source(mod_path)
-                if mod_source is None:
-                    continue
-                mod_uri = self._project_uri_for_path(mod_file)
-                if mod_uri == uri:
-                    continue
-                mod_edits = _find_word_occurrences(mod_source, old_name, new_name)
-                if mod_edits:
-                    changes[mod_uri] = mod_edits
-            except Exception:
-                _logger.debug("Rename in module failed", exc_info=True)
-                continue
-
-        if not changes:
-            return None
-        return types.WorkspaceEdit(changes=changes)
+                for edit in file_edits
+            ]
+            for edited_path, file_edits in edits.items()
+        }
+        return types.WorkspaceEdit(changes=changes) if changes else None
 
     def references(
         self,
@@ -3179,20 +3238,18 @@ class GenoLanguageServer:
         lines = _source_lines(doc.source)
         if not _has_lsp_line(lines, line):
             return None
-        if _position_is_in_comment_or_string(doc.source, line, char):
-            return None
         word = _word_at(lines[line], char)
         if not word:
             return None
 
         # Try semantic references first
-        result = self._semantic_locations(uri, doc.source, line, char, word=word)
+        result = self._checked_occurrences(uri, doc.source, line, char, word)
         if result:
-            _defn, locs = result
+            _defn, occurrences = result
             semantic_results: list[types.Location] = []
             seen: set[tuple[str, int, int, int, int]] = set()
-            for loc in locs:
-                target = self._semantic_location_target(uri, lines, _defn.name, loc)
+            for name, loc in occurrences:
+                target = self._semantic_location_target(uri, lines, name, loc)
                 if target is None:
                     continue
                 loc_uri, location_range = target
@@ -3207,6 +3264,8 @@ class GenoLanguageServer:
                     )
                 )
             return semantic_results
+        if _position_is_in_comment_or_string(doc.source, line, char):
+            return None
 
         # Fallback to text-based references
         results: list[types.Location] = []
@@ -3329,6 +3388,23 @@ def create_server(*, diag_debounce_sec: float = _DIAG_DEBOUNCE_SEC) -> LanguageS
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _word_start(line: str, char: int) -> int:
+    """Where the word that :func:`_word_at` finds at *char* starts."""
+    start = min(char, max(len(line) - 1, 0))
+    while start > 0 and (line[start - 1].isalnum() or line[start - 1] == "_"):
+        start -= 1
+    return start
+
+
+def _symbol_named_at(
+    table: SymbolTable, filename: str, text: str, line: int, char: int, word: str
+) -> SymbolDef | None:
+    """The symbol *word*, the word at *char* of a line's *text*, refers to."""
+    defn = table.symbol_at(filename, line + 1, _word_start(text, char) + 1)
+    # The start of a declaration stands for the name declared, `let` for `x`.
+    return defn if defn is not None and defn.name == word else None
 
 
 def _word_at(line: str, char: int) -> str | None:
@@ -3617,43 +3693,6 @@ def _collect_references(source: str, name: str, uri: str, results: list) -> None
             in_block_comment=in_block_comment,
             in_triple_string=in_triple_string,
         )
-
-
-def _find_word_occurrences(source: str, old_name: str, new_name: str) -> list:
-    """Find all whole-word occurrences of old_name in source and return TextEdits.
-
-    Skips matches inside comments and string literals.
-    """
-    edits = []
-    pattern = re.compile(rf"\b{re.escape(old_name)}\b")
-    in_block_comment = False
-    in_triple_string = False
-    for line_no, line_text in enumerate(_source_lines(source)):
-        for m in pattern.finditer(line_text):
-            in_ignored, _state = _scan_line_context(
-                line_text,
-                m.start(),
-                in_block_comment=in_block_comment,
-                in_triple_string=in_triple_string,
-            )
-            if in_ignored:
-                continue
-            edits.append(
-                types.TextEdit(
-                    range=types.Range(
-                        start=types.Position(line=line_no, character=m.start()),
-                        end=types.Position(line=line_no, character=m.end()),
-                    ),
-                    new_text=new_name,
-                )
-            )
-        _inside, (in_block_comment, in_triple_string) = _scan_line_context(
-            line_text,
-            len(line_text),
-            in_block_comment=in_block_comment,
-            in_triple_string=in_triple_string,
-        )
-    return edits
 
 
 _LSP_LOG_HANDLER_NAME = "geno-lsp-stderr"

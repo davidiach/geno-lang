@@ -506,7 +506,9 @@ class ExpressionParserMixin(ParserBase):
                         value = self._parse_expression()
                         if self._current_type is TokenType.ARROW:
                             self._reject_arrow_lambda(value_start)
-                    args.append(CallArg(value=value, name=name))
+                    arg = CallArg(value=value, name=name)
+                    arg._name_location = name_tok.location
+                    args.append(arg)
                 else:
                     if self._current_type is TokenType.BAR:
                         self._reject_closure_bars()
@@ -610,6 +612,7 @@ class ExpressionParserMixin(ParserBase):
         self._expect(TokenType.WITH)
         self._expect(TokenType.LPAREN)
         updates: list[tuple[str, Expression]] = []
+        name_locations: list[SourceLocation] = []
         if not self._check(TokenType.RPAREN):
             while True:
                 field_tok = self._expect(TokenType.IDENTIFIER)
@@ -619,12 +622,15 @@ class ExpressionParserMixin(ParserBase):
                 else:
                     value = self._parse_expression()
                 updates.append((field_tok.value, value))
+                name_locations.append(field_tok.location)
                 if not self._match(TokenType.COMMA):
                     break
                 if self._check(TokenType.RPAREN):
                     break
         self._expect(TokenType.RPAREN)
-        return WithExpr(location=target.location, target=target, updates=updates)
+        update = WithExpr(location=target.location, target=target, updates=updates)
+        update._field_name_locations = tuple(name_locations)
+        return update
 
     def _parse_fstring(self) -> FStringExpr:
         """Parse an f-string token into an FStringExpr node."""
@@ -888,6 +894,7 @@ class ExpressionParserMixin(ParserBase):
                 self._advance()
                 args: list[Expression] = []
                 arg_names: list[str | None] = []
+                name_locations: list[SourceLocation | None] = []
                 if self._current_type is not TokenType.RPAREN:
                     while True:
                         if (
@@ -896,6 +903,7 @@ class ExpressionParserMixin(ParserBase):
                         ):
                             name_tok = self._advance()
                             arg_names.append(name_tok.value)
+                            name_locations.append(name_tok.location)
                             self._expect(TokenType.COLON)
                             if self._current_type in (
                                 TokenType.COMMA,
@@ -906,6 +914,7 @@ class ExpressionParserMixin(ParserBase):
                                 args.append(self._parse_expression())
                         else:
                             arg_names.append(None)
+                            name_locations.append(None)
                             args.append(self._parse_expression())
                         if self._current_type is not TokenType.COMMA:
                             break
@@ -913,14 +922,13 @@ class ExpressionParserMixin(ParserBase):
                         if self._current_type is TokenType.RPAREN:
                             break
                 self._expect(TokenType.RPAREN)
-                return ConstructorCall(
-                    location=location,
-                    constructor=name,
-                    arguments=args,
-                    argument_names=(
-                        arg_names if any(n is not None for n in arg_names) else None
-                    ),
+                construction = ConstructorCall(
+                    location=location, constructor=name, arguments=args
                 )
+                if any(n is not None for n in arg_names):
+                    construction.argument_names = arg_names
+                    construction._argument_name_locations = tuple(name_locations)
+                return construction
             # Known zero-argument constructors are constructor calls without parens
             if name in ("None",):
                 return ConstructorCall(
@@ -968,6 +976,7 @@ class ExpressionParserMixin(ParserBase):
             # Check for list comprehension: [expr for var: Type in iterable]
             if self._current_type is TokenType.FOR:
                 self._advance()  # consume 'for'
+                variable_location = self._current().location
                 variable, var_type, pattern = self._parse_loop_binding()
                 self._expect(TokenType.IN)
                 iterable = self._parse_expression()
@@ -993,7 +1002,7 @@ class ExpressionParserMixin(ParserBase):
                         condition = self._unpack_loop_value(
                             variable, pattern, condition
                         )
-                return ListComprehension(
+                comprehension = ListComprehension(
                     location=location,
                     element_expr=first_expr,
                     variable=variable,
@@ -1001,6 +1010,9 @@ class ExpressionParserMixin(ParserBase):
                     iterable=iterable,
                     condition=condition,
                 )
+                if pattern is None:
+                    comprehension._name_location = variable_location
+                return comprehension
 
             # Regular list literal
             elements: list[Expression] = [first_expr]

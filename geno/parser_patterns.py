@@ -282,13 +282,15 @@ class PatternParserMixin(ParserBase):
 
     def _parse_named_field_patterns(
         self, constructor: str
-    ) -> tuple[list[str], list[Pattern], bool]:
+    ) -> tuple[list[str], list[Pattern], bool, list[SourceLocation]]:
         """Parse ``port: p, host: _, ..`` up to the closing parenthesis.
 
         Fields may come in any order, each at most once. ``..`` ignores the
-        fields that are not named and must come last.
+        fields that are not named and must come last. The last item returned
+        is where each name is written.
         """
         names: list[str] = []
+        locations: list[SourceLocation] = []
         patterns: list[Pattern] = []
         while True:
             if self._rest_of_fields_starts():
@@ -300,7 +302,7 @@ class PatternParserMixin(ParserBase):
                         "'..' ignores the remaining fields, so it comes last "
                         f"in a {constructor} pattern"
                     )
-                return names, patterns, True
+                return names, patterns, True, locations
             if not (
                 self._check(TokenType.IDENTIFIER)
                 and self._peek(1).type is TokenType.COLON
@@ -319,6 +321,7 @@ class PatternParserMixin(ParserBase):
                 )
             self._expect(TokenType.COLON)
             names.append(name_token.value)
+            locations.append(name_token.location)
             if self._check(TokenType.COMMA, TokenType.RPAREN):
                 patterns.append(
                     VariablePattern(location=name_token.location, name=name_token.value)
@@ -326,9 +329,9 @@ class PatternParserMixin(ParserBase):
             else:
                 patterns.append(self._parse_pattern())
             if not self._match(TokenType.COMMA):
-                return names, patterns, False
+                return names, patterns, False, locations
             if self._check(TokenType.RPAREN):
-                return names, patterns, False
+                return names, patterns, False, locations
 
     def _parse_pattern_element(self) -> Pattern:
         """Parse a pattern element, including rest patterns (...)."""
@@ -343,9 +346,12 @@ class PatternParserMixin(ParserBase):
             self._advance()  # consume second .
             self._advance()  # consume third .
             name = None
+            name_location = self._current().location
             if self._check(TokenType.IDENTIFIER):
                 name = self._advance().value
-            return RestPattern(location=location, name=name)
+            rest = RestPattern(location=location, name=name)
+            rest._name_location = name_location
+            return rest
         return self._parse_pattern()
 
     def _parse_pattern(self) -> Pattern:
@@ -405,9 +411,10 @@ class PatternParserMixin(ParserBase):
             subpatterns: list[Pattern] = []
             field_names: list[str] | None = None
             ignores_rest = False
+            name_locations: list[SourceLocation] = []
             if self._match(TokenType.LPAREN):
                 if self._named_field_pattern_starts():
-                    field_names, subpatterns, ignores_rest = (
+                    field_names, subpatterns, ignores_rest, name_locations = (
                         self._parse_named_field_patterns(constructor)
                     )
                 elif not self._check(TokenType.RPAREN):
@@ -421,13 +428,15 @@ class PatternParserMixin(ParserBase):
                             )
                         subpatterns.append(self._parse_pattern())
                 self._expect(TokenType.RPAREN)
-            return ConstructorPattern(
+            pattern = ConstructorPattern(
                 location=location,
                 constructor=constructor,
                 subpatterns=subpatterns,
                 field_names=field_names,
                 ignores_rest=ignores_rest,
             )
+            pattern._field_name_locations = tuple(name_locations)
+            return pattern
 
         # Variable pattern: x
         if self._check(TokenType.IDENTIFIER):

@@ -596,9 +596,12 @@ class TestSelectiveImportsAndReexports:
             main, filename="Main.geno", modules={"Core": core, "Api": api}
         )
         inc_refs = [ref for ref in table.references if ref.name == "inc"]
-        assert len(inc_refs) == 1
-        assert inc_refs[0].definition.name == "leaf"
-        assert inc_refs[0].definition.location.filename == "Core.geno"
+        assert [ref.location.line for ref in inc_refs] == [1, 3]
+        for ref in inc_refs:
+            # The alias is a name of its own, which stands for `leaf`.
+            assert ref.definition.location.filename == "Api.geno"
+            assert ref.definition.origin.name == "leaf"
+            assert ref.definition.origin.location.filename == "Core.geno"
 
 
 # =============================================================================

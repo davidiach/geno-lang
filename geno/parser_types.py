@@ -35,14 +35,28 @@ class TypeParserMixin(ParserBase):
         name = name_token.value
 
         # Optional type parameters
-        type_params: list[str] = []
+        type_params: list[Token] = []
         if self._match(TokenType.LBRACKET):
-            type_params.append(self._expect(TokenType.TYPE_IDENTIFIER).value)
+            type_params.append(self._expect(TokenType.TYPE_IDENTIFIER))
             while self._match(TokenType.COMMA):
-                type_params.append(self._expect(TokenType.TYPE_IDENTIFIER).value)
+                type_params.append(self._expect(TokenType.TYPE_IDENTIFIER))
             self._expect(TokenType.RBRACKET)
 
         self._expect(TokenType.ASSIGN)
+
+        definition = self._parse_type_body(
+            location, name, [param.value for param in type_params]
+        )
+        definition._name_location = name_token.location
+        definition._type_param_locations = tuple(
+            param.location for param in type_params
+        )
+        return definition
+
+    def _parse_type_body(
+        self, location: SourceLocation, name: str, type_params: list[str]
+    ) -> TypeAlias | TypeDef:
+        """Parse what follows the ``=`` of a type definition or alias."""
 
         # Optional leading '|' before the first variant, so the idiomatic
         # functional layout parses:
@@ -232,6 +246,7 @@ class TypeParserMixin(ParserBase):
         name = name_token.value
 
         fields: list[tuple[str, TypeAnnotation]] = []
+        field_locations: list[SourceLocation] = []
         field_defaults: dict[str, Expression] = {}
         field_json_names: dict[str, str] = {}
         if self._match(TokenType.LPAREN):
@@ -239,7 +254,9 @@ class TypeParserMixin(ParserBase):
                 field_json_name: str | None = None
                 if self._check(TokenType.AT):
                     field_json_name = self._parse_json_name_annotation("field")
-                field_name = self._expect(TokenType.IDENTIFIER).value
+                field_token = self._expect(TokenType.IDENTIFIER)
+                field_name = field_token.value
+                field_locations.append(field_token.location)
                 self._expect(TokenType.COLON)
                 field_type = self._parse_type()
                 fields.append((field_name, field_type))
@@ -252,7 +269,7 @@ class TypeParserMixin(ParserBase):
 
             self._expect(TokenType.RPAREN)
 
-        return TypeVariant(
+        variant = TypeVariant(
             name=name,
             fields=fields,
             location=location,
@@ -260,6 +277,9 @@ class TypeParserMixin(ParserBase):
             field_json_names=field_json_names,
             json_name=variant_json_name,
         )
+        variant._name_location = name_token.location
+        variant._field_locations = tuple(field_locations)
+        return variant
 
     def _parse_type(self) -> TypeAnnotation:
         """Parse a type annotation."""
