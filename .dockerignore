@@ -16,6 +16,7 @@
 !geno/_js_generics.py
 !geno/_js_runtime_support.js
 !geno/_module_names.py
+!geno/_parent_death.py
 !geno/_prelude_bindings.py
 !geno/_runtime_support.py
 !geno/_serve.py
