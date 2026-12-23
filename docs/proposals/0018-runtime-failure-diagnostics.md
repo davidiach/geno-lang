@@ -884,8 +884,9 @@ prelude) works in five steps:
    through a function value. For an awaited async
    function (section 2) the compiler also records an `await` candidate (key
    `<await>`) at each `await` expression. In the split form `await pending`,
-   the awaited body is reached through the prelude's `_GenoAsync.__await__`,
-   so the callee key is `__await__`; that key, or a directly following Geno
+   the awaited body is reached through the prelude's `_GenoAsync`, so the
+   callee key is `_first_await` or, when the value was awaited before,
+   `_later_await`; either key, or a directly following Geno
    frame whose host name has no candidate, selects the statement's one
    `<await>` candidate. Otherwise the position is the statement's location. A
    failure raised inline in a Geno frame with no callee resolves to its

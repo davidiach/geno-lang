@@ -9179,7 +9179,7 @@ def _geno_trace_position(
         position = _geno_trace_site(path, calls)
         if position is not None:
             return position
-    if direct or key == "__await__":
+    if direct or key in ("_first_await", "_later_await"):  # of _GenoAsync
         # An awaited `Async` made elsewhere: positioned at the `await`.
         awaits = [site for site in sites if site[0] == _GENO_TRACE_AWAIT_KEY]
         if len(awaits) == 1:
