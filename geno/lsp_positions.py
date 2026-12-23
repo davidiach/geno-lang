@@ -6,6 +6,15 @@ import copy
 from typing import Any, Callable
 
 
+def source_lines(source: str) -> list[str]:
+    """Split *source* into the lines the lexer and the editor count.
+
+    ``str.splitlines`` also breaks at form feeds, U+2028 and other characters
+    that end no line in either, which shifts every later line.
+    """
+    return [line.removesuffix("\r") for line in source.split("\n")]
+
+
 def convert_positions(
     value: Any,
     source_for_uri: Callable[[str], str | None],

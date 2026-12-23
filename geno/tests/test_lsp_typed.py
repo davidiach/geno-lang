@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import pytest
 
+import geno
+
 types = pytest.importorskip("lsprotocol.types")
 workspace = pytest.importorskip("pygls.workspace")
 
@@ -128,12 +130,45 @@ class _Editor:
         )
         return {item.label: item for item in result.items}
 
+    def quick_fixes(self, uri: str | None = None) -> dict:
+        """The published diagnostics' quick fixes for ``uri``, by title."""
+        uri = uri or self.uri
+        everything = types.Range(
+            start=types.Position(line=0, character=0),
+            end=types.Position(line=999, character=0),
+        )
+        actions = self._handler(types.TEXT_DOCUMENT_CODE_ACTION)(
+            types.CodeActionParams(
+                text_document=types.TextDocumentIdentifier(uri=uri),
+                range=everything,
+                context=types.CodeActionContext(diagnostics=self.published[uri]),
+            )
+        )
+        return {action.title: action for action in actions}
+
     def signature(self, needle: str, offset: int = 0):
         return self._handler(types.TEXT_DOCUMENT_SIGNATURE_HELP)(
             types.SignatureHelpParams(
                 text_document=self.document, position=self.position(needle, offset)
             )
         )
+
+
+def _apply(source: str, edits: list) -> str:
+    """``source`` after an editor applies ``edits``."""
+    lines = source.split("\n")
+
+    def offset(position) -> int:
+        # A client clamps a position past the end of the document.
+        if position.line >= len(lines):
+            return len(source)
+        before = sum(len(line) + 1 for line in lines[: position.line])
+        return before + min(position.character, len(lines[position.line]))
+
+    for edit in sorted(edits, key=lambda e: offset(e.range.start), reverse=True):
+        start, end = offset(edit.range.start), offset(edit.range.end)
+        source = source[:start] + edit.new_text + source[end:]
+    return source
 
 
 @pytest.fixture(scope="module")
@@ -382,3 +417,202 @@ def test_a_top_level_function_keeps_off_builtin_names(tmp_path) -> None:
         )
     )
     assert result is None
+
+
+@pytest.mark.parametrize(
+    "first_line",
+    [
+        "// a\x0bb",
+        "// a\x0cb",
+        "// a\x1cb\x1d\x1e",
+        "// a\x85b",
+        "// a\u2028b",
+        'let t = "a\u2029b"',
+    ],
+)
+def test_only_a_newline_ends_a_line(tmp_path, first_line) -> None:
+    """``str.splitlines`` breaks at characters that end no line in an editor."""
+    source = (
+        f"{first_line}\n"
+        "func double(total: Int) -> Int\n"
+        "    example 1 -> 2\n"
+        "    return total + total\n"
+        "end func\n"
+        "\n"
+        "func main() -> Unit\n"
+        "    let count = double(2)\n"
+        "    print(count)\n"
+        "end func\n"
+    )
+    editor = _Editor(source, (tmp_path / "Main.geno").as_uri())
+    assert editor.published[editor.uri] == []
+    assert "count: Int" in editor.hover("count)")
+    assert "double(total: Int) -> Int" in editor.hover("double(2")
+    assert editor.definition("double(2").range.start == editor.position("double(total")
+    assert editor.signature("(2", 1).signatures[0].label == "double(total: Int) -> Int"
+
+    def found(method, params, uri=editor.uri) -> list:
+        result = editor._handler(method)(params)
+        ranges = [getattr(item, "location", item).range for item in result]
+        return [(r.start.line, r.start.character, r.end.character) for r in ranges]
+
+    where = {"text_document": editor.document}
+    count = {**where, "position": editor.position("count)")}
+    highlights = types.DocumentHighlightParams(**count)
+    uses = [(7, 8, 13), (8, 10, 15)]
+    assert sorted(found(types.TEXT_DOCUMENT_DOCUMENT_HIGHLIGHT, highlights)) == uses
+    references = types.ReferenceParams(
+        **count, context=types.ReferenceContext(include_declaration=True)
+    )
+    assert sorted(found(types.TEXT_DOCUMENT_REFERENCES, references)) == uses
+    symbols = [(1, 5, 11), (6, 5, 9)]
+    document_symbols = types.DocumentSymbolParams(**where)
+    assert found(types.TEXT_DOCUMENT_DOCUMENT_SYMBOL, document_symbols) == symbols
+    workspace_symbols = types.WorkspaceSymbolParams(query="")
+    assert found(types.WORKSPACE_SYMBOL, workspace_symbols) == symbols
+    renamed = editor._handler(types.TEXT_DOCUMENT_RENAME)(
+        types.RenameParams(**count, new_name="n")
+    )
+    assert _apply(source, renamed.changes[editor.uri]) == source.replace("count", "n")
+
+
+_SIGNATURES = """func lookup(m: Map[String, Int], key: String) -> Result[Int, String]
+    return Err("x")
+end func
+
+func apply2(f: (Int, Int) -> Int, n: Int) -> (Int, String)
+    return (f(n, n), "")
+end func
+
+func dflt(a: String = ")", b: Int = 2) -> Int
+    return b
+end func
+
+export func spread[T: Ord + Hash](
+    xs: List[
+        T
+    ], // the values
+    f: (T) -> Unit with io,
+) -> List[T] with io
+    return xs
+end func
+
+func main() -> Unit
+    print(lookup({"a": 1}, "a"))
+    print(apply2(fn(a: Int, b: Int) -> a, 1))
+    print(dflt())
+    print(spread([1], fn(x) -> print(x)))
+end func
+"""
+
+
+@pytest.mark.parametrize(
+    ("needle", "label", "parameters"),
+    [
+        (
+            "lookup({",
+            "lookup(m: Map[String, Int], key: String) -> Result[Int, String]",
+            ["m: Map[String, Int]", "key: String"],
+        ),
+        (
+            "apply2(fn",
+            "apply2(f: (Int, Int) -> Int, n: Int) -> (Int, String)",
+            ["f: (Int, Int) -> Int", "n: Int"],
+        ),
+        (
+            "dflt()",
+            'dflt(a: String = ")", b: Int = 2) -> Int',
+            ['a: String = ")"', "b: Int = 2"],
+        ),
+        (
+            "spread([1]",
+            "spread[T: Ord + Hash](xs: List[T], f: (T) -> Unit with io) "
+            "-> List[T] with io",
+            ["xs: List[T]", "f: (T) -> Unit with io"],
+        ),
+    ],
+)
+def test_signatures_are_shown_as_written(needle, label, parameters) -> None:
+    editor = _Editor(_SIGNATURES)
+    assert f"```\n{label}\n```" in editor.hover(needle)
+    [signature] = editor.signature(needle, needle.index("(") + 1).signatures
+    assert signature.label == label
+    assert [parameter.label for parameter in signature.parameters] == parameters
+
+
+@pytest.mark.parametrize(
+    ("call", "expected"),
+    [
+        ('lookup({"a": 1, "b": 2}, |', ("lookup", 1)),
+        ('lookup({"a": 1, |', ("lookup", 0)),
+        ('lookup(\n        {"a": 1},\n        "|', ("lookup", 1)),
+        ('lookup({}, // m, then key (a\n        |"a")', ("lookup", 1)),
+        ('lookup({}, "a,|', ("lookup", 1)),
+        ('print(f"{lookup(m, "a|', ("lookup", 1)),
+        ('lookup({}, "a") + (1, |', None),
+        (
+            "apply2(fn(a, b) do\n        let c = [a, b]\n        c.sum()\n    end fn, |",
+            ("apply2", 1),
+        ),
+        ("apply2(fn(a, b) do\n        return |", None),
+        ("apply2(if x then (1, 2) else dflt(1, 2) end if, |", ("apply2", 1)),
+        ("dflt(1\n    let y = |", None),
+        ("if dflt(1, 2) == 2 then\n        |", None),
+    ],
+)
+def test_signature_help_finds_the_call_around_the_cursor(call, expected) -> None:
+    source = _SIGNATURES.replace("print(dflt())", call)
+    lines = source.split("|")[0].split("\n")
+    editor = _Editor(source.replace("|", "", 1))
+    editor.position = lambda *_: types.Position(  # type: ignore[method-assign]
+        line=len(lines) - 1, character=len(lines[-1])
+    )
+    help_ = editor.signature("")
+    found = help_ and (
+        help_.signatures[0].label.split("(")[0],
+        help_.active_parameter,
+    )
+    assert found == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "title"),
+    [
+        ("func f(x: Int) -> Int\n    return x", "end func"),
+        ("func f(x: Int) -> Int\n    return x // note\n\n", "end func"),
+        (
+            "func f(x: Int) -> Int\n    if x > 1 then return 1 end if\n    return x\n",
+            "end func",
+        ),
+        (
+            "func f(x: Int) -> Int\n    if x > 1 then\n        return 1\n"
+            "    else if x > 2 then\n        return 2\n    end if\n    return x\n",
+            "end func",
+        ),
+        (
+            "func f(xs: List[Int]) -> List[Int]\n"
+            "    return [x * 2 for x in xs if x > 1]\n",
+            "end func",
+        ),
+        ("trait T\n    func a(self: Self) -> Int\n", "end trait"),
+        (
+            "func f(x: Int) -> Int\n    return match x with\n        | _ -> 1\n",
+            "end match",
+        ),
+        (
+            "func f(xs: List[Int]) -> List[Int]\n    return xs.map(fn(x) do\n"
+            "        return x\n",
+            "end fn)",
+        ),
+        ('test "t"\n    assert true\n', "end test"),
+    ],
+)
+def test_add_missing_end_closes_the_open_block(source, title) -> None:
+    editor = _Editor(source)
+    while f"Add missing '{title}'" in (fixes := editor.quick_fixes()):
+        edits = fixes[f"Add missing '{title}'"].edit.changes[URI]
+        source = _apply(source, edits)
+        assert source.rstrip().split("\n")[-1].strip() == title
+        editor.edit(source)
+        title = "end func"  # an inner block's function is still open
+    assert geno.check(source, example_policy="off").ok

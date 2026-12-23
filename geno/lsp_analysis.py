@@ -27,6 +27,7 @@ from .ast_nodes import (
     IntegerLiteral,
     Program,
 )
+from .lsp_positions import source_lines
 from .tokens import SourceLocation
 from .types import FloatType, FuncType, IntType, Type, TypeEnv, TypeVar, UserType
 from .types import TypeError as GenoTypeError
@@ -69,7 +70,7 @@ class Analysis:
 
     def fact_at(self, line: int, character: int) -> Fact | None:
         """The fact for the name at 0-based ``line``/``character``."""
-        lines = self.source.splitlines()
+        lines = source_lines(self.source)
         if not 0 <= line < len(lines):
             return None
         text = lines[line]
@@ -118,7 +119,7 @@ class Analysis:
         if written is None:
             return None
         line, column = written
-        lines = self.source.splitlines()
+        lines = source_lines(self.source)
         name_column = _name_column(lines, line, column, fact.name)
         for other in self.facts.get(line, ()):
             if (
@@ -353,7 +354,7 @@ def _scopes(program: Program, source: str) -> list[tuple[int, int]]:
         elif defn.location is not None:
             starts.append(defn.location.line)
     starts = sorted(set(starts))
-    total = len(source.splitlines())
+    total = len(source_lines(source))
     return [
         (start, (starts[index + 1] - 1) if index + 1 < len(starts) else total)
         for index, start in enumerate(starts)
@@ -367,7 +368,7 @@ def _collect_facts(
     filename: str | None,
     env: TypeEnv,
 ) -> dict[int, list[Fact]]:
-    lines = source.splitlines()
+    lines = source_lines(source)
     facts: dict[int, list[Fact]] = {}
     # Where each recorded fact sits in its line's list, by (line, column,
     # name, kind).

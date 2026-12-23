@@ -85,6 +85,19 @@ from geno.lsp_diagnostics import (
     to_lsp_diagnostic as _to_lsp_diagnostic,
 )
 from geno.lsp_positions import convert_positions
+from geno.lsp_positions import source_lines as _source_lines
+from geno.lsp_syntax import (
+    CallContext as _CallContext,
+)
+from geno.lsp_syntax import (
+    find_call as _find_call,
+)
+from geno.lsp_syntax import (
+    function_signature as _function_signature,
+)
+from geno.lsp_syntax import (
+    missing_end as _infer_missing_end_text,
+)
 from geno.tokens import KEYWORDS, SourceLocation
 
 _logger = logging.getLogger(__name__)
@@ -257,7 +270,7 @@ def _symbol_range_from_lines(
 
 def _line_at(source: str, line_1_based: int) -> str | None:
     """Return one source line using 1-based indexing."""
-    lines = source.splitlines()
+    lines = _source_lines(source)
     index = line_1_based - 1
     if 0 <= index < len(lines):
         return lines[index]
@@ -310,7 +323,7 @@ def _find_constructor_parent_type(name: str, source: str) -> str | None:
                 return cast(str, defn.name)
 
     current_type: str | None = None
-    for line in source.splitlines():
+    for line in _source_lines(source):
         type_match = re.match(
             r"^[ \t]*(?:export[ \t]+)?type[ \t]+(\w+)[ \t]*(?:\[[^\]]*\])?[ \t]*=[ \t]*(.*)$",
             line,
@@ -481,43 +494,6 @@ def _extract_unknown_symbol_name(message: str) -> str | None:
     return None
 
 
-def _infer_missing_end_text(source: str) -> tuple[str, str] | None:
-    """Infer the innermost unclosed block from incomplete Geno source."""
-    block_patterns = (
-        ("func", r"^\s*(?:export\s+)?(?:@\w+\([^)]*\)\s+)?(?:async\s+)?func\b"),
-        ("if", r"^\s*if\b.*\bthen\b"),
-        ("match", r"^\s*match\b.*\bwith\b"),
-        ("while", r"^\s*while\b.*\bdo\b"),
-        ("for", r"^\s*for\b.*\bdo\b"),
-        ("trait", r"^\s*trait\b"),
-        ("impl", r"^\s*impl\b"),
-        ("test", r"^\s*test\b"),
-    )
-    stack: list[tuple[str, str]] = []
-    for line in source.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        end_match = re.match(r"^\s*end\s+(\w+)\b", line)
-        if end_match is not None:
-            kind = end_match.group(1)
-            for idx in range(len(stack) - 1, -1, -1):
-                if stack[idx][0] == kind:
-                    del stack[idx]
-                    break
-            continue
-        indent_match = re.match(r"(\s*)", line)
-        indent = indent_match.group(1) if indent_match else ""
-        for kind, pattern in block_patterns:
-            if re.match(pattern, line):
-                stack.append((kind, indent))
-                break
-    if not stack:
-        return None
-    kind, indent = stack[-1]
-    return f"end {kind}", indent
-
-
 def _uri_to_path(uri: str) -> Path:
     """Convert a file:// URI to a local filesystem path."""
     parsed = urlparse(uri)
@@ -548,6 +524,14 @@ def _uri_to_path_or_none(uri: str) -> Path | None:
 def _has_lsp_line(lines: list[str], line: int) -> bool:
     """Return whether a zero-based LSP line is inside a split document."""
     return 0 <= line < len(lines)
+
+
+def _is_end_of_source(source: str, position: types.Position) -> bool:
+    """Whether only blank space follows a code-point position."""
+    lines = _source_lines(source)[position.line :]
+    return not lines or not (
+        lines[0][position.character :].strip() or "".join(lines[1:]).strip()
+    )
 
 
 def _range_key(uri: str, rng: types.Range) -> tuple[str, int, int, int, int]:
@@ -1288,7 +1272,9 @@ class GenoLanguageServer:
             return True, None
 
         if defn.kind == "function":
-            return True, _extract_user_func_sig(defn.name, symbol_source)
+            return True, _extract_user_func_sig(
+                defn.name, symbol_source, defn.location.line
+            )
         if defn.kind in {"variable", "parameter"}:
             line_text = _line_at(symbol_source, defn.location.line)
             if line_text is None:
@@ -1308,7 +1294,7 @@ class GenoLanguageServer:
             return None
 
         if defn.kind == "function":
-            sig = _extract_user_func_sig(defn.name, symbol_source)
+            sig = _extract_user_func_sig(defn.name, symbol_source, defn.location.line)
             if sig is not None:
                 label, _params = sig
                 kind = "function"
@@ -2146,7 +2132,7 @@ class GenoLanguageServer:
                 else "variable"
             )
             if binding is not None and binding.kind == "local":
-                lines = source.splitlines()
+                lines = _source_lines(source)
                 declared = lines[binding.line - 1].strip()
                 declaration = f"\n\n```\n{declared}\n```"
         return types.Hover(
@@ -2164,7 +2150,7 @@ class GenoLanguageServer:
         project_modules = self._project_view_for_uri(uri).project_modules
 
         # Get the word under cursor
-        lines = doc.source.splitlines()
+        lines = _source_lines(doc.source)
         if not _has_lsp_line(lines, line):
             return None
         if _position_is_in_comment_or_string(doc.source, line, char):
@@ -2244,7 +2230,7 @@ class GenoLanguageServer:
             )
         if fact is None or fact.kind != "method" or fact.target is None:
             return None
-        lines = source.splitlines()
+        lines = _source_lines(source)
         start, stop = 0, len(lines)
         receiver = fact.receiver
         receiver_name = getattr(receiver, "name", None)
@@ -2289,7 +2275,7 @@ class GenoLanguageServer:
         line = params.position.line
         char = params.position.character
 
-        lines = doc.source.splitlines()
+        lines = _source_lines(doc.source)
         if not _has_lsp_line(lines, line):
             return None
         if _position_is_in_comment_or_string(doc.source, line, char):
@@ -2326,7 +2312,7 @@ class GenoLanguageServer:
                 return types.Location(
                     uri=def_uri,
                     range=_symbol_range_from_lines(
-                        lines if def_uri == uri else def_source.splitlines(),
+                        lines if def_uri == uri else _source_lines(def_source),
                         defn.name,
                         defn.location.line,
                         defn.location.column,
@@ -2355,7 +2341,7 @@ class GenoLanguageServer:
                 mod_source = self._read_project_source(mod_path)
                 if mod_source is None:
                     continue
-                mod_lines = mod_source.splitlines()
+                mod_lines = _source_lines(mod_source)
                 for i, src_line in enumerate(mod_lines):
                     m = re.match(
                         rf"(?:export\s+)?(?:func|type)\s+{re.escape(word)}\b", src_line
@@ -2385,7 +2371,7 @@ class GenoLanguageServer:
         line = params.position.line
         char = params.position.character
 
-        lines = doc.source.splitlines()
+        lines = _source_lines(doc.source)
         if not _has_lsp_line(lines, line):
             return []
         if _position_is_in_comment_or_string(doc.source, line, char):
@@ -2455,7 +2441,7 @@ class GenoLanguageServer:
             return []
 
         filename = str(_uri_to_path(uri))
-        lines = doc.source.splitlines()
+        lines = _source_lines(doc.source)
         symbols: list[types.DocumentSymbol] = []
         for defn in _top_level_symbol_defs(table, filename):
             symbol_range = _symbol_range_from_lines(
@@ -2508,7 +2494,7 @@ class GenoLanguageServer:
                     continue
 
                 if lines is None:
-                    lines = source.splitlines()
+                    lines = _source_lines(source)
                 symbol_range = _symbol_range_from_lines(
                     lines,
                     defn.name,
@@ -2533,7 +2519,7 @@ class GenoLanguageServer:
         self, uri: str, source: str, line: int, char: int
     ) -> list[types.CompletionItem]:
         """Return completions for dot-access (record fields or module members)."""
-        lines = source.splitlines()
+        lines = _source_lines(source)
         if not _has_lsp_line(lines, line):
             return []
         line_text = lines[line]
@@ -2628,7 +2614,7 @@ class GenoLanguageServer:
         Scopes the search to the enclosing function to avoid returning a type
         from a different function that happens to use the same variable name.
         """
-        src_lines = source.splitlines()
+        src_lines = _source_lines(source)
 
         # Find the enclosing function header by scanning backwards from cursor
         func_start = -1
@@ -2726,7 +2712,7 @@ class GenoLanguageServer:
         self, uri: str, source: str, line: int, char: int
     ) -> list[types.CompletionItem]:
         """Return completions for match arms (unmatched variant patterns)."""
-        lines = source.splitlines()
+        lines = _source_lines(source)
         if not _has_lsp_line(lines, line):
             return []
 
@@ -2813,7 +2799,7 @@ class GenoLanguageServer:
         source = self._open_docs.get(uri, "")
         line = params.position.line
         char = params.position.character
-        lines = source.splitlines()
+        lines = _source_lines(source)
         line_text = lines[line] if _has_lsp_line(lines, line) else ""
 
         # --- Context-aware completions ---
@@ -2935,39 +2921,24 @@ class GenoLanguageServer:
         uri = params.text_document.uri
         doc = self.server.workspace.get_text_document(uri)
         project_modules = self._project_view_for_uri(uri).project_modules
-        line = params.position.line
-        char = params.position.character
-
-        lines = doc.source.splitlines()
-        if not _has_lsp_line(lines, line):
+        call = _find_call(doc.source, params.position.line, params.position.character)
+        if call is None:
             return None
 
-        text = lines[line][:char]
-
-        # Walk backwards to find the function name and active parameter
-        func_name, active_param, func_name_col = _find_call_context(text)
-        if func_name is None:
-            return None
-
-        method_help = self._method_signature_help(
-            uri, doc.source, line, text, func_name, func_name_col, active_param
-        )
+        method_help = self._method_signature_help(uri, doc.source, call)
         if method_help is not None:
             return method_help
 
-        semantic_resolved = False
-        sig = None
-        if func_name_col is not None:
-            semantic_resolved, sig = self._semantic_function_signature(
-                uri,
-                doc.source,
-                line,
-                func_name,
-                func_name_col,
-            )
+        semantic_resolved, sig = self._semantic_function_signature(
+            uri,
+            doc.source,
+            call.line,
+            call.name,
+            call.column,
+        )
         if sig is None and not semantic_resolved:
             sig = _get_func_signature(
-                func_name,
+                call.name,
                 doc.source,
                 project_modules,
                 project_source_reader=self._read_project_source,
@@ -2984,31 +2955,26 @@ class GenoLanguageServer:
                 )
             ],
             active_signature=0,
-            active_parameter=min(active_param, max(len(param_infos) - 1, 0)),
+            active_parameter=min(call.argument, max(len(param_infos) - 1, 0)),
         )
 
     def _method_signature_help(
         self,
         uri: str,
         source: str,
-        line: int,
-        text: str,
-        method: str,
-        method_col: int | None,
-        active_param: int,
+        call: _CallContext,
     ) -> types.SignatureHelp | None:
         """Signature help inside ``receiver.method(...)``, receiver left out."""
-        if not method_col or text[method_col - 1] != ".":
-            return None
-        receiver_match = re.search(
-            r"([A-Za-z_][A-Za-z0-9_]*)\s*$", text[: method_col - 1]
-        )
+        before_method = _source_lines(source)[call.line][: call.column]
+        receiver_match = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*\.$", before_method)
         if receiver_match is None:
             return None
         analysis = self._recent_analysis(uri, source)
-        receiver = analysis.type_of(receiver_match.group(1), line) if analysis else None
+        receiver = (
+            analysis.type_of(receiver_match.group(1), call.line) if analysis else None
+        )
         signature = (
-            analysis.method_call_signature(receiver, method)
+            analysis.method_call_signature(receiver, call.name)
             if analysis is not None and receiver is not None
             else None
         )
@@ -3023,7 +2989,7 @@ class GenoLanguageServer:
                 )
             ],
             active_signature=0,
-            active_parameter=min(active_param, max(len(params) - 1, 0)),
+            active_parameter=min(call.argument, max(len(params) - 1, 0)),
         )
 
     def _symbol_table_cache_key(
@@ -3107,7 +3073,7 @@ class GenoLanguageServer:
             lines = current_lines
         else:
             source = self._read_project_source(str(resolved_path))
-            lines = source.splitlines() if source is not None else None
+            lines = _source_lines(source) if source is not None else None
 
         if lines is not None:
             location_range = _symbol_range_from_lines(
@@ -3171,7 +3137,7 @@ class GenoLanguageServer:
         char = params.position.character
         new_name = params.new_name
 
-        lines = doc.source.splitlines()
+        lines = _source_lines(doc.source)
         if not _has_lsp_line(lines, line):
             return None
         if _position_is_in_comment_or_string(doc.source, line, char):
@@ -3260,7 +3226,7 @@ class GenoLanguageServer:
         line = params.position.line
         char = params.position.character
 
-        lines = doc.source.splitlines()
+        lines = _source_lines(doc.source)
         if not _has_lsp_line(lines, line):
             return None
         if _position_is_in_comment_or_string(doc.source, line, char):
@@ -3328,18 +3294,18 @@ class GenoLanguageServer:
             actions.extend(_fix_code_actions(uri, diag))
 
             # Code action: add missing 'end' block
-            end_match = re.search(r"[Ee]xpected '(end \w+(?:\s+\w+)?)'", msg)
-            inferred_end = (
-                _infer_missing_end_text(source) if "Expected 'end'" in msg else None
+            closing = (
+                _infer_missing_end_text(source)
+                if "Expected 'end'" in msg
+                and _is_end_of_source(source, diag.range.start)
+                else None
             )
-            if end_match or inferred_end:
-                if end_match is not None:
-                    end_text = end_match.group(1)
-                else:
-                    assert inferred_end is not None
-                    end_text = inferred_end[0]
-                indent = inferred_end[1] if inferred_end else ""
-                insert_line = len(source.splitlines())
+            if closing is not None:
+                end_text, indent = closing
+                last_line = source.rstrip().split("\n")
+                insert_at = types.Position(
+                    line=len(last_line) - 1, character=len(last_line[-1])
+                )
                 actions.append(
                     types.CodeAction(
                         title=f"Add missing '{end_text}'",
@@ -3350,16 +3316,9 @@ class GenoLanguageServer:
                                 uri: [
                                     types.TextEdit(
                                         range=types.Range(
-                                            start=types.Position(
-                                                line=insert_line,
-                                                character=0,
-                                            ),
-                                            end=types.Position(
-                                                line=insert_line,
-                                                character=0,
-                                            ),
+                                            start=insert_at, end=insert_at
                                         ),
-                                        new_text=f"{indent}{end_text}\n",
+                                        new_text=f"\n{indent}{end_text}",
                                     )
                                 ]
                             }
@@ -3459,42 +3418,6 @@ def _get_type_info(name: str) -> str | None:
     return None
 
 
-def _find_call_context(text: str) -> tuple:
-    """Find the function being called and active parameter index.
-
-    Walks backwards through *text* (the line up to the cursor) counting
-    parentheses and commas to determine the call site.
-
-    Returns (func_name, active_param_index, name_start_column) or
-    (None, 0, None).
-    """
-    depth = 0
-    commas = 0
-    i = len(text) - 1
-    while i >= 0:
-        ch = text[i]
-        if ch == ")":
-            depth += 1
-        elif ch == "(":
-            if depth == 0:
-                # Found the opening paren — extract function name
-                j = i - 1
-                while j >= 0 and text[j] == " ":
-                    j -= 1
-                end = j + 1
-                while j >= 0 and (text[j].isalnum() or text[j] == "_"):
-                    j -= 1
-                name = text[j + 1 : end]
-                if name:
-                    return name, commas, j + 1
-                return None, 0, None
-            depth -= 1
-        elif ch == "," and depth == 0:
-            commas += 1
-        i -= 1
-    return None, 0, None
-
-
 def _get_func_signature(
     name: str,
     source: str,
@@ -3552,43 +3475,18 @@ def _get_func_signature(
     return None
 
 
-def _extract_user_func_sig(name: str, source: str) -> tuple | None:
-    """Extract function signature from Geno source via regex."""
-    # Match: [export] [@annotation(...)] [async] func name[TypeParams](params)
-    #        -> RetType [with effects]
-    pattern = (
-        rf"^\s*(?:export\s+)?(?:@\w+\([^)]*\)\s+)?(?:async\s+)?func\s+{re.escape(name)}"
-        r"(\[[^\]]*\])?"
-        r"\s*\(([^)]*)\)"
-        r"\s*(?:->\s*(\S+))?"
-        r"[ \t]*(?:with[ \t]+([A-Za-z_]\w*(?:[ \t]*,[ \t]*[A-Za-z_]\w*)*))?"
-    )
-    m = re.search(pattern, source, re.MULTILINE)
-    if not m:
+def _extract_user_func_sig(
+    name: str, source: str, line: int | None = None
+) -> tuple | None:
+    """Label and parameters of a function written in ``source``.
+
+    ``line`` is the 1-based line of its header, if known.
+    """
+    signature = _function_signature(name, source, line)
+    if signature is None:
         return None
-
-    type_params = m.group(1) or ""
-    params_str = m.group(2).strip()
-    ret_type = m.group(3) or "Unit"
-    effects_str = m.group(4)
-
-    suffix = f" -> {ret_type}"
-    if effects_str:
-        effects = ", ".join(e.strip() for e in effects_str.split(",") if e.strip())
-        suffix += f" with {effects}"
-
-    if not params_str:
-        label = f"{name}{type_params}(){suffix}"
-        return label, []
-
-    param_infos = []
-    for param in params_str.split(","):
-        param = param.strip()
-        if param:
-            param_infos.append(_parameter_information(param))
-
-    label = f"{name}{type_params}({params_str}){suffix}"
-    return label, param_infos
+    label, params = signature
+    return label, [_parameter_information(param) for param in params]
 
 
 # ---------------------------------------------------------------------------
@@ -3606,7 +3504,7 @@ def _position_is_in_comment_or_string(source: str, line: int, char: int) -> bool
     """Check if a document position falls inside a comment or string."""
     in_block_comment = False
     in_triple_string = False
-    lines = source.splitlines()
+    lines = _source_lines(source)
     for line_no, line_text in enumerate(lines):
         start = char if line_no == line else len(line_text)
         inside, (in_block_comment, in_triple_string) = _scan_line_context(
@@ -3744,7 +3642,7 @@ def _collect_references(source: str, name: str, uri: str, results: list) -> None
     pattern = re.compile(rf"\b{re.escape(name)}\b")
     in_block_comment = False
     in_triple_string = False
-    for line_no, line_text in enumerate(source.splitlines()):
+    for line_no, line_text in enumerate(_source_lines(source)):
         for m in pattern.finditer(line_text):
             in_ignored, _state = _scan_line_context(
                 line_text,
@@ -3780,7 +3678,7 @@ def _find_word_occurrences(source: str, old_name: str, new_name: str) -> list:
     pattern = re.compile(rf"\b{re.escape(old_name)}\b")
     in_block_comment = False
     in_triple_string = False
-    for line_no, line_text in enumerate(source.splitlines()):
+    for line_no, line_text in enumerate(_source_lines(source)):
         for m in pattern.finditer(line_text):
             in_ignored, _state = _scan_line_context(
                 line_text,
