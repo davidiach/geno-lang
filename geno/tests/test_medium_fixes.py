@@ -117,7 +117,7 @@ class TestCorruptManifestObservability:
         with caplog.at_level("WARNING", logger=project_graph._logger.name):
             result = project_graph._parse_dependency_manifest(dep_dir)
         assert result is None
-        assert any(
-            "Failed to parse dependency manifest" in rec.message
-            for rec in caplog.records
-        )
+        [record] = caplog.records
+        assert "Failed to parse dependency manifest" in record.message
+        assert "at line 1" in record.message
+        assert record.exc_info is None  # no Python traceback for a user's typo
