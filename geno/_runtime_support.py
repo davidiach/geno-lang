@@ -7832,10 +7832,14 @@ def fs_write_text(path: str, content: str) -> Any:
         return Ok(None)
     if not _fs_writes_allowed():
         raise RuntimeError("fs_write_text: filesystem writes are not allowed")
+    import os as _os
+
     try:
         path = _resolve_fs_path(path, "fs_write_text")
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(content)
+        # Opening the file truncates it, so text UTF-8 cannot encode fails first.
+        data = content.replace("\n", _os.linesep).encode("utf-8")
+        with open(path, "wb") as f:
+            f.write(data)
     except (OSError, RuntimeError, ValueError) as e:
         return Err(str(e))
     return Ok(None)

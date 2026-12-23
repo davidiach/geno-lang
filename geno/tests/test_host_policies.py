@@ -355,6 +355,22 @@ def test_compiled_runtime_fs_policy_can_be_read_only(monkeypatch, tmp_path):
     assert not (tmp_path / "out.txt").exists()
 
 
+def test_text_writes_translate_newlines_to_the_platform_form(monkeypatch, tmp_path):
+    from geno import _runtime_support as rs
+    from geno._serve import install_fs_callbacks
+
+    monkeypatch.setattr(rs, "_GENO_CAPS", {"fs"})
+    monkeypatch.setattr("os.linesep", "\r\n")
+    monkeypatch.chdir(tmp_path)
+    interpreter = Interpreter()
+    install_fs_callbacks(interpreter)
+
+    for write in (rs.fs_write_text, _callback(interpreter, "fs_write_text")):
+        write("out.txt", "a\r\nb\n")
+        assert (tmp_path / "out.txt").read_bytes() == b"a\r\r\nb\r\n"
+        (tmp_path / "out.txt").unlink()
+
+
 @pytest.mark.parametrize(
     "resolved_address",
     [

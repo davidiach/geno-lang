@@ -3527,11 +3527,8 @@ function fs_write_text(path, content) {
     }
     const fs = require("fs");
     try {
-        // As on the Python backends, text that UTF-8 cannot encode leaves the
-        // file empty and returns Err.
-        const encodable = !/[\ud800-\udfff]/u.test(content);
-        _genoQuietly(() => fs.writeFileSync(path, encodable ? content : "", "utf-8"));
         _requireUtf8Text("fs_write_text", content);
+        _genoQuietly(() => fs.writeFileSync(path, content, "utf-8"));
     } catch (e) {
         return { _tag: "Err", error: e.message };
     }

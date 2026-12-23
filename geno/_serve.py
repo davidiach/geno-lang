@@ -638,8 +638,10 @@ def install_fs_callbacks(
             path = _resolve_scoped_path(
                 path, "fs_write_text", fs_roots, allow_absolute_paths=absolute_ok
             )
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(content)
+            # Opening the file truncates it, so text UTF-8 cannot encode fails first.
+            data = content.replace("\n", os.linesep).encode("utf-8")
+            with open(path, "wb") as f:
+                f.write(data)
         except (OSError, RuntimeError, ValueError) as e:
             return ConstructorValue("Err", {"error": str(e)})
         return ConstructorValue("Ok", {"value": None})

@@ -224,13 +224,17 @@ func main() -> Unit with io, fs
     print(fs_list_dir(nul).is_err())
     print(fs_exists(nul))
     print(fs_exists(from_char_code(55296)))
+    print(fs_write_text("kept.txt", "old").is_ok())
     print(fs_write_text("kept.txt", "ab" + from_char_code(55296)).is_err())
     print(fs_read_text("kept.txt"))
+    print(fs_write_text("new.txt", from_char_code(55296)).is_err())
+    print(fs_exists("new.txt"))
 end func
 """
     for lane, stdout in _file_system_runs(source, tmp_path):
-        expected = 'true\nfalse\nfalse\ntrue\nOk(value: "")\n'
+        expected = 'true\nfalse\nfalse\ntrue\ntrue\nOk(value: "old")\ntrue\nfalse\n'
         assert stdout == expected, lane
+        (tmp_path / "kept.txt").unlink()
 
 
 @pytest.mark.parametrize(

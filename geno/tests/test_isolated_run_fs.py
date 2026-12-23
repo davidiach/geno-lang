@@ -374,8 +374,7 @@ def test_isolated_lane_matches_unsafe_and_compiled_python(tmp_path: Path) -> Non
     paths in error texts are identical; the compiled program reads the same
     variable from its own environment that the isolated lane allows by name.
     A write whose content cannot be encoded (a lone surrogate) returns the
-    same ``Err`` everywhere and leaves the destination truncated, or created,
-    empty, as text-mode ``open`` does.
+    same ``Err`` everywhere and leaves the destination unchanged.
     """
     from geno.compiler import compile_to_python
 
@@ -467,12 +466,12 @@ def test_isolated_lane_matches_unsafe_and_compiled_python(tmp_path: Path) -> Non
         f"escape fs_write_text: {ESCAPES}",
         "exists true",
         surrogate.format(2),
-        "after []",
+        "after [geno]",
         surrogate.format(0),
-        "created true",
+        "created false",
     ]
     for lane, files in on_disk.items():
-        assert files == {"data.txt": b"", "out/lone.txt": b""}, lane
+        assert files == {"data.txt": b"geno", "out/lone.txt": None}, lane
     assert outside.read_text(encoding="utf-8") == "secret"
 
 

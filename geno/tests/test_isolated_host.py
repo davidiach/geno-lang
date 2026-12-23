@@ -1720,20 +1720,18 @@ def test_rejections_before_the_open_leave_the_file_unchanged(tmp_path: Any) -> N
 
 
 @pytest.mark.parametrize("linesep", ["\n", "\r\n"], ids=["posix", "windows"])
-def test_unencodable_write_truncates_as_text_mode_open_does(
+def test_unencodable_write_leaves_the_file_unchanged(
     tmp_path: Any, linesep: str
 ) -> None:
-    # `--unsafe` and compiled Python open the destination in text mode before
-    # the encoding fails: the file is truncated (or created) empty and the
-    # error text names the position in the newline-translated text. The facade
-    # does the same, at no cost against the write limits.
+    # The error text is the one text-mode `open` gives, naming the position in
+    # the newline-translated text, but the destination is not opened: that
+    # would lose its contents. It costs nothing against the write limits.
     content = "a\nb\ud800"
     reference = tmp_path / "reference.txt"
     reference.write_text("ORIGINAL", encoding="utf-8")
     with pytest.raises(UnicodeEncodeError) as expected:
         with open(reference, "w", encoding="utf-8", newline=linesep) as handle:
             handle.write(content)
-    assert reference.read_bytes() == b""
     (tmp_path / "keep.txt").write_text("ORIGINAL", encoding="utf-8")
     fs = _fs(tmp_path, linesep=linesep, max_file_size=4, max_total_write_bytes=4)
 
@@ -1743,8 +1741,8 @@ def test_unencodable_write_truncates_as_text_mode_open_does(
         fs.write_text("new.txt", content, "fs_write_text")
 
     assert str(existing.value) == str(created.value) == str(expected.value)
-    assert (tmp_path / "keep.txt").read_bytes() == b""
-    assert (tmp_path / "new.txt").read_bytes() == b""
+    assert (tmp_path / "keep.txt").read_bytes() == b"ORIGINAL"
+    assert not (tmp_path / "new.txt").exists()
     assert fs.remaining_write_bytes == 4
 
 
@@ -1755,7 +1753,7 @@ def test_unencodable_write_truncates_as_text_mode_open_does(
         ({"max_total_write_bytes": 0}, "--max-total-write-bytes"),
     ],
 )
-def test_zero_limits_stop_an_unencodable_write_before_truncation(
+def test_zero_limits_are_reported_for_an_unencodable_write(
     tmp_path: Any, overrides: dict[str, Any], flag: str
 ) -> None:
     (tmp_path / "keep.txt").write_text("ORIGINAL", encoding="utf-8")
