@@ -1168,6 +1168,10 @@ function _float_div(a, b) {
     return a / b;
 }
 
+function _float_add(a, b) { return a + b; }
+function _float_sub(a, b) { return a - b; }
+function _float_mul(a, b) { return a * b; }
+
 function _float_power(a, b) {
     if (b < 0 && a === 0) _divZero();
     return _checkPowerNumberResult(a ** b);
@@ -1804,6 +1808,8 @@ function unique(lst) {
     return result;
 }
 function abs_(x) { return _GENO_MATH.abs(x); }
+// The compiler calls _float_add and its siblings where it knows the operands
+// are Floats; these treat whole numbers as Ints.
 function add(a, b) { return _safe_add(a, b); }
 function subtract(a, b) { return _safe_sub(a, b); }
 function multiply(a, b) { return _safe_mul(a, b); }

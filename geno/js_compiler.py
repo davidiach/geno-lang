@@ -232,6 +232,9 @@ _CORE_NAMES = (
             "_divZero",
             "_safe_div",
             "_float_div",
+            "_float_add",
+            "_float_sub",
+            "_float_mul",
             "_float_power",
             "_safe_add",
             "_safe_sub",
@@ -458,6 +461,14 @@ _JS_RECORD_FORBIDDEN_FIELD_NAMES = frozenset(
     }
 )
 
+# Each arithmetic builtin's Int and Float runtime function.
+_ARITHMETIC_FUNCTIONS = {
+    "add": ("_safe_add", "_float_add"),
+    "subtract": ("_safe_sub", "_float_sub"),
+    "multiply": ("_safe_mul", "_float_mul"),
+    "divide": ("_safe_div", "_float_div"),
+}
+
 _JS_EMITTED_LOCAL_HELPER_NAMES = frozenset(
     {
         "_GENO_MAP",
@@ -542,6 +553,9 @@ _JS_LOCAL_RESERVED_NAMES = (
             "_safe_index_set",
             "_safe_div",
             "_float_div",
+            "_float_add",
+            "_float_sub",
+            "_float_mul",
             "_float_power",
             "_safe_add",
             "_safe_mul",
@@ -2816,6 +2830,27 @@ class JSCompiler(BaseCompiler):
             return type_.has_bound("Num")
         return isinstance(type_, (IntType, FloatType))
 
+    def _arithmetic_function(self, expr: Identifier) -> str | None:
+        """The runtime function for an arithmetic builtin called or passed as *expr*.
+
+        A JavaScript number does not say whether it is an Int or a Float, so
+        the operand types recorded by the type checker decide.
+        """
+        functions = _ARITHMETIC_FUNCTIONS.get(expr._resolved_builtin_name or "")
+        type_ = self._static_type(expr._expected_runtime_type)
+        if functions is None or not isinstance(type_, FuncType):
+            return None
+        for_int, for_float = functions
+        name = for_int
+        for operand in type_.param_types:
+            if isinstance(operand, FloatType):
+                name = for_float
+            elif not isinstance(operand, IntType) and not (
+                isinstance(operand, TypeParam) and operand.has_bound("Num")
+            ):
+                return None
+        return name
+
     # =========================================================================
     # Statements
     # =========================================================================
@@ -4050,20 +4085,9 @@ class JSCompiler(BaseCompiler):
             return "true" if expr.value else "false"
 
         if isinstance(expr, Identifier):
-            expected_type = getattr(expr, "_expected_runtime_type", None)
-            if expr._resolved_builtin_name == "divide" and isinstance(
-                expected_type, FuncType
-            ):
-                params = expected_type.param_types
-                if len(params) == 2 and all(isinstance(p, IntType) for p in params):
-                    return "_safe_div"
-                if len(params) == 2 and all(
-                    isinstance(p, (IntType, FloatType)) for p in params
-                ):
-                    return "_float_div"
-                raise JSCompileError(
-                    "First-class divide requires a concrete Int or Float function type"
-                )
+            arithmetic = self._arithmetic_function(expr)
+            if arithmetic is not None:
+                return arithmetic
             if expr._resolved_builtin_name == "divide":
                 raise JSCompileError(
                     "First-class divide requires a concrete Int or Float function type"
