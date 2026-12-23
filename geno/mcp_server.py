@@ -16,7 +16,6 @@ Security model:
 from __future__ import annotations
 
 import contextlib
-import difflib
 import io
 import json
 import math
@@ -26,6 +25,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Mapping, NoReturn
 
+from ._cli_format import rewrite_patch, text_patch
 from ._version import __version__
 from .api import check, check_path, constrain_prefix, fix
 from .dependency_graph import DependencyGraphError
@@ -747,19 +747,6 @@ def _render_modules_markdown(modules: list[ModuleDoc], title: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _unified_diff(before: str, after: str, label: str) -> str:
-    if before == after:
-        return ""
-    return "".join(
-        difflib.unified_diff(
-            before.splitlines(keepends=True),
-            after.splitlines(keepends=True),
-            fromfile=label,
-            tofile=label,
-        )
-    )
-
-
 # ---------------------------------------------------------------------------
 # JSON-RPC framing helpers
 # ---------------------------------------------------------------------------
@@ -1284,7 +1271,7 @@ class GenoMcpServer:
                 "ok": not (check_only and changed),
                 "changed": changed,
                 "formatted": formatted,
-                "diff": _unified_diff(source, formatted, "Main.geno"),
+                "diff": text_patch(source, formatted, "Main.geno"),
             }
 
         assert raw_path is not None
@@ -1317,8 +1304,10 @@ class GenoMcpServer:
 
             changed = formatted != original
             wrote_file = False
+            diff = ""
             if changed:
                 any_changed = True
+                diff = rewrite_patch(filepath, formatted, label)
                 if write:
                     try:
                         rewrite_source(filepath, formatted)
@@ -1333,7 +1322,7 @@ class GenoMcpServer:
                     "path": label,
                     "changed": changed,
                     "wrote": wrote_file,
-                    "diff": _unified_diff(original, formatted, label),
+                    "diff": diff,
                 }
             )
 
