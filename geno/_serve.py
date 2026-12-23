@@ -1054,7 +1054,8 @@ def _open_validated_http_request(
                 v for name, v in fields if name.lower() == "transfer-encoding"
             )
             last_coding = codings.rpartition(",")[2].strip(" \t").lower()
-            self.chunked = last_coding == "chunked" and self.status not in (204, 304)
+            bodyless = self.status in (101, 204, 304)
+            self.chunked = last_coding == "chunked" and not bodyless
             if self.chunked:
                 self.chunk_left = self.length = None
 

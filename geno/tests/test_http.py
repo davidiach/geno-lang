@@ -1042,6 +1042,8 @@ _RAW_RESPONSES = {
     b"Transfer-Encoding: gzip, chunked" + _ONE_CHUNK,
     b"/chunked-204": b"HTTP/1.1 204 None\r\nTransfer-Encoding: chunked \r\n\r\n",
     b"/chunked-304": b"HTTP/1.1 304 Same\r\nTransfer-Encoding: chunked\r\n\r\n",
+    b"/chunked-101": b"HTTP/1.1 101 Up\r\nTransfer-Encoding: gzip, chunked"
+    + _ONE_CHUNK,
     b"/blank-value": b"HTTP/1.1 200 OK\r\nX-A: a b \t\r\nX-B:\r\n"
     b"Content-Length: 0\r\n\r\n",
     b"/folded-value": b"HTTP/1.1 200 OK\r\nX-A: a \r\n  b\r\n\tc\r\n"
@@ -1150,6 +1152,7 @@ _HTTP_CLIENT_CASES = [
     ('http_fetch("{base}/chunked-first")', "OK abc"),
     (_http_request_call("GET", "/chunked-204"), "OK 204 "),
     (_http_request_call("GET", "/chunked-304"), "OK 304 "),
+    (_http_request_call("GET", "/chunked-101"), "OK 101 "),
     ('http_fetch("{base}/close")', "OK until close"),
     ('http_fetch("{base}/bom")', "OK \ufeffhi"),
     (_http_request_call("GET", "/upgrade"), "OK 101 "),
