@@ -1461,3 +1461,16 @@ def _token_lookups(source: str) -> int:
 )
 def test_parsing_time_grows_with_the_source(source_with) -> None:
     assert _token_lookups(source_with(200)) < 3 * _token_lookups(source_with(100))
+
+
+def test_nested_map_literals_after_else_are_not_parsed_twice_per_level() -> None:
+    def nested(depth: int) -> str:
+        value = "1"
+        for _level in range(depth):
+            value = (
+                "{1: fn() do\n if c then\n f()\n else\n"
+                f" {value}\n end if\n return 1\n end fn}}"
+            )
+        return f"func main() -> Unit\n    let m = {value}\nend func\n"
+
+    assert _token_lookups(nested(12)) < 6 * _token_lookups(nested(6))

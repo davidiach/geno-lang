@@ -447,6 +447,8 @@ class ParserBase:
         # The index of every `func`, `test`, `impl` and `trait` token, once a
         # missing `end` asks for them.
         self._declarations: dict[TokenType, list[int]] | None = None
+        # Whether the `{` at a token index opens a map literal.
+        self._map_literals: dict[int, bool] = {}
         # Tuple bindings need names stable under formatting and distinct from
         # user identifiers. F-string text includes nested interpolation names.
         self._synthetic_names = [0]
@@ -675,13 +677,20 @@ class ParserBase:
     def _map_literal_follows(self) -> bool:
         """Whether the current ``{`` opens a map literal rather than a block."""
         start = self.pos
+        known = self._map_literals.get(start)
+        if known is not None:
+            return known
         try:
             self._parse_expression()
+            known = True
         except ParseError:
-            return False
+            known = False
         finally:
             self._restore_postfix_position(start)
-        return True
+        # The literal is parsed again, and may hold others: without the answers
+        # each level of nesting would double the work.
+        self._map_literals[start] = known
+        return known
 
     def _expect_end(self, keyword: TokenType, opener: int | None = None) -> None:
         """Consume ``end <keyword>``, which closes a block.
