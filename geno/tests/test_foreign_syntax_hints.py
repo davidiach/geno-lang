@@ -558,6 +558,14 @@ def test_an_increment_never_becomes_an_addition(body: str, fixed) -> None:
         ("n--;", "n -= 1"),
         ("xs[0]--\n    n = 3", None),
         ("print(n--)", None),
+        # Each of several is a statement of its own.
+        ("n--\n    n--\n    print(n)", "n -= 1\n    n -= 1\n    print(n)"),
+        ("n--\n    n--\n    n = 3", "n -= 1\n    n -= 1\n    n = 3"),
+        # No fix: `n -= 1 + 1` would subtract 2.
+        ("n-- + 1\n    print(n)", None),
+        ("let m = n--\n    n = 3", None),
+        ("n = n--\n    n += 3", None),
+        ("n += n--\n    xs[0] = 3", None),
     ],
 )
 def test_a_decrement_is_reported_where_it_is_written(body: str, fixed) -> None:

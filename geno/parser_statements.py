@@ -88,8 +88,11 @@ class StatementParserMixin(ParserBase):
         while not self._check(
             TokenType.END, TokenType.ELSE, TokenType.BAR, TokenType.EOF
         ) and not (self._check(TokenType.RBRACE) and self._brace_closes_block()):
-            if statements and self._current().location.line != opener_line:
-                self._reject_second_statement_on_line(start)
+            if statements:
+                value = getattr(statements[-1], "value", None)
+                self._reject_assignment_to_decrement(value)
+                if self._current().location.line != opener_line:
+                    self._reject_second_statement_on_line(start)
             start = self.pos
             statements.append(self._parse_statement())
         return statements
@@ -708,18 +711,19 @@ class StatementParserMixin(ParserBase):
             self._step_fix(first, last, text),
         )
 
-    def _reject_assignment_to_decrement(self, target: Expression) -> None:
+    def _reject_assignment_to_decrement(self, target: Expression | None) -> None:
         """``i--`` and then ``x = 1`` on the next line, read as ``i - -x = 1``."""
+        while isinstance(target, BinaryOp):
+            target = target.right
         if (
-            isinstance(target, BinaryOp)
-            and isinstance(target.right, UnaryOp)
-            and target.right._decrement is not None
+            isinstance(target, UnaryOp)
+            and target._decrement is not None
             and (
                 self._check(TokenType.ASSIGN)
                 or self._compound_assign_operator() is not None
             )
         ):
-            message, location, fixes = target.right._decrement
+            message, location, fixes = target._decrement
             raise ParseError(message, location, ErrorCode.PARSE_INVALID_SYNTAX, fixes)
 
     def _parse_expression_statement(self) -> Statement:

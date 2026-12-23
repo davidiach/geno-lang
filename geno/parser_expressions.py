@@ -51,7 +51,7 @@ from .ast_nodes import (
 )
 from .diagnostics import ErrorCode, Fix, TextEdit, insert_fix, replace_fix
 from .lexer import Lexer, LexerError, string_literal_end
-from .parser_base import REMOVED_THROW, ParseError, ParserBase
+from .parser_base import _STATEMENT_ENDS, REMOVED_THROW, ParseError, ParserBase
 from .parser_patterns import first_await
 from .tokens import SourceLocation, Token, TokenType, token_type_to_str
 
@@ -410,7 +410,11 @@ class ExpressionParserMixin(ParserBase):
             )
         ):
             return None
-        if self.pos - 2 == self._expression_statement:
+        if self.pos - 2 == self._expression_statement and (
+            following.location.line > minus.line or following.type in _STATEMENT_ENDS
+        ):
+            # What follows was meant as a statement too, maybe another `j--`.
+            self._expression_statement = self.pos + 1
             text = f"{target.value} -= 1"
             fixes = self._step_fix(target, self._current(), text)
             return f"Geno has no '--': write {text}", minus, fixes
