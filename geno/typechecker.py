@@ -1561,7 +1561,8 @@ class TypeChecker(ExhaustivenessMixin):
         self.binding_uses: list[tuple[SourceLocation, SourceLocation]] = []
         # With ``binding_types``: each field or method name written after a
         # `.` or in an update, and what it resolves to, as (location, the
-        # field's type as ``Module.Type``, field) or (location, "", function).
+        # field's type as ``Module.Type``, field) or (location, "", function),
+        # with "" for a builtin, also where a call names one that is hidden.
         self.member_uses: list[tuple[SourceLocation, str, str]] = []
         # Set once every function's inferred effects have settled. They do
         # not when an error stops checking before stabilization, so a tool
@@ -9609,6 +9610,12 @@ class TypeChecker(ExhaustivenessMixin):
     ) -> Type:
         """Check *expr* again as a call of *target* (see ``_overload_target``)."""
         expr.function._generic_callee = True  # not a function used as a value
+        if self.binding_types is not None and target.builtin:
+            # The program's function of the name is not used, nor its parameters.
+            names = [arg._name_location for arg in expr.arguments]
+            for location in (expr.function.location, *names):
+                if location is not None:
+                    self.member_uses.append((location, "", ""))
         expr.function = self._global_callee(target, expr.function.location)
         return self._check_function_call(expr, env)
 

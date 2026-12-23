@@ -575,7 +575,13 @@ class SymbolTableBuilder:
             if module is None
             else self._module_local_scopes.get(module, Scope())
         )
-        for location, owner, name in dict.fromkeys(uses):
+        uses = dict.fromkeys(uses)
+        builtin = {location for location, owner, name in uses if not (owner or name)}
+        if builtin:
+            self.table.references[:] = [
+                ref for ref in self.table.references if ref.location not in builtin
+            ]
+        for location, owner, name in uses:
             self.table.unresolved_members.pop(location, None)
             if owner:
                 type_def = self._types.get(owner)

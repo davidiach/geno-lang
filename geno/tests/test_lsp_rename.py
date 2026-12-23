@@ -288,6 +288,32 @@ func f(s: S) -> Int
     end match
 end func
 """,
+    "function beside the builtin of its name": """
+type W = W(n: Int)
+
+@untested("t")
+func «length»(w: W) -> Int
+    return w.n
+end func
+
+func main() -> Unit
+    print(«length»(W(1)) + (W(1) |> «length») + W(1).«length»())
+    print(length("a") + ("a" |> length) + "a".length())
+end func
+""",
+    "parameter named like a builtin's": """
+type W = W(n: Int)
+
+@untested("t")
+func contains(w: W, «element»: Int) -> Bool
+    return w.n == «element»
+end func
+
+func main() -> Unit
+    print(contains(W(1), «element»: 1))
+    print(contains([1], element: 1))
+end func
+""",
     "constant": """
 let «LIMIT»: Int = 3
 
