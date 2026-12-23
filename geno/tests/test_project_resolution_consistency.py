@@ -2718,13 +2718,20 @@ def test_unknown_module_without_a_file_has_no_reason(tmp_path):
 
 
 @pytest.mark.parametrize("command", [["check"], ["run"], ["run", "--unsafe"]])
-@pytest.mark.parametrize("entry", ["App", "Main"])
+@pytest.mark.parametrize(
+    ("entry", "other"), [("App", None), ("Main", None), ("Zed", "App")]
+)
 def test_the_entry_module_without_entrypoint_has_its_main_checked(
-    tmp_path, entry, command
+    tmp_path, entry, other, command
 ):
+    """Of App and Zed, the last one runs."""
     (tmp_path / "geno.toml").write_text('name = "x"\n', encoding="utf-8")
     source = "func main(x: Int) -> Int\n    example 1 -> 1\n    return x\nend func\n"
     (tmp_path / f"{entry}.geno").write_text(source, encoding="utf-8")
+    if other is not None:
+        (tmp_path / f"{other}.geno").write_text(
+            "func main() -> Unit\n    print(1)\nend func\n", encoding="utf-8"
+        )
     result = _run_cli(*command, str(tmp_path))
     assert result.returncode == 1
     assert "The entrypoint `main` must take no parameters" in result.stderr
