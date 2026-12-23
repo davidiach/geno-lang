@@ -3160,7 +3160,8 @@ def serve_forever(
         startup_errors=errors,
     )
     url_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
-    logger.info("Serving Geno runtime on http://%s:%s", url_host, port)
+    # Port 0 asks the system for a free one.
+    logger.info("Serving Geno runtime on http://%s:%s", url_host, server.server_port)
 
     def _graceful_shutdown(signum: int, _frame: object) -> None:
         logger.info(

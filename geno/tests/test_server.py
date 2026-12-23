@@ -3598,6 +3598,7 @@ class TestStartupChecks:
         # Intercept ``create_server`` so the test doesn't bind a real socket
         # and doesn't actually serve traffic.
         class _FakeServer:
+            server_port = 8000
             server_close_called = False
 
             def serve_forever(self):
@@ -3644,6 +3645,8 @@ class TestStartupChecks:
         captured: dict[str, object] = {}
 
         class _FakeServer:
+            server_port = 8000
+
             def serve_forever(self):
                 pass
 
@@ -3925,6 +3928,8 @@ class TestGracefulShutdown:
         calls = []
 
         class _FakeServer:
+            server_port = 8000
+
             def __init__(self):
                 self._stopped = threading.Event()
 
@@ -4036,7 +4041,8 @@ class TestServeLogging:
         assert geno_logger.handlers == [sentinel]
         assert geno_logger.level == logging.CRITICAL
 
-    def test_serve_forever_logs_startup_banner(self, monkeypatch, caplog):
+    @pytest.mark.parametrize("port", [1234, 0])
+    def test_serve_forever_logs_the_port_it_listens_on(self, monkeypatch, caplog, port):
         import logging
 
         import geno.server as srv
@@ -4044,6 +4050,8 @@ class TestServeLogging:
         monkeypatch.setattr(srv, "_run_startup_checks", lambda: [])
 
         class _FakeServer:
+            server_port = 1234
+
             def serve_forever(self):
                 pass
 
@@ -4052,11 +4060,8 @@ class TestServeLogging:
 
         monkeypatch.setattr(srv, "create_server", lambda *a, **kw: _FakeServer())
         with caplog.at_level(logging.INFO, logger="geno.server"):
-            srv.serve_forever(host="127.0.0.1", port=1234)
-        assert any(
-            "Serving Geno runtime" in r.getMessage() and "1234" in r.getMessage()
-            for r in caplog.records
-        )
+            srv.serve_forever(host="127.0.0.1", port=port)
+        assert "Serving Geno runtime on http://127.0.0.1:1234" in caplog.messages
 
 
 # ---------------------------------------------------------------------------
