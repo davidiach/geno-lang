@@ -122,7 +122,7 @@ def resolve_modules(
     sources = {}
     for name, resolved in resolved_sources.items():
         source = resolved.source
-        if resolved.package_name is not None:
+        if any(name != key for name, key in resolved.import_keys.items()):
             parsed = Parser(
                 Lexer(source, str(resolved.path)).tokenize(), source
             ).parse_program()
@@ -204,6 +204,7 @@ def _resolve_imports(
             names = package_files.setdefault(resolved.package_name, {})
             names[resolved.module_name] = resolved
             names[resolved.path.stem] = resolved
+    import_aliases = project.import_aliases if project is not None else {}
     pending: list[tuple[Iterator[object], Path, str | None]] = [
         (iter(program.definitions), base_dir, None)
     ]
@@ -229,6 +230,8 @@ def _resolve_imports(
                 if active_key is not None
                 else _dependency_package_for_path(base_dir, owner_root)
             )
+            if name not in package_files.get(importing_package or "", {}):
+                name = import_aliases.get(name, name)
             if importing_package is None:
                 declared_file = public_files.get(name)
             else:
@@ -316,7 +319,7 @@ def _resolve_imports(
                     graph_name = std_private_graph_name(name)
             storage_key = graph_name or name
             if active_key is not None:
-                modules[active_key].import_keys[name] = storage_key
+                modules[active_key].import_keys[defn.module_name] = storage_key
 
             # Check circular imports BEFORE the already-resolved check,
             # so that A->B->A is detected even though A is in modules.

@@ -158,6 +158,8 @@ class ProjectGraph:
     package_dependencies: Dict[str, List[str]] = field(default_factory=dict)
     # Every module the application defines, also when ``files`` is narrowed
     application_modules: FrozenSet[str] = frozenset()
+    # Old import name of a package (old_package_import_name) -> its import name
+    import_aliases: Dict[str, str] = field(default_factory=dict)
 
     @property
     def file_paths(self) -> List[Path]:
@@ -236,7 +238,12 @@ class ProjectGraph:
             )
 
         # Parse manifest
-        from .manifest import kebab_to_pascal, package_import_name, parse_manifest
+        from .manifest import (
+            kebab_to_pascal,
+            old_package_import_name,
+            package_import_name,
+            parse_manifest,
+        )
 
         manifest_path = manifest_path or root / "geno.toml"
         manifest = parse_manifest(manifest_path)
@@ -284,6 +291,7 @@ class ProjectGraph:
         # Resolve dependencies from geno_modules/
         resolved_deps: Dict[str, Path] = {}
         package_dependencies: Dict[str, List[str]] = {}
+        import_aliases: Dict[str, str] = {}
         geno_modules_dir = root / "geno_modules"
         if geno_modules_dir.is_symlink():
             raise ProjectGraphError(
@@ -312,8 +320,15 @@ class ProjectGraph:
             registered_stems: set[str] = set()
             registered_paths: set[Path] = set()
             if dep_entry is not None:
+                import_name = package_import_name(dep_name, dep_entry.stem)
+                old_name = old_package_import_name(dep_name, dep_entry.stem)
+                if any(import_name == rf.graph_key for rf in resolved_files):
+                    # Another module could take this name while the package did not.
+                    import_name = old_name
+                elif import_name != old_name:
+                    import_aliases[old_name] = import_name
                 entry_mod_name = _validated_module_name(
-                    package_import_name(dep_name, dep_entry.stem),
+                    import_name,
                     source=str(dep_entry),
                 )
                 resolved_files.append(
@@ -418,6 +433,11 @@ class ProjectGraph:
             application_modules=frozenset(
                 rf.module_name for rf in resolved_files if not rf.is_dependency
             ),
+            import_aliases={
+                old_name: import_name
+                for old_name, import_name in import_aliases.items()
+                if old_name not in seen_modules
+            },
         )
 
 
@@ -468,11 +488,17 @@ def _resolve_dependency_entry(
     dep_manifest: Manifest | None = None,
 ) -> Path | None:
     """Find the entry file for a dependency package."""
+    from .manifest import old_package_import_name
+
     dep_root = dep_dir.resolve()
 
     for label, candidate in (
         ("default entrypoint", dep_dir / f"{pascal_name}.geno"),
         ("package-name entrypoint", dep_dir / f"{dep_name}.geno"),
+        (
+            "old default entrypoint",
+            dep_dir / f"{old_package_import_name(dep_name, dep_name)}.geno",
+        ),
     ):
         if candidate.is_file():
             resolved = _resolve_contained_path(candidate, dep_root)

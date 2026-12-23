@@ -369,7 +369,9 @@ class TestScaffoldCommands:
             assert "--js" not in readme or "--target js" in readme
 
 
-@pytest.mark.parametrize("name", ["my-lib", "mylib", "my_lib", "utf8", "Utils"])
+@pytest.mark.parametrize(
+    "name", ["my-lib", "mylib", "my_lib", "utf8", "Utils", "MyLib"]
+)
 def test_library_readme_shows_an_import_that_works(tmp_path, name):
     import geno
 

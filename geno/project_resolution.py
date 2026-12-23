@@ -532,11 +532,11 @@ def _overlay_graph_source(
     override of the same module.
     """
     resolved = file_map.get(graph_key)
-    if resolved is None or not resolved.is_dependency or resolved.package_name is None:
-        return source
-    package_modules = _dependency_package_module_maps(project, overlay_modules).get(
-        resolved.package_name, {}
-    )
+    package_modules = project.import_aliases
+    if resolved and resolved.is_dependency and resolved.package_name is not None:
+        package_modules = _dependency_package_module_maps(project, overlay_modules).get(
+            resolved.package_name, {}
+        )
     if not package_modules:
         return source
 
@@ -544,13 +544,24 @@ def _overlay_graph_source(
     from .parser_base import ParseError, ParseErrors
 
     try:
-        program, _ = _parse_module_source(source, resolved.path)
+        path = resolved.path if resolved else Path(f"{graph_key}.geno")
+        program, _ = _parse_module_source(source, path)
     except (LexerError, ParseError, ParseErrors):
         # Downstream surfaces report overlay parse errors with full
         # diagnostics; pass the text through untouched.
         return source
     _, _, rewritten = _rewrite_dependency_imports(program, source, package_modules)
     return cast(str, rewritten)
+
+
+def _without_import_aliases(
+    overlay_modules: Mapping[str, str], project: ProjectGraph
+) -> dict[str, str]:
+    """Key an overlay given under a package's old import name by the current one."""
+    return {
+        project.import_aliases.get(name, name): source
+        for name, source in overlay_modules.items()
+    }
 
 
 def _merged_module_inputs(
@@ -563,6 +574,7 @@ def _merged_module_inputs(
     merged = dict(graph_module_sources)
     if not overlay_modules:
         return MergedModuleInputs(merged or None, {}, {})
+    overlay_modules = _without_import_aliases(overlay_modules, project)
 
     candidate_files = _overlay_candidate_files(project, file_map)
     targets = _resolve_overlay_targets(
@@ -632,6 +644,7 @@ def _overlay_graph_keys(
     file_map: Mapping[str, ResolvedFile],
 ) -> dict[str, str]:
     """Map resolved overlay graph keys back to their user-facing names."""
+    overlay_modules = _without_import_aliases(overlay_modules, project)
     targets = _resolve_overlay_targets(overlay_modules, project, file_map)
     return {
         (target.graph_key if target is not None else name): name
@@ -901,11 +914,16 @@ def _maybe_expand_single_file_project(
         raise ProjectResolutionError(
             f"Module '{focus_module}' not found in resolved project modules"
         )
+    focus_source = dependency_graph.original_sources[focus_module]
+    focus_program = dependency_graph.parsed[focus_module]
+    if dependency_graph.normalized_sources[focus_module] != focus_source:
+        # Its imports were rewritten; the new graph has to do that again.
+        focus_program = _parse_module_source(focus_source, focus_file.path)[0]
 
     try:
         resolved_imports = resolve_module_sources(
             focus_file.path,
-            dependency_graph.parsed[focus_module],
+            focus_program,
             source_overrides=source_overrides,
             project=available_project,
         )
@@ -917,7 +935,7 @@ def _maybe_expand_single_file_project(
         resolved_imports = _with_baseline_dependency_modules(
             resolved_imports,
             focus_file,
-            dependency_graph.parsed[focus_module],
+            focus_program,
             source_overrides or {},
             available_project,
         )
@@ -969,10 +987,7 @@ def _maybe_expand_single_file_project(
         files=synthetic_files,
     )
     preparsed: dict[Path, tuple[str, Program]] = {
-        focus_file.path.resolve(): (
-            dependency_graph.original_sources[focus_module],
-            dependency_graph.parsed[focus_module],
-        )
+        focus_file.path.resolve(): (focus_source, focus_program)
     }
     for resolved_mod in resolved_imports.values():
         if resolved_mod.parsed is not None:

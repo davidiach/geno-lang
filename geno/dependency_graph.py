@@ -510,6 +510,10 @@ class DependencyGraph:
                     source_text,
                     dependency_package_modules.get(resolved_file.package_name, {}),
                 )
+            elif project.import_aliases:
+                program, imports, source_text = _rewrite_dependency_imports(
+                    program, source_text, project.import_aliases
+                )
             else:
                 imports = _extract_imports(program)
             graph.parsed[name] = program
@@ -582,6 +586,7 @@ def _dependency_package_module_maps(
         modules = {
             name: dependency_private_graph_name(package, name) for name in application
         }
+        modules.update(project.import_aliases)
         modules.update((entry.module_name, entry.graph_key) for entry in entries)
         modules.update(std_modules)
         modules.update(
@@ -623,7 +628,7 @@ def _rewrite_dependency_imports(
     source_text: str,
     package_modules: Mapping[str, str],
 ) -> Tuple[Program, List[str], str]:
-    """Rewrite a dependency's imports to the graph keys *package_modules* gives."""
+    """Rewrite a module's imports to the graph keys *package_modules* gives."""
     edits: List[Tuple[_tokens.SourceLocation, str, str]] = []
     imports: List[str] = []
     definitions: List[_ast_nodes.Definition] = []

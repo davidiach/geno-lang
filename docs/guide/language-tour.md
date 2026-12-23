@@ -903,9 +903,10 @@ git = "https://github.com/user/my-lib.git"
 
 Then run `geno install`. The module resolver automatically finds imported modules in `geno_modules/`.
 
-The package `my-lib` is imported as `MyLib`. A package whose name has an
-underscore or a digit is imported by the name of its entry module, for example
-`import Lib` for a package whose `geno.toml` says `entrypoint = "Lib"`.
+The package `my-lib` is imported as `MyLib`, and so is a package named `MyLib`.
+A package whose name has an underscore or a digit is imported by the name of its
+entry module, for example `import Lib` for a package whose `geno.toml` says
+`entrypoint = "Lib"`.
 
 An `import` inside a package looks for the module among the package's own
 modules, then the packages its `geno.toml` declares, the standard library and

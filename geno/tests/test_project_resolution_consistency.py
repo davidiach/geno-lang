@@ -1859,8 +1859,11 @@ def _vec_kit(imported: str, call: str, result: str) -> str:
     )
 
 
-def _printed_on_every_lane(root: Path, capsys) -> set[str]:
-    """Everything the program prints, over the ways to run a project."""
+def _printed_on_every_lane(root: Path, capsys, *, repl: bool = True) -> set[str]:
+    """Everything the program prints, over the ways to run a project.
+
+    *repl* includes the import lookup of the REPL, which runs the source of
+    the entry module as it is."""
     from geno.api import run
     from geno.cli.build import bundle_project
     from geno.module_resolver import resolve_modules
@@ -1895,9 +1898,10 @@ def _printed_on_every_lane(root: Path, capsys) -> set[str]:
             printed.add(completed.stdout.strip())
 
     source = main.read_text(encoding="utf-8")
-    program = Parser(Lexer(source, str(main)).tokenize(), source).parse_program()
-    modules = resolve_modules(main, program)
-    note(run(source, config=RunConfig(modules=modules, capabilities={"print"})))
+    if repl:
+        program = Parser(Lexer(source, str(main)).tokenize(), source).parse_program()
+        modules = resolve_modules(main, program)
+        note(run(source, config=RunConfig(modules=modules, capabilities={"print"})))
     bundle_project(str(root / "geno.toml"))
     bundle = json.loads(capsys.readouterr().out)
     entry = bundle["modules"].pop(bundle["entrypoint"])
@@ -2032,6 +2036,81 @@ class TestPackageImportScope:
 
         assert Path(application["Math"][0]) == (tmp_path / "Math.geno").resolve()
         assert Path(package["Math"][0]).parent.name == "std"
+
+
+class TestPackageNamedInPascalCase:
+    """`MyLib` is imported as MyLib, or by the name Geno 0.7 gave it, Mylib."""
+
+    LIB = (
+        "export type Box = Box(size: Int)\n"
+        "export func box(x: Int) -> Box\n"
+        "    example 1 -> Box(1)\n    return Box(x)\nend func\n"
+    )
+
+    @pytest.mark.parametrize("entry", ["MyLib", "Mylib", "Lib"])
+    @pytest.mark.parametrize("name", ["MyLib", "Mylib"])
+    def test_both_names_import_the_same_module(self, tmp_path, capsys, name, entry):
+        _write_package_project(
+            tmp_path,
+            {
+                "MyLib": {
+                    "geno.toml": f'entrypoint = "{entry}"\n',
+                    f"{entry}.geno": self.LIB,
+                }
+            },
+            Main=f"import {name}\nimport Other\n"
+            "func main() -> Unit\n"
+            f"    print(same(box(1), {name}.box(1)))\nend func\n",
+            Other="import Mylib (Box as Old)\nimport MyLib (Box as New)\n"
+            "export func same(a: Old, b: New) -> Bool\n"
+            "    example Old(1), New(2) -> false\n    return a == b\nend func\n",
+        )
+
+        printed = _printed_on_every_lane(tmp_path, capsys, repl=name == "MyLib")
+        assert printed == {"true"}
+
+    def test_module_of_the_application_keeps_its_name(self, tmp_path, capsys):
+        _write_package_project(
+            tmp_path,
+            {"MyLib": {"MyLib.geno": self.LIB}},
+            Main="import MyLib\nimport Mylib\n"
+            "func main() -> Unit\n"
+            "    print(MyLib.sqrt(16.0))\n    print(Mylib.box(1))\nend func\n",
+            MyLib=APP_MATH,
+        )
+
+        printed = _printed_on_every_lane(tmp_path, capsys, repl=False)
+        assert printed == {"8.0\nBox(size: 1)"}
+
+    @pytest.mark.parametrize("name", ["MyLib", "Mylib"])
+    def test_package_and_overlay_use_either_name(self, tmp_path, name):
+        size = (
+            f"import {name}\nexport func {{0}}(x: Int) -> Int\n"
+            f"    return {name}.box(x).size\nend func\n"
+        )
+        main = _write_package_project(
+            tmp_path,
+            {
+                "MyLib": {"MyLib.geno": self.LIB},
+                "vec-kit": {"VecKit.geno": size.format("kit")},
+            },
+            Main="import VecKit\nimport Other\n"
+            "func main() -> Int\n    return kit(1) + other(1)\nend func\n",
+            Other=size.format("other"),
+        )
+        doubled = self.LIB.replace("Box(1)", "Box(2)").replace("Box(x)", "Box(x * 2)")
+        other = size.format("other").replace(".size", ".size + 1")
+
+        for path in (tmp_path, main):
+            for modules, value in (
+                ({}, 2),
+                ({name: doubled}, 4),
+                ({name: doubled, "Other": other}, 5),
+            ):
+                config = RunConfig(modules=modules, example_policy="off")
+                result = run_path(str(path), config)
+                assert result.ok, result.diagnostics
+                assert result.value == value
 
 
 class TestPrivateModuleNames:
