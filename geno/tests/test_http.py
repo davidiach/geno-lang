@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -1529,6 +1530,21 @@ def test_a_request_line_without_a_version_is_a_bad_request(tmp_path, lane):
         response = server.send(b"GET /ok\r\n" + host)
         assert response.startswith(b"HTTP/1.0 400 Bad Request\r\n"), response
         assert response.endswith(b"\r\n\r\nRequest line has no HTTP version")
+        assert server.exchange("GET", "/ok") == (200, b"fine")
+        assert server.stderr.read_bytes() == b""
+
+
+@pytest.mark.parametrize("lane", ["unsafe", "python"])
+def test_a_client_that_goes_away_is_not_logged(tmp_path, lane):
+    """Each reset connection logged some 30 lines of Python traceback."""
+    with _listening(tmp_path, lane, _SERVE_PROGRAM) as server:
+        for request in (b"", b"GET /ok", b"GET /ok HTTP/1.1\r\n"):
+            with socket.create_connection(("127.0.0.1", server.port)) as conn:
+                conn.sendall(request)
+                # Closing with a linger time of zero sends a reset.
+                conn.setsockopt(
+                    socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+                )
         assert server.exchange("GET", "/ok") == (200, b"fine")
         assert server.stderr.read_bytes() == b""
 

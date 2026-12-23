@@ -1898,6 +1898,12 @@ def install_serve_callbacks(interpreter):
                     if deadline is not None:
                         deadline.cancel()
 
+            def handle(self) -> None:
+                try:
+                    super().handle()
+                except OSError:
+                    pass  # The client went away, which is no failure of the server.
+
             def _handle(self):
                 host_values = self.headers.get_all("Host", failobj=[]) or []
                 bound_port = int(cast(Any, self.server).server_port)
