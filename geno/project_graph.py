@@ -396,13 +396,11 @@ def _parse_dependency_manifest(dep_dir: Path) -> Manifest | None:
         from .manifest import parse_manifest
 
         return parse_manifest(dep_manifest, allow_symlink=True)
-    except (OSError, ValueError, RuntimeError):
+    except (OSError, ValueError, RuntimeError) as exc:
         # A corrupt dependency manifest otherwise surfaces as a misleading
         # 'module not found'; WARNING is visible via Python's default handler
         # even without explicit logging config (M-15).
-        _logger.warning(
-            "Failed to parse dependency manifest %s", dep_manifest, exc_info=True
-        )
+        _logger.warning("Failed to parse dependency manifest %s: %s", dep_manifest, exc)
         return None
 
 
