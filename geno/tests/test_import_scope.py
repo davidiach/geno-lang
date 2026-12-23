@@ -308,6 +308,11 @@ REJECTED = {
         _main("import Fac", "print(k())"),
         r"'k' is ambiguous: Fac re-exports it from Bb and Cc.*`import Bb \(h as k\)`",
     ),
+    "facade-naming-a-module-twice": (
+        {**BB_CC, "Fac": "export import Bb\nexport import Cc\nexport import Bb\n"},
+        _main("import Fac", "print(h())"),
+        "Fac re-exports it from Bb and Cc[.]",
+    ),
     "facade-of-a-facade": (
         {**FACADE, "Outer": "export import Fac\n"},
         _main("import Outer", "print(h())"),
