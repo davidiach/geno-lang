@@ -24,6 +24,7 @@ from .values import (
     Closure,
     ConstructorValue,
     MutableMapValue,
+    PromotedFunction,
     RuntimeError,
     RuntimeLimitError,
     SetValue,
@@ -486,9 +487,9 @@ def builtin_slice(lst: list[Any], start: int, end: int) -> list[Any]:
     return lst[start:end]
 
 
-def _widen_mixed(result: Any, a: Any, b: Any) -> Any:
+def _widen_mixed(result: Any, *operands: Any) -> Any:
     """An Int result from mixed Int/Float operands is a Float (#137)."""
-    if type(result) is int and (isinstance(a, float) or isinstance(b, float)):
+    if type(result) is int and any(isinstance(each, float) for each in operands):
         return float(result)
     return result
 
@@ -1095,7 +1096,9 @@ def _write_display_value(
             append(f"{', ' if index else ''}{key}: ")
             _write_display_value(field_value, writer, seen)
         append(")")
-    elif isinstance(value, (Closure, BuiltinFunction)) or callable(value):
+    elif isinstance(value, (Closure, BuiltinFunction, PromotedFunction)) or callable(
+        value
+    ):
         append("<function>")
     elif isinstance(value, str):
         # Escaping is per character, so the escaped head of the string is the
@@ -4050,7 +4053,9 @@ def builtin_clamp(
         raise RuntimeError("clamp: min must be a number")
     if not isinstance(max_val, (int, float)):
         raise RuntimeError("clamp: max must be a number")
-    return max(min_val, min(max_val, value))
+    result: int | float = max(min_val, min(max_val, value))
+    result = _widen_mixed(result, value, min_val, max_val)
+    return result
 
 
 # =============================================================================
