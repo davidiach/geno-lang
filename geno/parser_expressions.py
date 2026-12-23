@@ -745,6 +745,7 @@ class ExpressionParserMixin(ParserBase):
         # Nesting counts across f-string levels, so deeply nested f-strings
         # meet the same limit as any other deeply nested expression.
         sub_parser._nesting_depth = self._nesting_depth
+        sub_parser._in_test_block = self._in_test_block
         try:
             expr = sub_parser._parse_expression()
         except ParseError as e:

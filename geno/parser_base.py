@@ -466,6 +466,8 @@ class ParserBase:
         # Inside a trait or impl, the type a method's untyped `self` has:
         # `Self` in a trait, the implementing type in an impl.
         self._self_type: str | None = None
+        # Inside a test block, where a statement may be an `assert`.
+        self._in_test_block = False
         # While the type of a lambda parameter is parsed.
         self._in_lambda_params = False
         # Where an impl writes that type; a trait's `Self` is written nowhere.
@@ -1270,7 +1272,7 @@ class ParserBase:
                 ErrorCode.PARSE_INVALID_SYNTAX,
                 (replace_fix(current.location, "switch", "match"),),
             )
-        if current.type is TokenType.ASSERT:
+        if current.type is TokenType.ASSERT and not self._in_test_block:
             raise ParseError(
                 "'assert' is only allowed in a test block. In a function, state "
                 "the condition as 'requires', or write "

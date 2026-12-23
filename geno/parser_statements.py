@@ -11,6 +11,7 @@ import copy
 
 from .ast_nodes import (
     SLICE_OPERATOR,
+    AssertStatement,
     AssignStatement,
     BinaryOp,
     BooleanLiteral,
@@ -226,6 +227,8 @@ class StatementParserMixin(ParserBase):
         self._reject_semicolon()
         self._reject_foreign_statement_keyword()
         self._reject_elif()
+        if self._check(TokenType.ASSERT):
+            return self._parse_assert_statement()
         if self._check(TokenType.LET):
             return self._parse_let_statement()
         elif self._check(TokenType.VAR):
@@ -271,6 +274,13 @@ class StatementParserMixin(ParserBase):
             return self._parse_compound_assign_or_expr()
         else:
             return self._parse_expression_statement()
+
+    def _parse_assert_statement(self) -> AssertStatement:
+        """Parse: assert expression"""
+        location = self._current().location
+        self._expect(TokenType.ASSERT)
+        expr = self._parse_expression()
+        return AssertStatement(location=location, expression=expr)
 
     def _parse_let_statement(self) -> Statement:
         """Parse: let x: Type = value, let (x, y) = value, or let Record(a, b) = value"""

@@ -57,6 +57,26 @@ class TestTestBlockParsing:
         for stmt in test_blocks[0].body:
             assert isinstance(stmt, AssertStatement)
 
+    def test_an_assert_outside_a_test_block_is_an_error(self):
+        source = """
+        test "nested"
+            for x in [1] do
+                assert x == 1
+            end for
+        end test
+
+        func id(x: Int) -> Int
+            example 1 -> 1
+            for y in [x] do
+                assert y == 1
+            end for
+            return x
+        end func id
+        """
+        with pytest.raises(ParseError, match="only allowed in a test block") as error:
+            _parse(source)
+        assert error.value.location.line == 11
+
     def test_multiple_test_blocks(self):
         source = """
         func add(a: Int, b: Int) -> Int
