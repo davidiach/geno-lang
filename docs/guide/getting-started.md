@@ -57,9 +57,10 @@ for the named-argument and example rules.
 
 `geno run` invokes `main` in the entry module. The manifest's `entrypoint`
 selects a module. Without it, the entry module is the only module of the
-project that defines `main`, or `Main` when several do. Every command uses the
-same rule. A `main` with parameters is an ordinary function in a module that
-another one of the project imports. Selecting another function such as `cli_main` is tracked in
+project that defines `main`, or the `init`, `update` and `render` of a browser
+app, or `Main` when several do. Every command uses the same rule. A `main` with
+parameters is an ordinary function in a module that another one of the project
+imports. Selecting another function such as `cli_main` is tracked in
 [#80](https://github.com/davidiach/geno-lang/issues/80). A returned `String` is
 displayed and exits 0. A returned `Int` sets the exit status modulo 256.
 

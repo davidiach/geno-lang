@@ -2388,6 +2388,36 @@ def test_a_browser_project_without_entrypoint_needs_no_lifecycle(tmp_path, main)
     assert "Browser" in _run_cli("check", str(tmp_path)).stderr
 
 
+APP_LIFECYCLE = (
+    "export type State = State(x: Int)\n"
+    "export func init() -> State\n    return State(x: 0)\nend func\n"
+    "export func update(s: State, dt: Float) -> State\n    return s\nend func\n"
+    "export func render(s: State) -> Unit\n"
+    '    draw_text(text: "hi", x: s.x, y: 1, size: 9, color: "red")\nend func\n'
+)
+
+
+@pytest.mark.parametrize("app", ["Main", "App"])
+@pytest.mark.parametrize(
+    ("importer", "source"),
+    [
+        ("app", "export func main() -> Unit\n    print(0)\nend func\n"),
+        ("test", 'import {app}\ntest "init"\n    assert {app}.init().x == 0\nend test\n'),
+    ],
+    ids=["an imported helper with main", "a test module"],
+)
+def test_build_starts_the_app_of_a_project_without_entrypoint(
+    tmp_path, app, importer, source
+):
+    lifecycle = "import Other\n" + APP_LIFECYCLE if importer == "app" else APP_LIFECYCLE
+    (tmp_path / f"{app}.geno").write_text(lifecycle, encoding="utf-8")
+    (tmp_path / "Other.geno").write_text(source.format(app=app), encoding="utf-8")
+    page = tmp_path / "page.html"
+    built = _run_cli("build", str(tmp_path), "-o", str(page))
+    assert built.returncode == 0, built.stderr
+    assert "// App mode: game loop" in page.read_text(encoding="utf-8")
+
+
 def test_a_project_check_chooses_the_entry_module_once(tmp_path, monkeypatch):
     from geno import dependency_graph
 

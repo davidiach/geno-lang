@@ -60,6 +60,20 @@ def find_entrypoint_main(program: Program) -> FunctionDef | None:
     )
 
 
+def find_start_function(program: Program) -> FunctionDef | None:
+    """Return the function a host calls first in *program*, or ``None``.
+
+    It is ``main``, or the ``init`` of an app: a program that defines ``init``,
+    ``update`` and ``render`` and no ``main`` (spec 9.12).
+    """
+    functions = {
+        defn.name: defn for defn in program.definitions if isinstance(defn, FunctionDef)
+    }
+    if "main" not in functions and {"init", "update", "render"} <= functions.keys():
+        return functions["init"]
+    return functions.get("main")
+
+
 def visible_type_aliases(
     program: Program,
     modules: Mapping[str, Program] | None = None,

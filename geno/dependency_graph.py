@@ -27,7 +27,7 @@ from . import ast_nodes as _ast_nodes
 from . import tokens as _tokens
 from . import types as _types
 from .ast_nodes import ImportStatement, Program
-from .entrypoint import find_entrypoint_main
+from .entrypoint import find_start_function
 from .lexer import Lexer
 from .module_resolver import _STD_DIR
 from .parser import Parser
@@ -432,28 +432,29 @@ class DependencyGraph:
 
     @cached_property
     def entry_module(self) -> str | None:
-        """The module whose ``main`` every command runs, bundles or compiles.
+        """The module that every command runs, bundles or compiles.
 
         The manifest's ``entrypoint``; else the only module of the project
-        itself that defines ``main``; else ``Main``. None when the project has
-        none of them. A ``main`` with parameters in a module that another one
-        of the project imports is an ordinary function (spec 4.1.1)."""
+        itself that defines ``main`` or an app; else ``Main``. None when the
+        project has none of them. A ``main`` or ``init`` with parameters in a
+        module that another one of the project imports is an ordinary function
+        (spec 4.1.1)."""
         if self.project.entrypoint:
             return self.project.entrypoint
-        mains = {
-            name: find_entrypoint_main(self.parsed[name])
+        starts = {
+            name: find_start_function(self.parsed[name])
             for name, resolved_file in self.file_map.items()
             if _is_application_file(resolved_file)
         }
-        imported = {name for importer in mains for name in self.edges[importer]}
+        imported = {name for importer in starts for name in self.edges[importer]}
         own_modules = {
-            name: main
-            for name, main in mains.items()
-            if not (main and main.params and name in imported)
+            name: start
+            for name, start in starts.items()
+            if not (start and start.params and name in imported)
         }
-        with_main = [name for name, main in own_modules.items() if main]
-        if len(with_main) == 1:
-            return with_main[0]
+        candidates = [name for name, start in own_modules.items() if start]
+        if len(candidates) == 1:
+            return candidates[0]
         return "Main" if "Main" in own_modules else None
 
     @classmethod
