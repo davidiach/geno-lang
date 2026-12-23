@@ -117,8 +117,8 @@ and `404.html` uses root-absolute links because it is served at any depth.
   readers keep their order.
 - Community links point to GitHub Discussions and Issues; add chat or social
   links if the project gets them.
-- The version (0.5.0) is written into the pages by hand; search for it
-  when the next release ships.
+- The current version is written into the pages by hand; search for it when
+  the next release ships.
 
 An earlier second design direction ("Dialogue") was retired in favour of this
 one; it is in the git history at commit `a28c457`.

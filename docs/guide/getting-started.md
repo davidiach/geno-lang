@@ -99,7 +99,7 @@ Check a file for type errors without running it:
 ```bash
 geno check hello.geno
 # Type check passed: hello.geno
-#   2 definitions
+#   2 definitions, 1 module
 ```
 
 When an error has an unambiguous correction, such as a misspelled name, the

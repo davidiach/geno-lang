@@ -65,7 +65,7 @@ end func
 
 ```bash
 geno run Main.geno --unsafe
-# => "App name: my-geno-app"
+# => App name: my-geno-app
 ```
 
 ## Step 4: Type Check
@@ -73,7 +73,7 @@ geno run Main.geno --unsafe
 ```bash
 geno check Main.geno
 # Type check passed: Main.geno
-#   1 definition, 1 module
+#   4 definitions, 2 modules
 ```
 
 ## Key Takeaways

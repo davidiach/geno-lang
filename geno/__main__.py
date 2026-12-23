@@ -271,8 +271,9 @@ def build_parser() -> argparse.ArgumentParser:
         type=_non_negative_int_arg,
         default=None,
         help=(
-            "Process sandbox limit on the bytes fs_write_text may write in one "
-            "run, examples and main together; 0 disables file writes "
+            "Process sandbox limit on the bytes fs_write_text and "
+            "fs_write_bytes may write in one run, examples and main together; "
+            "0 disables file writes "
             "(default: 0, or 64 MiB with --cap fs)"
         ),
     )

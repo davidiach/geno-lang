@@ -96,11 +96,19 @@ print(result.unclosed_blocks)  # ("func",)
 | `max_collection_size` | `int` | `10_000_000` | Maximum size for strings and collections. |
 | `max_integer_bits` | `int` | `33_219` | Maximum bit length for integer arithmetic results. |
 | `capabilities` | `set[str] \| None` | `None` | Capability grants. Omitted/`None` = deny all gated builtins. |
+| `env_allowed_names` | `AbstractSet[str] \| None` | `None` | Environment variables the program may read once `env` is granted. `None` in both `env_allowed_*` fields allows every variable; an empty set allows none. |
+| `env_allowed_prefixes` | `AbstractSet[str] \| None` | `None` | Name prefixes it may read. A name that looks like a secret must still be listed in `env_allowed_names`. |
+| `allow_ffi` | `bool` | `False` | Second opt-in that granting `ffi` needs: extern functions run host code outside every limit here. |
 | `host_callbacks` | `dict[str, Callable] \| None` | `None` | Host-provided builtin implementations. |
 | `modules` | `dict[str, str] \| None` | `None` | In-memory module sources for `import` resolution. Standard modules resolve without an entry; an import found in neither place is an error. |
+| `target` | `str \| None` | `None` | Check builtins against this target. `None` means the project's targets in `geno.run_path()` and no check in `geno.run()`. |
 | `check_examples` | `bool` | `True` | Verify example clauses at runtime. |
 | `example_policy` | `str \| None` | `None` | Which functions need an example clause: `"all"`, `"exported"` or `"off"`. `None` means the project's `[checks] examples` in `geno.run_path()` and `"all"` in `geno.run()`. |
 | `monitoring_hook` | `Callable \| None` | `None` | Receives `RunMetrics` after every run. |
+
+Granting `env` without `env_allowed_names` or `env_allowed_prefixes` lets the
+program read every variable of the host process, secrets included. Set one of
+them for code you do not trust.
 
 The JavaScript backend has the tighter portable `Int` range
 `-(2^53 - 1)` through `2^53 - 1`; `max_integer_bits` governs interpreter and

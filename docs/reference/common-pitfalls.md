@@ -405,9 +405,10 @@ holds another `{` that may be text. Strings passed to a text search such as
 
 ```
 // Warning [W302]: '//' starts a comment in Geno, so '// count' is ignored
+// and the function returns total
 func average(total: Int, count: Int) -> Int
     example 10, 2 -> 5
-    return total // count     // returns total
+    return total // count
 end func
 ```
 

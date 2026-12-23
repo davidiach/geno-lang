@@ -532,7 +532,7 @@ $ python app.py --cap print,fs                # compiled Python</code></pre>
 
     <section class="sub" id="conditions" aria-labelledby="h82">
       <h3 id="h82" class="h-sub"><span class="no">8.2</span>Resource limits</h3>
-      <p>Every <code>geno run</code> is bounded: a program that exceeds a limit stops with an error instead of exhausting the machine. By default a run gets 30 seconds, 256&nbsp;MiB of memory (512&nbsp;MiB on macOS) and 500 call frames; the interpreter modes, <code>--unsafe</code> and <code>--json</code>, also stop after a million steps. Standalone compiled Python and JavaScript keep the integer and collection guards, but have no timeout or step limit of their own.</p>
+      <p>Every <code>geno run</code> is bounded: a program that exceeds a limit stops with an error instead of exhausting the machine. By default a run gets 30 seconds, 256&nbsp;MiB of memory (512&nbsp;MiB on macOS) and at least 10,000 nested calls; the interpreter modes, <code>--unsafe</code> and <code>--json</code>, also stop after 20 million steps. Standalone compiled Python and JavaScript keep the integer and collection guards, but have no timeout or step limit of their own.</p>
       <details class="more">
       <summary>All default limits and their flags</summary>
       <div class="tbl-wrap">
@@ -541,8 +541,8 @@ $ python app.py --cap print,fs                # compiled Python</code></pre>
           <thead><tr><th scope="col">Parameter</th><th scope="col" class="r">Default</th><th scope="col">Unit</th><th scope="col">Set with</th></tr></thead>
           <tbody>
             <tr><td data-label="Parameter">Python, toolchain and compiled output</td><td data-label="Default" class="r">3.10 – 3.13</td><td data-label="Unit">version</td><td data-label="Set with">—</td></tr>
-            <tr><td data-label="Parameter">Interpreter steps per run<sup>(2)</sup></td><td data-label="Default" class="r">1,000,000</td><td data-label="Unit">steps</td><td data-label="Set with"><code>--max-steps</code></td></tr>
-            <tr><td data-label="Parameter">Call depth</td><td data-label="Default" class="r">500</td><td data-label="Unit">frames</td><td data-label="Set with"><code>--max-recursion-depth</code></td></tr>
+            <tr><td data-label="Parameter">Interpreter steps per run<sup>(2)</sup></td><td data-label="Default" class="r">20,000,000</td><td data-label="Unit">steps</td><td data-label="Set with"><code>--max-steps</code></td></tr>
+            <tr><td data-label="Parameter">Call depth</td><td data-label="Default" class="r">10,000</td><td data-label="Unit">frames</td><td data-label="Set with"><code>--max-recursion-depth</code></td></tr>
             <tr><td data-label="Parameter">Integer size</td><td data-label="Default" class="r">33,219</td><td data-label="Unit">bits</td><td data-label="Set with"><code>--max-integer-bits</code></td></tr>
             <tr><td data-label="Parameter">String and collection size</td><td data-label="Default" class="r">10,000,000</td><td data-label="Unit">elements</td><td data-label="Set with"><code>--max-collection-size</code></td></tr>
             <tr><td data-label="Parameter">Captured output</td><td data-label="Default" class="r">100,000</td><td data-label="Unit">characters</td><td data-label="Set with"><code>--max-output-length</code></td></tr>
@@ -823,7 +823,7 @@ $ geno dev   # live reload</code></pre>
             <path class="x" d="M22 104L117 104Q120 104 120 107L120 121Q120 124 117 124L51.05 124M56.05 127.5L51.05 124L56.05 120.5"/>
             <text class="k" x="22" y="128.29">400</text>
           </svg></span>
-          <span class="app-k">python-hosted</span><b>geno-snap</b><span>A mock JSON API on <code>geno serve</code>. It checks each request by hand and answers 400 or 404 when one is malformed.</span>
+          <span class="app-k">python-hosted</span><b>geno-snap</b><span>A mock JSON API, run with <code>--unsafe --cap serve,env</code>. It checks each request by hand and answers 400 or 404 when one is malformed.</span>
         </a>
         <a class="app" href="https://github.com/davidiach/geno-lang/tree/main/examples/apps/geno-log">
           <span class="app-fig" aria-hidden="true"><svg class="af" viewBox="0 0 240 160" aria-hidden="true" focusable="false">

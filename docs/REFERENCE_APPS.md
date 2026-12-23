@@ -18,7 +18,7 @@ they collectively exercise all four target lanes and key language features.
 - `TomlRules.geno` — TOML validation rules
 - `Report.geno` — Violation report formatting
 
-**Capabilities required:** `fs`, `print`
+**Capabilities required:** `fs`, `print`, `env`
 
 **Exercises:**
 - Multi-module project compilation (Python)
@@ -39,7 +39,7 @@ they collectively exercise all four target lanes and key language features.
 - `Layout.geno` — Dashboard grid layout
 - `Theme.geno` — Color palette and visual theming
 
-**Capabilities required:** `print`
+**Capabilities required:** none
 
 **Exercises:**
 - App mode (init/update/render lifecycle)
@@ -61,7 +61,7 @@ they collectively exercise all four target lanes and key language features.
 - `Responses.geno` — Response formatting and JSON serialization
 - `Routes.geno` — Route handler functions
 
-**Capabilities required:** `serve`, `print`
+**Capabilities required:** `serve`, `env`
 
 **Exercises:**
 - Hosted server handler compilation
@@ -83,7 +83,7 @@ they collectively exercise all four target lanes and key language features.
 - `Render.geno` — Canvas-based form rendering
 - `Forms.geno` — Example form definitions (registration, contact)
 
-**Capabilities required:** `print`
+**Capabilities required:** none
 
 **Exercises:**
 - App mode lifecycle
@@ -104,7 +104,7 @@ they collectively exercise all four target lanes and key language features.
 - `Parse.geno` — CSV/JSON input parsing
 - `Format.geno` — Output formatting (CSV, JSON, table, markdown)
 
-**Capabilities required:** `fs`, `print`
+**Capabilities required:** `fs`, `print`, `env`
 
 **Exercises:**
 - Multi-module project compilation (Python)

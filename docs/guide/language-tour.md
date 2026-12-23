@@ -717,9 +717,11 @@ Every collection has `length()`. `xs.sort()` sorts in natural order and
 
 ### Mutable Collections
 
+The functions work on a `let` or a `var`; writing `arr[0] = 42` needs a `var`.
+
 ```geno
 // Array[T] -- fixed size
-let arr: Array[Int] = array_new(size: 10, default: 0)
+var arr: Array[Int] = array_new(size: 10, default: 0)
 array_set(array: arr, index: 0, value: 42)  // or arr[0] = 42
 
 // Vec[T] -- growable
@@ -728,7 +730,7 @@ vec_push(v, 1)
 vec_push(v, 2)
 
 // MutableMap[K, V]
-let mm: MutableMap[String, Int] = mutable_map_new()
+var mm: MutableMap[String, Int] = mutable_map_new()
 mutable_map_set(map: mm, key: "key", value: 42)  // or mm["key"] = 42
 ```
 

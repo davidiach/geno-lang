@@ -1,5 +1,6 @@
 """Targeted parser regressions for runnable documentation snippets."""
 
+import dataclasses
 import re
 import shlex
 import subprocess
@@ -9,6 +10,11 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from geno.api import RunConfig, check
+from geno.execution_limits import (
+    DEFAULT_INTERPRETER_MAX_STEPS,
+    DEFAULT_MAX_RECURSION_DEPTH,
+)
 from geno.interpreter import interpret
 from geno.lexer import Lexer
 from geno.parser import ParseError, Parser
@@ -514,3 +520,26 @@ def test_runtime_semantics_argument_snapshot():
     prose = " ".join(section.split())
     assert "does not alias on any backend" in prose
     assert "**A `for` loop over an `Array` iterates a snapshot.**" in prose
+
+
+def test_embedding_reference_lists_every_run_config_field():
+    text = (ROOT / "docs/reference/embedding-api.md").read_text(encoding="utf-8")
+    table = text.partition("## Configuration: RunConfig")[2].partition("\n\nThe ")[0]
+    documented = set(re.findall(r"^\| `(\w+)` \|", table, re.MULTILINE))
+    assert documented == {field.name for field in dataclasses.fields(RunConfig)}
+
+
+def test_the_website_states_the_default_run_limits():
+    text = (ROOT / "website/index.html").read_text(encoding="utf-8")
+    for flag, default in (
+        ("--max-steps", DEFAULT_INTERPRETER_MAX_STEPS),
+        ("--max-recursion-depth", DEFAULT_MAX_RECURSION_DEPTH),
+    ):
+        (row,) = re.findall(rf"<tr>.*<code>{flag}</code></td></tr>", text)
+        assert f">{default:,}</td>" in row
+
+
+def test_common_pitfalls_divisor_sample_gives_the_warning_it_shows():
+    text = (ROOT / "docs/reference/common-pitfalls.md").read_text(encoding="utf-8")
+    sample = text.partition("## 15. ")[2].split("```")[1]
+    assert [d.code.value for d in check(sample).diagnostics] == ["W302"]

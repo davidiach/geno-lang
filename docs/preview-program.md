@@ -46,7 +46,9 @@ For an unpublished checkout, clone the repository and run
 
    ```bash
    cd my-app
-   geno run Main.geno
+   geno run Main.geno    # cli and api
+   geno dev Main.geno    # web: opens a live preview
+   geno test .           # lib: has no program to run
    ```
 
 3. **Run tests** (example-based):

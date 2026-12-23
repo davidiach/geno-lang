@@ -27,8 +27,8 @@ builtins your program needs. The normative per-surface list is
 
 `ffi` gates no builtin. It gates calls of extern functions
 ([proposal 0025](../proposals/0025-extern-functions.md), section 9.11.2 of the
-0.7), which run host Python or JavaScript code with the full authority
-of the process. It is granted only by `geno run --unsafe --cap ffi`, by a
+[v0.7 specification](../spec/v0.7.md)), which run host Python or JavaScript
+code with the full authority of the process. It is granted only by `geno run --unsafe --cap ffi`, by a
 compiled program run with `--cap ffi`, and by
 `RunConfig(capabilities={..., "ffi"}, allow_ffi=True)`. The default `geno run`
 lane, `geno run --json` and `geno serve` refuse it, and `geno test`,
@@ -101,11 +101,11 @@ full:
   policy"), even if the variable is unset. Names are case-insensitive on
   Windows, as the Windows environment is, and exact elsewhere. `--allow-env`
   needs an explicit `--cap env` and applies only to this lane.
-- **Filesystem writes have quotas.** With `fs`, each `fs_write_text` may write
-  at most `--max-file-size-bytes` and the whole run at most
-  `--max-total-write-bytes`; both default to 64 MiB with `fs` (0 without it,
-  and 0 disables writes). Bytes are counted after newline translation
-  (`\r\n` on Windows), reserved before the file is opened and never refunded,
+- **Filesystem writes have quotas.** With `fs`, each `fs_write_text` or
+  `fs_write_bytes` may write at most `--max-file-size-bytes` and the whole run
+  at most `--max-total-write-bytes`; both default to 64 MiB with `fs` (0
+  without it, and 0 disables writes). Bytes are counted after the newline
+  translation of `fs_write_text` (`\r\n` on Windows), reserved before the file is opened and never refunded,
   even for a rewrite. A quota rejection returns `Err` and leaves the file
   unchanged. The `GENO_FS_*` variables below are read only when `fs` is
   granted; `GENO_HTTP_ALLOW_PRIVATE` only when `http` is.
@@ -226,7 +226,7 @@ builtins are unavailable on `node-cli`; the child process used internally by
 the HTTP bridge is not exposed as process capability. The Node HTTP bridge
 does enforce the scheme, private-address, redirect, and response-size policies
 below, but those checks do not sandbox the artifact. See
-[Security Policy](../../SECURITY.md#javascript-backend-limitations).
+[Security Policy](../../SECURITY.md#javascript-backend-security).
 
 - `fs` paths are resolved under configured filesystem roots. By default the
   only root is the current working directory and absolute paths are rejected.
@@ -251,7 +251,7 @@ below, but those checks do not sandbox the artifact. See
   paths inside those roots. The CLI and compiled Python programs also honor an
   explicitly false `GENO_FS_ALLOW_ABSOLUTE` value when using automatic roots.
   Set `GENO_FS_READ_ONLY=1` to allow filesystem reads
-  while rejecting `fs_write_text`. Symlink escapes are rejected after realpath
+  while rejecting `fs_write_text` and `fs_write_bytes`. Symlink escapes are rejected after realpath
   resolution. `fs_metadata` follows the final link, `fs_symlink_metadata`
   inspects that link itself, and `fs_canonicalize` returns an existing absolute
   real path with `/` separators. A final link inside a root may be inspected,
@@ -326,6 +326,11 @@ These builtins are pure computation and require no capability grant:
 `string_lines`, `string_words`, `string_is_digit`, `string_is_alpha`,
 `string_is_alphanumeric`, `string_is_whitespace`, `string_is_upper`,
 `string_is_lower`
+
+**Bytes operations:**
+`bytes_from_list`, `bytes_to_list`, `bytes_from_utf8`, `bytes_to_utf8`,
+`bytes_from_hex`, `bytes_to_hex`, `bytes_from_base64`, `bytes_to_base64`,
+`bytes_length`, `bytes_slice`, `bytes_concat`
 
 **Math operations:**
 `add`, `subtract`, `multiply`, `divide`, `sqrt`, `floor`, `ceil`, `round`,

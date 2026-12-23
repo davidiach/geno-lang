@@ -55,9 +55,10 @@ filesystem model; the `fs` capability grants host filesystem access there.
 Missing paths, inaccessible paths, dangling canonicalization targets, and
 filesystem-root policy rejections return `Err(message)`. Capability denial and
 portable integer or resource-limit violations remain runtime errors. The one
-exception is `fs_write_text` in the default `geno run` lane, whose per-file
-(`--max-file-size-bytes`) and per-run (`--max-total-write-bytes`) quotas,
-64 MiB each by default with `fs`, return `Err` and leave the file unchanged.
+exception is `fs_write_text` and `fs_write_bytes` in the default `geno run`
+lane, whose per-file (`--max-file-size-bytes`) and per-run
+(`--max-total-write-bytes`) quotas, 64 MiB each by default with `fs`, return
+`Err` and leave the file unchanged.
 Existing `fs_exists` behavior is unchanged.
 
 Canonical paths use the portable Path string format. `path_parent`,
