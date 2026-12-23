@@ -917,7 +917,7 @@ class _HttpHeadLines:
         if not line.endswith(b"\n"):
             raise HTTPException("incomplete headers")
         text = line[:-1].removesuffix(b"\r").decode("latin-1")
-        valid = _HEADER_VALUE_RE.fullmatch(text)
+        valid = bool(_HEADER_VALUE_RE.fullmatch(text))
         if self._line_number == 1:
             pass  # The status line, whose fields http.client checks.
         elif not text:
@@ -926,7 +926,8 @@ class _HttpHeadLines:
             valid = valid and self._line_number > 2  # Folds the line before it.
         else:
             name, colon, _ = text.partition(":")
-            valid = valid and colon and _HEADER_NAME_RE.fullmatch(name)
+            named = colon and _HEADER_NAME_RE.fullmatch(name)
+            valid = valid and bool(named)
         if not valid:
             raise HTTPException("malformed header line")
         return line
