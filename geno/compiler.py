@@ -532,6 +532,11 @@ class Compiler(BaseCompiler, ASTVisitor):
         # the type's own constructors instead.
         self._constructor_named_types: dict[str, list[str]] = {}
         self._loop_capture_names: list[set[str]] = []
+        # The statements of the function being compiled, and the names bound by
+        # its blocks compiled so far; see `_outlives_its_block`.
+        self._function_statements: Sequence[Statement] = ()
+        self._function_lambda_names: set[str] | None = None
+        self._closed_block_names: set[str] = set()
         self._name_overrides: list[dict[str, str]] = []
         # Depth counter: >0 while compiling a comprehension's iterable
         # expression, where Python forbids assignment expressions, so the
@@ -643,6 +648,14 @@ class Compiler(BaseCompiler, ASTVisitor):
         saved_loop_captures = self._loop_capture_names
         saved_loop_vars = self._active_loop_vars
         saved_nonlocals = self._nonlocal_param_names
+        saved_function = (
+            self._function_statements,
+            self._function_lambda_names,
+            self._closed_block_names,
+        )
+        self._function_statements = statements
+        self._function_lambda_names = None
+        self._closed_block_names = set()
         self._block_scopes = []
         self._loop_capture_names = []
         self._active_loop_vars = []
@@ -661,6 +674,11 @@ class Compiler(BaseCompiler, ASTVisitor):
             self._loop_capture_names = saved_loop_captures
             self._active_loop_vars = saved_loop_vars
             self._nonlocal_param_names = saved_nonlocals
+            (
+                self._function_statements,
+                self._function_lambda_names,
+                self._closed_block_names,
+            ) = saved_function
 
     @contextmanager
     def _block_scope(
@@ -684,6 +702,7 @@ class Compiler(BaseCompiler, ASTVisitor):
         finally:
             self._name_overrides.pop()
             self._block_scopes.pop()
+            self._closed_block_names |= scope.names
 
     def _initialize_module_constant_shadows(
         self, statements: Sequence[Statement]
@@ -699,6 +718,20 @@ class Compiler(BaseCompiler, ASTVisitor):
                 # the declaration still observe its later same-scope rebind.
                 target = self._declare_block_binding(name)
                 self._writeln(f"{target} = {outer}")
+
+    def _outlives_its_block(self, name: str) -> bool:
+        """Whether a lambda may still read a finished block's binding of *name*.
+
+        A Geno block is no Python scope, so the lambda would read a later
+        binding that had the same Python name.
+        """
+        if name not in self._closed_block_names:
+            return False
+        if self._function_lambda_names is None:
+            self._function_lambda_names = self._loop_lambda_names(
+                self._function_statements
+            )
+        return name in self._function_lambda_names
 
     def _declare_block_binding(self, name: str) -> str:
         """Return the Python name a `let`/`var` in the current block binds.
@@ -723,7 +756,9 @@ class Compiler(BaseCompiler, ASTVisitor):
             self._writeln(f"{cell} = [None]")
             current.overrides[name] = f"{cell}[0]"
             return current.overrides[name]
-        if any(name in overrides for overrides in self._name_overrides[:-1]):
+        if self._outlives_its_block(name) or any(
+            name in overrides for overrides in self._name_overrides[:-1]
+        ):
             renamed: str = self._fresh_temp()
             current.overrides[name] = renamed
             return renamed
