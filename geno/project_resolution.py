@@ -717,6 +717,15 @@ class ResolvedProjectContext:
         """Filename to use for diagnostics on the resolved entrypoint."""
         return str(self.entry_file.path)
 
+    @property
+    def dependency_example_policies(self) -> dict[str, str]:
+        """The ``[checks] examples`` each dependency module's package sets."""
+        return {
+            graph_key: resolved_file.example_policy
+            for graph_key, resolved_file in self.dependency_graph.file_map.items()
+            if resolved_file.example_policy is not None
+        }
+
     def merged_module_inputs(
         self, overlay_modules: Mapping[str, str] | None = None
     ) -> MergedModuleInputs:

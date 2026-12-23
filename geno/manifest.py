@@ -81,7 +81,17 @@ _DEPENDENCY_NAME_RE = re.compile(
 )
 _MODULE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _MAX_PROJECT_CONFIG_BYTES = 1024 * 1024
+# Strictest first.
 VALID_EXAMPLE_POLICIES: tuple[str, ...] = ("all", "exported", "off")
+
+
+def module_example_policy(policy: str | None, own_policy: str | None) -> str:
+    """The example policy for one module of a project checked under ``policy``.
+
+    A dependency's own manifest (``own_policy``) may relax the requirement,
+    since the project cannot add examples to it, but never tightens it.
+    """
+    return max(policy or "all", own_policy or "all", key=VALID_EXAMPLE_POLICIES.index)
 
 
 def _read_bounded_regular_text(

@@ -41,6 +41,7 @@ from .execution_limits import (
     DEFAULT_MAX_RECURSION_DEPTH,
 )
 from .lexer import LexerError
+from .manifest import module_example_policy
 from .parser_base import ParseError, ParseErrors
 from .project_graph import ProjectGraphError
 from .project_resolution import (
@@ -639,6 +640,7 @@ def _check_modules(
     parsed_modules: dict[str, Program],
     target_profile: Any,
     example_policy: str,
+    module_policies: Mapping[str, str] | None = None,
 ) -> Mapping[str, Any]:
     """Check each imported module's body; return what the entry check imports.
 
@@ -647,6 +649,7 @@ def _check_modules(
     so a function without a `with` clause exports the effects it infers (spec
     3.5). When the imports form a cycle, every module is checked against the
     others' unchecked programs instead, which reports the cycle.
+    ``module_policies`` holds the example policy of installed dependencies.
     """
     from .dependency_graph import _extract_imports, _topological_sort
     from .typechecker import TypeChecker
@@ -665,7 +668,10 @@ def _check_modules(
     for mod_name in order:
         mod_ast = parsed_modules[mod_name]
         mod_checker = TypeChecker(
-            target_profile=target_profile, example_policy=example_policy
+            target_profile=target_profile,
+            example_policy=module_example_policy(
+                example_policy, (module_policies or {}).get(mod_name)
+            ),
         )
         mod_checker.check_program(
             mod_ast,
@@ -806,6 +812,8 @@ def run(
     source: str,
     filename: Union[str, RunConfig] = "<api>",
     config: RunConfig | None = None,
+    *,
+    _module_policies: Mapping[str, str] | None = None,
 ) -> RunResult:
     """
     Parse, type-check, and execute a Geno program.
@@ -927,7 +935,7 @@ def run(
         # Check imported modules' bodies too (not just the entrypoint),
         # so type errors in them are caught before execution.
         checked_modules = _check_modules(
-            parsed_modules, target_profile, cfg.example_policy
+            parsed_modules, target_profile, cfg.example_policy, _module_policies
         )
         checker.check_program(program, modules=checked_modules)
     except (ValueError, RuntimeError) as e:
@@ -1186,6 +1194,7 @@ def run_path(path: str, config: RunConfig | None = None) -> RunResult:
         for target_name in target_names:
             check_result = check(
                 resolved.source,
+                _module_policies=resolved.dependency_example_policies,
                 filename=resolved.filename,
                 modules=effective_modules,
                 target=target_name,
@@ -1213,6 +1222,7 @@ def run_path(path: str, config: RunConfig | None = None) -> RunResult:
     effective_target = target_names[0] if target_names else None
     result = run(
         resolved.source,
+        _module_policies=resolved.dependency_example_policies,
         filename=resolved.filename,
         config=replace(cfg, modules=effective_modules, target=effective_target),
     )
@@ -1232,6 +1242,7 @@ def check(
     *,
     example_policy: str = "all",
     _module_name: str | None = None,
+    _module_policies: Mapping[str, str] | None = None,
     _check_default_run: bool = False,
     _lint_modules: Collection[str] | None = None,
     _parsed_program: Program | None = None,
@@ -1339,7 +1350,9 @@ def check(
             target_profile=target_profile, example_policy=example_policy
         )
         # Check imported modules' bodies too (not just the entrypoint)
-        checked_modules = _check_modules(parsed_modules, target_profile, example_policy)
+        checked_modules = _check_modules(
+            parsed_modules, target_profile, example_policy, _module_policies
+        )
         checker.check_program(program, modules=checked_modules)
         entrypoint_name = _module_name
         if entrypoint_name is None and filename and not filename.startswith("<"):
@@ -1539,6 +1552,7 @@ def check_path(
             modules=effective_modules,
             target=target_name,
             _module_name=resolved.entrypoint,
+            _module_policies=resolved.dependency_example_policies,
             _lint_modules=lint_modules,
             _parsed_program=parsed_program,
             _parsed_modules=parsed_modules,

@@ -65,6 +65,7 @@ class ResolvedFile:
     is_dependency: bool = False
     package_name: str | None = None  # Set for dependency files
     graph_name: str | None = None  # Internal unique graph key when needed
+    example_policy: str | None = None  # A dependency's own [checks] examples
 
     @property
     def graph_key(self) -> str:
@@ -327,6 +328,11 @@ class ProjectGraph:
                     )
                     registered_stems.add(sibling.stem)
                     registered_paths.add(resolved_sibling)
+
+            if dep_manifest is not None:
+                for resolved_dep in resolved_files:
+                    if resolved_dep.package_name == dep_name:
+                        resolved_dep.example_policy = dep_manifest.checks_examples
 
         # Check for module name collisions
         seen_modules: Dict[str, ResolvedFile] = {}
