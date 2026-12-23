@@ -385,9 +385,16 @@ def render(sample: Sample) -> str:
 def _resolve_constructors(expression: Expression, sample: Sample) -> None:
     """Point the constructor calls of *sample*'s parsed rendering at the types
     they came from: the module may not import a type, or have its own type or
-    constructor of the same name."""
+    constructor of the same name.
+
+    Only a constructor with arguments needs it: ``None`` parses as a call without
+    any, and every other bare constructor as a ``TypeIdentifier``."""
     calls = sorted(
-        (node for node in _walk(expression) if isinstance(node, ConstructorCall)),
+        (
+            node
+            for node in _walk(expression)
+            if isinstance(node, ConstructorCall) and node.arguments
+        ),
         key=lambda call: call.location.column,
     )
     pending = [sample]
