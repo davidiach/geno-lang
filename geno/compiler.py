@@ -4673,13 +4673,18 @@ _STANDALONE_FAILURE_HANDLER = """\
 # asyncio.run replaces the default SIGINT handler, and only that one, with a
 # handler that cancels its task, which Geno code never notices: the first
 # Ctrl+C would do nothing. The runner puts an equal handler in its place.
+#
+# An `Async` that nothing awaits is legal and never runs (docs/spec/v0.7.md
+# 6.9.1), so Python's warning about it is not for the user of a Geno program.
 _STANDALONE_RECURSION_FRAMES = DEFAULT_MAX_RECURSION_DEPTH * 6 + 100
 _STANDALONE_DEEP_RUNNER = f"""\
     def _geno_run_deep(body):
         global _geno_stdout
         import signal
         import sys
+        import warnings
         _geno_stdout = sys.stdout
+        warnings.filterwarnings("ignore", "coroutine .* was never awaited")
         interrupt = signal.default_int_handler
         if signal.getsignal(signal.SIGINT) is interrupt:
             signal.signal(signal.SIGINT, lambda *args: interrupt(*args))

@@ -7,6 +7,7 @@ import sys
 
 import pytest
 
+from geno.compiler import compile_to_python
 from geno.tests._script_runner import GENERATED_PROGRAM_TIMEOUT
 from geno.tests.test_backend_parity import (
     HAS_NODE,
@@ -209,3 +210,33 @@ def test_an_async_that_awaits_itself_is_an_error(
     if target != "js":
         assert result.stdout == printed
     assert result.returncode == 1
+
+
+@pytest.mark.parametrize("prefix", ["", "async "], ids=["sync", "async"])
+def test_an_async_nothing_awaits_is_silent_in_compiled_python(
+    tmp_path, prefix: str
+) -> None:
+    """Python warned that a coroutine of the generated file never ran."""
+    source = f"""
+async func load(n: Int, later: Vec[Async[Int]]) -> Int
+    print("never")
+    return n
+end func
+
+{prefix}func main() -> Unit
+    let later: Vec[Async[Int]] = vec_new()
+    vec_push(later, load(1, later))
+    let unused = load(2, later)
+    print("done")
+end func
+"""
+    program = tmp_path / "prog.py"
+    program.write_text(compile_to_python(source), encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, str(program), "--cap", "print"],
+        capture_output=True,
+        text=True,
+        timeout=GENERATED_PROGRAM_TIMEOUT,
+        check=False,
+    )
+    assert (result.returncode, result.stdout, result.stderr) == (0, "done\n", "")
