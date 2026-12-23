@@ -81,6 +81,22 @@ def test_the_fix_makes_an_f_string() -> None:
     assert _warnings(fixed, ErrorCode.WARN_STRING_NOT_FSTRING) == []
 
 
+@pytest.mark.parametrize(
+    "literal",
+    [
+        '"""Hello {name}"""',
+        '"{} is {name}"',
+        '"{other} is {name}"',
+        '"{\\"user\\": \\"{name}\\"}"',
+    ],
+)
+def test_no_fix_when_the_f_string_would_not_read_the_same(literal: str) -> None:
+    (warning,) = _warnings(
+        _function(f"return {literal}"), ErrorCode.WARN_STRING_NOT_FSTRING
+    )
+    assert warning.fixes == ()
+
+
 # --- W302 -------------------------------------------------------------------
 
 
@@ -117,6 +133,59 @@ def test_comments_in_words_do_not_warn(body: str) -> None:
 def test_a_comment_inside_a_string_or_block_comment_is_not_code() -> None:
     source = 'let s = "a // 2"\n/* x // 2 */\nlet t = 1\n'
     assert find_division_comments(source, "<t>") == []
+
+
+def test_only_a_line_that_computes_warns() -> None:
+    source = """\
+import Math // sqrt
+type Shape =
+    | Circle(radius: Float) // radius
+    | Square(side: Float) // side
+type Count = Int // count
+let rate = 4 // 2
+trait Area
+    func area(self: Self) -> Float // radius
+end trait
+impl Area for Shape // side
+    func area(self: Shape) -> Float // side
+        example Circle(1.0) -> 1.0 // 2
+        return 1.0 // 2
+    end func
+end impl
+func avg(
+    count: Int, // count
+    total: Int // total
+) -> Int with io // io
+    requires count // 2
+        > 0
+    example 2, 6 -> 3 // 2 * 3
+    let io = Math.max(
+        1, 2
+    ) // count
+    return total // count
+end func // count
+@untested("prints") // 2
+func main() -> Unit // 2
+    print(avg(1, 2)) // 2
+end func
+test "avg" // 2
+    assert avg(1, 2) == 2 // 2
+end test
+"""
+    lines = source.splitlines()
+    warned = [
+        lines[w.location.line - 1].strip()
+        for w in _warnings(source, ErrorCode.WARN_DIVISION_COMMENT)
+    ]
+    assert warned == [
+        "let rate = 4 // 2",
+        "return 1.0 // 2",
+        "requires count // 2",
+        ") // count",
+        "return total // count",
+        "print(avg(1, 2)) // 2",
+        "assert avg(1, 2) == 2 // 2",
+    ]
 
 
 def test_the_fix_divides() -> None:
@@ -168,6 +237,33 @@ def test_a_statement_after_return_or_break_warns() -> None:
     assert sorted((w.location.line, w.message) for w in found) == [
         (6, "This statement never runs: it follows a 'break' in the same block"),
         (10, "This statement never runs: it follows a 'return' in the same block"),
+    ]
+
+
+def test_an_or_pattern_arm_warns_once() -> None:
+    result = geno.check(
+        """\
+type T = A(name: String) | B(name: String) | C(name: String)
+
+func f(t: T) -> String
+    example A("x") -> "x"
+    match t with
+        | A(name) | B(name) | C(name) ->
+            var n = 1
+            if n > 0 then
+                var n = 2
+                print("{name}")
+            end if
+            return name
+            print(n)
+    end match
+end func
+"""
+    )
+    assert [(d.code.value, d.location.line) for d in result.diagnostics] == [
+        ("W300", 9),
+        ("W301", 10),
+        ("W303", 13),
     ]
 
 
