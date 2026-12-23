@@ -6719,7 +6719,10 @@ def http_listen(port):
                     # the connection or leak a traceback to the client; log it
                     # server-side and return a generic 500.
                     try:
-                        response = handler(request)
+                        try:
+                            response = handler(request)
+                        finally:
+                            _geno_flush_output()
                         status = response.status
                         response_headers = _validate_http_response_headers(
                             response.headers

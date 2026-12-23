@@ -1584,6 +1584,32 @@ end func
         assert _wait_for_output(server.stdout, banner) == banner
 
 
+_PRINTING_HANDLERS = """@untested("handler")
+func log(req: HttpRequest) -> HttpResponse
+  print("request " + req.path)
+  let n = 4 - req.path.length()
+  return http_respond(status: 200 / n, headers: [], body: "x")
+end func
+
+@untested("server")
+func main() -> Unit
+  http_route(method: "GET", path: "/ok", handler: log)
+  http_route(method: "GET", path: "/bad", handler: log)
+  http_listen(PORT)
+end func
+"""
+
+
+@pytest.mark.parametrize("lane", ["unsafe", "python"])
+def test_what_a_handler_prints_is_written_before_its_response(tmp_path, lane):
+    with _listening(tmp_path, lane, _PRINTING_HANDLERS) as server:
+        expected = f"Listening on http://127.0.0.1:{server.port}\n".encode()
+        for path, status in (("/ok", 200), ("/bad", 500)):
+            assert server.exchange("GET", path)[0] == status
+            expected += f"request {path}\n".encode()
+            assert server.stdout.read_bytes() == expected
+
+
 @pytest.mark.parametrize("lane", ["unsafe", "python"])
 def test_port_zero_announces_the_port_it_got(tmp_path, lane):
     source = "func main() -> Unit\n    http_listen(0)\nend func\n"
