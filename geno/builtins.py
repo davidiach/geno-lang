@@ -834,6 +834,8 @@ def builtin_clock_elapsed(start: int | float, end_time: int | float) -> float:
 def builtin_random_int(min_val: int, max_val: int) -> int:
     if not isinstance(min_val, int) or not isinstance(max_val, int):
         raise RuntimeError("random_int expects integer arguments")
+    if min_val > max_val:
+        raise RuntimeError("random_int: lower bound must be <= upper bound")
     return random.randint(min_val, max_val)
 
 
@@ -3994,6 +3996,8 @@ def builtin_math_random_int(lo: int, hi: int) -> int:
     """Random int in [lo, hi] (stdlib wrapper)."""
     import random
 
+    if lo > hi:
+        raise RuntimeError("math_random_int: lower bound must be <= upper bound")
     return random.randint(lo, hi)
 
 

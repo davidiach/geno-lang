@@ -3828,13 +3828,41 @@ function fs_canonicalize(path) {
 // Request data travels over stdin, never argv. The child is an implementation
 // detail of the http capability and does not grant Geno code process access.
 function _validateHttpScheme(url, fnName) {
-    const match = /^[A-Za-z][A-Za-z0-9+.-]*:/.exec(String(url));
+    // The blanks and line breaks that URL parsers drop.
+    const text = String(url).replace(/^[\0-\x20]+|[\t\r\n]+/g, "");
+    const match = /^[A-Za-z][A-Za-z0-9+.-]*:/.exec(text);
     const scheme = match ? match[0].slice(0, -1).toLowerCase() : "";
     if (scheme !== "http" && scheme !== "https") {
         throw new Error(
             fnName + ": scheme '" + scheme
             + "' is not allowed, only http and https"
         );
+    }
+    const authority = /^[\\/]{2}([^\\/?#]+)/.exec(text.slice(scheme.length + 1));
+    if (!authority) {
+        throw new Error(fnName + ": URL must include a hostname");
+    }
+    if (/^[^@[]*%/.test(authority[1])) {
+        throw new Error(fnName + ": invalid host in URL");
+    }
+}
+
+// Refuse a method or header that would write a malformed request.
+function _validateHttpRequestParts(method, headers, fnName) {
+    const token = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+    if (!token.test(method)) {
+        throw new Error(fnName + ": invalid HTTP method '" + method + "'");
+    }
+    if (method === "CONNECT") {
+        throw new Error(fnName + ": HTTP method 'CONNECT' is not supported");
+    }
+    for (const [name, value] of headers) {
+        if (!token.test(name)) {
+            throw new Error(fnName + ": invalid header name '" + name + "'");
+        }
+        if (!/^[\t\x20-\x7e\x80-\xff]*$/.test(value)) {
+            throw new Error(fnName + ": invalid value for header '" + name + "'");
+        }
     }
 }
 
@@ -4077,11 +4105,22 @@ function _nodeHttpBridgeMain() {
     }
 
     async function validatedAddresses(target, fnName) {
-        const parsed = new URL(target);
+        let parsed;
+        try {
+            parsed = new URL(target);
+        } catch (_error) {
+            throw new Error(fnName + ": invalid host or port in URL");
+        }
         if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
             throw new Error(
                 fnName + ": scheme '" + parsed.protocol.slice(0, -1)
                 + "' is not allowed, only http and https"
+            );
+        }
+        if (parsed.username || parsed.password) {
+            throw new Error(
+                fnName + ": URL must not include credentials,"
+                + " use an Authorization header"
             );
         }
         let hostname = parsed.hostname;
@@ -4128,7 +4167,7 @@ function _nodeHttpBridgeMain() {
             }
             grouped.get(normalized).values.push(value);
         }
-        const headers = {};
+        const headers = Object.create(null);
         for (const {name, values} of grouped.values()) {
             headers[name] = values.length === 1 ? values[0] : values;
         }
@@ -4181,6 +4220,10 @@ function _nodeHttpBridgeMain() {
                 req.destroy(new Error(fnName + ": request timed out"));
             });
             req.on("error", reject);
+            req.on("upgrade", (response, socket) => {
+                socket.destroy();
+                resolve(response);
+            });
             if (body !== null && body !== undefined) req.write(String(body));
             req.end();
         });
@@ -4217,7 +4260,7 @@ function _nodeHttpBridgeMain() {
     }
 
     async function readBody(response) {
-        const decoder = new TextDecoder("utf-8");
+        const decoder = new TextDecoder("utf-8", {ignoreBOM: true});
         const parts = [];
         let size = 0;
         for await (const chunk of response) {
@@ -4278,7 +4321,11 @@ function _nodeHttpBridgeMain() {
                 body,
                 requestEnvelope.builtinName
             );
-            const location = response.headers.location;
+            // Node decodes header bytes as Latin-1.
+            const location = (response.headers.location || "").replace(
+                /[\x80-\xff]/g,
+                char => "%" + char.charCodeAt(0).toString(16).toUpperCase()
+            );
             if (
                 location
                 && [301, 302, 303, 307, 308].includes(response.statusCode)
@@ -4426,6 +4473,13 @@ function http_request(method, url, headers, body) {
         return { _tag: "Err", error: e.message };
     }
     const headerEntries = _normalizeHttpHeaderEntries(headers);
+    try {
+        _validateHttpRequestParts(
+            String(method).toUpperCase(), headerEntries, "http_request"
+        );
+    } catch (e) {
+        return { _tag: "Err", error: e.message };
+    }
     const bodyStr = (body && body._tag === "Some") ? body.value : (typeof body === "string" ? body : null);
     let r;
     try {
@@ -5869,7 +5923,7 @@ function _genoJsonStringifyBounded(value, width, pretty, name) {
                 size += 2;
             } else if (code < 0x20 || (code >= 0xd800 && code <= 0xdfff)) {
                 size += 6;
-            } else if (!pretty && code > 0x7f) {
+            } else if (!pretty && code >= 0x7f) {
                 size += code > 0xffff ? 12 : 6;
             } else {
                 size += 1;

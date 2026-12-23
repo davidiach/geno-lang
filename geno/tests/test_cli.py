@@ -3113,21 +3113,6 @@ class TestStartupMistakes:
         assert _exit_status([*command, str(tmp_path / "nosuch")]) == 1
         assert "File not found" in capsys.readouterr().err
 
-    def test_hosted_runtime_reports_a_port_in_use(self, monkeypatch):
-        import socket
-
-        from geno import server
-
-        monkeypatch.setattr(server, "_run_startup_checks", lambda: [])
-        with socket.socket() as taken:
-            taken.bind(("127.0.0.1", 0))
-            taken.listen()
-            port = taken.getsockname()[1]
-            with pytest.raises(SystemExit, match=f"cannot bind to 127.0.0.1:{port}"):
-                server.serve_forever(port=port)
-        with pytest.raises(SystemExit, match=r"cannot bind to 127\.0\.0\.1:99999"):
-            server.serve_forever(port=99999)
-
 
 class TestGenoServe:
     """Test the hosted runtime CLI surface."""

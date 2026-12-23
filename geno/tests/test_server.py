@@ -9,6 +9,7 @@ import json
 import os
 import pickle
 import queue
+import socket
 import subprocess
 import sys
 import threading
@@ -3151,18 +3152,23 @@ class TestRateLimiting:
                 rate_limit_max_buckets=rate_limit_max_buckets,
             )
 
-    def test_xff_parser_ignores_invalid_entries(self):
-        assert (
-            _client_ip_from_x_forwarded_for(
-                "not-an-ip, 203.0.113.7, still-not-an-ip",
-                "127.0.0.1",
-            )
-            == "203.0.113.7"
-        )
-        assert (
-            _client_ip_from_x_forwarded_for("not-an-ip, still-not-an-ip", "127.0.0.1")
-            is None
-        )
+    @pytest.mark.parametrize(
+        "forwarded_for, expected",
+        [
+            # Everything left of the entry the proxy appended is client-controlled,
+            # so an unreadable last entry must not hand the choice to the client.
+            ("not-an-ip, 203.0.113.7, still-not-an-ip", None),
+            ("198.51.100.1, unknown", None),
+            ("198.51.100.1, ", None),
+            ("not-an-ip, 203.0.113.7", "203.0.113.7"),
+            ("198.51.100.1, 203.0.113.7:51234", "203.0.113.7"),
+            ("198.51.100.1, [2001:db8::1]:51234", "2001:db8::1"),
+            ("198.51.100.1, 203.0.113.7:51234, 127.0.0.1:80", "203.0.113.7"),
+            ("198.51.100.1, 203.0.113.7:x", None),
+        ],
+    )
+    def test_xff_parser_never_skips_an_unreadable_entry(self, forwarded_for, expected):
+        assert _client_ip_from_x_forwarded_for(forwarded_for, "127.0.0.1") == expected
 
     def test_xff_parser_skips_trusted_proxy_hops(self):
         assert (
@@ -3584,6 +3590,29 @@ class TestStartupChecks:
 
         assert captured["startup_errors"] == ["sandbox broke"]
 
+    def test_skipped_startup_checks_do_not_fail_readiness(self, monkeypatch):
+        """The override exists to serve traffic: readiness says "skipped", with 200."""
+        import http.client
+
+        monkeypatch.setenv("GENO_SKIP_STARTUP_CHECKS", "1")
+        server = create_server("127.0.0.1", 0, startup_errors=["sandbox broke"])
+        _start_test_server(server)
+        try:
+            conn = http.client.HTTPConnection(*server.server_address, timeout=10)
+            conn.request("GET", "/readyz")
+            resp = _getresponse_or_skip(conn)
+            report = json.loads(resp.read())
+            conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+        assert (resp.status, report["status"]) == (200, "degraded")
+        startup_check = next(
+            check for check in report["checks"] if check["name"] == "startup_checks"
+        )
+        assert startup_check["status"] == "skipped"
+        assert "sandbox broke" in startup_check["detail"]
+
     def test_create_server_health_reports_startup_errors(self, monkeypatch):
         """Manual servers surface startup failures through /healthz."""
         import http.client
@@ -3609,6 +3638,145 @@ class TestStartupChecks:
             )
             assert startup_check["status"] == "fail"
             assert "sandbox broke" in startup_check["detail"]
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+def _serve_cli(args, env):
+    """Run ``geno serve`` with settings that stop it from starting."""
+    return subprocess.run(
+        [sys.executable, "-m", "geno", "serve", *args],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={**os.environ, "GENO_SKIP_STARTUP_CHECKS": "1", **env},
+    )
+
+
+class TestStartupSettings:
+    def test_startup_failure_is_one_error_line(self):
+        with socket.socket() as taken:
+            taken.bind(("127.0.0.1", 0))
+            taken.listen()
+            port = str(taken.getsockname()[1])
+            for args, env, message in (
+                (["--port", port], {}, f"cannot listen on 127.0.0.1:{port}"),
+                (["--port", "99999"], {}, "cannot listen on 127.0.0.1:99999"),
+                ([], {"GENO_MAX_TIMEOUT_SECONDS": "abc"}, "GENO_MAX_TIMEOUT_SECONDS"),
+                (
+                    [],
+                    {"GENO_MAX_STEPS": "5", "GENO_DEFAULT_MAX_STEPS": "6"},
+                    "GENO_DEFAULT_MAX_STEPS must be <= GENO_MAX_STEPS",
+                ),
+            ):
+                result = _serve_cli(args, env)
+                assert result.returncode == 1, (args, env, result.stderr)
+                assert "Traceback" not in result.stderr, (args, env, result.stderr)
+                last = result.stderr.strip().splitlines()[-1]
+                assert last.startswith("Error: ") and message in last, last
+
+    @pytest.mark.parametrize(
+        "env, timeout, max_steps",
+        [
+            ({"GENO_MAX_TIMEOUT_SECONDS": "2"}, 2.0, 10_000),
+            ({"GENO_MAX_TIMEOUT_SECONDS": "60"}, 5.0, 10_000),
+            ({"GENO_MAX_STEPS": "5000"}, 5.0, 5000),
+        ],
+    )
+    def test_request_defaults_stay_within_the_configured_maximums(
+        self, env, timeout, max_steps
+    ):
+        """A request that names no limits must not exceed the operator's."""
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import geno.server as s\n"
+                "c = s._build_run_config({}, s.RuntimeMetricsCollector(), set())\n"
+                "print(c.timeout, c.max_steps)",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env={**os.environ, **env},
+        )
+        assert result.stdout.split() == [str(timeout), str(max_steps)], result.stderr
+
+    @pytest.mark.parametrize(
+        "host, family",
+        [
+            ("::1", socket.AF_INET6),
+            ("[::1]", socket.AF_INET6),
+            ("127.0.0.1", socket.AF_INET),
+        ],
+    )
+    def test_socket_family_follows_the_host(self, monkeypatch, host, family):
+        """Checked at the socket call, because the test host may have no IPv6."""
+        requested = []
+
+        def refuse(family, *_args):
+            requested.append(family)
+            raise OSError("stop before binding")
+
+        monkeypatch.setattr(socket, "socket", refuse)
+        with pytest.raises(OSError, match="stop before binding"):
+            create_server(host, 0, startup_errors=[])
+        assert requested == [family]
+
+
+class TestEarlyRejection:
+    def test_refusal_reaches_a_client_that_is_still_sending(self):
+        import http.client
+
+        server = create_server("127.0.0.1", 0, api_key="k123", startup_errors=[])
+        _start_test_server(server)
+        body = b"x" * (12 * 1024 * 1024)
+        try:
+            for headers, status in (({}, 401), ({"Authorization": "bearer k123"}, 400)):
+                conn = http.client.HTTPConnection(*server.server_address, timeout=10)
+                conn.request(
+                    "POST",
+                    "/run",
+                    body,
+                    {"Content-Type": "application/json", **headers},
+                )
+                resp = _getresponse_or_skip(conn)
+                assert (resp.status, "error" in json.loads(resp.read())) == (
+                    status,
+                    True,
+                )
+                conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_unsent_body_holds_the_connection_only_briefly(self, monkeypatch):
+        import geno.server as srv
+
+        monkeypatch.setattr(srv, "_DISCARDED_BODY_SECONDS", 0.3)
+        server = create_server("127.0.0.1", 0, api_key="k123", startup_errors=[])
+        _start_test_server(server)
+        try:
+            with socket.create_connection(server.server_address, timeout=10) as conn:
+                conn.sendall(
+                    b"POST /run HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n"
+                    b"Content-Length: 1000\r\n\r\n" % server.server_address[1]
+                )
+                started = time.monotonic()
+                received = b""
+                while chunk := conn.recv(65_536):
+                    received += chunk
+                assert b" 401 " in received.splitlines()[0]
+                # The slot is free again although the client never sent its body.
+                while time.monotonic() - started < 5:
+                    try:
+                        conn.sendall(b"x")
+                    except OSError:
+                        break
+                    time.sleep(0.05)
+                else:
+                    pytest.fail("the refused connection stayed open")
         finally:
             server.shutdown()
             server.server_close()
