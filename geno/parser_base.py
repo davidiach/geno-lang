@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, TypeVar
 
 from .ast_nodes import BinaryOp, StringLiteral
 from .diagnostics import ErrorCode, Fix, TextEdit, insert_fix, replace_fix
-from .lexer import _NUMBER_RE, Lexer, string_literal_end
+from .lexer import _NUMBER_RE, Lexer, LexerError, string_literal_end
 from .runtime_report import CLAUSE_TEXT_LIMIT, truncate_display
 from .tokens import SourceLocation, Token, TokenType, token_type_to_str
 
@@ -1039,14 +1039,10 @@ class ParserBase:
             return None
         if token.type in (TokenType.STRING, TokenType.FSTRING):
             # The value has its escapes decoded: read the literal again.
-            lexer = Lexer("\n".join(lines[start.line - 1 :]), start.filename)
-            lexer.pos = start.column - 1
-            lexer.line, lexer.column = start.line, start.column
-            if token.type is TokenType.STRING:
-                lexer._read_string()
-            else:
-                lexer._read_fstring()
-            return lexer._current_location()
+            try:
+                return self._literal_end(token, lines[start.line - 1])
+            except LexerError:  # It goes on below this line.
+                return self._literal_end(token, "\n".join(lines[start.line - 1 :]))
         if token.type in (TokenType.INTEGER, TokenType.FLOAT):
             number = _NUMBER_RE.match(lines[start.line - 1], start.column - 1)
             if number is None:
@@ -1055,6 +1051,19 @@ class ParserBase:
         else:
             width = len(str(token.value))
         return SourceLocation(start.line, start.column + width, start.filename)
+
+    @staticmethod
+    def _literal_end(token: Token, text: str) -> SourceLocation:
+        """Where the string literal ``token`` ends; ``text`` starts at its line."""
+        start = token.location
+        lexer = Lexer(text, start.filename)
+        lexer.pos = start.column - 1
+        lexer.line, lexer.column = start.line, start.column
+        if token.type is TokenType.STRING:
+            lexer._read_string()
+        else:
+            lexer._read_fstring()
+        return lexer._current_location()
 
     def _line_reaches(
         self,

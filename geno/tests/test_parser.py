@@ -1474,3 +1474,22 @@ def test_nested_map_literals_after_else_are_not_parsed_twice_per_level() -> None
         return f"func main() -> Unit\n    let m = {value}\nend func\n"
 
     assert _token_lookups(nested(12)) < 6 * _token_lookups(nested(6))
+
+
+def test_a_missing_then_after_a_string_reads_only_that_line(monkeypatch) -> None:
+    read: list[int] = []
+
+    def counted_lexer(text: str, *args: str) -> Lexer:
+        read.append(len(text))
+        return Lexer(text, *args)
+
+    monkeypatch.setattr("geno.parser_base.Lexer", counted_lexer)
+    source = (
+        'func f(x: String) -> Unit\n    if x == "a"\n        g()\n    end if\nend func\n'
+        * 50
+    )
+    with pytest.raises(ParseErrors) as caught:
+        parse(source)
+    assert all(error.fixes for error in caught.value.errors)
+    assert len(read) == 50
+    assert sum(read) < len(source)
