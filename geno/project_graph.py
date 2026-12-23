@@ -30,6 +30,10 @@ class ProjectGraphError(Exception):
     """Error raised during project discovery or resolution."""
 
 
+class ProjectResolutionError(Exception):
+    """Raised when a path cannot be resolved to an executable Geno project."""
+
+
 def _resolve_contained_path(path: Path, root: Path) -> Path | None:
     """Return the resolved path when it stays within *root*, else None."""
     resolved = path.resolve()

@@ -57,6 +57,7 @@ def dim(text: str) -> str:
 def format_files(path: str, check: bool = False, diff: bool = False):
     """Format Geno source files."""
     from .formatter import FormatError, format_source
+    from .source_files import rewrite_source
     from .test_runner import discover_files
 
     target = Path(path)
@@ -112,7 +113,7 @@ def format_files(path: str, check: bool = False, diff: bool = False):
             print("".join(diff_lines), end="")
         else:
             try:
-                filepath.write_text(formatted, encoding="utf-8")
+                rewrite_source(filepath, formatted)
             except OSError as exc:
                 print(f"Error: cannot write {filepath}: {exc}", file=sys.stderr)
                 had_error = True

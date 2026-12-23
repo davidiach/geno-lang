@@ -54,6 +54,7 @@ from .parser import ParseError, ParseErrors
 from .project_graph import ProjectGraphError
 from .project_resolution import ProjectResolutionError, resolve_project_context
 from .property_check import PropertyConfig
+from .source_files import rewrite_source
 from .test_runner import (
     REAL_BACKENDS,
     BackendComparison,
@@ -1097,7 +1098,7 @@ class GenoMcpServer:
         wrote = False
         if write and changed:
             try:
-                resolved.write_text(result.source, encoding="utf-8")
+                rewrite_source(resolved, result.source)
             except OSError as exc:
                 raise _ToolInputError(f"Cannot write {raw_path}: {exc}") from exc
             wrote = True
@@ -1299,7 +1300,7 @@ class GenoMcpServer:
                 any_changed = True
                 if write:
                     try:
-                        filepath.write_text(formatted, encoding="utf-8")
+                        rewrite_source(filepath, formatted)
                     except OSError as exc:
                         raise _ToolInputError(f"Cannot write {label}: {exc}") from exc
                     wrote_file = True

@@ -10,6 +10,7 @@ RunConfig.modules / typechecker / interpreter interfaces.
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,6 +20,7 @@ from .ast_nodes import ImportStatement, Program
 from .lexer import Lexer
 from .parser import Parser
 from .project_graph import ProjectGraph, ResolvedFile, dependency_private_graph_name
+from .source_files import read_source
 from .workspace_boundary import project_ancestors
 
 _logger = logging.getLogger(__name__)
@@ -215,7 +217,7 @@ def _resolve_imports(
             )
             if declared_file is not None:
                 pass  # Canonical manifest path, already validated by discovery.
-            elif file_path.exists():
+            elif _exists(file_path):
                 exact_path = _find_exact_case(name, base_dir)
                 if exact_path is None:
                     case_path = _find_case_insensitive(
@@ -291,7 +293,7 @@ def _resolve_imports(
             source = (
                 override_source
                 if override_source is not None
-                else resolved_file.read_text(encoding="utf-8")
+                else read_source(resolved_file)
             )
             # Parse the module to find its transitive imports
             # Use the resolved file's directory as base_dir so dependency-internal
@@ -321,10 +323,16 @@ def _resolve_imports(
 _STD_DIR = Path(__file__).parent / "std"
 
 
+def _exists(path: Path) -> bool:
+    """Whether *path* exists. ``Path.exists`` raises on a name too long for the
+    file system, which source text can contain; no module has that name."""
+    return os.path.exists(path)
+
+
 def _find_in_std(name: str) -> Path | None:
     """Look for a module in the Geno standard library (geno/std/)."""
     candidate = _STD_DIR / f"{name}.geno"
-    if candidate.exists():
+    if _exists(candidate):
         return candidate
     return None
 
@@ -467,7 +475,7 @@ def _find_in_geno_modules(name: str, base_dir: Path) -> Path | None:
 
         # Direct match: geno_modules/<dir_name>/<name>.geno
         candidate = dep_dir / f"{name}.geno"
-        if candidate.exists():
+        if _exists(candidate):
             return candidate
 
         # Also try the dir_name as file name

@@ -163,6 +163,7 @@ def fix_file(filename: str, target: str | None = None) -> None:
     Then report what remains exactly as ``geno check`` does.
     """
     from ..diagnostics import apply_fixes
+    from ..source_files import rewrite_source
 
     path = Path(filename)
     applied = 0
@@ -174,7 +175,7 @@ def fix_file(filename: str, target: str | None = None) -> None:
         fixed, count = apply_fixes(source, fixes)
         if count == 0 or fixed == source:
             break
-        path.write_text(fixed, encoding="utf-8")
+        rewrite_source(path, fixed)
         applied += count
     noun = "fix" if applied == 1 else "fixes"
     print(f"Applied {applied} {noun} to {filename}")
@@ -204,6 +205,7 @@ def _available_fixes(path: Path) -> list[Fix]:
         ProjectResolutionError,
         OSError,
         ValueError,
+        RecursionError,
     ):
         return []
 
