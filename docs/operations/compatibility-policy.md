@@ -485,15 +485,25 @@ an edit:
 | an installed package that imports a module only the application has | a module of the package itself or of one of its dependencies |
 | a function that hides the effects of a function it gets from a pipeline stage and calls in the next one | declare the effects |
 | a pipeline stage that puts a list in a `Set` or uses one as a `MutableMap` key, in compiled JavaScript only | a tuple or another hashable value |
-| `main` with parameters in a project without `entrypoint`, which could only be compiled | another name for the function |
+| a function that hides the effects of a trait method that an imported generic function runs for its type | declare the effects; `geno check --fix` adds them |
+| `main` with parameters in the module that a project without `entrypoint` runs; `geno check`, `test`, `compile` and `build` accepted it, and it could not be run | another name for the function |
+| a project module with both a function named like a builtin and one with `_g` added, such as `max` and `max_g`, as single files already refuse | another name for one of them |
 
 An empty `GENO_PROCESS_EXECUTABLES` now allows no program. 0.7.0 treated it as
 unset, which the documentation did not say. Unset the variable to run without an
 allowlist.
 
 A project without `entrypoint` in `geno.toml` runs its only module with a
-`main`, or else `Main`. 0.7.0 ran the module that came last in dependency order.
-Set `entrypoint` to choose another one.
+`main`, or with the `init`, `update` and `render` of a browser app unless its
+targets leave out `browser`. When several modules have one, it runs `Main` if
+that is one of them. When none has, it runs `Main` if it exists. A `main` with
+parameters does not count in a module that another module of the project
+imports. If a module other than a test module (one with `test` blocks and no
+`export`) imports the only module that counts, the project is a library and
+that module does not run, unless it is `Main`. In every other case the
+project's own module that comes last in dependency order runs. 0.7.0 always ran
+the last module, which could belong to an installed package. Set `entrypoint`
+to choose another one.
 
 Scripts and hosts may notice these results:
 
@@ -506,10 +516,18 @@ Scripts and hosts may notice these results:
   longer finish, ends with status 1, not 0;
 - `geno check --fix` on a directory edits the project's files, and `geno fmt`
   and `geno migrate` on a directory skip `geno_modules`;
-- an HTTP response with an invalid or contradictory `Content-Length` is `Err`
-  in the interpreter and in compiled Python; and
+- an HTTP response with an invalid or contradictory `Content-Length`, a
+  malformed header line, a control character in a header line or a head that is
+  cut off is `Err` in the interpreter and in compiled Python;
+- an `Async` value is written `<async>` on every backend;
+- `m.length()` on a map calls the program's own function `length` when that
+  accepts the map, as the specification says; the same holds for other methods;
+- in a project without `entrypoint`, `geno.check_path`, `geno.run_path` and the
+  MCP tool `geno_check` refuse a `modules` entry for the module that the project
+  runs, now also when a test module comes after it in dependency order; and
 - in the embedding API, a host callback must return the kind of value that the
-  [embedding reference](../reference/embedding-api.md) lists, and the function
+  [embedding reference](../reference/embedding-api.md) lists, although any
+  Python number is accepted for `Int` and `Float`, and the function
   that `fs_each_line`, `fs_each_chunk`, `stdin_each_line` and `http_route` pass
   to a host callback is a Python callable. Its Geno value is in its `value`
   attribute.

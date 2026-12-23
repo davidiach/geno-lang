@@ -407,9 +407,11 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   the same name, such as `Math.geno`, could replace that import and change the
   package's results. A package that needs a module only the application has is
   now an error.
-- A project without `entrypoint` in `geno.toml` has the signature of its `main`
-  checked. `geno check` accepted a `main` with parameters, and `geno run` then
-  ended with Python's `TypeError`.
+- In a project without `entrypoint` in `geno.toml`, the `main` that `geno run`
+  would start must take no parameters. `geno check` accepted one with
+  parameters, and `geno run` then ended with Python's `TypeError`. A `main`
+  with parameters is still allowed in a module that another module of the
+  project imports.
 - A pipeline stage accepts what the call it stands for accepts:
   `[1.5] |> sum()`, `m |> length`, `result |> unwrap_or(0)`, `"abc" |> reverse`
   and `5 |> range` were type errors although `sum([1.5])` and the rest are
@@ -447,6 +449,26 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 - The error for a name that two imports give advises only what works. For
   `import A (f)` and `import B (f)` it said to write `A.f`, which that import
   does not make available; it now shows `import B (f as other_name)`.
+- A call to an imported generic function such as `total[T: Priced]` has the
+  effects of the trait methods it runs for the type you pass, and the error
+  names the method. A function declared `with clock` could print through such a
+  call without any error. Types whose methods are pure are not affected, and
+  `geno check --fix` adds the missing effect.
+- A function value (a parameter, local, field, call result or lambda) with
+  three or more parameters can be called with positional arguments. Such a call
+  was rejected both with and without argument names.
+- A program's own function or trait method named like a builtin, such as
+  `length`, hides that builtin only for the values it accepts, as the
+  specification says, so `"abc".length()`, `length("abc")` and
+  `"abc" |> length` still call the builtin. All three were rejected.
+  `m.length()` on a map calls the program's own `length` if it accepts the map;
+  it gave the map's size.
+- A call that means a builtin's method can name its arguments, as in
+  `take(xs, count: 2)` or `text |> replace(old: "-", new: "+")`, also when the
+  program has its own function of that name.
+- Matching a `json_decode` without a type, or a `None` bound by `let`, against
+  a list, tuple, constructor or literal pattern gives only the error that asks
+  for the type. Each pattern added an error of its own.
 
 #### Syntax, fixes and formatter
 
@@ -591,6 +613,9 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   in Python or `constructor` in JavaScript, names the file, line, type and
   field, and says to rename the field and keep its JSON name with
   `@json(name: ...)`. It gave only the field's name.
+- Every `case` arm of a match expression gets the error that names Geno's form,
+  and `geno check --fix` converts them all. Only the first arm was converted,
+  and the next was reported as "Expected 'end'".
 
 #### Compilers and runtimes
 
@@ -815,9 +840,10 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   write, for example to a full disk, with one line and status 1. Python printed
   a traceback; Node ran on and ended with status 0.
 - A compiled Python program writes its output before it sleeps, sends an HTTP
-  request, runs a process or reads stdin, and the `Listening on` line of
-  `http_listen` appears at once in a log file or pipe. All of it could stay in
-  a buffer until the program ended, or be lost when it was stopped.
+  request, runs a process, reads stdin or answers a request, and the
+  `Listening on` line of `http_listen` appears at once in a log file or pipe.
+  All of it could stay in a buffer until the program ended, or be lost when it
+  was stopped.
 - A compiled Python program no longer prints Python's
   `coroutine ... was never awaited` warning for an `Async` value the program
   does not await, which is legal in Geno.
@@ -832,13 +858,27 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 - The HTTP client treats headers alike on every backend. Compiled Node sends
   two `Cookie` or `Host` pairs as given (it joined the first and refused the
   second) and keeps the `?` of an empty query. The interpreter and compiled
-  Python return `Err` for a response whose `Content-Length` is not a number or
-  is given twice with different values, trim blanks around header values,
-  accept a `204` or `304` with `Transfer-Encoding: chunked`, and follow a
-  redirect to `?`.
+  Python trim blanks around header values, decode a body with
+  `Transfer-Encoding: gzip, chunked`, accept a `101`, `204` or `304` with
+  `Transfer-Encoding: chunked`, and follow a redirect to `?`.
+- In `geno run` and compiled Python, an HTTP response with a malformed header
+  line, a control character in a header line, a bare carriage return anywhere
+  in its head, a head cut off by the end of the connection, or a
+  `Content-Length` that is not a number or is given twice with different values
+  is `Err`, as on Node. The headers after such a line were lost, and a
+  truncated body could be returned as `Ok`.
 - An HTTP request that times out on Node returns `Err("timed out")`, as on the
   other backends. The text named Geno's internal child process,
   `spawnSync .../node ETIMEDOUT`.
+- A local, parameter or project function named `concat`, `contains` or `length`
+  no longer breaks `+` on lists, `in` or Int arithmetic with `length`. Programs
+  failed with "'int' object is not callable" in `geno run` and compiled Python
+  or "is not a function" in JavaScript.
+- An `Async` value that is printed or converted to text is written `<async>` on
+  every backend, also inside collections, records and `json_to_string`. It was
+  `[object Promise]`, `inf`, `()` or `{}` in compiled JavaScript, a Python
+  object with its address in compiled Python and `geno run`, and `<async NAME>`
+  with `--unsafe`.
 
 #### Examples, tests and documentation
 
@@ -962,8 +1002,11 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   program with an `async` main ignored it.
 - In a project without `entrypoint` in `geno.toml`, `run`, `compile`, `build`,
   `bundle` and the target checks choose the same entry module: the only one
-  with a `main`, or else `Main`. An unrelated file could make `geno run .`
-  print nothing and exit 0.
+  with a `main` or a browser app's `init`, `update` and `render`, or `Main`
+  when several have one and it is among them. An unrelated file, such as a test
+  module, could make `geno run .` print nothing and exit 0, or `geno build`
+  write a page that never starts. The `main` of an installed package is never
+  run.
 - `geno bundle` reports an import of a module that does not exist and exits 1.
   It wrote a bundle without the module and exited 0.
 - `geno check --fix` works on a project directory: it applies the fixes to the
@@ -988,6 +1031,16 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   stops inside a string, number, operator or comment, as streamed text often
   does. They called `print("hel` invalid and gave no guidance. The new field
   `allowed_next.unfinished_token` is true for such a prefix.
+- `geno run --json`, the MCP tool `geno_check`, `geno.check_path` and
+  `geno.run_path` accept a project in which another module, such as `AppTest`,
+  imports the module that `entrypoint` names. They reported
+  `Unknown module: 'App'`, although `geno check` and `geno run` accepted the
+  project.
+- `geno run --json`, `geno.check_path` and `geno.run_path` accept a browser
+  project without `entrypoint` whose functions do not follow the app lifecycle,
+  as `geno check` does.
+- `geno run app.geno >&-` prints the program's own error when `main` returns
+  `Err`. It ended with a Python traceback.
 
 #### Editors, REPL and MCP server
 
@@ -1111,6 +1164,8 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 - The MCP format tool returns a patch that applies when the file has no final
   newline.
 - The version line of the REPL banner fits its box.
+- Renaming a function that is named like a builtin leaves calls of the builtin
+  alone. The rename was refused, and find-references listed those calls.
 
 #### Sandbox and servers
 
@@ -1213,8 +1268,9 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 - `http_listen` and `geno dev` answer a request line without an HTTP version
   (`GET /`) with 400, and a client that closes its connection early no longer
   makes `http_listen`, `geno dev` or `geno serve` print a Python traceback.
-- `http_listen(0)` prints the free port it got; it printed port 0. A port
-  outside 0 to 65535 gives a clear error in place of Python's own text.
+- `http_listen(0)` and `geno serve --port 0` print the free port they got; they
+  printed port 0. A port outside 0 to 65535 gives `http_listen` a clear error
+  in place of Python's own text.
 - `geno serve` answers `HEAD` wherever it answers `GET`, and ignores a query
   string: `HEAD /readyz` gave a 501 page and `/readyz?x=1` a 404, which could
   fail a load balancer's probe of a healthy server.
@@ -1224,10 +1280,14 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 - In the embedding API, a host callback that returns the wrong kind of value
   gives an error that names it: "The host callback for 'env_get' must return
   ConstructorValue Some or None, not a Python str". The program used to fail
-  later, in a `match` or a builtin. A tuple for a `List`, as from `cli_args`,
-  is the list of its items. The
+  later, in a `match` or a builtin. A tuple for a `List` is the list of its
+  items. Any Python number is still accepted for `Int` and `Float`. The
   [embedding reference](docs/reference/embedding-api.md) says what each
   callback returns.
+- In the embedding API, a `StrEnum` member, `HTTPStatus.OK` or another subclass
+  of `str`, `int` or `float` that a host callback returns, or passes to a Geno
+  function, is the plain value it holds. It printed as `x` but was not equal to
+  `"x"` and did not match it.
 
 #### Benchmark reports
 
