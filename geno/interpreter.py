@@ -144,6 +144,7 @@ from .values import (
     ContractViolationError,
     Environment,
     GenoRuntimeError,
+    ModuleEnvironment,
     MutableMapValue,
     PromotedFunction,
     PropagateException,
@@ -620,7 +621,7 @@ class Interpreter:
             capabilities: Granted runtime capabilities. Omitted uses the CLI-style
                 direct interpreter default; None is fail-closed.
         """
-        self.global_env = Environment()
+        self.global_env: Environment = ModuleEnvironment()
         self.type_defs: dict[str, TypeDef] = {}
         self._scoped_type_defs: dict[str, TypeDef] = {}
         self._field_default_entries: dict[
@@ -1932,7 +1933,7 @@ class Interpreter:
         # can shadow a builtin the module calls.
         if self._module_parent_env is None:
             self._module_parent_env = self._prelude_environment()
-        module_env = self._module_parent_env.child()
+        module_env = ModuleEnvironment(parent=self._module_parent_env)
 
         # Recursively resolve imports within the module
         for defn in mod_program.definitions:
@@ -2503,11 +2504,19 @@ class Interpreter:
                     return False
             return True
         if isinstance(a, ConstructorValue):
-            return a.constructor == b.constructor and self._values_equal(
-                list(a.fields.values()),
-                list(b.fields.values()),
-                _visited,
-                approximate_floats=approximate_floats,
+            # Compare the fields themselves: _visited must never hold the id of
+            # a temporary, which the next temporary may reuse.
+            fields, other_fields = a.fields, b.fields
+            if a.constructor != b.constructor or fields.keys() != other_fields.keys():
+                return False
+            return all(
+                self._values_equal(
+                    fields[name],
+                    other_fields[name],
+                    _visited,
+                    approximate_floats=approximate_floats,
+                )
+                for name in fields
             )
         return bool(a == b)
 
@@ -3269,8 +3278,11 @@ class Interpreter:
 
                         # Execute body
                         try:
+                            block_env = call_env
                             for stmt in func.body:
-                                self.exec_stmt(stmt, call_env)
+                                self.exec_stmt(stmt, block_env)
+                                if block_env.rest is not None:
+                                    block_env = block_env.rest
                             result = ()  # No explicit return (Unit)
                         except ReturnException as ret:
                             result = ret.value
@@ -3922,8 +3934,11 @@ class Interpreter:
             if func.specs:
                 self._check_requires(func, call_env, value.args)
             try:
+                block_env = call_env
                 for stmt in func.body:
-                    self.exec_stmt(stmt, call_env)
+                    self.exec_stmt(stmt, block_env)
+                    if block_env.rest is not None:
+                        block_env = block_env.rest
                 result = ()
             except ReturnException as ret:
                 result = ret.value
@@ -3997,6 +4012,10 @@ class Interpreter:
             if expected is not None:
                 return_stmt._expected_runtime_type = expected
             body = [return_stmt]
+        scope: Environment | None = env
+        while scope is not None and not scope.captured:
+            scope.captured = True
+            scope = scope.parent
         return Closure(
             params=expr.params,
             body=body,
@@ -4385,7 +4404,7 @@ class Interpreter:
             stmt.value,
         )
         value = self._deep_copy_value(value)
-        env.bind(stmt.name, value, mutable=False)
+        env.declare(stmt.name, value, mutable=False)
 
     def _bind_module_constants(self, program: Program, env: Environment) -> None:
         """Bind every module-level constant of *program* into *env*."""
@@ -4416,7 +4435,7 @@ class Interpreter:
             stmt.value,
         )
         value = self._deep_copy_value(value)
-        env.bind(stmt.name, value, mutable=True)
+        env.declare(stmt.name, value, mutable=True)
 
     def _exec_tuple_destructure(
         self, stmt: TupleDestructureStatement, env: Environment
@@ -4433,7 +4452,7 @@ class Interpreter:
                 stmt.location,
             )
         for name, elem in zip(stmt.names, value):
-            env.bind(name, self._deep_copy_value(elem), mutable=stmt.mutable)
+            env = env.declare(name, self._deep_copy_value(elem), mutable=stmt.mutable)
 
     def _exec_pattern_destructure(
         self, stmt: PatternDestructureStatement, env: Environment
@@ -4451,7 +4470,9 @@ class Interpreter:
                 stmt.location,
             )
         for name, bound_val in bindings.items():
-            env.bind(name, self._deep_copy_value(bound_val), mutable=stmt.mutable)
+            env = env.declare(
+                name, self._deep_copy_value(bound_val), mutable=stmt.mutable
+            )
 
     def _exec_assign(self, stmt: AssignStatement, env: Environment) -> None:
         """Execute an assignment."""
@@ -4607,10 +4628,14 @@ class Interpreter:
             block_env = env.child()
             for s in stmt.then_body:
                 self.exec_stmt(s, block_env)
+                if block_env.rest is not None:
+                    block_env = block_env.rest
         else:
             block_env = env.child()
             for s in stmt.else_body:
                 self.exec_stmt(s, block_env)
+                if block_env.rest is not None:
+                    block_env = block_env.rest
 
     def _exec_while(self, stmt: WhileStatement, env: Environment) -> None:
         """Execute a while loop."""
@@ -4619,6 +4644,8 @@ class Interpreter:
             try:
                 for s in stmt.body:
                     self.exec_stmt(s, body_env)
+                    if body_env.rest is not None:
+                        body_env = body_env.rest
             except BreakException:
                 break
             except ContinueException:
@@ -4646,6 +4673,8 @@ class Interpreter:
             try:
                 for s in stmt.body:
                     self.exec_stmt(s, body_env)
+                    if body_env.rest is not None:
+                        body_env = body_env.rest
             except BreakException:
                 break
             except ContinueException:
@@ -4670,6 +4699,8 @@ class Interpreter:
 
                 for s in arm.body:
                     self.exec_stmt(s, arm_env)
+                    if arm_env.rest is not None:
+                        arm_env = arm_env.rest
                 return
 
         raise RuntimeError(

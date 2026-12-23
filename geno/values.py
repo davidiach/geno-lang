@@ -394,7 +394,7 @@ class Environment:
     access, and the lookup walk are hot paths.
     """
 
-    __slots__ = ("bindings", "mutable", "parent")
+    __slots__ = ("bindings", "captured", "mutable", "parent", "rest")
 
     def __init__(
         self,
@@ -406,6 +406,10 @@ class Environment:
         self.parent = parent
         # Names bound mutable; allocated lazily on the first mutable bind.
         self.mutable = mutable
+        # Whether a closure refers to this environment; see ``declare``.
+        self.captured = False
+        # The environment the rest of this block runs in, if not this one.
+        self.rest: Environment | None = None
 
     def lookup(self, name: str) -> Any:
         """Look up a variable value.  Returns _UNBOUND if not found."""
@@ -432,6 +436,32 @@ class Environment:
         elif self.mutable is not None:
             self.mutable.discard(name)
 
+    def declare(self, name: str, value: Any, mutable: bool = False) -> Environment:
+        """Bind a name a statement of this block declares.
+
+        Returns the environment the rest of the block runs in. That is a new
+        child when the name shadows a local of an outer block and a closure
+        already refers to this one: the closure resolved the name to the outer
+        binding. A module constant is not a local, and such a closure sees the
+        declaration, as in compiled code.
+        """
+        if self.captured and name not in self.bindings:
+            block = self
+            while (outer := block.parent) is not None and outer.rest is block:
+                if name in outer.bindings:
+                    outer.bind(name, value, mutable)
+                    return self
+                block = outer
+            while outer is not None and not isinstance(outer, ModuleEnvironment):
+                if name in outer.bindings:
+                    self.rest = self.child()
+                    self.rest.captured = True
+                    self.rest.bind(name, value, mutable)
+                    return self.rest
+                outer = outer.parent
+        self.bind(name, value, mutable)
+        return self
+
     def assign(self, name: str, value: Any) -> bool:
         """Assign to an existing mutable variable."""
         # Local frame checked before the parent walk; see lookup.
@@ -457,6 +487,12 @@ class Environment:
     def child(self) -> Environment:
         """Create a child environment."""
         return Environment(parent=self)
+
+
+class ModuleEnvironment(Environment):
+    """The scope of a module's own definitions, constants and imports."""
+
+    __slots__ = ()
 
 
 # =============================================================================

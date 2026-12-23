@@ -69,6 +69,12 @@ immutable collections.
 A `with` expression also creates an independent value, and its result may be
 bound with `var` and mutated.
 
+On every backend, two positions still share a record that a `var` holds
+instead of copying it. A pattern, loop or comprehension variable bound to the
+whole record shows later field writes through the `var`. So does an element of
+a literal, or an argument of a constructor, if evaluating a later one writes
+the field. Bind the record with `let` first to keep its current value.
+
 `Array`, `Vec`, `Set`, and `MutableMap` are explicit mutable reference types.
 Assignments of these collections share their underlying storage. Construct a
 new collection when independent mutable storage is required.
@@ -83,7 +89,8 @@ by `let x = 2` makes subsequent assignment to `x` invalid. If an existing closur
 writes that binding, the immutable redeclaration is rejected because it would
 invalidate the closure's checked assignment.
 
-A declaration in a nested block creates a separate binding. Module constants
+A declaration in a nested block creates a separate binding; a closure created
+earlier in that block keeps the outer variable it refers to. Module constants
 may be shadowed by function parameters and local bindings; initializers and
 parameter defaults resolve names in their enclosing scope before introducing
 the new binding.

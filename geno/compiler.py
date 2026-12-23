@@ -12,6 +12,7 @@ import json
 import keyword
 import re
 from contextlib import contextmanager
+from copy import copy
 from dataclasses import dataclass, field, fields, is_dataclass
 from functools import lru_cache
 from io import StringIO
@@ -475,6 +476,11 @@ _RAW_INT_LITERAL_MAX_BITS = 63
 # operation, a real growth vector).
 _GROWTH_FREE_ADDEND_MAX_BITS = 32
 
+# The operators of a left-associative chain compiled into one nested Python
+# expression. Each nests up to three parentheses, and CPython's tokenizer
+# rejects more than 200 in all.
+_MAX_NESTED_OPERATORS = 25
+
 
 # ---------------------------------------------------------------------------
 # Runtime trace table (proposal 0018, section 8)
@@ -756,15 +762,35 @@ class Compiler(BaseCompiler, ASTVisitor):
             yield
 
     @contextmanager
-    def _comprehension_scope(self, variable: str) -> Iterator[None]:
-        # Comprehension induction bindings are immutable, so capturing their
-        # values at lambda creation is sufficient; statement loops use cells.
-        self._active_loop_vars.append(variable)
+    def _expression_scope(self, overrides: dict[str, str]) -> Iterator[None]:
+        """Scope names bound inside one Python expression, by Geno name.
+
+        A lambda in that expression may become a `def` ahead of the whole
+        statement, where Python cannot see them. They are immutable, so
+        capturing their values at lambda creation is sufficient; statement
+        loops use cells.
+        """
+        outer_loop_vars = self._active_loop_vars
+        self._active_loop_vars = [*outer_loop_vars, *overrides]
         try:
-            with self._with_shadowed_bindings([variable]):
+            with self._with_name_overrides(overrides):
                 yield
         finally:
-            self._active_loop_vars.pop()
+            self._active_loop_vars = outer_loop_vars
+
+    @contextmanager
+    def _comprehension_scope(self, variable: str) -> Iterator[str]:
+        """Scope a comprehension's variable, yielding its Python name.
+
+        CPython 3.12+ inlines a comprehension into the enclosing function
+        (PEP 709). A lambda beside it that reads an outer variable of the same
+        name then finds the comprehension's, so a shadowing variable is renamed.
+        """
+        name = self._mangle_name(variable)
+        if any(variable in overrides for overrides in self._name_overrides):
+            name = self._fresh_temp()
+        with self._expression_scope({variable: name}):
+            yield name
 
     def _collect_loop_var_refs_in_value(
         self,
@@ -1302,7 +1328,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             self._writeln(f"# geno:{filename}:{location.line}")
 
     def _module_member(self, module_object: str, name: str) -> str:
-        return f"getattr({module_object}, {name!r})"
+        return f"get_field({module_object}, {name!r})"
 
     # -- Syntax token hooks (BaseCompiler) ------------------------------------
 
@@ -1410,9 +1436,8 @@ class Compiler(BaseCompiler, ASTVisitor):
     ) -> None:
         """Compile a type variant to a Python dataclass with __slots__."""
         for field_name, _field_type in variant.fields:
-            if field_name in _PYTHON_KEYWORDS or (
-                field_name.startswith("__") and field_name.endswith("__")
-            ):
+            # Python renames an attribute `__x` to `_Class__x`.
+            if field_name in _PYTHON_KEYWORDS or field_name.startswith("__"):
                 raise CompileError(
                     f"Record field '{field_name}' cannot be represented safely "
                     "by the Python backend"
@@ -3177,14 +3202,13 @@ class Compiler(BaseCompiler, ASTVisitor):
         return f"_propagate({operand})"
 
     def _compile_list_comprehension(self, expr: ListComprehension) -> str:
-        var = self._mangle_name(expr.variable)
         iterable = self._compile_comprehension_iterable(expr.iterable)
         if not isinstance(expr.iterable, ListLiteral):
             # A literal promotes its own elements.
             iterable = self._promote_expr_to_expected_float(
                 iterable, expr.iterable._expected_runtime_type, expr.iterable
             )
-        with self._comprehension_scope(expr.variable):
+        with self._comprehension_scope(expr.variable) as var:
             elem = self._compile_stored_value(expr.element_expr)
             condition = (
                 f" if {self._compile_expr(expr.condition)}"
@@ -3454,6 +3478,9 @@ class Compiler(BaseCompiler, ASTVisitor):
         """
         if self._is_transient_chain_node(operand):
             binary = cast(BinaryOp, operand)
+            split = self._split_operator_chain(binary)
+            if split is not None:
+                return split
             left = self._compile_addsub_operand(binary.left)
             right = self._compile_addsub_operand(binary.right)
             return f"(({left}) {binary.operator} ({right}))"
@@ -3467,8 +3494,43 @@ class Compiler(BaseCompiler, ASTVisitor):
             return raw_len
         return self._compile_expr(operand)
 
+    def _split_operator_chain(self, expr: BinaryOp) -> str | None:
+        """Compile a chain such as ``a + b + ...`` too long to nest in steps.
+
+        Each step starts from the value the one before it left in a list, so
+        operands and operators still run in order. A chain that awaits keeps
+        the nested form: Python 3.10 has no `await` in a comprehension nested
+        in another.
+        """
+        chain = [expr]
+        while isinstance(chain[-1].left, BinaryOp):
+            chain.append(chain[-1].left)
+        if len(chain) <= _MAX_NESTED_OPERATORS or _awaits_directly([expr]):
+            return None
+        chain.reverse()
+        values = self._fresh_temp()
+        steps = []
+        with self._with_name_overrides({values: f"{values}[-1]"}):
+            for start in range(0, len(chain), _MAX_NESTED_OPERATORS):
+                step = chain[start]
+                if start:
+                    done = step.left
+                    step = copy(step)
+                    step.left = Identifier(done.location, values)
+                    step.left._resolved_type = done._resolved_type
+                    step.left._expected_runtime_type = done._expected_runtime_type
+                    step.left._float_promotion = done._float_promotion
+                for operator in chain[start + 1 : start + _MAX_NESTED_OPERATORS]:
+                    left, step = step, copy(operator)
+                    step.left = left
+                steps.append(f"{values}.append({self._compile_expr(step)})")
+        return f"[({', '.join(steps)}, {values}[-1])[-1] for {values} in ([],)][0]"
+
     def _compile_binary_op(self, expr: BinaryOp) -> str:
         """Compile a binary operation."""
+        split = self._split_operator_chain(expr)
+        if split is not None:
+            return split
         if expr.operator == SLICE_OPERATOR:
             target = self._compile_expr(expr.left)
             start, stop = (
@@ -4155,8 +4217,11 @@ class Compiler(BaseCompiler, ASTVisitor):
                 )
 
             return_stmt = arm.body[0]
-            bound_names = sorted(self._pattern_bound_names(arm.pattern))
-            with self._with_shadowed_bindings(bound_names):
+            bound_names = {
+                name: self._mangle_name(name)
+                for name in sorted(self._pattern_bound_names(arm.pattern))
+            }
+            with self._expression_scope(bound_names):
                 body_expr = self._compile_expr(return_stmt.value)
             awaits_body = awaits_arms and _awaits_directly(arm.body)
             for var_name, var_expr in reversed(bindings):
@@ -4165,7 +4230,7 @@ class Compiler(BaseCompiler, ASTVisitor):
                 )
 
             if arm.guard is not None:
-                with self._with_shadowed_bindings(bound_names):
+                with self._expression_scope(bound_names):
                     guard_code = self._compile_expr(arm.guard)
                 if bindings:
                     # Need bindings available for guard evaluation too

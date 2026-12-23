@@ -490,7 +490,7 @@
   },
 
   "backend_record_field_constraints": {
-    "python": "reject Python keywords and dunder fields",
+    "python": "reject Python keywords and names that start with two underscores",
     "javascript": ["JavaScript keywords", "_tag", "_withGenoFormatter", "__proto__", "constructor", "prototype"]
   },
 

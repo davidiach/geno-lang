@@ -818,13 +818,16 @@ end func
 
 
 def test_lexical_function_shadowing_does_not_invoke_trait_dispatch() -> None:
-    _value(
+    source = (
         _TRAIT_HELPERS
         + """
 func main() -> Int with mutation
     let describe = fn(x: Int) -> x + 1
     return describe(2)
 end func
-""",
-        3,
+"""
     )
+    # The example of the trait method prints.
+    result = run(source, config=RunConfig(capabilities={"print"}))
+    assert result.ok, result.diagnostics
+    assert result.value == 3
