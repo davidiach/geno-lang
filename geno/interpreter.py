@@ -73,6 +73,7 @@ from .ast_nodes import (  # Types; Expressions; Patterns; Statements; Specificat
     SimpleType,
     Statement,
     StringLiteral,
+    TraitDef,
     TupleDestructureStatement,
     TupleExpr,
     TuplePattern,
@@ -149,6 +150,8 @@ from .values import (
     RuntimeLimitError,
     SetValue,
     TailCallException,
+    TraitImpls,
+    TraitMethod,
     VecValue,
 )
 
@@ -625,9 +628,6 @@ class Interpreter:
 
         # Trait support: (trait_name, type_name) -> {method_name: Closure}
         self.trait_impls: dict[tuple[str, str], dict[str, Closure]] = {}
-        # Set of method names that are trait methods (for dispatch detection)
-        self.trait_method_names: set[str] = set()
-        self.trait_method_param_names: dict[tuple[str, str], list[str]] = {}
 
         self._register_builtin_types()
         self._init_builtins()
@@ -1797,27 +1797,7 @@ class Interpreter:
                     self._function_closures[defn.name] = closure
 
             # Second pass: process trait impls
-            for defn in program.definitions:
-                if isinstance(defn, ImplDef):
-                    method_closures: dict[str, Closure] = {}
-                    for method in defn.methods:
-                        method_closures[method.name] = Closure(
-                            params=method.params,
-                            body=method.body,
-                            env=self.global_env,
-                            name=method.name,
-                            specs=method.specs,
-                            display_name=f"{defn.target_type}.{method.name}",
-                        )
-                    self.trait_impls[(defn.trait_name, defn.target_type)] = (
-                        method_closures
-                    )
-                    # Register each trait method name for dispatch
-                    for method in defn.methods:
-                        self.trait_method_names.add(method.name)
-                        self.trait_method_param_names[
-                            (defn.trait_name, method.name)
-                        ] = [param.name for param in method.params]
+            self._bind_trait_methods(program, self.global_env)
 
             # Verify examples if enabled. Steps spent verifying examples
             # count against the same max_steps budget as `main` so the
@@ -1969,28 +1949,72 @@ class Interpreter:
 
         # Trait methods called by imported functions must also capture their
         # defining module's constants, helpers and imported namespaces.
-        for defn in mod_program.definitions:
-            if isinstance(defn, ImplDef):
-                method_closures: dict[str, Closure] = {}
-                for method in defn.methods:
-                    method_closures[method.name] = Closure(
-                        params=method.params,
-                        body=method.body,
-                        env=module_env,
-                        name=method.name,
-                        specs=method.specs,
-                        display_name=f"{defn.target_type}.{method.name}",
-                    )
-                self.trait_impls[(defn.trait_name, defn.target_type)] = method_closures
-                for method in defn.methods:
-                    self.trait_method_names.add(method.name)
-                    self.trait_method_param_names[(defn.trait_name, method.name)] = [
-                        param.name for param in method.params
-                    ]
+        self._bind_trait_methods(mod_program, module_env)
 
         module_import = (module_ns, module_functions)
         module_imports[name] = module_import
         self._apply_module_import(import_stmt, module_import, import_env)
+
+    def _bind_trait_methods(self, program: Program, env: Environment) -> None:
+        """Register *program*'s impls and bind its trait methods in scope *env*.
+
+        A method is bound under ``Trait.method``, which the typechecker's
+        resolution names, and under its own name for a program that was not
+        checked, unless a function of the module has that name.
+        """
+        signatures = {
+            (defn.name, method.name): [param.name for param in method.params]
+            for defn in program.definitions
+            if isinstance(defn, TraitDef)
+            for method in defn.methods
+        }
+        for (trait_name, method_name), names in signatures.items():
+            self._declare_trait_method(env, trait_name, method_name, names)
+        for defn in program.definitions:
+            if not isinstance(defn, ImplDef):
+                continue
+            closures = {
+                method.name: Closure(
+                    params=method.params,
+                    body=method.body,
+                    env=env,
+                    name=method.name,
+                    specs=method.specs,
+                    display_name=f"{defn.target_type}.{method.name}",
+                )
+                for method in defn.methods
+            }
+            self.trait_impls[(defn.trait_name, defn.target_type)] = closures
+            constructors = defn._target_constructors
+            if constructors is None:
+                type_def = self.type_defs.get(defn.target_type)
+                variants = type_def.variants if type_def is not None else []
+                constructors = tuple(variant.name for variant in variants)
+            for name, closure in closures.items():
+                own_names = [param.name for param in closure.params]
+                names = signatures.get((defn.trait_name, name), own_names)
+                entry = self._declare_trait_method(env, defn.trait_name, name, names)
+                entry.impls.update(dict.fromkeys(constructors, closure))
+                bare = env.lookup(name)
+                if isinstance(bare, TraitMethod):
+                    if not any(known is entry for known in bare.traits):
+                        bare.traits.append(entry)
+                elif not isinstance(bare, Closure):
+                    fallback = None if bare is _UNBOUND else bare
+                    env.bind(name, TraitMethod(name, [entry], fallback))
+
+    @staticmethod
+    def _declare_trait_method(
+        env: Environment, trait_name: str, method_name: str, param_names: list[str]
+    ) -> TraitImpls:
+        """The impls of one trait method in *env*, binding the method if new."""
+        key = f"{trait_name}.{method_name}"
+        method = env.bindings.get(key)
+        if isinstance(method, TraitMethod):
+            return method.traits[0]
+        entry = TraitImpls(trait_name, param_names, {})
+        env.bind(key, TraitMethod(method_name, [entry]))
+        return entry
 
     def _apply_module_import(
         self,
@@ -2526,10 +2550,22 @@ class Interpreter:
 
     def _eval_identifier(self, expr: Identifier, env: Environment) -> Any:
         """Evaluate an identifier."""
+        if expr._trait is not None:
+            value = self._module_scope(env).lookup(f"{expr._trait}.{expr.name}")
+            if value is not _UNBOUND:
+                return value
+        elif expr._global_callee:
+            env = self._module_scope(env)
         value = env.lookup(expr.name)
         if value is _UNBOUND:
             raise RuntimeError(f"Undefined variable: {expr.name}", expr.location)
         return value
+
+    def _module_scope(self, env: Environment) -> Environment:
+        """The top-level scope of the module whose code runs in *env*."""
+        while env.parent is not None and env.parent is not self._module_parent_env:
+            env = env.parent
+        return env
 
     def _eval_type_identifier(self, expr: TypeIdentifier, env: Environment) -> Any:
         """Evaluate a type identifier (nullary constructor)."""
@@ -2663,94 +2699,6 @@ class Interpreter:
 
     def _eval_function_call(self, expr: FunctionCall, env: Environment) -> Any:
         """Evaluate a function call."""
-        # Trait method dispatch: check if this is a trait method call.
-        # When dispatch matches we call the impl directly. When it does not
-        # (first positional argument is not an ADT), we fall through to the
-        # generic path while reusing the already-evaluated first argument so
-        # its side effects run only once.
-        trait_first_arg: Any = _UNFILLED
-        trait_named_evaluated_args: list[tuple[str | None, Any]] | None = None
-        # trait_method_names is empty for most programs — test it first so
-        # the common case skips the (ABC-slow) isinstance probe.
-        if (
-            self.trait_method_names
-            and expr.arguments
-            and isinstance(expr.function, Identifier)
-            and expr.function.name in self.trait_method_names
-        ):
-            method_name = expr.function.name
-            has_named_args = any(arg.name for arg in expr.arguments)
-            if has_named_args:
-                trait_named_evaluated_args = [
-                    (arg.name, self._eval_argument(arg.value, env))
-                    for arg in expr.arguments
-                ]
-                resolved_type_name: str | None = None
-                for (trait_name, target_type), methods in self.trait_impls.items():
-                    if method_name not in methods:
-                        continue
-                    param_names = self.trait_method_param_names.get(
-                        (trait_name, method_name)
-                    )
-                    if param_names is None:
-                        continue
-                    try:
-                        dispatch_args = self._reorder_evaluated_args(
-                            trait_named_evaluated_args,
-                            param_names,
-                            expr.location,
-                        )
-                    except RuntimeError:
-                        continue
-                    if dispatch_args and isinstance(dispatch_args[0], ConstructorValue):
-                        # Find which type this constructor belongs to (O(1) lookup)
-                        resolved_type_name = self._constructor_to_type.get(
-                            dispatch_args[0].constructor
-                        )
-                        if resolved_type_name == target_type:
-                            impl_closure = methods[method_name]
-                            return self._call_function(
-                                impl_closure,
-                                dispatch_args,
-                                expr.location,
-                                self._bound_arguments[-1],
-                            )
-                if resolved_type_name is not None:
-                    raise RuntimeError(
-                        f"No trait implementation of '{method_name}' "
-                        f"for type '{resolved_type_name}'",
-                        expr.location,
-                    )
-            else:
-                type_name: str | None = None
-                trait_first_arg = self._eval_argument(expr.arguments[0].value, env)
-                if isinstance(trait_first_arg, ConstructorValue):
-                    # Find which type this constructor belongs to (O(1) lookup)
-                    type_name = self._constructor_to_type.get(
-                        trait_first_arg.constructor
-                    )
-
-                if type_name is not None:
-                    # Search trait_impls for a matching implementation
-                    for (_tn, tt), methods in self.trait_impls.items():
-                        if tt == type_name and method_name in methods:
-                            impl_closure = methods[method_name]
-                            remaining_args = [
-                                self._eval_argument(arg.value, env)
-                                for arg in expr.arguments[1:]
-                            ]
-                            return self._call_function(
-                                impl_closure,
-                                [trait_first_arg] + remaining_args,
-                                expr.location,
-                                self._bound_arguments[-1],
-                            )
-                    raise RuntimeError(
-                        f"No trait implementation of '{method_name}' "
-                        f"for type '{type_name}'",
-                        expr.location,
-                    )
-
         if expr._json_codec is not None:
             return self._eval_typed_json(expr, env)
 
@@ -2766,28 +2714,14 @@ class Interpreter:
         if has_named_args:
             if isinstance(func, Closure):
                 param_names = [p.name for p in func.params]
-                if trait_named_evaluated_args is not None:
-                    args = self._reorder_evaluated_args(
-                        trait_named_evaluated_args,
-                        param_names,
-                        expr.location,
-                    )
-                else:
-                    args = self._reorder_named_args(
-                        expr.arguments, param_names, env, expr.location
-                    )
+                args = self._reorder_named_args(
+                    expr.arguments, param_names, env, expr.location
+                )
             elif isinstance(func, BuiltinFunction):
                 param_names = func.param_names
-                if trait_named_evaluated_args is not None:
-                    args = self._reorder_evaluated_args(
-                        trait_named_evaluated_args,
-                        param_names,
-                        expr.location,
-                    )
-                else:
-                    args = self._reorder_named_args(
-                        expr.arguments, param_names, env, expr.location
-                    )
+                args = self._reorder_named_args(
+                    expr.arguments, param_names, env, expr.location
+                )
                 # A builtin sees an omitted optional parameter as a shorter
                 # argument list.
                 while args and args[-1] is _UNFILLED:
@@ -2798,6 +2732,8 @@ class Interpreter:
                             f"Missing argument for parameter '{name}'",
                             expr.location,
                         )
+            elif isinstance(func, TraitMethod):
+                func, args = self._named_trait_call(func, expr, env)
             else:
                 # Named args not supported for other callable types
                 raise RuntimeError(
@@ -2805,12 +2741,6 @@ class Interpreter:
                     "not for lambda expressions or function values",
                     expr.location,
                 )
-        elif trait_first_arg is not _UNFILLED:
-            # Trait dispatch was probed but did not match. Reuse the
-            # already-evaluated first argument so its side effects run once.
-            args = [trait_first_arg] + [
-                self._eval_argument(arg.value, env) for arg in expr.arguments[1:]
-            ]
         else:
             args = [self._eval_argument(arg.value, env) for arg in expr.arguments]
 
@@ -2819,6 +2749,55 @@ class Interpreter:
             # arguments (proposal 0022); see _call_function.
             raise TailCallException(args, expr.location)
         return self._call_function(func, args, expr.location, self._bound_arguments[-1])
+
+    def _named_trait_call(
+        self, method: TraitMethod, expr: FunctionCall, env: Environment
+    ) -> tuple[Any, list[Any]]:
+        """The function and arguments of a trait method call that names some.
+
+        The names are those of the trait's signature; an impl may rename its
+        parameters.
+        """
+        written = [
+            (arg.name, self._eval_argument(arg.value, env)) for arg in expr.arguments
+        ]
+        for entry in method.traits:
+            try:
+                args = self._reorder_evaluated_args(
+                    written, entry.param_names, expr.location
+                )
+            except RuntimeError:
+                continue
+            candidate = TraitMethod(method.name, [entry])
+            impl = self._find_trait_impl(candidate, args[:1])
+            if impl is not None:
+                return impl, args
+        fallback = method.fallback
+        if isinstance(fallback, (Closure, BuiltinFunction)):
+            names = (
+                [param.name for param in fallback.params]
+                if isinstance(fallback, Closure)
+                else fallback.param_names
+            )
+            return fallback, self._reorder_evaluated_args(written, names, expr.location)
+        return method, [value for _, value in written]
+
+    def _find_trait_impl(self, method: TraitMethod, args: list[Any]) -> Closure | None:
+        """The implementation a call of *method* with *args* runs, if any."""
+        if not args or not isinstance(args[0], ConstructorValue):
+            return None
+        constructor = args[0].constructor
+        for entry in method.traits:
+            if constructor in entry.impls:
+                return entry.impls[constructor]
+        # A bound of an imported generic function names its trait: the impl
+        # may be the calling module's.
+        type_name = self._constructor_to_type.get(constructor, constructor)
+        for entry in method.traits:
+            impls = self.trait_impls.get((entry.trait, type_name), {})
+            if method.name in impls:
+                return impls[method.name]
+        return None
 
     def _eval_typed_json(self, expr: FunctionCall, env: Environment) -> Any:
         """`json_decode`, `json_encode` or `json_encode_pretty` (proposal 0021).
@@ -3322,6 +3301,21 @@ class Interpreter:
             self._check_timeout(location)
             return result
 
+        elif isinstance(func, TraitMethod):
+            impl = self._find_trait_impl(func, args) or func.fallback
+            if impl is None:
+                receiver = args[0] if args else None
+                if isinstance(receiver, ConstructorValue):
+                    constructor = receiver.constructor
+                    type_name = self._constructor_to_type.get(constructor, constructor)
+                else:
+                    type_name = type(receiver).__name__
+                raise RuntimeError(
+                    f"No trait implementation of '{func.name}' for type '{type_name}'",
+                    location,
+                )
+            return self._call_function(impl, args, location, known)
+
         else:
             raise RuntimeError(
                 f"Cannot call non-function: {type(func).__name__}", location
@@ -3481,7 +3475,11 @@ class Interpreter:
         """Check all ensures (postcondition) clauses."""
         assert func.specs is not None
         # Create environment with 'result' bound to the return value
-        ensures_env = env.child()
+        # The clauses see the parameters, not the body's own variables.
+        ensures_env = Environment(
+            {param.name: env.bindings[param.name] for param in func.params},
+            parent=func.env,
+        )
         ensures_env.bind("result", result)
 
         for index, ens in enumerate(func.specs.ensures):

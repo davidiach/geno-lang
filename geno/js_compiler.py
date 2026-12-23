@@ -715,7 +715,6 @@ class JSCompiler(BaseCompiler):
         self._mapping_buffer_depth = 0
         self._deferred_mappings: list[tuple[int, int, int]] = []
         self._emit_function_assignments = False
-        self._active_module_bindings: dict[str, str] = {}
         # Stack of JavaScript block scopes.  JS is block scoped, so nesting
         # needs no help, but it rejects two `const` declarations of one name
         # in a single block -- which is what a same-scope Geno rebind
@@ -879,7 +878,10 @@ class JSCompiler(BaseCompiler):
         for scope in reversed(self._js_block_scopes):
             if name in scope.overrides:
                 return scope.overrides[name]
-        return self._active_module_bindings.get(name, self._mangle_name(name))
+        return self._global_reference(name)
+
+    def _emit_global_alias(self, alias: str, target: str) -> None:
+        self._writeln(f"const {alias} = {target};")
 
     def _compile_for_statement(self, stmt: ForStatement) -> None:
         iterable = self._compile_expr(stmt.iterable)
@@ -1253,9 +1255,9 @@ class JSCompiler(BaseCompiler):
                     self._write(f"const {alias} = {defn.module_name};\n")
             # A TestBlock is compiled only in a test-harness build, below.
 
-        # Emit trait dispatch wrapper functions
-        self._emit_trait_dispatchers()
         self._register_test_blocks(program)
+        self._emit_trait_dispatchers()
+        self._emit_global_aliases()
 
         if testing:
             # A test-harness build calls neither `main` nor the app loop.
@@ -1326,23 +1328,6 @@ class JSCompiler(BaseCompiler):
 
         self._write(user_code)
         return str(self.output.getvalue())
-
-    @staticmethod
-    def _module_runtime_exports(program: Program) -> tuple[list[str], list[str]]:
-        """Return public and impl helper names a compiled module must expose."""
-        public_exports: list[str] = []
-        impl_exports: list[str] = []
-        for defn in program.definitions:
-            if isinstance(defn, FunctionDef):
-                public_exports.append(defn.name)
-            elif isinstance(defn, TypeDef):
-                public_exports.extend(variant.name for variant in defn.variants)
-            elif isinstance(defn, ImplDef):
-                impl_exports.extend(
-                    f"{defn.trait_name}_{method.name}_{defn.target_type}"
-                    for method in defn.methods
-                )
-        return public_exports, impl_exports
 
     def compile_project(
         self,
@@ -1442,7 +1427,9 @@ class JSCompiler(BaseCompiler):
             ),
             examples=self.test_cases is not None,
         )
-        module_impl_exports: dict[str, list[str]] = {}
+        if self._shares_trait_names(dep_graph.parsed.values()):
+            self._shared_impl_table = self._fresh_temp()
+            self._writeln(f"const {self._shared_impl_table} = new Map();")
         module_own_exports: dict[str, list[str]] = {}
         module_public_exports: dict[str, list[str]] = {}
         module_spec_exports: dict[str, list[str]] = {}
@@ -1453,7 +1440,7 @@ class JSCompiler(BaseCompiler):
         for mod_name in dep_graph.sorted_modules:
             program = dep_graph.parsed[mod_name]
             self._register_module_param_names(mod_name, program)
-            public_exports, impl_exports = self._module_runtime_exports(program)
+            public_exports = self._module_runtime_exports(program)
             own_specs = self._spec_plan.export_names(mod_name, public_exports)
             own_spec_map: dict[str, list[str]] = {}
             for exp_name in public_exports:
@@ -1463,7 +1450,7 @@ class JSCompiler(BaseCompiler):
                 ]
                 if exp_specs:
                     own_spec_map[exp_name] = exp_specs
-            module_own_exports[mod_name] = public_exports + own_specs + impl_exports
+            module_own_exports[mod_name] = public_exports + own_specs
             module_type_variants[mod_name] = self._collect_module_type_variants(
                 program, module_type_variants
             )
@@ -1472,7 +1459,7 @@ class JSCompiler(BaseCompiler):
                     program,
                     module_public_exports,
                     module_type_variants,
-                    set(public_exports) | set(own_specs) | set(impl_exports),
+                    set(public_exports) | set(own_specs),
                     extra_spec_map=module_spec_map,
                 )
             )
@@ -1484,11 +1471,8 @@ class JSCompiler(BaseCompiler):
             combined_spec_map.update(own_spec_map)
             module_spec_map[mod_name] = combined_spec_map
             module_reexport_bindings[mod_name] = reexport_bindings
-            module_impl_exports[mod_name] = impl_exports
             module_runtime_exports[mod_name] = (
-                module_public_exports[mod_name]
-                + module_spec_exports[mod_name]
-                + impl_exports
+                module_public_exports[mod_name] + module_spec_exports[mod_name]
             )
 
         # Compile each module in topological order
@@ -1553,6 +1537,9 @@ class JSCompiler(BaseCompiler):
 
             # First pass: collect definitions
             self._register_import_alias_param_names(program)
+            self._start_module_traits(
+                {*module_own_exports[mod_name], *imported_runtime_names}
+            )
             collect_definitions(program, into=self._definition_index)
 
             self._current_module = mod_name
@@ -1571,6 +1558,8 @@ class JSCompiler(BaseCompiler):
                     self._compile_impl_def(defn)
                 # A TestBlock is compiled only in a test-harness build.
             self._register_test_blocks(program)
+            self._emit_trait_dispatchers()
+            self._emit_global_aliases()
             self._current_module = None
             self._display_module = None
 
@@ -1580,16 +1569,6 @@ class JSCompiler(BaseCompiler):
             self._writeln("})();")
             self._active_module_bindings = {}
             self._imported_func_param_names = {}
-
-        for mod_name in dep_graph.sorted_modules:
-            for impl_name in module_impl_exports[mod_name]:
-                self._writeln(
-                    f"const {self._mangle_name(impl_name)} = "
-                    f"{module_bindings[mod_name]}[{impl_name!r}];"
-                )
-
-        # Emit trait dispatchers
-        self._emit_trait_dispatchers()
 
         # Add main call from entrypoint module
         entry_binding = module_bindings[entrypoint]
@@ -1717,6 +1696,9 @@ class JSCompiler(BaseCompiler):
 
     def _trace_callee(self, func: str) -> str | None:
         """The host callee a compiled call expression *func* names, if known."""
+        for target, alias in self._global_aliases.items():
+            if alias == func:
+                return target
         if _JS_TRACE_CALLEE.match(func):
             return func
         match = _JS_TRACE_MODULE_CALLEE.match(func)
@@ -1925,7 +1907,8 @@ class JSCompiler(BaseCompiler):
             field_types = dict(variant.fields)
             for field_name, default_expr in variant.field_defaults.items():
                 helper = self._fresh_temp()
-                compiled_default = self._compile_expr(default_expr)
+                with self._naming_scope(default_expr):
+                    compiled_default = self._compile_expr(default_expr)
                 if self._needs_deep_copy(default_expr, field_types[field_name]):
                     compiled_default = f"_deepCopy({compiled_default})"
                 self._writeln(f"function {helper}() {{ return {compiled_default}; }}")
@@ -2050,10 +2033,11 @@ class JSCompiler(BaseCompiler):
     # backends share the iterate-and-chain scaffolding.  This subclass
     # only provides the JS-specific emission hooks below (#622).
 
-    def _open_dispatcher(self, method_name: str) -> None:
-        self._writeln(
-            f"function {self._mangle_name(method_name)}(self_arg, ...args) {{"
-        )
+    def _emit_shared_impl(self, key: str, mangled: str) -> None:
+        self._writeln(f"{self._shared_impl_table}.set({key!r}, {mangled});")
+
+    def _open_dispatcher(self, dispatcher: str) -> None:
+        self._writeln(f"function {dispatcher}(self_arg, ...args) {{")
 
     def _emit_dispatcher_arm(
         self,
@@ -2069,9 +2053,18 @@ class JSCompiler(BaseCompiler):
         self._writeln(f"return {mangled}(self_arg, ...args);")
         self._dedent()
 
-    def _emit_dispatcher_else(self, first_trait: str) -> None:
-        self._writeln("} else {")
+    def _emit_dispatcher_else(
+        self, first_trait: str, method_name: str, *, has_arms: bool
+    ) -> None:
+        self._writeln("} else {" if has_arms else "{")
         self._indent()
+        if self._shared_impl_table is not None:
+            impl = self._fresh_temp()
+            self._writeln(
+                f"const {impl} = {self._shared_impl_table}.get("
+                f"`{first_trait}.{method_name}.${{self_arg._tag}}`);"
+            )
+            self._writeln(f"if ({impl}) return {impl}(self_arg, ...args);")
         self._writeln(
             f"throw new Error("
             f"`No implementation of trait '{first_trait}' "
@@ -2113,8 +2106,7 @@ class JSCompiler(BaseCompiler):
             enclosing = trace.stack
             trace.stack = []
             try:
-                with self._trace_function_scope(defn):
-                    self._compile_function_def_untraced(defn, index)
+                self._compile_function_def_untraced(defn, index)
             finally:
                 trace.stack = enclosing
                 self._write(trace.marker("D1", index))
@@ -2124,6 +2116,12 @@ class JSCompiler(BaseCompiler):
             self._in_pure_leaf_function = prev_pure_leaf
 
     def _compile_function_def_untraced(
+        self, defn: FunctionDef, trace_index: int | None
+    ) -> None:
+        with self._naming_scope(defn):
+            self._compile_scoped_function_def(defn, trace_index)
+
+    def _compile_scoped_function_def(
         self, defn: FunctionDef, trace_index: int | None
     ) -> None:
         self._writeln()
@@ -3672,7 +3670,10 @@ class JSCompiler(BaseCompiler):
         for defn in program.definitions:
             if not isinstance(defn, ModuleConstant):
                 continue
-            value = self._compile_expr(defn.value)
+            with self._naming_scope(defn.value):
+                value = self._compile_expr(defn.value)
+            # Only builtins, which exist already: define them before use.
+            self._emit_global_aliases()
             # Keep module identities distinct from all local/parameter names,
             # including references evaluated before a local shadow is bound.
             name = self._mangle_name(defn.name)
@@ -4071,6 +4072,9 @@ class JSCompiler(BaseCompiler):
             specialized = self._specialized_name(expr)
             if specialized is not None:
                 return self._compiled_identifier_name(specialized)
+            chosen = self._callee_reference(expr)
+            if chosen is not None:
+                return chosen
             return self._compiled_identifier_name(expr.name)
 
         if isinstance(expr, TypeIdentifier):
@@ -4165,15 +4169,20 @@ class JSCompiler(BaseCompiler):
                     else None
                 )
                 elem = self._compile_expr(expr.element_expr)
-            if expr.condition is not None:
-                return (
-                    f"(({iter_temp}) => {{ const {result_temp} = []; "
+            awaits = _awaits_directly([expr.element_expr, expr.condition])
+            if expr.condition is not None or awaits:
+                guard = f"if ({cond}) " if cond is not None else ""
+                loop = (
+                    f"{{ const {result_temp} = []; "
                     f"for (const {var} of {iter_temp}) {{ "
-                    f"if ({cond}) {{ const {item_temp} = {elem}; "
+                    f"{guard}{{ const {item_temp} = {elem}; "
                     f"{self._list_growth_guard(result_temp)} "
                     f"{result_temp}.push({item_temp}); }} }} "
-                    f"return _checkCollectionSize({result_temp}); }})({iterable})"
+                    f"return _checkCollectionSize({result_temp}); }}"
                 )
+                if awaits:
+                    return f"(await (async ({iter_temp}) => {loop})({iterable}))"
+                return f"(({iter_temp}) => {loop})({iterable})"
             return f"_checkCollectionSize(({iterable}).map(({var}) => {elem}))"
 
         if isinstance(expr, AwaitExpr):
@@ -4406,7 +4415,7 @@ class JSCompiler(BaseCompiler):
 
         if builtin_name == "print" and len(call_args) == 1:
             formatted = self._compile_formatted_expr(call_args[0].value, mode="display")
-            return f"print_({formatted})"
+            return f"{self._global_reference('print')}({formatted})"
 
         if builtin_name == "divide" and len(call_args) == 2:
             left_expr = call_args[0].value
@@ -4448,6 +4457,7 @@ class JSCompiler(BaseCompiler):
             list_type = getattr(call_args[0].value, "_resolved_type", None)
             if isinstance(list_type, ListType):
                 value = self._compile_expr(call_args[0].value)
+                items_var = self._fresh_temp()
                 groups_var = self._fresh_temp()
                 item_var = self._fresh_temp()
                 key_var = self._fresh_temp()
@@ -4461,9 +4471,9 @@ class JSCompiler(BaseCompiler):
                 )
                 formatted_key = f"_checkCollectionSize({formatted_key})"
                 return (
-                    "(() => { "
+                    f"(({items_var}) => {{ "
                     f"const {groups_var} = []; "
-                    f"for (const {item_var} of ({value})) {{ "
+                    f"for (const {item_var} of {items_var}) {{ "
                     f"const {key_var} = {formatted_key}; "
                     f"let {bucket_var} = null; "
                     f"for (const {group_var} of {groups_var}) {{ "
@@ -4478,7 +4488,7 @@ class JSCompiler(BaseCompiler):
                     "} "
                     "} "
                     f"return _checkCollectionSize({groups_var}); "
-                    "})()"
+                    f"}})({value})"
                 )
 
         if (
@@ -4546,6 +4556,7 @@ class JSCompiler(BaseCompiler):
             map_type = getattr(call_args[0].value, "_resolved_type", None)
             if isinstance(map_type, MapType):
                 value = self._compile_expr(call_args[0].value)
+                map_var = self._fresh_temp()
                 result_var = self._fresh_temp()
                 key_var = self._fresh_temp()
                 value_var = self._fresh_temp()
@@ -4557,12 +4568,12 @@ class JSCompiler(BaseCompiler):
                 )
                 formatted = f"_checkCollectionSize({formatted})"
                 return (
-                    "(() => { "
+                    f"(({map_var}) => {{ "
                     f"const {result_var} = new _GENO_MAP(); "
-                    f"for (const [{key_var}, {value_var}] of ({value})) "
+                    f"for (const [{key_var}, {value_var}] of {map_var}) "
                     f"_mapSet({result_var}, {key_var}, {formatted}); "
                     f"return {result_var}; "
-                    "})()"
+                    f"}})({value})"
                 )
 
         if builtin_name == LENGTH_FAST_PATH_BUILTIN and len(call_args) == 1:
@@ -4693,7 +4704,12 @@ class JSCompiler(BaseCompiler):
                 self._trace_callee(func), stage.location or expr.location
             )
             self._trace_indirect_call(stage.function, stage.location or expr.location)
-            current = f"(({current_temp}) => {func}({arg_str}))({current})"
+            current = self._bind_match_value(
+                current_temp,
+                current,
+                f"{func}({arg_str})",
+                _awaits_directly(stage.arguments),
+            )
 
             current_expr = None
 
@@ -4919,7 +4935,9 @@ class JSCompiler(BaseCompiler):
     # ``_compile_with_expr`` lives on ``BaseCompiler``; JS's emission
     # goes through ``_with_expr_emit`` below.  #622 slice.
 
-    def _with_expr_emit(self, target: str, updates: list[tuple[str, str]]) -> str:
+    def _with_expr_emit(
+        self, target: str, updates: list[tuple[str, str]], awaits: bool = False
+    ) -> str:
         for field_name, _ in updates:
             _validate_js_record_field_name(
                 field_name,
@@ -4932,10 +4950,10 @@ class JSCompiler(BaseCompiler):
                 f"{target}[_GENO_FORMATTER])"
             )
         temp = self._fresh_temp()
-        return (
-            f"(({temp}) => _withGenoFormatter("
-            f"{{...{temp}, {updates_str}}}, {temp}[_GENO_FORMATTER]))({target})"
+        updated = (
+            f"_withGenoFormatter({{...{temp}, {updates_str}}}, {temp}[_GENO_FORMATTER])"
         )
+        return self._bind_match_value(temp, target, updated, awaits)
 
     def _compile_match_expr(self, expr: MatchExpr) -> str:
         scrutinee = self._compile_expr(expr.scrutinee)

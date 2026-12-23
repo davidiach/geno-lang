@@ -258,6 +258,14 @@ class Identifier(Expression):
     _shorthand_end: SourceLocation | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    # Set by the typechecker on the callee it chose for a method call or an
+    # overloaded free call: the top-level function or builtin of this name,
+    # whatever local binding the name has here (spec 7.5.1).
+    _global_callee: bool = field(default=False, init=False, repr=False, compare=False)
+    # Set by the typechecker on a callee that names a trait method: the trait
+    # whose implementation the call runs. Two traits of a module may declare
+    # methods of one name.
+    _trait: str | None = field(default=None, init=False, repr=False, compare=False)
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_identifier(self)
@@ -1237,6 +1245,11 @@ class ImplDef(Definition):
     trait_name: str
     target_type: str
     methods: list[FunctionDef]
+    # The target type's constructors, recorded by the typechecker: a dispatch
+    # tests a value's constructor, and another module may use the type's name.
+    _target_constructors: tuple[str, ...] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_impl_def(self)

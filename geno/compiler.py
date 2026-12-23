@@ -510,10 +510,11 @@ class Compiler(BaseCompiler, ASTVisitor):
         self._active_loop_vars: list[str] = []
         # Types sharing their name with one of several variants, mapped to the
         # variant names; annotations spell out their Union (#128).
-        self._same_name_union_variants: dict[str, list[str]] = {}
+        # Types whose name a constructor binds: their annotations spell out
+        # the type's own constructors instead.
+        self._constructor_named_types: dict[str, list[str]] = {}
         self._loop_capture_names: list[set[str]] = []
         self._name_overrides: list[dict[str, str]] = []
-        self._active_module_bindings: dict[str, str] = {}
         # Depth counter: >0 while compiling a comprehension's iterable
         # expression, where Python forbids assignment expressions, so the
         # inline integer guard must fall back to its call form.
@@ -579,6 +580,9 @@ class Compiler(BaseCompiler, ASTVisitor):
 
     def _trace_callee(self, func: str) -> str | None:
         """The host callee a compiled call expression *func* names, if known."""
+        for target, alias in self._global_aliases.items():
+            if alias == func:
+                return target
         if _TRACE_CALLEE.match(func):
             return func
         match = _TRACE_MODULE_CALLEE.match(func)
@@ -717,10 +721,10 @@ class Compiler(BaseCompiler, ASTVisitor):
             resolved = overrides.get(name)
             if resolved is not None:
                 return resolved
-        module_binding = self._active_module_bindings.get(name)
-        if module_binding is not None:
-            return module_binding
-        return self._mangle_name(name)
+        return self._global_reference(name)
+
+    def _emit_global_alias(self, alias: str, target: str) -> None:
+        self._writeln(f"{alias} = {target}")
 
     @contextmanager
     def _with_name_overrides(self, overrides: dict[str, str]) -> Iterator[None]:
@@ -789,7 +793,11 @@ class Compiler(BaseCompiler, ASTVisitor):
         if expr is None:
             return
         if isinstance(expr, Identifier):
-            if expr.name in active and expr.name not in bound:
+            if (
+                expr.name in active
+                and expr.name not in bound
+                and not (expr._global_callee or expr._trait)
+            ):
                 referenced.add(expr.name)
             return
         if isinstance(expr, LambdaExpr):
@@ -1086,7 +1094,7 @@ class Compiler(BaseCompiler, ASTVisitor):
 
         self._compile_module_constants(program)
 
-        self._collect_same_name_union_variants(program)
+        self._collect_constructor_named_types(program)
 
         # Compile all definitions
         for defn in program.definitions:
@@ -1102,9 +1110,9 @@ class Compiler(BaseCompiler, ASTVisitor):
                     self.output.write(f"{alias} = {defn.module_name}\n")
             # A TestBlock is compiled only in a test-harness build, below.
 
-        # Emit trait dispatch wrapper functions
-        self._emit_trait_dispatchers()
         self._register_test_blocks(program)
+        self._emit_trait_dispatchers()
+        self._emit_global_aliases()
 
         # Add main call if 'main' was defined
         if main_defn is not None and self.test_cases is None:
@@ -1119,23 +1127,6 @@ class Compiler(BaseCompiler, ASTVisitor):
             self._trace_end_of_body()
 
         return self._finish_trace(str(self.output.getvalue()), anchor_at)
-
-    @staticmethod
-    def _module_runtime_exports(program: Program) -> tuple[list[str], list[str]]:
-        """Return public and impl helper names a compiled module must expose."""
-        public_exports: list[str] = []
-        impl_exports: list[str] = []
-        for defn in program.definitions:
-            if isinstance(defn, FunctionDef):
-                public_exports.append(defn.name)
-            elif isinstance(defn, TypeDef):
-                public_exports.extend(variant.name for variant in defn.variants)
-            elif isinstance(defn, ImplDef):
-                impl_exports.extend(
-                    f"{defn.trait_name}_{method.name}_{defn.target_type}"
-                    for method in defn.methods
-                )
-        return public_exports, impl_exports
 
     def compile_project(self, dep_graph) -> str:
         """Compile all modules in a DependencyGraph to a single Python file.
@@ -1209,7 +1200,9 @@ class Compiler(BaseCompiler, ASTVisitor):
         )
         self._copy_elision_plan = CopyElisionPlan.analyze(dep_graph.parsed.values())
         main_defn = None
-        module_impl_exports: dict[str, list[str]] = {}
+        if self._shares_trait_names(dep_graph.parsed.values()):
+            self._shared_impl_table = self._fresh_temp()
+            self._writeln(f"{self._shared_impl_table} = {{}}")
         module_own_exports: dict[str, list[str]] = {}
         module_public_exports: dict[str, list[str]] = {}
         module_runtime_exports: dict[str, list[str]] = {}
@@ -1219,8 +1212,8 @@ class Compiler(BaseCompiler, ASTVisitor):
         for mod_name in dep_graph.sorted_modules:
             program = dep_graph.parsed[mod_name]
             self._register_module_param_names(mod_name, program)
-            public_exports, impl_exports = self._module_runtime_exports(program)
-            module_own_exports[mod_name] = public_exports + impl_exports
+            public_exports = self._module_runtime_exports(program)
+            module_own_exports[mod_name] = public_exports
             module_type_variants[mod_name] = self._collect_module_type_variants(
                 program, module_type_variants
             )
@@ -1229,14 +1222,13 @@ class Compiler(BaseCompiler, ASTVisitor):
                     program,
                     module_public_exports,
                     module_type_variants,
-                    set(public_exports) | set(impl_exports),
+                    set(public_exports),
                 )
             )
             all_public = public_exports + extra_reexports
             module_public_exports[mod_name] = all_public
             module_reexport_bindings[mod_name] = reexport_bindings
-            module_impl_exports[mod_name] = impl_exports
-            module_runtime_exports[mod_name] = all_public + impl_exports
+            module_runtime_exports[mod_name] = all_public
 
         # Compile each module in topological order
         for mod_name in dep_graph.sorted_modules:
@@ -1302,10 +1294,13 @@ class Compiler(BaseCompiler, ASTVisitor):
 
             # First pass: collect definitions
             self._register_import_alias_param_names(program)
+            self._start_module_traits(
+                {*module_own_exports[mod_name], *imported_runtime_names}
+            )
             collect_definitions(program, into=self._definition_index)
 
             self._compile_module_constants(program)
-            self._collect_same_name_union_variants(program)
+            self._collect_constructor_named_types(program, imported_runtime_names)
 
             # Compile definitions
             for defn in program.definitions:
@@ -1319,6 +1314,8 @@ class Compiler(BaseCompiler, ASTVisitor):
                     self._compile_impl_def(defn)
                 # A TestBlock is compiled only in a test-harness build.
             self._register_test_blocks(program)
+            self._emit_trait_dispatchers()
+            self._emit_global_aliases()
 
             # Emit module namespace object for qualified access
             attrs = ", ".join(f"{n!r}: {self._mangle_name(n)}" for n in runtime_exports)
@@ -1333,20 +1330,10 @@ class Compiler(BaseCompiler, ASTVisitor):
             self._imported_func_param_names = {}
             self._display_module = None
 
-        for mod_name in dep_graph.sorted_modules:
-            for impl_name in module_impl_exports[mod_name]:
-                self._writeln(
-                    f"{self._mangle_name(impl_name)} = "
-                    f"getattr({module_bindings[mod_name]}, {impl_name!r})"
-                )
-
         if main_defn is not None:
             self._writeln(
                 f"_geno_entry_main = get_field({module_bindings[entrypoint]}, 'main')"
             )
-
-        # Emit trait dispatchers
-        self._emit_trait_dispatchers()
 
         # Add main call
         if main_defn is not None and self.test_cases is None:
@@ -1424,7 +1411,8 @@ class Compiler(BaseCompiler, ASTVisitor):
             field_types = dict(variant.fields)
             for field_name, default_expr in variant.field_defaults.items():
                 helper = self._fresh_temp()
-                compiled_default = self._compile_expr(default_expr)
+                with self._naming_scope(default_expr):
+                    compiled_default = self._compile_expr(default_expr)
                 if self._needs_deep_copy(
                     default_expr, field_types[field_name], mutable_binding=True
                 ):
@@ -1446,25 +1434,30 @@ class Compiler(BaseCompiler, ASTVisitor):
         # Emit a Union type alias so the type name resolves in annotations
         variant_names = [v.name for v in defn.variants]
         emitted = [self._mangle_name(name) for name in variant_names]
-        if len(variant_names) == 1:
-            self._writeln(f"{self._mangle_name(defn.name)} = {emitted[0]}")
-        elif defn.name not in variant_names:
-            self._writeln(
-                f"{self._mangle_name(defn.name)} = Union[{', '.join(emitted)}]"
-            )
-        # A variant that shares the type's name (``type Shape = Shape(n: Int)
-        # | Other``) already binds that name to its constructor class; a
-        # Union alias would shadow the constructor and make it uncallable
-        # (#128).  Annotations spell that Union out instead.
+        # A constructor of this or another type with the type's name (``type
+        # Shape = Shape(n: Int) | Other``) already binds that name to its
+        # class; an alias would replace it and make the constructor
+        # uncallable (#128).  Annotations spell the Union out instead.
+        if defn.name not in self._constructor_named_types:
+            if len(variant_names) == 1:
+                self._writeln(f"{self._mangle_name(defn.name)} = {emitted[0]}")
+            else:
+                self._writeln(
+                    f"{self._mangle_name(defn.name)} = Union[{', '.join(emitted)}]"
+                )
         self._writeln()
 
-    def _collect_same_name_union_variants(self, program: Program) -> None:
-        for defn in program.definitions:
-            if not isinstance(defn, TypeDef) or len(defn.variants) < 2:
-                continue
-            variant_names = [v.name for v in defn.variants]
-            if defn.name in variant_names:
-                self._same_name_union_variants[defn.name] = variant_names
+    def _collect_constructor_named_types(
+        self, program: Program, imported_names: Collection[str] = ()
+    ) -> None:
+        types = [defn for defn in program.definitions if isinstance(defn, TypeDef)]
+        bound = {variant.name for defn in types for variant in defn.variants}
+        self._constructor_named_types = {
+            defn.name: [variant.name for variant in defn.variants]
+            for defn in types
+            if (defn.name in bound or defn.name in imported_names)
+            and [variant.name for variant in defn.variants] != [defn.name]
+        }
 
     def _compile_variant(
         self, type_name: str, type_params: list[str], variant: TypeVariant
@@ -1560,7 +1553,7 @@ class Compiler(BaseCompiler, ASTVisitor):
                     return f"Union[Ok[{ok}], Err[{err}]]"
                 return "Union[Ok, Err]"
 
-            same_name_variants = self._same_name_union_variants.get(type_annot.name)
+            same_name_variants = self._constructor_named_types.get(type_annot.name)
             if same_name_variants is not None:
                 return f"Union[{', '.join(same_name_variants)}]"
 
@@ -1593,8 +1586,11 @@ class Compiler(BaseCompiler, ASTVisitor):
     # backends share the iterate-and-chain scaffolding.  This subclass
     # only provides the Python-specific emission hooks below (#622).
 
-    def _open_dispatcher(self, method_name: str) -> None:
-        self._writeln(f"def {self._mangle_name(method_name)}(self_arg, *_args):")
+    def _emit_shared_impl(self, key: str, mangled: str) -> None:
+        self._writeln(f"{self._shared_impl_table}[{key!r}] = {mangled}")
+
+    def _open_dispatcher(self, dispatcher: str) -> None:
+        self._writeln(f"def {dispatcher}(self_arg, *_args):")
 
     def _emit_dispatcher_arm(
         self,
@@ -1609,9 +1605,21 @@ class Compiler(BaseCompiler, ASTVisitor):
         self._writeln(f"return {mangled}(self_arg, *_args)")
         self._dedent()
 
-    def _emit_dispatcher_else(self, first_trait: str) -> None:
-        self._writeln("else:")
+    def _emit_dispatcher_else(
+        self, first_trait: str, method_name: str, *, has_arms: bool
+    ) -> None:
+        self._writeln("else:" if has_arms else "if True:")
         self._indent()
+        if self._shared_impl_table is not None:
+            impl = self._fresh_temp()
+            self._writeln(
+                f"{impl} = {self._shared_impl_table}.get("
+                f"f'{first_trait}.{method_name}.{{type(self_arg).__name__}}')"
+            )
+            self._writeln(f"if {impl} is not None:")
+            self._indent()
+            self._writeln(f"return {impl}(self_arg, *_args)")
+            self._dedent()
         self._writeln(
             f"raise RuntimeError("
             f"f\"No implementation of trait '{first_trait}' "
@@ -1657,14 +1665,17 @@ class Compiler(BaseCompiler, ASTVisitor):
         self._write(trace.marker("D0", index))
         self._write(trace.marker("S", -1))
         try:
-            with self._trace_function_scope(defn):
-                self._compile_function_def_untraced(defn)
+            self._compile_function_def_untraced(defn)
         finally:
             trace.stack = enclosing
             self._write(trace.marker("D1", index))
         self._register_examples(defn, self._mangle_name(defn.name))
 
     def _compile_function_def_untraced(self, defn: FunctionDef) -> None:
+        with self._naming_scope(defn):
+            self._compile_scoped_function_def(defn)
+
+    def _compile_scoped_function_def(self, defn: FunctionDef) -> None:
         self._writeln()
         self._emit_source_location(defn.location)
 
@@ -1752,12 +1763,13 @@ class Compiler(BaseCompiler, ASTVisitor):
         # Docstring with specs
         if defn.specs.requires or defn.specs.ensures or defn.specs.examples:
             self._writeln('"""')
-            for req in defn.specs.requires:
-                self._writeln(f"Requires: {self._compile_expr(req.condition)}")
-            for ens in defn.specs.ensures:
-                self._writeln(f"Ensures: {self._compile_expr(ens.condition)}")
-            for ex in defn.specs.examples:
-                self._writeln(f"Example: {self._example_docstring(ex)}")
+            with self._naming_scope():  # text: names stay as they are written
+                for req in defn.specs.requires:
+                    self._writeln(f"Requires: {self._compile_expr(req.condition)}")
+                for ens in defn.specs.ensures:
+                    self._writeln(f"Ensures: {self._compile_expr(ens.condition)}")
+                for ex in defn.specs.examples:
+                    self._writeln(f"Example: {self._example_docstring(ex)}")
             self._writeln('"""')
 
         step = ""
@@ -2439,11 +2451,14 @@ class Compiler(BaseCompiler, ASTVisitor):
             # declaration hoisting cannot capture earlier lexical references.
             name = self._mangle_name(defn.name)
             identity = self._fresh_temp()
-            rhs = self._promote_expr_to_expected_float(
-                self._compile_expr(defn.value),
-                getattr(defn, "_expected_runtime_type", defn.type_annotation),
-                defn.value,
-            )
+            with self._naming_scope(defn.value):
+                rhs = self._promote_expr_to_expected_float(
+                    self._compile_expr(defn.value),
+                    getattr(defn, "_expected_runtime_type", defn.type_annotation),
+                    defn.value,
+                )
+            # Only builtins, which exist already: define them before use.
+            self._emit_global_aliases()
             self._active_module_bindings[defn.name] = identity
             if defn.type_annotation is not None:
                 ann = self._compile_type_annotation(defn.type_annotation)
@@ -2943,6 +2958,9 @@ class Compiler(BaseCompiler, ASTVisitor):
 
         if expr_type is Identifier:
             identifier = cast(Identifier, expr)
+            chosen = self._callee_reference(identifier)
+            if chosen is not None:
+                return chosen
             return self._compiled_identifier_name(identifier.name)
 
         if expr_type is TypeIdentifier:
@@ -3934,6 +3952,17 @@ class Compiler(BaseCompiler, ASTVisitor):
 
     def _compile_pipeline(self, expr: Pipeline) -> str:
         """Compile a pipeline expression."""
+        if _awaits_directly(argument for s in expr.stages for argument in s.arguments):
+            # _bind_match_value puts what is piped into such a stage in a
+            # position where Python rejects assignment expressions.
+            self._in_comprehension_iterable += 1
+            try:
+                return self._compile_pipeline_stages(expr)
+            finally:
+                self._in_comprehension_iterable -= 1
+        return self._compile_pipeline_stages(expr)
+
+    def _compile_pipeline_stages(self, expr: Pipeline) -> str:
         current_expr: Expression | None = expr.initial
         current = self._compile_expr(expr.initial)
 
@@ -3961,7 +3990,12 @@ class Compiler(BaseCompiler, ASTVisitor):
                 self._trace_callee(func), stage.location or expr.location
             )
             self._trace_indirect_call(stage.function, stage.location or expr.location)
-            current = f"(lambda {current_temp}: {func}({arg_str}))({current})"
+            current = self._bind_match_value(
+                current_temp,
+                current,
+                f"{func}({arg_str})",
+                _awaits_directly(stage.arguments),
+            )
 
             current_expr = None
 
@@ -4130,7 +4164,9 @@ class Compiler(BaseCompiler, ASTVisitor):
     # ``_compile_with_expr`` lives on ``BaseCompiler``; Python's
     # emission goes through ``_with_expr_emit`` below.  #622 slice.
 
-    def _with_expr_emit(self, target: str, updates: list[tuple[str, str]]) -> str:
+    def _with_expr_emit(
+        self, target: str, updates: list[tuple[str, str]], awaits: bool = False
+    ) -> str:
         updates_str = ", ".join(f"{name}={value}" for name, value in updates)
         return f"_dataclasses_replace({target}, {updates_str})"
 

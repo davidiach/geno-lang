@@ -3720,6 +3720,7 @@ class TypeChecker(ExhaustivenessMixin):
             method_types[method.name] = FuncType(param_types, return_type, effects)
 
         self.impl_registry[(defn.trait_name, defn.target_type)] = method_types
+        defn._target_constructors = tuple(self.type_defs[defn.target_type].variants)
 
         # Register trait method dispatch function in the type environment.
         # This allows calls like `describe(c)` to resolve.
@@ -4906,7 +4907,8 @@ class TypeChecker(ExhaustivenessMixin):
         if (
             not isinstance(callee, Identifier)
             or callee.name not in self.trait_methods
-            or env.binding_scope(callee.name) is not self.global_env
+            or self._name_env(callee, env).binding_scope(callee.name)
+            is not self.global_env
             or not expr.arguments
         ):
             return None
@@ -4917,29 +4919,43 @@ class TypeChecker(ExhaustivenessMixin):
             if not ordered_args or ordered_args[0] is None:
                 continue
             receiver_type = self._check_expression(ordered_args[0].value, env)
-            if isinstance(receiver_type, TypeParam):
-                # `[T: Shape]` promises an impl at every instantiation; the
-                # call dispatches on the value at run time, as for any ADT.
-                if not receiver_type.has_bound(trait_name):
-                    continue
-                bounded = self._bounded_trait_method_type(
-                    trait_name, callee.name, receiver_type
-                )
-                if bounded is None:
-                    continue
-                self._record_captured_binding(callee.name, env)
-                return bounded, param_names, ordered_args
-            if not isinstance(receiver_type, UserType):
-                continue
-            resolved_type_name = self._constructor_to_type.get(
-                receiver_type.name, receiver_type.name
+            method_type = self._trait_method_type(
+                trait_name, callee.name, receiver_type
             )
-            method_types = self.impl_registry.get((trait_name, resolved_type_name))
-            if method_types is None or callee.name not in method_types:
+            if method_type is None:
                 continue
-            self._record_captured_binding(callee.name, env)
-            return method_types[callee.name], param_names, ordered_args
+            callee._trait = trait_name
+            if not callee._global_callee:
+                self._record_captured_binding(callee.name, env)
+            return method_type, param_names, ordered_args
         return None
+
+    def _trait_method_type(
+        self, trait_name: str, method_name: str, receiver_type: Type
+    ) -> FuncType | None:
+        """The type of a trait's method on *receiver_type*, if it has one."""
+        if isinstance(receiver_type, TypeParam):
+            # `[T: Shape]` promises an impl at every instantiation; the
+            # call dispatches on the value at run time, as for any ADT.
+            if not receiver_type.has_bound(trait_name):
+                return None
+            return self._bounded_trait_method_type(
+                trait_name, method_name, receiver_type
+            )
+        method_types = self._impl_for(trait_name, receiver_type)
+        return None if method_types is None else method_types.get(method_name)
+
+    def _impl_for(self, trait_name: str, type_: Type) -> dict[str, FuncType] | None:
+        """The method types of the trait's impl for *type_*, if there is one.
+
+        Another module's type of the same name is a different type.
+        """
+        if not isinstance(type_, UserType):
+            return None
+        info = self.type_defs.get(type_.name)
+        if info is not None and info.json_constructor_scope != type_.definition_scope:
+            return None
+        return self.impl_registry.get((trait_name, type_.name))
 
     def _bounded_trait_method_type(
         self, trait_name: str, method_name: str, receiver: TypeParam
@@ -6694,7 +6710,8 @@ class TypeChecker(ExhaustivenessMixin):
         """
         if isinstance(expr, Identifier):
             target = self._generic_functions.get(expr.name)
-            if target is None or env.binding_scope(expr.name) is not self.global_env:
+            scope = self._name_env(expr, env).binding_scope(expr.name)
+            if target is None or scope is not self.global_env:
                 return None
             return target
         if isinstance(expr, FieldAccess) and isinstance(
@@ -6738,10 +6755,7 @@ class TypeChecker(ExhaustivenessMixin):
             return isinstance(type_, (IntType, FloatType, StringType, BytesType))
         if bound == "Hash":
             return self._is_hashable_type(type_)
-        if isinstance(type_, UserType):
-            type_name = self._constructor_to_type.get(type_.name, type_.name)
-            return (bound, type_name) in self.impl_registry
-        return False
+        return self._impl_for(bound, type_) is not None
 
     def _check_instance_bounds(
         self,
@@ -6982,6 +6996,8 @@ class TypeChecker(ExhaustivenessMixin):
 
     def _check_identifier(self, expr: Identifier, env: TypeEnv) -> Type:
         """Type check an identifier."""
+        lexical_env = env
+        env = self._name_env(expr, env)
         if self._reject_ambiguous_import_use(expr.name, env, expr.location):
             return AnyType()
         type_ = env.lookup(expr.name)
@@ -7040,7 +7056,8 @@ class TypeChecker(ExhaustivenessMixin):
                 )
             self._error(message, expr.location, ErrorCode.TYPE_UNDEFINED_VAR, fixes)
             return AnyType()
-        self._record_captured_binding(expr.name, env)
+        if env is lexical_env:
+            self._record_captured_binding(expr.name, env)
         if self.binding_types is not None and expr.location is not None:
             self._record_binding_use(expr.name, expr.location, env)
         if self._identifier_resolves_to_builtin(expr.name, env):
@@ -7720,13 +7737,15 @@ class TypeChecker(ExhaustivenessMixin):
             cast(Identifier, func_expr) if func_expr_type is Identifier else None
         )
         arguments = expr.arguments
+        callee_env = self._name_env(func_expr, env)
         builtin_name = None
         if identifier_func is not None and self._identifier_resolves_to_builtin(
-            identifier_func.name, env
+            identifier_func.name, callee_env
         ):
             builtin_name = identifier_func.name
             expr._resolved_builtin_name = builtin_name
-            self._record_captured_binding(identifier_func.name, env)
+            if callee_env is env:
+                self._record_captured_binding(identifier_func.name, env)
             if builtin_name in MUTATED_ARGUMENTS:
                 self._classify_builtin_write(expr, mutated_argument(expr), env)
 
@@ -7845,13 +7864,13 @@ class TypeChecker(ExhaustivenessMixin):
             return impl_func_type.return_type
 
         if identifier_func is not None and self._reject_ambiguous_import_use(
-            identifier_func.name, env, expr.location
+            identifier_func.name, callee_env, expr.location
         ):
             return _ANY_TYPE
 
         if (
             identifier_func is not None
-            and env.lookup(identifier_func.name) is None
+            and callee_env.lookup(identifier_func.name) is None
             and identifier_func.name not in self._target_rejected
         ):
             name = identifier_func.name
@@ -7906,7 +7925,7 @@ class TypeChecker(ExhaustivenessMixin):
             self._module_param_names,
             self.func_default_counts,
             self._module_default_counts,
-            lexical_env=env,
+            lexical_env=callee_env,
             global_env=self.global_env,
         )
         func_name_for_defaults = call_param_info.default_lookup_name
@@ -8201,18 +8220,18 @@ class TypeChecker(ExhaustivenessMixin):
                 return None
 
         method_name = callee.field_name
-        chosen = self._method_target(method_name, receiver_type, env)
+        chosen = self._method_target(method_name, receiver_type)
         if (
             chosen == "map_get"
             and len(expr.arguments) == 2
-            and self._identifier_resolves_to_builtin("map_get_or", env)
+            and self._identifier_resolves_to_builtin("map_get_or", self.global_env)
         ):
             # `m.get(key, default)`: the value, or the default, as Python's
             # dict.get; `m.get(key)` stays an Option.
             chosen = "map_get_or"
         if chosen is None:
             if not callee._method_error_reported:
-                candidates = self._method_names_for(receiver_type, env)
+                candidates = self._method_names_for(receiver_type)
                 name_location = callee.name_location or callee.location
                 hint, fixes = _rename_fixes(
                     method_name, candidates, callee.name_location
@@ -8251,12 +8270,25 @@ class TypeChecker(ExhaustivenessMixin):
         receiver_param = self._first_param_name(chosen)
         named = any(arg.name is not None for arg in expr.arguments)
         expr._method_call = method_name
-        expr.function = Identifier(name=chosen, location=callee.location)
+        expr.function = self._global_callee(chosen, callee.location)
         expr.arguments = [
             CallArg(name=receiver_param if named else None, value=target),
             *expr.arguments,
         ]
         return self._check_function_call(expr, env)
+
+    @staticmethod
+    def _global_callee(name: str, location: SourceLocation) -> Identifier:
+        """The callee of a call resolved to top-level function or builtin *name*."""
+        callee = Identifier(name=name, location=location)
+        callee._global_callee = True
+        return callee
+
+    def _name_env(self, expr: Expression, env: TypeEnv) -> TypeEnv:
+        """The environment the name *expr* is looked up in, from scope *env*."""
+        if isinstance(expr, Identifier) and expr._global_callee:
+            return self.global_env
+        return env
 
     def _overload_target(
         self, expr: FunctionCall, first_type: Type, env: TypeEnv
@@ -8282,12 +8314,12 @@ class TypeChecker(ExhaustivenessMixin):
             scope = scope.parent
         if scope is not self.global_env:
             return None  # a local binding is not overloaded
-        chosen = self._method_target(name, first_type, env)
+        chosen = self._method_target(name, first_type)
         if chosen is None or chosen == name:
             return None
         # Only a function that takes as many arguments as the call writes:
         # `max(xs)` is `xs.max()`, but `max(xs, 2, 3)` stays a call of `max`.
-        chosen_type = env.lookup(chosen)
+        chosen_type = self.global_env.lookup(chosen)
         if not (
             isinstance(chosen_type, FuncType)
             and len(chosen_type.param_types) == len(expr.arguments)
@@ -8299,19 +8331,19 @@ class TypeChecker(ExhaustivenessMixin):
         self, expr: FunctionCall, target: str, env: TypeEnv
     ) -> Type:
         """Check *expr* again as a call of *target* (see ``_overload_target``)."""
-        expr.function = Identifier(name=target, location=expr.function.location)
+        expr.function = self._global_callee(target, expr.function.location)
         return self._check_function_call(expr, env)
 
-    def _method_target(
-        self, method_name: str, receiver_type: Type, env: TypeEnv
-    ) -> str | None:
+    def _method_target(self, method_name: str, receiver_type: Type) -> str | None:
         """Choose the function a method call on *receiver_type* calls.
 
         In order: a trait method implemented for the receiver, a function the
         program defines or imports whose first parameter accepts it, the
         receiver type's own builtin (`option_map` for an Option), and any
-        other builtin whose first parameter accepts it.
+        other builtin whose first parameter accepts it. A local variable of
+        the name is never chosen, and hides none of these (spec 7.5.1).
         """
+        env = self.global_env
         if method_name in self.trait_methods and self._receiver_implements(
             method_name, receiver_type
         ):
@@ -8367,12 +8399,8 @@ class TypeChecker(ExhaustivenessMixin):
                 if receiver_type.has_bound(trait_name):
                     return True
                 continue
-            if isinstance(receiver_type, UserType):
-                type_name = self._constructor_to_type.get(
-                    receiver_type.name, receiver_type.name
-                )
-                if (trait_name, type_name) in self.impl_registry:
-                    return True
+            if self._impl_for(trait_name, receiver_type) is not None:
+                return True
         return False
 
     def _first_param_accepts(self, func_type: Type | None, receiver_type: Type) -> bool:
@@ -8391,17 +8419,17 @@ class TypeChecker(ExhaustivenessMixin):
             names = builtin[1] if builtin is not None else None
         return names[0] if names else None
 
-    def _method_names_for(self, receiver_type: Type, env: TypeEnv) -> list[str]:
+    def _method_names_for(self, receiver_type: Type) -> list[str]:
         """Method names a call on *receiver_type* could use, for suggestions."""
         names: set[str] = set()
         prefix = _METHOD_PREFIXES.get(type(receiver_type))
         for name in self.builtin_types:
             if prefix is not None and name.startswith(prefix + "_"):
                 names.add(name[len(prefix) + 1 :])
-            elif self._first_param_accepts(env.lookup(name), receiver_type):
+            elif self._first_param_accepts(self.global_env.lookup(name), receiver_type):
                 names.add(name)
         for name in self._user_defined_names:
-            if self._first_param_accepts(env.lookup(name), receiver_type):
+            if self._first_param_accepts(self.global_env.lookup(name), receiver_type):
                 names.add(name)
         for method_name in self.trait_methods:
             if self._receiver_implements(method_name, receiver_type):
@@ -8658,7 +8686,7 @@ class TypeChecker(ExhaustivenessMixin):
         elif (
             not hint
             and expr.field_name not in known_fields
-            and self._method_target(expr.field_name, target_type, env) is not None
+            and self._method_target(expr.field_name, target_type) is not None
         ):
             # `xs.length` (JavaScript, Java): a method is called with ().
             hint = f" '{expr.field_name}' is a method: call it with ()"
@@ -8680,7 +8708,7 @@ class TypeChecker(ExhaustivenessMixin):
                 (
                     name
                     for name in _FOREIGN_NAMES.get(expr.field_name, ())
-                    if self._method_target(name, target_type, env) is not None
+                    if self._method_target(name, target_type) is not None
                 ),
                 None,
             )

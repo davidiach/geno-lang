@@ -150,8 +150,8 @@ class Analysis:
                 for field_name, field_type in next(iter(info.variants.values())):
                     entries.append((field_name, str(field_type), None))
         numeric = isinstance(receiver, (IntType, FloatType))
-        for method in checker._method_names_for(receiver, env):
-            target = checker._method_target(method, receiver, env)
+        for method in checker._method_names_for(receiver):
+            target = checker._method_target(method, receiver)
             function_type = env.lookup(target) if target else None
             if not isinstance(function_type, FuncType):
                 continue
@@ -167,7 +167,7 @@ class Analysis:
         """Label and parameters of ``receiver.method(...)``, receiver left out."""
         checker = self.checker
         env = checker.global_env
-        target = checker._method_target(method, receiver, env)
+        target = checker._method_target(method, receiver)
         function_type = env.lookup(target) if target else None
         if target is None or not isinstance(function_type, FuncType):
             return None
