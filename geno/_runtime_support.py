@@ -2104,6 +2104,11 @@ class _GenoFString:
         return self.finish()
 
 
+async def _awaited(value: Any) -> Any:
+    """*value*, for compiled code that needs an ``await`` around it."""
+    return value
+
+
 # =============================================================================
 # Contract Failures
 # =============================================================================

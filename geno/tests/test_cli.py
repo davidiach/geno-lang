@@ -2982,7 +2982,9 @@ class TestOutputPaths:
 
         assert _exit_status(["build", "Main.geno", "-o", output]) == 1
         error = capsys.readouterr().err
-        assert error.startswith(f"Error: cannot create output directory {output}: ")
+        assert error.startswith(
+            f"Error: cannot create output directory {Path(output)}: "
+        )
 
 
 class TestUnreadableSource:
@@ -3078,17 +3080,23 @@ class TestRewriteDiffs:
         assert not _exit_status([command, "--diff", "a.geno"])
         patch = capsys.readouterr().out
         assert not _exit_status([command, "a.geno"])
-        rewritten = path.read_text(encoding="utf-8").replace("\n", newline)
+        rewritten = path.read_bytes()
+        assert rewritten.count(b"\r\n") == (
+            rewritten.count(b"\n") if newline == "\r\n" else 0
+        )
 
         path.write_bytes((newline.join(lines) + ending).encode())
         applied = subprocess.run(
-            ["git", "apply", "-p0", "--whitespace=nowarn", "-"],
+            [
+                *["git", "-c", "core.autocrlf=false"],
+                *["apply", "-p0", "--whitespace=nowarn", "-"],
+            ],
             input=patch.encode(),
             capture_output=True,
             timeout=30,
         )
         assert applied.returncode == 0, applied.stderr
-        assert path.read_bytes().decode() == rewritten
+        assert path.read_bytes() == rewritten
 
 
 class TestStartupMistakes:

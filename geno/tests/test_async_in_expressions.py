@@ -63,6 +63,21 @@ end func
         id="comprehension_parts",
     ),
     pytest.param(
+        # Python 3.10 rejects an async comprehension in one that is not.
+        """async func g(x: Int) -> Int
+    return x + 1
+end func
+func main() -> Unit
+    let ys = [1, 2]
+    print([[[await g(x + y + z) for x in [0, 1]] for y in ys] for z in ys])
+    print([y for y in ys if [await g(x) for x in [y]].contains(3)])
+    print([y in [z for z in [1, 3] if (await g(z)) > 2] for y in ys])
+end func
+""",
+        "[[[3, 4], [4, 5]], [[4, 5], [5, 6]]]\n[2]\n[false, false]\n",
+        id="nested_comprehensions",
+    ),
+    pytest.param(
         """async func g(x: Int) -> Int
     return x + 1
 end func

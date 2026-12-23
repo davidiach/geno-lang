@@ -371,6 +371,16 @@ _PYTHON_PROJECT_RESERVED_NAMES = (
 ) | _PYTHON_EMITTED_HOST_INTRINSIC_NAMES
 
 
+def _expose_await(comprehension: str) -> str:
+    """Await in the expression around a comprehension that awaits.
+
+    Python 3.10 does not infer from an inner comprehension that the one around
+    it is asynchronous too, and rejects the pair; an await outside the inner
+    one marks both.
+    """
+    return f"(await _awaited({comprehension}))"
+
+
 def is_python_dunder_name(name: str) -> bool:
     """Report whether *name* has the ``__x__`` form Python keeps for itself.
 
@@ -3248,7 +3258,10 @@ class Compiler(BaseCompiler, ASTVisitor):
                 if expr.condition is not None
                 else ""
             )
-        return f"_check_collection_size([{elem} for {var} in {iterable}{condition}])"
+        result = f"_check_collection_size([{elem} for {var} in {iterable}{condition}])"
+        if _awaits_directly([expr.element_expr, expr.condition]):
+            return _expose_await(result)
+        return result
 
     def _compile_map_literal(self, expr: MapLiteral) -> str:
         pairs = ", ".join(
@@ -4175,10 +4188,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             + f",)[-1] for {builder} in (_GenoFString(),)][0]"
         )
         if is_async:
-            # Python 3.10 does not infer an outer comprehension is async from
-            # an async inner comprehension alone. Expose an await in this
-            # expression so surrounding comprehension bodies/filters are also
-            # compiled as async, just as with the original interpolation.
+            # As _expose_await does for the other async comprehensions.
             return f"(await ({result}).finish_async())"
         return result
 
