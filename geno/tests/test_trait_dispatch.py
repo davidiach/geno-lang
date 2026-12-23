@@ -857,3 +857,42 @@ def test_a_parameter_with_the_same_bound_passes_to_an_imported_function() -> Non
     }
     outputs = _outputs(program)
     assert outputs == dict.fromkeys(outputs, "7\n")
+
+
+GENERIC_TARGET = """type Stack[T] = Stack(items: List[T])
+trait Container
+    func size({trait_param}) -> Int
+end trait
+impl Container for Stack
+    func size({impl_param}) -> Int
+        example Stack([1]) -> 1
+        return s.items.length()
+    end func
+end impl
+func main() -> Unit
+    print(size(Stack([1, 2])))
+    print(Stack([1]).size())
+end func
+"""
+
+
+@pytest.mark.parametrize(
+    "impl_param", ["self", "s: Stack", "s: Stack[Int]", "s: Self", "s: Int"]
+)
+def test_a_trait_with_self_cannot_be_implemented_for_a_generic_type(
+    impl_param: str,
+) -> None:
+    source = GENERIC_TARGET.format(trait_param="self", impl_param=impl_param)
+    (error,) = check(source).diagnostics
+    assert error.message.startswith(
+        "Trait 'Container' cannot be implemented for 'Stack', a generic type: "
+        "method 'size' uses Self"
+    )
+    assert "as in func size[T](self: Stack[T])" in error.message
+    assert error.location is not None and error.location.line == 5
+
+
+def test_a_trait_of_one_instance_is_implemented_for_a_generic_type() -> None:
+    param = "s: Stack[Int]"
+    outputs = _outputs(GENERIC_TARGET.format(trait_param=param, impl_param=param))
+    assert outputs == dict.fromkeys(outputs, "2\n1\n")

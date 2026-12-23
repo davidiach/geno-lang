@@ -3938,6 +3938,32 @@ class TypeChecker(ExhaustivenessMixin):
             t, lambda child: TypeChecker._substitute_trait_self(child, replacement)
         )
 
+    def _reject_self_of_generic_type(
+        self, defn: ImplDef, trait_def: TraitDef, self_type: UserType
+    ) -> None:
+        """Stop at an impl for a generic type whose trait uses ``Self``.
+
+        ``Self`` would be ``Stack``, which is no type without its arguments, so
+        no way to write the method's types could be right.
+        """
+        type_params = ", ".join(self.type_defs[defn.target_type].type_params)
+        if not type_params:
+            return
+        for sig in trait_def.methods:
+            with self._allow_trait_self_type():
+                types = [self._resolve_type(param.param_type) for param in sig.params]
+                types.append(self._resolve_type(sig.return_type))
+            if any(self._substitute_trait_self(t, self_type) != t for t in types):
+                raise TypeError(
+                    f"Trait '{defn.trait_name}' cannot be implemented for "
+                    f"'{defn.target_type}', a generic type: method '{sig.name}' uses "
+                    f"Self, and an impl cannot say which {defn.target_type}"
+                    f"[{type_params}] that is. Write a generic function instead, as in "
+                    f"func {sig.name}[{type_params}]"
+                    f"(self: {defn.target_type}[{type_params}])",
+                    defn._target_location or defn.location,
+                )
+
     def _check_impl_def(self, defn: ImplDef) -> None:
         """Verify and register an impl block."""
         # Verify trait exists
@@ -3992,6 +4018,7 @@ class TypeChecker(ExhaustivenessMixin):
             definition_scope=self.type_defs[defn.target_type].json_constructor_scope,
         )
 
+        self._reject_self_of_generic_type(defn, trait_def, impl_self_type)
         self._validate_impl_method_names(defn)
 
         # Build a map of implemented method names to their FunctionDef nodes;
