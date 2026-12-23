@@ -8743,6 +8743,9 @@ class TypeChecker(ExhaustivenessMixin):
             and callee_env.lookup(identifier_func.name) is None
             and identifier_func.name not in self._target_rejected
         ):
+            if identifier_func is self._stage_checked:
+                # Say what a stage without named arguments is told.
+                return self._check_expression(func_expr, env)
             name = identifier_func.name
             fixes: tuple[Fix, ...] = ()
             hint = (
@@ -10067,7 +10070,11 @@ class TypeChecker(ExhaustivenessMixin):
         self._stage_checked = stage.function
         placeholders = [isinstance(arg, PlaceholderExpr) for arg in stage.arguments]
         self._stage_receiver = (
-            current_type if not any(placeholders) or placeholders[0] else _ANY_TYPE
+            current_type
+            if not any(placeholders)
+            # `_` with a name can be any parameter, wherever it is written.
+            or (placeholders[0] and not (stage.argument_names or [None])[0])
+            else _ANY_TYPE
         )
         if stage.argument_names is None:
             checked_as, stage._call = stage._call, None

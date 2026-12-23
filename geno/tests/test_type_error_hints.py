@@ -537,6 +537,14 @@ def test_a_constructor_used_as_a_function_is_not_called_unknown(
             'ages |> map_contains_key("ann")',
         ),
         ("[1, 2] |> lenght", "Did you mean 'length'?", "[1, 2] |> length"),
+        (
+            'ages |> has(key: "ann")',
+            "Did you mean 'map_contains_key'?",
+            'ages |> map_contains_key(key: "ann")',
+        ),
+        ('ages |> get(key: "ann")', "or name its function here: map_get", None),
+        ("0 |> get(list: [1, 2], index: _)", "Undefined variable: get", None),
+        ('"ann" |> has(key: _, map: ages)', "Undefined variable: has", None),
     ],
 )
 def test_an_unknown_pipeline_stage_is_renamed_to_what_the_value_has(
