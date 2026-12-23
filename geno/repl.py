@@ -438,6 +438,8 @@ class REPL:
             if word == "lbracket":
                 brackets += 1
             elif word == "rbracket":
+                if blocks and brackets == blocks[-1][1]:
+                    return False  # No later `end` can close that block.
                 brackets = max(0, brackets - 1)
             if closing_keyword:
                 closing_keyword = False
