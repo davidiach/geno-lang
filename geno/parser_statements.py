@@ -46,7 +46,7 @@ from .ast_nodes import (
     WildcardPattern,
 )
 from .diagnostics import ErrorCode, Fix, TextEdit, replace_fix
-from .parser_base import REMOVED_TRY, ParseError, ParserBase
+from .parser_base import _VALUE_STARTS, REMOVED_TRY, ParseError, ParserBase
 from .tokens import SourceLocation, Token, TokenType
 
 # A value written as one token: `print x` becomes `print(x)`.
@@ -56,6 +56,7 @@ _ONE_WORD_VALUES = frozenset(
         TokenType.TYPE_IDENTIFIER,
         TokenType.INTEGER,
         TokenType.FLOAT,
+        TokenType.STRING,
         TokenType.TRUE,
         TokenType.FALSE,
     }
@@ -101,12 +102,9 @@ class StatementParserMixin(ParserBase):
             following.location.line == value.location.line
         ):
             return ()
-        if value.type is TokenType.STRING:
-            end = self._token_source_end(value)
-        elif value.type in _ONE_WORD_VALUES:
-            end = self._word_end(value)
-        else:
+        if value.type not in _ONE_WORD_VALUES:
             return ()
+        end = self._token_source_end(value)
         name_end = self._token_end(name)
         if end is None or name_end.column >= value.location.column:
             return ()
@@ -126,20 +124,6 @@ class StatementParserMixin(ParserBase):
             ),
         )
 
-    def _word_end(self, token: Token) -> SourceLocation | None:
-        """Where a name or number token's text ends in the source."""
-        lines = self._source_lines
-        location = token.location
-        if lines is None or not 0 < location.line <= len(lines):
-            return None
-        text = lines[location.line - 1]
-        index = location.column - 1
-        while index < len(text) and (text[index].isalnum() or text[index] in "._"):
-            index += 1
-        if index == location.column - 1:
-            return None
-        return SourceLocation(location.line, index + 1, location.filename)
-
     def _reject_second_statement_on_line(self, start: int) -> None:
         """Report a statement that starts on the line where the last one ended.
 
@@ -153,8 +137,7 @@ class StatementParserMixin(ParserBase):
         current = self._current()
         if current.location.line != previous.location.line:
             return
-        if current.type is TokenType.SEMICOLON:
-            return  # `_reject_semicolon` names it.
+        self._reject_semicolon(own_line=True)
         if current.type is TokenType.IDENTIFIER and current.value == "as":
             # `x as Float` (Rust, TypeScript, Kotlin).
             raise ParseError(
@@ -181,28 +164,44 @@ class StatementParserMixin(ParserBase):
             ErrorCode.PARSE_INVALID_SYNTAX,
         )
 
+    def _reject_elif(self) -> None:
+        """``elif c:`` (Python), ``elsif c then`` (Ruby): Geno writes ``else if``.
+
+        A variable or function may have the name: a condition starts with a
+        token that cannot continue it, or ends with ``then`` or ``:``.
+        """
+        current = self._current()
+        if current.type is not TokenType.IDENTIFIER or current.value not in (
+            "elif",
+            "elsif",
+            "elseif",
+        ):
+            return
+        following = self._peek(1)
+        if following.location.line != current.location.line:
+            return
+        starts_condition = following.type in _VALUE_STARTS or (
+            following.type is TokenType.NOT and self._peek(2).type is not TokenType.IN
+        )
+        if not starts_condition:
+            # Stop at an `if`, whose `then` it would be.
+            marker = self._line_reaches(
+                1, (TokenType.THEN, TokenType.COLON, TokenType.IF)
+            )
+            if marker is None or marker.type is TokenType.IF:
+                return
+        raise ParseError(
+            f"Geno writes 'else if', not '{current.value}'",
+            current.location,
+            ErrorCode.PARSE_INVALID_SYNTAX,
+            (replace_fix(current.location, current.value, "else if"),),
+        )
+
     def _parse_statement(self) -> Statement:
         """Parse a single statement."""
         self._reject_semicolon()
         self._reject_foreign_statement_keyword()
-        current = self._current()
-        if (
-            current.type is TokenType.IDENTIFIER
-            and current.value in ("elif", "elsif", "elseif")
-            and self._peek(1).type
-            not in (
-                TokenType.ASSIGN,
-                TokenType.LPAREN,
-                TokenType.DOT,
-                TokenType.LBRACKET,
-            )
-        ):
-            raise ParseError(
-                f"Geno writes 'else if', not '{current.value}'",
-                current.location,
-                ErrorCode.PARSE_INVALID_SYNTAX,
-                (replace_fix(current.location, current.value, "else if"),),
-            )
+        self._reject_elif()
         if self._check(TokenType.LET):
             return self._parse_let_statement()
         elif self._check(TokenType.VAR):
@@ -216,6 +215,7 @@ class StatementParserMixin(ParserBase):
                     f"Statement nesting too deep (>{self.MAX_NESTING_DEPTH})",
                     self._current().location,
                 )
+            self._open_blocks.append(self.pos)
             try:
                 if self._check(TokenType.IF):
                     return self._parse_if_statement()
@@ -227,6 +227,7 @@ class StatementParserMixin(ParserBase):
                     return self._parse_match_statement()
             finally:
                 self._nesting_depth -= 1
+                self._open_blocks.pop()
         elif self._check(TokenType.TRY, TokenType.CATCH):
             raise self._error(REMOVED_TRY, ErrorCode.PARSE_REMOVED_SYNTAX)
         elif self._check(TokenType.RETURN):
@@ -487,7 +488,7 @@ class StatementParserMixin(ParserBase):
                 else_body = self._parse_statement_list()
 
         if consume_end:
-            self._expect_end(TokenType.IF)
+            self._expect_end(TokenType.IF, self._open_blocks[-1])
 
             label = None
             if self._check(TokenType.STRING):
@@ -534,7 +535,7 @@ class StatementParserMixin(ParserBase):
         condition = self._parse_expression()
         self._expect(TokenType.DO)
         body = self._parse_statement_list()
-        self._expect_end(TokenType.WHILE)
+        self._expect_end(TokenType.WHILE, self._open_blocks[-1])
 
         label = None
         if self._check(TokenType.STRING):
@@ -558,7 +559,7 @@ class StatementParserMixin(ParserBase):
         iterable = self._parse_expression()
         self._expect(TokenType.DO)
         body = self._parse_statement_list()
-        self._expect_end(TokenType.FOR)
+        self._expect_end(TokenType.FOR, self._open_blocks[-1])
         if pattern is not None:
             body = self._unpack_loop_body(variable, pattern, body)
 
@@ -602,7 +603,7 @@ class StatementParserMixin(ParserBase):
                 "Match must have at least one arm (each arm starts with '|')"
             )
 
-        self._expect_end(TokenType.MATCH)
+        self._expect_end(TokenType.MATCH, self._open_blocks[-1])
 
         label = None
         if self._check(TokenType.STRING):

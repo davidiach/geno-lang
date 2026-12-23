@@ -1372,15 +1372,11 @@ class Parser(
         )
 
     def _empty_panic_message(self, panics: Token, message: Token) -> ParseError:
-        """E202 for `panics ""`, with a fix that deletes the string.
-
-        The string is the last code on its line (anything after it is E201),
-        so it ends where the line's code does.
-        """
+        """E202 for `panics ""`, with a fix that deletes the string."""
         start = panics.location
-        line_end = self._line_end(message.location.line)
+        end = self._token_source_end(message)
         fixes: tuple[Fix, ...] = ()
-        if line_end is not None and line_end.line == start.line:
+        if end is not None and end.line == start.line:
             fixes = (
                 Fix(
                     "Remove the empty message",
@@ -1388,8 +1384,8 @@ class Parser(
                         TextEdit(
                             start.line,
                             start.column + len("panics"),
-                            line_end.line,
-                            line_end.column,
+                            end.line,
+                            end.column,
                             "",
                         ),
                     ),

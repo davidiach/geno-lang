@@ -180,6 +180,95 @@ def test_a_declaration_habit_gets_a_hint(declaration: str, message: str, title) 
     assert fixed.check.ok, [d.message for d in fixed.check.diagnostics]
 
 
+@pytest.mark.parametrize(
+    ("body", "fixed"),
+    [
+        # The bound keeps its grouping when `+ 1` is added to it.
+        (
+            "for i in 0..=x & 3 do\n        print(i)\n    end for",
+            "for i in range(0, (x & 3) + 1) do\n        print(i)\n    end for",
+        ),
+        (
+            "for i in 0..=x - 1 do\n        print(i)\n    end for",
+            "for i in range(0, x - 1 + 1) do\n        print(i)\n    end for",
+        ),
+        # The whole message goes inside panic(...).
+        (
+            'if x < 0 then\n        raise "bad " + to_string(x) // why\n    end if',
+            'if x < 0 then\n        panic("bad " + to_string(x)) // why\n    end if',
+        ),
+        (
+            'if x < 0 then raise "bad" + f"{x}" end if',
+            'if x < 0 then panic("bad" + f"{x}") end if',
+        ),
+        # `not` binds more loosely than `==`, and needs spaces around it.
+        ("print(true == !xs.is_empty())", "print(true == (not xs.is_empty()))"),
+        ("let a = x>1&&x<3||x==2", "let a = x>1 and x<3 or x==2"),
+        (
+            "if!xs.is_empty() then\n        print(1)\n    end if",
+            "if not xs.is_empty() then\n        print(1)\n    end if",
+        ),
+        ("print!(x)", "print(x)"),
+        ("let f = || x\n    print(f())", "let f = fn() -> x\n    print(f())"),
+        ("let f = ||x\n    print(f())", "let f = fn() -> x\n    print(f())"),
+        ("print 1e-5", "print(1e-5)"),
+        ("print 1.5E+3 // c", "print(1.5E+3) // c"),
+        # A statement after `;` moves to a line of its own.
+        (
+            "let a = 1; let b = 2;  print(a + b); // c",
+            "let a = 1\n    let b = 2\n    print(a + b) // c",
+        ),
+        (
+            "let f = fn(y: Int) do print(y); return y end fn\n    print(f(1))",
+            "let f = fn(y: Int) do print(y) return y end fn\n    print(f(1))",
+        ),
+        ("if x > 0 then print(x); end if", "if x > 0 then print(x) end if"),
+        (
+            "match (x, x) with\n        case (1, y) => print(y)\n"
+            "        case _ => print(2)\n    end match",
+            "match (x, x) with\n        | (1, y) -> print(y)\n"
+            "        | _ -> print(2)\n    end match",
+        ),
+        (
+            "match x:\n        case 1:\n            print(1)\n"
+            "        case _: print(2)\n    end match",
+            "match x with\n        | 1 ->\n            print(1)\n"
+            "        | _ -> print(2)\n    end match",
+        ),
+        (
+            "if (x == 1) then\n        print(1)\n    elif (x == 2):\n"
+            "        print(2)\n    end if",
+            "if (x == 1) then\n        print(1)\n    else if (x == 2) then\n"
+            "        print(2)\n    end if",
+        ),
+    ],
+)
+def test_a_fix_reads_the_code_around_it(body: str, fixed: str) -> None:
+    result = geno.fix(_program(body))
+    assert result.source == _program(fixed)
+    assert result.check.ok, [d.message for d in result.check.diagnostics]
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ("for i in 0..x step 2 do\n        print(i)\n    end for", "range operator"),
+        ('raise "bad %d" % x', "Geno has no 'raise'"),
+        ('raise "bad" from x', "Geno has no 'raise'"),
+        ("print(x!)", "no '!' after a name or a value"),
+        ("print(true == !xs.contains(1))", "as in a == (not b)"),
+        ("let f = || { x }", "fn() -> body, not || body"),
+        # Without the `;` these would be `x(1, 2)` and `x - 1`.
+        ("let a = x; (1, 2)", "'(' continues the statement before it"),
+        ("let a = x;\n    -1", "'-' continues the statement before it"),
+    ],
+)
+def test_no_fix_is_offered_where_it_would_be_wrong(body: str, message: str) -> None:
+    diagnostic = _first(_program(body))
+    assert message in diagnostic.message
+    assert diagnostic.fixes == ()
+
+
 def test_struct_and_enum_fixes_write_geno_types() -> None:
     fixed = geno.fix(
         "struct Point { x: Int, y: Int }\n"
@@ -214,6 +303,45 @@ def test_a_valid_propagation_is_not_read_as_a_ternary() -> None:
         "    return Some(y + z - 1)\n"
         "end func\n"
     )
+    assert result.ok, [d.message for d in result.diagnostics]
+
+
+def test_two_propagations_on_a_lambda_line_are_not_a_ternary() -> None:
+    result = geno.check(
+        "func f(x: Int) -> Option[Int]\n"
+        "    example 1 -> Some(1)\n"
+        "    let k = fn() do f(x)? f(x)? let y: Int = f(x)? return Some(y) end fn\n"
+        "    return Some(1)\n"
+        "end func\n"
+    )
+    assert result.ok, [d.message for d in result.diagnostics]
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["x > 0 ? 1 : 2", "x > 0 ? x > 1 ? 1 : 2 : 3", "x > 0\n        ? 1\n        : 2"],
+)
+def test_a_ternary_is_named_however_it_is_laid_out(value: str) -> None:
+    diagnostic = _first(_program(f"let y = {value}"))
+    assert "no '? :' operator" in diagnostic.message
+
+
+@pytest.mark.parametrize("name", ["case", "elif", "elsif"])
+def test_a_variable_named_like_a_keyword_can_start_a_statement(name: str) -> None:
+    source = (
+        "func main() -> Unit\n"
+        f"    var {name} = 1\n"
+        f"    {name} += 1\n"
+        f"    {name} |> print\n"
+        f"    {name}\n"
+        f"    let k = fn() do {name} let y: Int = 2 return y end fn\n"
+        f"    match {name} with\n"
+        f"        | 1 -> {name} |> print | 2 -> print(k())\n"
+        "        | _ -> print(0)\n"
+        "    end match\n"
+        "end func\n"
+    )
+    result = geno.check(source)
     assert result.ok, [d.message for d in result.diagnostics]
 
 
@@ -341,6 +469,36 @@ def test_braced_blocks_are_rewritten_to_end_keywords() -> None:
 
 
 @pytest.mark.parametrize(
+    ("written", "fixed"),
+    [
+        (
+            "    if x > 0 {\n        return 1\n    }\n    else {\n        return 2\n    }\n",
+            "    if x > 0 then\n        return 1\n    else\n        return 2\n    end if\n",
+        ),
+        (
+            "    if x > 0\n    {\n        return 1\n    }\n    else\n    {\n"
+            "        return 2\n    }\n",
+            "    if x > 0\n    then\n        return 1\n    else\n        return 2\n"
+            "    end if\n",
+        ),
+        (
+            "    if x > 0 {\n        return 1\n    } // a\n    else /* b */ {\n"
+            "        return 2\n    }\n",
+            "    if x > 0 then\n        return 1\n     // a\n    else /* b */ \n"
+            "        return 2\n    end if\n",
+        ),
+    ],
+)
+def test_braces_around_else_convert_wherever_the_line_breaks(
+    written: str, fixed: str
+) -> None:
+    head = "func f(x: Int) -> Int\n    example 1 -> 1\n"
+    result = geno.fix(f"{head}{written}end func\n")
+    assert result.source == f"{head}{fixed}end func\n"
+    assert result.check.ok, [d.message for d in result.check.diagnostics]
+
+
+@pytest.mark.parametrize(
     ("body", "message", "title"),
     [
         (
@@ -425,6 +583,12 @@ _USES_SQRT = "\nfunc main() -> Unit\n    print(sqrt(4.0))\nend func\n"
             "import Math (sqrt, abs)",
             "import Math (sqrt, abs)",
         ),
+        (
+            "from math import sqrt as root, abs"
+            + _USES_SQRT.replace("sqrt(4.0)", "root(4.0)"),
+            "import Math (sqrt as root, abs)",
+            "import Math (sqrt as root, abs)",
+        ),
         ("import Math.sqrt" + _USES_SQRT, "import Math (sqrt)", "import Math (sqrt)"),
         (
             "import Math.*\nfunc main() -> Unit\n    print(Math.sqrt(4.0))\nend func\n",
@@ -461,6 +625,23 @@ def test_module_and_signature_habits_are_fixed(
     result = geno.fix(source)
     assert result.check.ok, [d.message for d in result.check.diagnostics]
     assert result.source.splitlines()[0] == first_line
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "from Math import sqrt as Root",
+        "from Math import sqrt abs",
+        "from Math import (sqrt, abs)",
+        "use Math::sqrt;",
+    ],
+)
+def test_an_import_with_no_certain_rewrite_is_one_error_without_a_fix(
+    line: str,
+) -> None:
+    diagnostics = geno.check(line + _USES_SQRT).diagnostics
+    assert len(diagnostics) == 1
+    assert diagnostics[0].fixes == ()
 
 
 @pytest.mark.parametrize(

@@ -302,6 +302,111 @@ _FOREIGN_OPERATORS = {
 }
 
 
+# Tokens a value can end with; after any other token an operand is expected.
+_VALUE_ENDS = frozenset(
+    {
+        TokenType.IDENTIFIER,
+        TokenType.TYPE_IDENTIFIER,
+        TokenType.INTEGER,
+        TokenType.FLOAT,
+        TokenType.STRING,
+        TokenType.FSTRING,
+        TokenType.TRUE,
+        TokenType.FALSE,
+        TokenType.RPAREN,
+        TokenType.RBRACKET,
+        TokenType.RBRACE,
+        TokenType.QUESTION,
+    }
+)
+
+# Operators whose operand cannot start with `not` or be a lambda.
+_TIGHT_OPERATORS = frozenset(
+    {
+        TokenType.EQ,
+        TokenType.NEQ,
+        TokenType.LT,
+        TokenType.GT,
+        TokenType.LTE,
+        TokenType.GTE,
+        TokenType.IN,
+        TokenType.CARET,
+        TokenType.AMPERSAND,
+        TokenType.LSHIFT,
+        TokenType.RSHIFT,
+        TokenType.PLUS,
+        TokenType.MINUS,
+        TokenType.STAR,
+        TokenType.SLASH,
+        TokenType.PERCENT,
+        TokenType.DOUBLESTAR,
+        TokenType.TILDE,
+        TokenType.PIPE,
+    }
+)
+
+# `!` and its operand, when that is a name with fields and calls without
+# arguments, `!xs.is_empty()`, and no other postfix follows it.
+_SIMPLE_OPERAND_RE = re.compile(
+    r"![ \t]*([A-Za-z_]\w*(?:\(\))?(?:\.[A-Za-z_]\w*(?:\(\))?)*)(?!\w|\s*[(\[.?])"
+)
+
+
+def _foreign_operator_error(
+    source: str,
+    pos: int,
+    location: SourceLocation,
+    foreign: tuple[str, str],
+    tokens: list[Token],
+) -> LexerError:
+    """``&&``, ``||``, ``!``, ``=>`` or ``#`` at ``pos``, after ``tokens``.
+
+    What stands before a logical operator decides what it means: ``a || b`` is
+    ``or``, but ``f(|| b)`` is a Rust closure and ``println!(x)`` a macro call.
+    """
+    written, word = foreign
+    message = f"Geno writes '{word.strip()}', not '{written}'"
+    title = f"Change '{written}' to '{word.strip()}'"
+    before = source[pos - 1] if pos else " "
+    after = source[pos + len(written) : pos + len(written) + 1]
+    if word.strip().isalpha():
+        # `a&&b` needs spaces around the word, and `if!b` one before it.
+        if before.isalnum() or before == "_" or (written != "!" and before in ")]"):
+            word = " " + word
+        if written != "!" and not after.isspace():
+            word += " "
+    previous = tokens[-1].type if tokens else None
+    # `end if` and `end match` close a value too.
+    follows_value = previous in _VALUE_ENDS or (
+        len(tokens) > 1 and tokens[-2].type is TokenType.END
+    )
+    fixes: tuple[Fix, ...] = ()
+    if written == "!":
+        operand = _SIMPLE_OPERAND_RE.match(source, pos)
+        if follows_value and not before.isspace():
+            message = "Geno has no '!' after a name or a value"
+            if after == "(":
+                message += ": a call is written name(...)"
+                fixes = (replace_fix(location, "!", "", "Remove '!'"),)
+        elif previous in _TIGHT_OPERATORS:
+            message += "; after an operator it takes parentheses, as in a == (not b)"
+            if operand is not None:
+                fixes = (
+                    replace_fix(location, operand.group(), f"(not {operand.group(1)})"),
+                )
+        else:
+            fixes = (replace_fix(location, written, word, title),)
+    elif written == "||" and not follows_value:
+        message = "Geno writes a lambda as fn() -> body, not || body"
+        opens_block = source[pos + 2 :].lstrip().startswith("{")
+        if previous not in _TIGHT_OPERATORS and not opens_block:
+            text = "fn() ->" if after.isspace() else "fn() -> "
+            fixes = (replace_fix(location, written, text, "Write 'fn() ->'"),)
+    elif written != "&&" or follows_value:
+        fixes = (replace_fix(location, written, word, title),)
+    return LexerError(message, location, ErrorCode.LEX_UNEXPECTED_CHAR, fixes)
+
+
 def _foreign_quote_error(source: str, pos: int, location: SourceLocation) -> LexerError:
     """``'text'`` (Python, JavaScript) or a JavaScript backtick template.
 
@@ -799,20 +904,12 @@ class Lexer:
                 next_char = source[next_pos] if next_pos < source_len else "\0"
                 foreign = foreign_get(char + next_char) or foreign_get(char)
                 if foreign is not None:
-                    start_loc = make_location(line, column, filename)
-                    written, geno_word = foreign
-                    raise LexerError(
-                        f"Geno writes '{geno_word.strip()}', not '{written}'",
-                        start_loc,
-                        ErrorCode.LEX_UNEXPECTED_CHAR,
-                        (
-                            replace_fix(
-                                start_loc,
-                                written,
-                                geno_word,
-                                f"Change '{written}' to '{geno_word.strip()}'",
-                            ),
-                        ),
+                    raise _foreign_operator_error(
+                        source,
+                        pos,
+                        make_location(line, column, filename),
+                        foreign,
+                        tokens,
                     )
 
             token_type = single_char_get(char)
