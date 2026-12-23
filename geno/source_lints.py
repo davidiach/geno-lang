@@ -19,7 +19,8 @@ is, and only for a project's own modules.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from bisect import bisect_right
+from collections.abc import Callable, Iterator
 from typing import Any
 
 from .ast_nodes import (
@@ -35,6 +36,7 @@ from .ast_nodes import (
     ImplDef,
     LambdaExpr,
     LetStatement,
+    ModuleConstant,
     Parameter,
     Program,
     ReturnStatement,
@@ -160,6 +162,8 @@ def find_missing_fstring_prefixes(
         return []
     lines: list[str] | None = None
     diagnostics: list[Diagnostic] = []
+    # The arm of an or-pattern is in the tree once per alternative.
+    reported: set[SourceLocation] = set()
     for params, body in _function_bodies(program):
         names = {param.name for param in params}
         searched: set[int] = set()
@@ -185,7 +189,7 @@ def find_missing_fstring_prefixes(
         if not candidates or not names:
             continue
         for node in candidates:
-            if id(node) in searched:
+            if id(node) in searched or node.location in reported:
                 continue
             match = next(
                 (
@@ -199,6 +203,7 @@ def find_missing_fstring_prefixes(
                 continue
             if lines is None and source is not None:
                 lines = source.split("\n")
+            reported.add(node.location)
             diagnostics.append(
                 Diagnostic(
                     code=ErrorCode.WARN_STRING_NOT_FSTRING,
@@ -209,28 +214,34 @@ def find_missing_fstring_prefixes(
                     ),
                     severity=Severity.WARNING,
                     location=node.location,
-                    fixes=_fstring_fix(node, lines),
+                    fixes=_fstring_fix(node, lines, names),
                 )
             )
     return diagnostics
 
 
-def _fstring_fix(node: StringLiteral, lines: list[str] | None) -> tuple[Fix, ...]:
+def _fstring_fix(
+    node: StringLiteral, lines: list[str] | None, names: set[str]
+) -> tuple[Fix, ...]:
     """Insert ``f`` before the quote; drop the ``$`` of a ``${name}`` too.
 
     A JavaScript template written in double quotes (``"Hi ${name}"``) would
     print the ``$`` once it is an f-string, so each ``${`` loses its ``$``.
-    Without the source text, a string holding ``${`` gets no fix.
+    No fix for a triple-quoted string, which has no f-string form, or when a
+    ``{`` does not interpolate one of ``names``, so it may be meant as text.
     """
     location = node.location
-    if "${" not in node.value:
-        return (insert_fix("Make it an f-string", [(location, "f")]),)
-    if lines is None or not 0 < location.line <= len(lines):
+    text = _INTERPOLATION.sub(
+        lambda found: "" if found.group(1) in names else found.group(0), node.value
+    )
+    if "{" in text or lines is None or not 0 < location.line <= len(lines):
         return ()
     line = lines[location.line - 1]
     start = location.column - 1
-    if start >= len(line) or line[start] != '"':
+    if not line.startswith('"', start) or line.startswith('"""', start):
         return ()
+    if "${" not in node.value:
+        return (insert_fix("Make it an f-string", [(location, "f")]),)
     end = string_literal_end(line, start)
     edits = [
         TextEdit(location.line, location.column, location.line, location.column, "f")
@@ -316,7 +327,7 @@ def find_division_comments(source: str, filename: str) -> list[Diagnostic]:
         if not stripped_code:
             continue
         operand = last.group(1)
-        if operand in KEYWORDS or stripped_code.startswith(("end ", "else")):
+        if operand in KEYWORDS or stripped_code.startswith(("end ", "else", "@")):
             continue
         if not _DIVISOR.match(comment):
             continue
@@ -388,6 +399,7 @@ def find_unreachable_statements(program: Program) -> list[Diagnostic]:
     """W303: a statement after ``return``, ``break`` or ``continue`` in its block."""
     diagnostics: list[Diagnostic] = []
     seen: set[int] = set()
+    reported: set[SourceLocation] = set()  # as for W301
     get_fields = _public_ast_field_names
     prims = _PRIMITIVE_TYPES
     for _params, body in _function_bodies(program):
@@ -433,7 +445,11 @@ def find_unreachable_statements(program: Program) -> list[Diagnostic]:
                 if word is None:
                     continue
                 following = block[index + 1]
-                if following.location is not None:
+                if (
+                    following.location is not None
+                    and following.location not in reported
+                ):
+                    reported.add(following.location)
                     diagnostics.append(
                         Diagnostic(
                             code=ErrorCode.WARN_UNREACHABLE,
@@ -449,11 +465,54 @@ def find_unreachable_statements(program: Program) -> list[Diagnostic]:
     return diagnostics
 
 
+def _computes_on_line(program: Program) -> Callable[[int], bool]:
+    """Whether a line holds code a division could be written in.
+
+    That is a statement, a contract or a module constant: not a signature, a
+    type, an import or an example.
+    """
+    # Where each kind of code starts; it goes on until the next one does.
+    starts: list[tuple[int, bool]] = []
+
+    def function(defn: FunctionDef) -> None:
+        specs = defn.specs
+        starts.append((defn.location.line, False))
+        starts.extend((c.location.line, True) for c in specs.requires)
+        starts.extend((c.location.line, True) for c in specs.ensures)
+        starts.extend((c.location.line, False) for c in specs.examples)
+        starts.extend((stmt.location.line, True) for stmt in defn.body[:1])
+
+    for defn in program.definitions:
+        if isinstance(defn, FunctionDef):
+            function(defn)
+        elif isinstance(defn, ImplDef):
+            starts.append((defn.location.line, False))
+            for method in defn.methods:
+                function(method)
+        else:
+            starts.append((defn.location.line, isinstance(defn, ModuleConstant)))
+            if isinstance(defn, TestBlock):
+                starts.extend((stmt.location.line, True) for stmt in defn.body[:1])
+    # On one line, the last to start is what the line ends with: the body.
+    starts.sort()
+
+    def computes(line: int) -> bool:
+        index = bisect_right(starts, (line, True))
+        return index > 0 and starts[index - 1][1]
+
+    return computes
+
+
 def source_lint_warnings(program: Program, source: str | None) -> list[Diagnostic]:
     """W301, W303 and, when the source text is known, W302 for one module."""
     found = find_missing_fstring_prefixes(program, source)
     found.extend(find_unreachable_statements(program))
     if source is not None:
         filename = program.location.filename if program.location else "<unknown>"
-        found.extend(find_division_comments(source, filename))
+        divisions = find_division_comments(source, filename)
+        if divisions:
+            computes = _computes_on_line(program)
+            found.extend(
+                d for d in divisions if d.location and computes(d.location.line)
+            )
     return found

@@ -1070,18 +1070,17 @@ def _name_arguments_fix(
         not arguments
         or len(arguments) > len(param_names)
         or not all(param_names)
-        or any(arg.name is not None or arg.value.location is None for arg in arguments)
+        or any(arg.name is not None for arg in arguments)
     ):
         return ()
-    return (
-        insert_fix(
-            "Name the arguments",
-            [
-                (arg.value.location, f"{name}: ")
-                for arg, name in zip(arguments, param_names)
-            ],
-        ),
-    )
+    insertions = [
+        (arg._start, f"{name}: ")
+        for arg, name in zip(arguments, param_names)
+        if arg._start is not None
+    ]
+    if len(insertions) != len(arguments):
+        return ()
+    return (insert_fix("Name the arguments", insertions),)
 
 
 def _named_argument_example(func_name: str | None, param_names: Sequence[str]) -> str:
@@ -1494,6 +1493,10 @@ class TypeChecker(ExhaustivenessMixin):
         self._typed_json_names: list[Identifier] = []
         # The ids of the names above that are the callee of such a call.
         self._typed_json_callees: set[int] = set()
+        # The `x.name` whose `x` is being checked, for hints about what `x` is.
+        self._access_checked: FieldAccess | None = None
+        # The pipeline stage being checked: `xs.name` there is already called.
+        self._stage_checked: Expression | None = None
 
         # Trait support
         self.trait_defs: dict[str, TraitDef] = {}
@@ -6972,6 +6975,11 @@ class TypeChecker(ExhaustivenessMixin):
         names.update(self._module_exports.keys())
         return names
 
+    def _member_read_from(self, expr: Expression) -> str | None:
+        """The name read from ``expr`` when it is written before a ``.``."""
+        access = self._access_checked
+        return access.field_name if access and access.target is expr else None
+
     def _check_identifier(self, expr: Identifier, env: TypeEnv) -> Type:
         """Type check an identifier."""
         if self._reject_ambiguous_import_use(expr.name, env, expr.location):
@@ -7001,17 +7009,35 @@ class TypeChecker(ExhaustivenessMixin):
                 )
                 if env.lookup("self") is not None:
                     fixes = (replace_fix(expr.location, "this", "self"),)
-            elif (module := _capitalized_module(expr.name)) is not None:
-                message = (
-                    f"Undefined variable: {expr.name}. Standard modules are "
-                    f"capitalized: import {module}, then write {module}.name(...)"
-                )
-                fixes = (replace_fix(expr.location, expr.name, module),)
             else:
                 hint, fixes = _rename_fixes(
                     expr.name, self._env_names(env), expr.location
                 )
                 message = f"Undefined variable: {expr.name}{'.' if hint else ''}{hint}"
+                member = self._member_read_from(expr)
+                module = _capitalized_module(expr.name) if member else None
+                exported = module in _stdlib_function_modules().get(member or "", ())
+                if module is not None and (exported or not hint):
+                    # `math.sqrt(x)`; `path` alone is a variable's name.
+                    message = (
+                        f"Undefined variable: {expr.name}. Standard modules are "
+                        f"capitalized: import {module}, then write {module}.name(...)"
+                    )
+                    fixes = (
+                        (replace_fix(expr.location, expr.name, module),)
+                        if exported
+                        else ()
+                    )
+            if expr._shorthand_end is not None:
+                # `f(widths:)` means `f(widths: widths)`: the label stays.
+                fixes = tuple(
+                    insert_fix(
+                        f"Write '{expr.name}: {edit.text}'",
+                        [(expr._shorthand_end, f" {edit.text}")],
+                    )
+                    for fix in fixes
+                    for edit in fix.edits
+                )
             self._error(message, expr.location, ErrorCode.TYPE_UNDEFINED_VAR, fixes)
             return AnyType()
         self._record_captured_binding(expr.name, env)
@@ -7125,7 +7151,11 @@ class TypeChecker(ExhaustivenessMixin):
                 (replace_fix(expr.location, expr.name, lowercase),),
             )
             return BoolType()
-        if expr.name in _stdlib_module_names() and expr.location is not None:
+        if (
+            expr.name in _stdlib_module_names()
+            and expr.location is not None
+            and self._member_read_from(expr) is not None
+        ):
             # `Math.sqrt(x)` without `import Math`.
             self._error(
                 f"Unknown constructor: {expr.name}. {expr.name} is a standard "
@@ -8157,6 +8187,7 @@ class TypeChecker(ExhaustivenessMixin):
         ):
             return None
         errors_before = len(self.errors)
+        self._access_checked = callee
         receiver_type = self._check_expression(target, env)
         if len(self.errors) > errors_before:
             return _ANY_TYPE
@@ -8554,6 +8585,8 @@ class TypeChecker(ExhaustivenessMixin):
         to be safely accessible without pattern matching.
         Handles qualified module access (Foo.symbol) when target is a module.
         """
+        is_stage = expr is self._stage_checked
+        self._access_checked = expr
         target_type = self._check_expression(expr.target, env)
         if expr._method_error_reported:
             return _ANY_TYPE
@@ -8618,7 +8651,11 @@ class TypeChecker(ExhaustivenessMixin):
                 for variant_fields in info.variants.values():
                     known_fields.update(name for name, _type in variant_fields)
         hint, fixes = _rename_fixes(expr.field_name, known_fields, expr.name_location)
-        if (
+        if isinstance(target_type, AnyType) or is_stage:
+            # Nothing is known about the receiver, or the access is a pipeline
+            # stage, which is called as it stands: `()` would call it twice.
+            pass
+        elif (
             not hint
             and expr.field_name not in known_fields
             and self._method_target(expr.field_name, target_type, env) is not None
@@ -8927,6 +8964,7 @@ class TypeChecker(ExhaustivenessMixin):
         piped_value: Expression | None = expr.initial
 
         for stage in expr.stages:
+            self._stage_checked = stage.function
             func_type = self._check_expression(stage.function, env)
             if (
                 isinstance(stage.function, Identifier)

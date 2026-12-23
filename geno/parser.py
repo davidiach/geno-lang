@@ -540,7 +540,12 @@ class Parser(
     def _parse_test_body(self) -> list[Statement]:
         """Parse statements inside a test block, including assert statements."""
         statements: list[Statement] = []
+        start = self.pos
+        opener_line = self.tokens[self.pos - 1].location.line
         while not self._check(TokenType.END, TokenType.EOF):
+            if statements and self._current().location.line != opener_line:
+                self._reject_second_statement_on_line(start)
+            start = self.pos
             if self._check(TokenType.ASSERT):
                 statements.append(self._parse_assert_statement())
             else:

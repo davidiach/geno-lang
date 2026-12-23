@@ -411,7 +411,8 @@ def _foreign_quote_error(source: str, pos: int, location: SourceLocation) -> Lex
     """``'text'`` (Python, JavaScript) or a JavaScript backtick template.
 
     Geno strings use double quotes and interpolate in f-strings. The fix
-    rewrites a literal closed on the same line; its inner ``"`` are escaped.
+    rewrites a literal closed on the same line. Its text is re-escaped, and
+    the expressions it interpolates (``f'{x}'``, ``${x}``) are copied.
     """
     quote = source[pos]
     line_end = source.find("\n", pos)
@@ -422,19 +423,29 @@ def _foreign_quote_error(source: str, pos: int, location: SourceLocation) -> Lex
         close += 2 if source[close] == "\\" else 1
     closed = close < line_end
     body = source[pos + 1 : close] if closed else ""
+    text: str | None
+    prefix = ""
     if quote == "'":
         message = "Geno strings use double quotes, as in \"text\", not 'text'"
-        replacement = '"' + _escape_bare_double_quotes(body) + '"'
         title = "Use double quotes"
+        if _starts_fstring(list(source[max(0, pos - 2) : pos])):
+            text = _fstring_body(body, "{")
+        elif "\\'" in body:
+            text = None
+        else:
+            text = _escape_bare_double_quotes(body)
     else:
         message = (
             'Geno interpolates with an f-string, as in f"total: {n}", '
             "not a backtick template"
         )
-        replacement = 'f"' + _escape_bare_double_quotes(body.replace("${", "{")) + '"'
         title = "Write an f-string"
+        prefix = "f"
+        # The `f` would join the name of a tagged template.
+        tagged = pos > 0 and (source[pos - 1].isalnum() or source[pos - 1] in "_$")
+        text = None if tagged else _fstring_body(body, "${")
     fixes: tuple[Fix, ...] = ()
-    if closed and "\\'" not in body:
+    if closed and text is not None:
         fixes = (
             Fix(
                 title,
@@ -444,12 +455,47 @@ def _foreign_quote_error(source: str, pos: int, location: SourceLocation) -> Lex
                         location.column,
                         location.line,
                         location.column + (close - pos) + 1,
-                        replacement,
+                        f'{prefix}"{text}"',
                     ),
                 ),
             ),
         )
     return LexerError(message, location, ErrorCode.LEX_UNEXPECTED_CHAR, fixes)
+
+
+def _fstring_body(body: str, opening: str) -> str | None:
+    """The text of a Geno f-string for another language's template ``body``,
+    whose interpolations open with ``opening``: ``${`` or Python's ``{``.
+
+    A ``{`` that is text becomes ``{"{"}``, as Geno has no escape for it.
+    ``None`` when an interpolation does not end in ``body`` or holds a brace,
+    or when the text has an escape that Geno has not.
+    """
+    out: list[str] = []
+    index = 0
+    while index < len(body):
+        char = body[index]
+        if char == "\\":
+            if body[index + 1 : index + 2] not in _STRING_ESCAPE_MAP:
+                return None
+            out.append(body[index : index + 2])
+            index += 2
+        elif opening == "{" and body.startswith(("{{", "}}"), index):
+            out.append('{"{"}' if char == "{" else "}")
+            index += 2
+        elif body.startswith(opening, index):
+            start = index = index + len(opening)
+            while index < len(body) and body[index] not in "{}":
+                quoted = body[index] == '"'
+                index = string_literal_end(body, index) if quoted else index + 1
+            if body[index : index + 1] != "}":
+                return None
+            index += 1
+            out.append("{" + body[start:index])
+        else:
+            out.append({'"': '\\"', "{": '{"{"}'}.get(char, char))
+            index += 1
+    return "".join(out)
 
 
 def _escape_bare_double_quotes(text: str) -> str:

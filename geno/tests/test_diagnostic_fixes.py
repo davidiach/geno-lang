@@ -413,6 +413,121 @@ def test_a_transposition_is_one_edit() -> None:
     assert diagnostic.fixes[0].title == "Change 'lenght' to 'length'"
 
 
+_CALLS = """\
+type Row = Row(name: String, n: Int)
+
+func mix(x: Int, y: Int, on: Bool) -> Int
+    example 1, 2, true -> 3
+    return x + y
+end func
+
+func join(a: String, b: String, c: String) -> String
+    example "a", "b", "c" -> "abc"
+    return a + b + c
+end func
+
+func area(width: Int, height: Int) -> Int
+    example 1, 2 -> 2
+    return width * height
+end func
+
+func main() -> Unit
+    let n = 3
+    let widths = 2
+    let height = 4
+    let row = Row("a", 1)
+    {body}
+end func
+"""
+
+
+@pytest.mark.parametrize(
+    ("written", "fixed"),
+    [
+        ("print(mix(-1, n, true))", "print(mix(x: -1, y: n, on: true))"),
+        (
+            "print(mix((1 + 2) * 3, ~n, not true))",
+            "print(mix(x: (1 + 2) * 3, y: ~n, on: not true))",
+        ),
+        (
+            'print(join(f"{n}", (f"b"), "c"))',
+            'print(join(a: f"{n}", b: (f"b"), c: "c"))',
+        ),
+        ('print(f"{mix(-1, (n), true)}")', 'print(f"{mix(x: -1, y: (n), on: true)}")'),
+        (
+            'print({ row with name = f"{n}" })',
+            'print(row with (name: f"{n}"))',
+        ),
+        ('print(Row { name: f"{n}", n: -n })', 'print(Row(name: f"{n}", n: -n))'),
+        # The label of a shorthand argument is not the misspelled name.
+        ("print(area(width:, height:))", "print(area(width: widths, height:))"),
+        ("print(area(width :, height:))", "print(area(width : widths, height:))"),
+        (
+            'let names = "z"\n    print(Row(name:, n:))',
+            'let names = "z"\n    print(Row(name: names, n:))',
+        ),
+        (
+            'let names = "z"\n    print(row with (name:))',
+            'let names = "z"\n    print(row with (name: names))',
+        ),
+    ],
+)
+def test_a_fix_writes_around_the_whole_expression(written: str, fixed: str) -> None:
+    result = geno.fix(_CALLS.replace("{body}", written))
+    assert result.check.ok, [d.message for d in result.check.diagnostics]
+    assert f"    {fixed}\n" in result.source
+
+
+def test_an_implicit_f_string_return_gets_a_return() -> None:
+    result = geno.fix(
+        'func label(k: Int) -> String\n    example 1 -> "n 1"\n    f"n {k}"\nend func\n'
+    )
+    assert result.check.ok, result.source
+    assert '    return f"n {k}"\n' in result.source
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "let x = path",
+        "print(list)",
+        "print(length(string))",
+        "print(slice(list:, start: 1, stop: 3))",
+        "print(String)",
+    ],
+)
+def test_a_name_that_is_no_qualifier_is_not_a_module(body: str) -> None:
+    source = _program(body)
+    result = geno.fix(source)
+    assert not result.check.ok
+    assert result.source == source
+
+
+def test_a_module_name_before_a_dot_is_capitalized_and_imported() -> None:
+    result = geno.fix(_program("print(math.sqrt(4.0))"))
+    assert result.check.ok, result.source
+    assert result.source.startswith("import Math\n")
+    assert "print(Math.sqrt(4.0))" in result.source
+    # `lists` is nearer, and List has no `total` to call.
+    diagnostic = geno.check(
+        _program("let lists = 1\n    print(list.total)")
+    ).diagnostics[0]
+    assert [fix.title for fix in diagnostic.fixes] == ["Change 'list' to 'lists'"]
+
+
+@pytest.mark.parametrize(
+    ("body", "fixed"),
+    [
+        ("print(5 |> Math.max(9))", "print(5 |> Math.max(9))"),
+        ("print(5 |> Math.max)", "print(5 |> Math.max)"),
+        ("print(5 |> [1].take(2))", "print(5 |> [1].take(2))"),
+        ("print(5 |> [1].len(2))", "print(5 |> [1].len(2))"),
+    ],
+)
+def test_a_pipeline_stage_is_not_called_twice(body: str, fixed: str) -> None:
+    assert f"    {fixed}\n" in geno.fix(_program(body)).source
+
+
 def test_geno_fix_applies_fixes_until_none_is_left() -> None:
     source = _program("let mut y = True && x > 1\n    print(y)")
     result = geno.fix(source)

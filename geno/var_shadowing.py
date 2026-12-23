@@ -95,6 +95,8 @@ class _Scope:
 class _Finder:
     def __init__(self) -> None:
         self.diagnostics: list[Diagnostic] = []
+        # The arm of an or-pattern is in the tree once per alternative.
+        self._reported: set[tuple[SourceLocation, str]] = set()
 
     # -- bindings ---------------------------------------------------------
 
@@ -104,7 +106,8 @@ class _Finder:
         if name == "_":
             return
         found, var_line = scope.nearest(name)
-        if found and var_line is not None:
+        if found and var_line is not None and (location, name) not in self._reported:
+            self._reported.add((location, name))
             keyword = "var" if mutable else "let"
             if name in scope.names:
                 message = (
