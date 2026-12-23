@@ -704,16 +704,20 @@ class REPL:
 
             tokens = Lexer(source, filename).tokenize()
             program = Parser(tokens, source).parse_program()
+            definitions = len(program.definitions)
             modules: dict[str, Program] = {}
             if any(isinstance(d, ImportStatement) for d in program.definitions):
                 from .project_resolution import resolve_project_context
 
-                modules = resolve_project_context(filename).parsed_modules
+                context = resolve_project_context(filename)
+                modules = context.parsed_modules
+                # Its imports name the modules by the keys of *modules*.
+                program = context.dependency_graph.parsed[context.entrypoint]
 
             result = self._define(program, modules)
             self._flush_output()
 
-            print(f"Loaded {len(program.definitions)} definitions.")
+            print(f"Loaded {definitions} definitions.")
             if not _is_unit_result(result):
                 print(f"=> {self.interpreter.format_display_value(result)}")
 
