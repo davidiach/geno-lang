@@ -18,6 +18,7 @@ workspace = pytest.importorskip("pygls.workspace")
 
 from pygls.exceptions import JsonRpcException  # noqa: E402
 
+from geno import lsp_server  # noqa: E402
 from geno.lsp_server import create_server  # noqa: E402
 
 SOURCE = """type Shape = Circle(radius: Float) | Square(side: Float)
@@ -729,6 +730,22 @@ def test_problems_go_when_the_import_that_showed_them_goes(tmp_path) -> None:
     assert editor.problems() == {}
 
 
+@pytest.mark.parametrize("util", [_BAD_AREA, _UNPARSED_AREA])
+def test_a_problem_stays_while_an_open_document_imports_its_file(
+    tmp_path, util
+) -> None:
+    paths = _project(tmp_path, None, Main=_USES_AREA, Other=_USES_AREA, Util=util)
+    main, editor = paths["Main"].as_uri(), _Editor(_USES_AREA, paths["Main"].as_uri())
+    editor.uri = paths["Other"].as_uri()
+    editor.open(editor.uri, _USES_AREA)
+    shown = editor.problems()
+    assert list(shown) == ["Util.geno"]
+    editor.edit("func main() -> Unit\n    print(1)\nend func\n")
+    assert editor.problems() == shown
+    editor.close(main)
+    assert editor.problems() == {}
+
+
 def test_a_file_that_does_not_parse_hides_no_other_problems(tmp_path) -> None:
     """Each open document is still checked with the modules it imports."""
     bad = "func {0}() -> Int\n    example () -> 1\n    return missing_{0}\nend func\n"
@@ -837,3 +854,71 @@ def test_import_quick_fix_for_every_kind_of_name(tmp_path, use) -> None:
     paths = _project(tmp_path, _MANIFEST, Main=main, Util=util)
     editor = _Editor(main, paths["Main"].as_uri())
     assert "Import 'Util'" in editor.quick_fixes()
+
+
+_MEMBERS = """\
+type Point = Point(east: Int)
+
+func moved(point: Point) -> Point
+    return point with (east: point.east + 1)
+end func
+
+func main() -> Unit
+    print(moved(Point(1)).east)
+end func
+"""
+
+
+@pytest.mark.parametrize(
+    ("needle", "uses"),
+    [
+        # A type and its constructor of the same name are renamed together.
+        ("Point =", [(0, 5), (0, 13), (2, 18), (2, 28), (7, 16)]),
+        ("east:", [(0, 19), (3, 23), (3, 35), (7, 26)]),
+    ],
+)
+def test_highlights_show_every_use_in_the_document(tmp_path, needle, uses) -> None:
+    editor = _Editor(_MEMBERS, (tmp_path / "Main.geno").as_uri())
+    highlights = editor._handler(types.TEXT_DOCUMENT_DOCUMENT_HIGHLIGHT)(
+        types.DocumentHighlightParams(
+            text_document=editor.document, position=editor.position(needle)
+        )
+    )
+    found = [(h.range.start.line, h.range.start.character) for h in highlights]
+    assert sorted(found) == uses
+
+
+def test_definition_in_a_project_opened_through_a_link(tmp_path) -> None:
+    root = tmp_path / "real"
+    root.mkdir()
+    _project(root, _MANIFEST, Main=_USES_AREA, Util=_AREA)
+    link = tmp_path / "link"
+    link.symlink_to(root, target_is_directory=True)
+    editor = _Editor(_USES_AREA, (link / "Main.geno").as_uri())
+    found = editor.definition("b = ")
+    start = found.range.start
+    assert (found.uri, start.line, start.character) == (editor.uri, 3, 8)
+
+
+def test_definition_checks_types_only_for_a_member(tmp_path, monkeypatch) -> None:
+    """Checking the whole project makes the request slow in a large one."""
+    editor = _Editor(_MEMBERS, (tmp_path / "Main.geno").as_uri())
+    checked = []
+    load = lsp_server._load_project_symbols
+    monkeypatch.setattr(
+        lsp_server,
+        "_load_project_symbols",
+        lambda *args: checked.append(args) or load(*args),
+    )
+
+    def target(needle: str, offset: int = 0) -> tuple[int, int] | None:
+        found = editor.definition(needle, offset)
+        return found and (found.range.start.line, found.range.start.character)
+
+    assert target("moved(Point(1))") == (2, 5)
+    assert target("point with") == (2, 11)
+    assert target("Point(1)") == (0, 13)
+    assert target("print(") is None
+    assert checked == []
+    assert target("point.east", 6) == (0, 19)
+    assert len(checked) == 1

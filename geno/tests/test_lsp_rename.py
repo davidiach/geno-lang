@@ -626,6 +626,25 @@ def test_a_name_from_elsewhere_is_not_renamed(tmp_path, at, new_name, message):
         project.rename("Main", main.index(at), new_name)
 
 
+@pytest.mark.parametrize(
+    ("other", "message"),
+    [
+        ("import Missing\n", "Main.geno imports this program and does not load"),
+        ("type = 1\n", "Main.geno imports this program and has a syntax error"),
+    ],
+)
+def test_an_importer_that_cannot_be_edited_stops_the_rename(tmp_path, other, message):
+    main = (
+        "import Util\n" + other + "func main() -> Unit\n    print(area(1))\nend func\n"
+    )
+    util = (
+        "export func area(x: Int) -> Int\n    example 1 -> 1\n    return x\nend func\n"
+    )
+    project = _Project(tmp_path, {"Main": main, "Util": util})
+    with pytest.raises(JsonRpcException, match=message):
+        project.rename("Util", util.index("area"), "size")
+
+
 def test_an_import_alias_is_renamed_apart_from_what_it_names(tmp_path):
     project = _Project(tmp_path, {"Main": MAIN, "Util": UTIL, "Picked": PICKED})
     renamed = project.rename("Picked", PICKED.index("size(shape)"), "extent")
