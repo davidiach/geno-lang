@@ -1540,6 +1540,31 @@ class TestImplSignatures:
         error = expect_type_error(source("Square"))
         assert "'area' takes Circle first" in error.message
 
+    def test_receiver_can_be_an_instance_of_the_generic_target(self):
+        # A generic type has no other way to implement a trait: `self` would
+        # be a `Box` without its type argument.
+        def source(argument):
+            return f"""
+            trait Size
+                func size_of(box: Box[Int]) -> Int
+            end trait
+            type Box[T] = Box(v: T)
+            impl Size for Box
+                func size_of(box: Box[Int]) -> Int
+                    example Box(1) -> 1
+                    return box.v
+                end func
+            end impl
+            func main() -> Unit
+                print(size_of(Box({argument})))
+                print(Box({argument}).size_of())
+            end func
+            """
+
+        check_program(source("1"))
+        error = expect_type_error(source('"a"'))
+        assert "expected Box[Int], got Box[String]" in error.message
+
 
 class TestUserTypeVariance:
     """Variance soundness for user-defined generic types (#616)."""

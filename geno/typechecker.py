@@ -3742,7 +3742,8 @@ class TypeChecker(ExhaustivenessMixin):
                 if (
                     i == 0
                     and isinstance(expected_type, UserType)
-                    and expected_type != impl_self_type
+                    and (expected_type.name, expected_type.definition_scope)
+                    != (impl_self_type.name, impl_self_type.definition_scope)
                 ):
                     # Reported here, not on the trait: the type named first can
                     # still implement it.
