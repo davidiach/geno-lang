@@ -300,7 +300,8 @@ the fields of the Geno type:
 | `Result`: `fs_read_text`, `fs_write_text`, `http_fetch`, `http_post` | The plain success value. An `OSError`, `ValueError` or `RuntimeError` that it raises becomes `Err(message)`. An `Ok` or `Err` `ConstructorValue` also works. |
 | `Result`: every other builtin, such as `fs_list_dir` or `stdin_read_all` | `ConstructorValue("Ok", {"value": value})` or `ConstructorValue("Err", {"error": "message"})` |
 | `Option`: `env_get`, `clock_parse` | `ConstructorValue("Some", {"value": value})` or `ConstructorValue("None", {})` |
-| `String`, `List`, `Int`, `Float`, `Bool` | `str`, `list` or `tuple`, `int`, `float`, `bool` |
+| `String`, `List`, `Bool` | `str`, `list` or `tuple`, `bool` |
+| `Int`, `Float` | `int`, `float`. Every other Python number is accepted too, see below. |
 | `Unit` | `None` |
 
 ```python
@@ -319,6 +320,14 @@ def env_get(name):
 A subclass of `str`, `int` or `float`, such as a member of a `StrEnum` or
 `HTTPStatus.OK`, becomes the plain value that it holds, also inside a list or a
 `ConstructorValue`.
+
+For an `Int` or a `Float` the program gets any other Python number unchanged. A
+`clock_now` callback that returns `1.5` gives an `Int` that prints as `1.5` and
+divides without rounding, an `int` for a `Float` prints without a fraction, and
+`True` prints as `true` and is equal to no number. An operation that does not
+take such a number fails later, with an error that does not name the callback:
+a list index that is a `float`, or a `Decimal` added to a `Float`. Convert the
+result with `int()` or `float()` where that matters.
 
 A callback that returns another kind of value ends the run with an error that
 names it: `The host callback for 'env_get' must return ConstructorValue Some or
