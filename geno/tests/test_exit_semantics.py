@@ -398,20 +398,20 @@ end func
 end func
 """
 
-# Runs a host program and presses Ctrl+C, for this process alone, once the
-# main thread is inside the function named by the first argument.
+# Runs a host program and presses Ctrl+C, for this process alone, once a thread
+# is inside the function named by the first argument. Before Python 3.12 the
+# interpreter runs a program on a thread of its own, with a larger stack.
 _CTRL_C = """
 import os, signal, sys, threading, time
 
 def press(name):
-    main_thread = threading.main_thread().ident
     while True:
-        frame = sys._current_frames()[main_thread]
-        while frame is not None:
-            if frame.f_code.co_name == name:
-                os.kill(os.getpid(), signal.SIGINT)
-                return
-            frame = frame.f_back
+        for frame in sys._current_frames().values():
+            while frame is not None:
+                if frame.f_code.co_name == name:
+                    os.kill(os.getpid(), signal.SIGINT)
+                    return
+                frame = frame.f_back
         time.sleep(0.01)
 
 threading.Thread(target=press, args=(sys.argv.pop(1),), daemon=True).start()
