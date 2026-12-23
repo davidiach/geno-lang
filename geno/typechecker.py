@@ -91,6 +91,7 @@ from .ast_nodes import (  # Types; Expressions; Patterns; Statements; Definition
     StringLiteral,
     TestBlock,
     TraitDef,
+    TraitMethodSig,
     TupleDestructureStatement,
     TupleExpr,
     TuplePattern,
@@ -438,9 +439,12 @@ class _ModuleImportSummary:
     ambiguous_functions: dict[str, tuple[tuple[str, str], ...]] = dataclasses.field(
         default_factory=dict
     )
-    # The (trait, type name, type scope) of each impl. A trait cannot be
-    # imported, so these are all the types that implement the module's traits.
-    impls: frozenset[tuple[str, str, str]] = frozenset()
+    # The types of each trait's methods, which name the implementing type Self,
+    # and of each impl's, by (trait, type name, type scope).
+    traits: dict[str, dict[str, FuncType]] = dataclasses.field(default_factory=dict)
+    impls: dict[tuple[str, str, str], dict[str, FuncType]] = dataclasses.field(
+        default_factory=dict
+    )
 
 
 @dataclass(frozen=True)
@@ -3003,18 +3007,26 @@ class TypeChecker(ExhaustivenessMixin):
                     generic = self._generic_signature(defn, None)
                     if generic is not None:
                         generic_functions[defn.name] = generic
+            type_scopes = {
+                name: info.json_constructor_scope
+                for name, info in self.type_defs.items()
+            }
+            for type_def in module_type_defs:
+                type_scopes[type_def.name] = type_def._json_constructor_scope
+            impls = {
+                (defn.trait_name, defn.target_type, type_scopes[defn.target_type]): (
+                    self._method_types(defn.methods)
+                )
+                for defn in program.definitions
+                if isinstance(defn, ImplDef) and defn.target_type in type_scopes
+            }
+            with self._allow_trait_self_type():
+                traits = {
+                    defn.name: self._method_types(defn.methods)
+                    for defn in program.definitions
+                    if isinstance(defn, TraitDef)
+                }
         self._refresh_type_def_variance(type_defs)
-
-        type_scopes = {
-            name: info.json_constructor_scope for name, info in self.type_defs.items()
-        }
-        for type_def in module_type_defs:
-            type_scopes[type_def.name] = type_def._json_constructor_scope
-        impls = frozenset(
-            (defn.trait_name, defn.target_type, type_scopes[defn.target_type])
-            for defn in program.definitions
-            if isinstance(defn, ImplDef) and defn.target_type in type_scopes
-        )
 
         return _ModuleImportSummary(
             imports=tuple(imports),
@@ -3032,8 +3044,21 @@ class TypeChecker(ExhaustivenessMixin):
             private_names=frozenset(private_names),
             reexported_constructors=reexported_constructors,
             ambiguous_functions=ambiguous_functions,
+            traits=traits,
             impls=impls,
         )
+
+    def _method_types(
+        self, methods: Iterable[FunctionDef | TraitMethodSig]
+    ) -> dict[str, FuncType]:
+        """The type of each method of a trait or impl."""
+        return {
+            method.name: FuncType(
+                tuple(self._resolve_type(p.param_type) for p in method.params),
+                self._resolve_type(method.return_type),
+            )
+            for method in methods
+        }
 
     @staticmethod
     def _find_constructor_owner(
@@ -7191,6 +7216,8 @@ class TypeChecker(ExhaustivenessMixin):
         """
         if isinstance(type_, (AnyType, NeverType, TypeVar)):
             return True
+        if module is not None and bound not in BUILTIN_BOUNDS:
+            return self._satisfies_imported_bound(type_, bound, module)
         if isinstance(type_, TypeParam):
             return type_.has_bound(bound)
         if bound == "Num":
@@ -7199,17 +7226,74 @@ class TypeChecker(ExhaustivenessMixin):
             return isinstance(type_, (IntType, FloatType, StringType, BytesType))
         if bound == "Hash":
             return self._is_hashable_type(type_)
-        # A trait bound of an imported function names the trait of its own
-        # module, which this one's trait of the same name does not hide. A
-        # call there falls back to this module's impl.
-        if (
-            module is not None
-            and isinstance(type_, UserType)
-            and (bound, type_.name, type_.definition_scope)
-            in self._module_summaries[module].impls
-        ):
-            return True
         return self._impl_for(bound, type_) is not None
+
+    def _satisfies_imported_bound(self, type_: Type, bound: str, module: str) -> bool:
+        """Whether *type_* meets the bound *bound*, a trait of *module*.
+
+        A trait cannot be imported, and a call in *module* runs its own impl
+        or else another module's, of a trait with the same name. Such an impl
+        meets the bound when its methods have the types *module* expects.
+        """
+        summary = self._module_summaries[module]
+        required = summary.traits.get(bound)
+        if required is None:
+            return True  # reported as E322 where the function is defined
+        if isinstance(type_, TypeParam):
+            return type_.has_bound(bound) and self._own_trait_fits(bound, module)
+        if not isinstance(type_, UserType):
+            return False
+        key = (bound, type_.name, type_.definition_scope)
+        if key in summary.impls:
+            return True
+        impls = [
+            s.impls[key] for s in self._module_summaries.values() if key in s.impls
+        ]
+        own = self._impl_for(bound, type_)
+        if own is not None:
+            impls.append(own)
+        return bool(impls) and all(
+            self._methods_fit(required, impl, type_) for impl in impls
+        )
+
+    def _own_trait_fits(self, trait_name: str, module: str) -> bool:
+        """Whether this module's trait can stand for *module*'s of the same name."""
+        trait_def = self.trait_defs.get(trait_name)
+        required = self._module_summaries[module].traits.get(trait_name)
+        if trait_def is None or required is None:
+            return False
+        with self._allow_trait_self_type():
+            methods = self._method_types(trait_def.methods)
+        return self._methods_fit(required, methods, None)
+
+    def _methods_fit(
+        self,
+        required: Mapping[str, FuncType],
+        methods: Mapping[str, FuncType],
+        self_type: UserType | None,
+    ) -> bool:
+        """Whether *methods* can be called as the trait methods *required*.
+
+        *self_type* is what ``Self`` means in *methods*, if it is a type. The
+        rules are those between an impl and its trait (``_check_impl_def``).
+        """
+        for name, expected in required.items():
+            actual = methods.get(name)
+            if actual is None or len(actual.param_types) != len(expected.param_types):
+                return False
+            if self_type is not None:
+                expected = cast(
+                    FuncType, self._substitute_trait_self(expected, self_type)
+                )
+            if not self._types_strictly_compatible(
+                expected.return_type, actual.return_type
+            ) or not all(
+                self._types_strictly_compatible(left, right)
+                and self._types_strictly_compatible(right, left)
+                for left, right in zip(expected.param_types, actual.param_types)
+            ):
+                return False
+        return True
 
     def _check_instance_bounds(
         self,
@@ -7220,17 +7304,38 @@ class TypeChecker(ExhaustivenessMixin):
         """Report each type argument that misses a bound of its parameter."""
         for index, (param, arg) in enumerate(zip(target.type_params, type_args)):
             for bound in target.bounds_of(index):
-                if bound not in BUILTIN_BOUNDS and bound not in self.trait_defs:
+                is_trait = bound not in BUILTIN_BOUNDS
+                if is_trait and target.module is None and bound not in self.trait_defs:
                     continue  # reported as E322 where the function is defined
                 if self._satisfies_bound(arg, bound, target.module):
                     continue
+                if is_trait and target.module is not None:
+                    hint = self._imported_bound_hint(bound, arg, target.module)
+                else:
+                    hint = _bound_hint(bound, arg)
                 self._error(
                     f"Type {_display_type(arg)} does not satisfy the bound "
-                    f"'{bound}' on type parameter {param} of '{target.name}'"
-                    f"{_bound_hint(bound, arg)}",
+                    f"'{bound}' on type parameter {param} of '{target.name}'{hint}",
                     location,
                     ErrorCode.TYPE_UNSATISFIED_BOUND,
                 )
+
+    def _imported_bound_hint(self, bound: str, type_: Type, module: str) -> str:
+        """``_bound_hint`` for the trait *bound* of *module*."""
+        if not isinstance(type_, (UserType, TypeParam)):
+            return ""
+        hint = _bound_hint(bound, type_)
+        if self._own_trait_fits(bound, module):
+            return hint
+        if bound in self.trait_defs:
+            return (
+                f"; the bound means trait {bound} of module {module}, and the "
+                f"trait {bound} of this module has other methods"
+            )
+        return (
+            f"{hint}, after repeating trait {bound} of module {module} in this "
+            "one: a trait cannot be imported"
+        )
 
     def _record_generic_value_instance(self, expr: Expression, expected: Type) -> None:
         """Instantiate a generic function used as a value from its context."""

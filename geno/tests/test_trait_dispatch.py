@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import pytest
 
+from geno.api import check
+from geno.diagnostics import ErrorCode
 from geno.parser import parse
 from geno.tests.test_backend_parity import (
     HAS_NODE,
@@ -447,6 +449,23 @@ end func
         id="imported_bound_met_by_the_importer",
     ),
     pytest.param(
+        {
+            "Lib": SAME_TRAIT_LIB,
+            "Other": SAME_TRAIT_LIB.partition("export @untested")[0]
+            .replace("C", "E")
+            .replace("-> 1", "-> 5")
+            .replace("self.a", "self.a * 5"),
+            "Main": """import Lib
+import Other
+func main() -> Unit
+    print(run_it(E(3)))
+end func
+""",
+        },
+        "15\n",
+        id="imported_bound_met_by_a_third_module",
+    ),
+    pytest.param(
         {"Lib": SAME_TRAIT_LIB, "Main": SAME_TRAIT_MAIN},
         "1\n1\n[1]\n1\n20\n",
         id="imported_bound_met_by_its_own_module",
@@ -673,3 +692,87 @@ def test_the_embedding_api_accepts_an_imported_bound_met_by_its_own_module() -> 
     TypeChecker().check_program(
         parse(SAME_TRAIT_MAIN), modules={"Lib": parse(SAME_TRAIT_LIB)}
     )
+
+
+_OWN_IMPL = """type D = D(a: Int)
+trait Tr
+    func go(self) -> Int
+end trait
+impl Tr for D
+    func go(self) -> Int
+        example D(1) -> 1
+        return self.a
+    end func
+end impl
+"""
+_TEXT_IMPL = (
+    _OWN_IMPL.replace("(self) -> Int", "(self) -> String")
+    .replace("-> 1", '-> "d"')
+    .replace("self.a", '"d"')
+)
+_FORWARD = """@untested("t")
+func forward[T{bound}](x: T) -> Int
+    return run_it(x)
+end func
+"""
+
+
+@pytest.mark.parametrize(
+    ("definitions", "argument", "hint"),
+    [
+        pytest.param("", "run_it(5)", "of 'run_it'", id="no_trait_here"),
+        pytest.param(
+            "type D = D(a: Int)\n",
+            "run_it(D(1))",
+            "add `impl Tr for D`, after repeating trait Tr of module Lib",
+            id="type_without_impl",
+        ),
+        pytest.param(
+            _TEXT_IMPL, "run_it(D(1))", "has other methods", id="other_result_type"
+        ),
+        pytest.param(
+            _OWN_IMPL.replace("(self)", "(self, by: Int)").replace(
+                "example D(1)", "example (D(1), 1)"
+            ),
+            "run_it(D(1))",
+            "has other methods",
+            id="other_parameters",
+        ),
+        pytest.param(
+            _OWN_IMPL.replace("go", "run"),
+            "run_it(D(1))",
+            "has other methods",
+            id="other_method",
+        ),
+        pytest.param(
+            _FORWARD.format(bound=""),
+            "forward(C(1))",
+            "[T: Tr]",
+            id="unbounded_parameter",
+        ),
+        pytest.param(
+            _TEXT_IMPL + _FORWARD.format(bound=": Tr"),
+            "forward(D(1))",
+            "has other methods",
+            id="parameter_bound_by_another_trait",
+        ),
+    ],
+)
+def test_an_imported_bound_needs_an_impl_with_its_traits_methods(
+    definitions: str, argument: str, hint: str
+) -> None:
+    source = f"import Lib\n{definitions}func main() -> Unit\n    print({argument})\nend func\n"
+    (error,) = check(source, modules={"Lib": SAME_TRAIT_LIB}).diagnostics
+    assert error.code is ErrorCode.TYPE_UNSATISFIED_BOUND
+    assert "does not satisfy the bound 'Tr'" in error.message
+    assert hint in error.message
+
+
+def test_a_parameter_with_the_same_bound_passes_to_an_imported_function() -> None:
+    program = {
+        "Lib": SAME_TRAIT_LIB,
+        "Main": f"import Lib\n{_OWN_IMPL}{_FORWARD.format(bound=': Tr')}"
+        "func main() -> Unit\n    print(forward(D(7)))\nend func\n",
+    }
+    outputs = _outputs(program)
+    assert outputs == dict.fromkeys(outputs, "7\n")
