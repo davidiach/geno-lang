@@ -622,8 +622,34 @@ function array_to_list(arr) {
 // Value Equality (Structural)
 // =============================================================================
 
+// Whether `value` contains a nan, so that it does not even equal itself.
+function _holdsNan(value) {
+    const pending = [value];
+    const seen = new _GENO_SET();
+    while (pending.length > 0) {
+        const item = pending.pop();
+        if (typeof item === 'number') {
+            if (_GENO_NUMBER.isNaN(item)) return true;
+            continue;
+        }
+        if (item === null || typeof item !== 'object' || seen.has(item)) continue;
+        if (item instanceof globalThis.Uint8Array) continue;
+        seen.add(item);
+        let children;
+        if (Array.isArray(item)) children = item;
+        else if (item instanceof GenoArray || item instanceof GenoVec) children = item._elements;
+        else if (item instanceof GenoSet) children = item._data.values();
+        else if (item instanceof _GENO_MAP || item instanceof GenoMutableMap) {
+            children = [];
+            for (const [k, v] of item instanceof _GENO_MAP ? item : item._data) children.push(k, v);
+        } else children = Object.values(item);
+        for (const child of children) pending.push(child);
+    }
+    return false;
+}
+
 function _valuesEqual(a, b) {
-    if (a === b) return true;
+    if (a === b) return a === None_ || typeof a !== 'object' || !_holdsNan(a);
     // Unit is `null`, but a function that ends without a `return` yields
     // `undefined`: both are the one Unit value.
     if (a === undefined) a = null;
@@ -655,7 +681,7 @@ function _valuesEqual(a, b) {
         if (a.size !== b.size) return false;
         for (const [k, v] of a) {
             const other = _mapGetValue(b, k);
-            if (other === _MAP_MISSING || !_valuesEqual(v, other)) return false;
+            if (other === _MAP_MISSING || _holdsNan(k) || !_valuesEqual(v, other)) return false;
         }
         return true;
     }
@@ -663,7 +689,7 @@ function _valuesEqual(a, b) {
         if (a._data.size !== b._data.size) return false;
         for (const [k, v] of a._data) {
             const other = _mapGetValue(b._data, k);
-            if (other === _MAP_MISSING || !_valuesEqual(v, other)) return false;
+            if (other === _MAP_MISSING || _holdsNan(k) || !_valuesEqual(v, other)) return false;
         }
         return true;
     }
@@ -963,6 +989,18 @@ function _formatValue(value) {
         return value._tag + '(' + fieldStrs.join(', ') + ')';
     }
     return _GENO_STRING(value);
+}
+
+// Reject text that has no UTF-8 encoding: the host would write U+FFFD for it.
+function _requireUtf8Text(funcName, text) {
+    const lone = /[\ud800-\udfff]/u.exec(text);
+    if (lone !== null) {
+        throw new Error(
+            funcName + ": text contains the unpaired surrogate U+" +
+            lone[0].charCodeAt(0).toString(16).toUpperCase() +
+            ", which UTF-8 cannot encode"
+        );
+    }
 }
 
 function _reprString(value) {
@@ -1794,7 +1832,7 @@ function unique(lst) {
     for (const x of lst) {
         const kind = typeof x;
         if (kind === 'number' || kind === 'string' || kind === 'boolean') {
-            if (seen.has(x)) continue;
+            if (seen.has(x) && !_GENO_NUMBER.isNaN(x)) continue;
             seen.add(x);
         } else if (result.some(y => _valuesEqual(x, y))) {
             continue;
@@ -2528,7 +2566,9 @@ function map_get(m, key) {
 
 function print_(value) {
     _requireCap("print", "print");
-    console.log(typeof value === 'string' ? value : _formatValue(value));
+    const text = typeof value === 'string' ? value : _formatValue(value);
+    _requireUtf8Text("print", text);
+    console.log(text);
 }
 
 // =============================================================================
@@ -3036,6 +3076,25 @@ function _validateClockFmt(funcName, fmt) {
     }
 }
 
+// Each directive names one field of the parsed time, so it may occur once.
+function _rejectRepeatedClockDirective(fmt) {
+    const seen = new _GENO_SET();
+    for (let i = 0; i < fmt.length; i++) {
+        if (fmt[i] !== '%') continue;
+        const directive = fmt[++i];
+        if (directive !== '%' && seen.has(directive)) {
+            throw new Error(
+                "clock_parse: directive '%" + directive +
+                "' appears more than once in format string"
+            );
+        }
+        seen.add(directive);
+    }
+}
+
+// The first second of the year 10000.
+const _CLOCK_FORMAT_END = 253402300800;
+
 function _isValidUtcParts(y, mo, d, h, mi, s) {
     if (y < 1 || y > 9999) return false;
     if (mo < 1 || mo > 12) return false;
@@ -3055,8 +3114,11 @@ function clock_format(timestamp, fmt) {
     if (timestamp < 0) {
         throw new Error("clock_format: negative timestamps (pre-1970) are not supported");
     }
+    if (!(timestamp < _CLOCK_FORMAT_END)) {  // nan too
+        throw new Error("clock_format: timestamp must be finite and before the year 10000");
+    }
     _validateClockFmt("clock_format", fmt);
-    const d = new _GENO_DATE(timestamp * 1000);
+    const d = new _GENO_DATE(_GENO_MATH.floor(timestamp) * 1000);
     const pad = (n, w) => _GENO_STRING(n).padStart(w || 2, '0');
     // Handle %% (literal percent) via sentinel to avoid double-replacement
     const sentinel = '\x00PCT\x00';
@@ -3079,6 +3141,7 @@ function clock_parse(text, fmt) {
         throw new Error("clock_parse: text must be a string");
     }
     _validateClockFmt("clock_parse", fmt);
+    _rejectRepeatedClockDirective(fmt);
     // Build regex: replace directives with capture groups, escape the rest
     const directives = {'%Y':'(?<Y>\\d{4})','%m':'(?<m>\\d{2})','%d':'(?<d>\\d{2})',
                         '%H':'(?<H>\\d{2})','%M':'(?<M>\\d{2})','%S':'(?<S>\\d{2})'};
@@ -3278,6 +3341,7 @@ function bytes_from_utf8(text) {
         throw new Error("bytes_from_utf8: text must be a string");
     }
     _checkCollectionKind("Bytes", text.length);
+    _requireUtf8Text("bytes_from_utf8", text);
     const raw = new globalThis.TextEncoder().encode(text);
     _checkCollectionKind("Bytes", raw.length);
     return raw;
@@ -3417,7 +3481,11 @@ function fs_write_text(path, content) {
     }
     const fs = require("fs");
     try {
-        _genoQuietly(() => fs.writeFileSync(path, content, "utf-8"));
+        // As on the Python backends, text that UTF-8 cannot encode leaves the
+        // file empty and returns Err.
+        const encodable = !/[\ud800-\udfff]/u.test(content);
+        _genoQuietly(() => fs.writeFileSync(path, encodable ? content : "", "utf-8"));
+        _requireUtf8Text("fs_write_text", content);
     } catch (e) {
         return { _tag: "Err", error: e.message };
     }

@@ -734,7 +734,7 @@ def dispatch_args(
         path=getattr(args, "path", None),
     )
 
-    # Only the 'run' command tolerates extra args (passed via cli_args()).
+    # Only the 'run' command takes extra args: they are the program's own.
     if extra and args.command != "run":
         parser.error(f"unrecognized arguments: {' '.join(extra)}")
 
@@ -749,14 +749,6 @@ def dispatch_args(
                 )
             except CapabilityParseError as exc:
                 parser.error(str(exc))
-        # Extract program args (everything after '--')
-        program_args: list[str] = []
-        if extra:
-            try:
-                idx = extra.index("--")
-                program_args = extra[idx + 1 :]
-            except ValueError:
-                program_args = extra  # argparse may strip '--'
         run_file = _command("run_file")
         run_status = run_file(
             args.file,
@@ -778,7 +770,7 @@ def dispatch_args(
             capabilities=caps,
             target=getattr(args, "target", None),
             json_output=args.json_output,
-            program_args=program_args,
+            program_args=extra,
             allow_env=args.allow_env,
         )
         # `_command` resolves lazily, so the return type is not visible here.
@@ -923,7 +915,10 @@ def main(argv: list[str] | None = None) -> int | None:
     a normal nonzero result exits without a traceback.
     """
     parser = build_parser()
+    argv = sys.argv[1:] if argv is None else argv
     args, extra = parser.parse_known_args(argv)
+    if args.command == "run":
+        extra = _program_args(argv, args.file, extra)
     try:
         try:
             status = dispatch_args(parser, args, extra)
@@ -937,6 +932,19 @@ def main(argv: list[str] | None = None) -> int | None:
         _discard_stdout()
         return 1
     return status
+
+
+def _program_args(argv: list[str], file: str, extra: list[str]) -> list[str]:
+    """The arguments ``cli_args()`` returns: all after the first ``--``.
+
+    argparse drops that ``--`` but keeps a later one, which belongs to the
+    program, so *argv* is what tells them apart. Without a ``--`` they are the
+    arguments Geno does not recognize, *extra*.
+    """
+    after_file = argv[argv.index(file) + 1 :]
+    if "--" in after_file:
+        return after_file[after_file.index("--") + 1 :]
+    return extra
 
 
 def _flush_stdout() -> None:

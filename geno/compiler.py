@@ -37,6 +37,7 @@ from ._backend_fastpath import (
     is_numeric_type,
     is_simple_fast_path_expr,
     is_string_type,
+    needs_structural_equality,
 )
 from ._definition_index import collect_definitions
 from ._prelude_bindings import PRELUDE_BINDING_NAMES, PRELUDE_SOURCE_SHA256
@@ -3578,6 +3579,12 @@ class Compiler(BaseCompiler, ASTVisitor):
         if expr.operator in ("==", "!=", "<", ">", "<=", ">="):
             left = self._compile_addsub_operand(expr.left)
             right = self._compile_addsub_operand(expr.right)
+            if expr.operator in ("==", "!=") and (
+                needs_structural_equality(expr.left)
+                and needs_structural_equality(expr.right)
+            ):
+                negation = "not " if expr.operator == "!=" else ""
+                return f"({negation}_geno_equal({left}, {right}))"
             return f"({left} {expr.operator} {right})"
 
         left = self._compile_expr(expr.left)

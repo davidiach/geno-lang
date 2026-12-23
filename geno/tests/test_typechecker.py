@@ -2257,6 +2257,39 @@ class TestTypecheckerMapBuiltins:
         error = expect_type_error(source)
         assert "Set element type must be hashable, got List[Int]" in error.message
 
+    @pytest.mark.parametrize(
+        "expression, message",
+        [
+            ("set_contains(set_from_list([]), [1])", "Set element type"),
+            ("set_contains(set: set_from_list([]), item: [1])", "Set element type"),
+            ("[1] in set_from_list([])", "Set element type"),
+            ("[1] in {}", "Map key type"),
+            ("map_contains_key({}, [1])", "Map key type"),
+            ("{}[[1]]", "Map key type"),
+        ],
+    )
+    def test_empty_collection_takes_no_unhashable_key(self, expression, message):
+        """The other operand settles an empty collection's key type."""
+        source = f"""
+        func main() -> Unit with io
+            print({expression})
+        end func
+        """
+        error = expect_type_error(source)
+        assert f"{message} must be hashable, got List[Int]" in error.message
+
+    def test_empty_collection_accepts_a_hashable_key(self):
+        check_program("""
+        func main() -> Unit with io
+            print(set_contains(set_from_list([]), (1, Some("a"))))
+            print("a" in set_from_list([]))
+            print(1 in {})
+            print(map_get({}, 1).is_none())
+            print(contains(list: [], element: [1]))
+            print([1] in [])
+        end func
+        """)
+
     def test_set_allows_hashable_option_element_type(self):
         source = """
         func main() -> Int

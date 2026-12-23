@@ -275,7 +275,7 @@ def _geno_quote_string(value: str) -> str:
         escaped = escapes.get(char)
         if escaped is not None:
             parts += [escaped]
-        elif ord(char) < 0x20:
+        elif ord(char) < 0x20 or "\ud800" <= char <= "\udfff":
             parts += [backslash + "u" + f"{ord(char):04x}"]
         else:
             parts += [char]
@@ -869,8 +869,53 @@ def fold(lst: list[Any], init: Any, func: Callable[..., Any]) -> Any:
     return acc
 
 
+def _geno_holds_nan(value: Any) -> bool:
+    """Whether *value* is or contains a nan, so that it equals nothing.
+
+    Python's ``==`` and ``in`` take two references to one object in a
+    collection as equal without comparing them. That is only wrong for nan, so
+    a positive answer from them stands unless the value holds one.
+    """
+    pending: list[Any] = [(value,)]
+    seen: dict[int, list[tuple[Any, Any]]] = {}
+    while pending:
+        for item in pending.pop():
+            kind = type(item)
+            if kind is float:
+                if item != item:
+                    return True
+                continue
+            if kind in (int, str, bool, _GenoBytes) or item is None:
+                continue
+            if _identity_find(seen, item) is not None:
+                continue
+            _identity_store(seen, item)
+            if isinstance(item, (list, tuple)):
+                pending.append(item)
+            elif isinstance(item, Constructor):
+                pending.append(
+                    [
+                        _object_getattribute(item, field.name)
+                        for field in _dataclasses_fields(item)
+                    ]
+                )
+            elif isinstance(item, (_GenoArray, _GenoVec)):
+                pending.append(item._elements)
+            elif isinstance(item, _GenoSet):
+                pending.append(item._data)
+            elif isinstance(item, (dict, _GenoMutableMap)):
+                entries = item if isinstance(item, dict) else item._data
+                pending += [entries.keys(), entries.values()]
+    return False
+
+
+def _geno_equal(a: Any, b: Any) -> bool:
+    """Geno's ``==`` on values that can hold a Float."""
+    return bool(a == b) and not _geno_holds_nan(a)
+
+
 def contains(lst: list[Any], item: Any) -> bool:
-    return item in lst
+    return item in lst and not _geno_holds_nan(item)
 
 
 def _geno_slice(target: Any, start: Any, stop: Any) -> Any:
@@ -1118,7 +1163,12 @@ def sum_(lst: list) -> int:
 
 
 def float_sum(lst: list) -> float:
-    return float(sum(lst, 0.0))
+    # Not sum(): from Python 3.12 it compensates float rounding, so the result
+    # would depend on the host and differ from fold and JavaScript.
+    total = 0.0
+    for item in lst:
+        total += item
+    return total
 
 
 def list_min(lst: list) -> Any:
@@ -1136,6 +1186,8 @@ def is_empty(lst: list) -> bool:
 def list_index_of(lst: list, item: Any) -> Any:
     for index, element in enumerate(lst):
         if element == item:
+            if _geno_holds_nan(item):
+                break
             return Some(index)
     return None_
 
@@ -1149,11 +1201,11 @@ def unique(lst: list) -> list:
     seen: set = set()
     for item in lst:
         try:
-            if item in seen:
+            if item in seen and not _geno_holds_nan(item):
                 continue
             seen.add(item)
         except TypeError:  # an unhashable value (a list): compare instead
-            if item in result:
+            if item in result and not _geno_holds_nan(item):
                 continue
         result.append(item)
     return result
@@ -1421,7 +1473,9 @@ def map_get(m: dict[Any, Any], key: Any) -> Any:
 
 def print_(value: Any) -> None:
     _require_cap("print", "print")
-    print(_geno_format(value))
+    text = _geno_format(value)
+    _require_utf8_text("print", text)
+    print(text)
     return None
 
 
@@ -1847,7 +1901,7 @@ class _GenoFString:
             escaped = escapes.get(char)
             if escaped is not None:
                 self.append(escaped)
-            elif ord(char) < 0x20:
+            elif ord(char) < 0x20 or "\ud800" <= char <= "\udfff":
                 self.append(backslash + "u" + f"{ord(char):04x}")
             else:
                 self.append(char)
@@ -2854,12 +2908,15 @@ def _typed_hole(name: str):
 # =============================================================================
 
 
+# The first second of the year 10000.
+_CLOCK_FORMAT_END = 253_402_300_800
+
+
 def _ts_to_utc_parts(ts):
-    """Convert Unix timestamp to (Y, M, D, h, m, s) in UTC — no imports."""
-    if ts < 0:
-        raise RuntimeError(
-            "clock_format: negative timestamps (pre-1970) are not supported"
-        )
+    """Convert Unix timestamp to (Y, M, D, h, m, s) in UTC — no imports.
+
+    The caller has checked that 0 <= ts < _CLOCK_FORMAT_END.
+    """
     ts = int(ts)
     s = ts % 60
     ts //= 60
@@ -2931,6 +2988,18 @@ def _validate_clock_fmt(func_name: str, fmt: str) -> None:
             i += 1
 
 
+def _reject_repeated_clock_directive(fmt: str) -> None:
+    """Each directive names one field of the parsed time, so it may occur once."""
+    seen: set[str] = set()
+    for directive in _re.findall("%(.)", fmt, _re.DOTALL):
+        if directive != "%" and directive in seen:
+            raise RuntimeError(
+                f"clock_parse: directive '%{directive}' appears more than once "
+                "in format string"
+            )
+        seen.add(directive)
+
+
 def _is_valid_utc_parts(y: int, mo: int, d: int, h: int, mi: int, s: int) -> bool:
     if not 1 <= y <= 9999:
         return False
@@ -2952,8 +3021,16 @@ def clock_format(timestamp: float, fmt: str) -> str:
     _require_cap("clock", "clock_format")
     if not isinstance(timestamp, (int, float)):
         raise RuntimeError("clock_format: timestamp must be a number")
+    if timestamp < 0:
+        raise RuntimeError(
+            "clock_format: negative timestamps (pre-1970) are not supported"
+        )
+    if not timestamp < _CLOCK_FORMAT_END:  # nan too
+        raise RuntimeError(
+            "clock_format: timestamp must be finite and before the year 10000"
+        )
     _validate_clock_fmt("clock_format", fmt)
-    y, mo, d, h, mi, s = _ts_to_utc_parts(float(timestamp))
+    y, mo, d, h, mi, s = _ts_to_utc_parts(timestamp)
 
     def p(n, w=2):
         return str(n).zfill(w)
@@ -2980,14 +3057,17 @@ def clock_parse(text: str, fmt: str):
     if not isinstance(text, str):
         raise RuntimeError("clock_parse: text must be a string")
     _validate_clock_fmt("clock_parse", fmt)
-    # Replace directives with placeholders, escape the rest, restore placeholders
+    _reject_repeated_clock_directive(fmt)
+    # Replace directives with placeholders, escape the rest, restore placeholders.
+    # ASCII digits only: `\d` would match every Unicode decimal digit here,
+    # unlike in JavaScript.
     _directives = {
-        "%Y": "(?P<Y>\\d{4})",
-        "%m": "(?P<m>\\d{2})",
-        "%d": "(?P<d>\\d{2})",
-        "%H": "(?P<H>\\d{2})",
-        "%M": "(?P<M>\\d{2})",
-        "%S": "(?P<S>\\d{2})",
+        "%Y": "(?P<Y>[0-9]{4})",
+        "%m": "(?P<m>[0-9]{2})",
+        "%d": "(?P<d>[0-9]{2})",
+        "%H": "(?P<H>[0-9]{2})",
+        "%M": "(?P<M>[0-9]{2})",
+        "%S": "(?P<S>[0-9]{2})",
     }
     parts = []
     i = 0
@@ -3002,7 +3082,7 @@ def clock_parse(text: str, fmt: str):
             parts.append(_re.escape(fmt[i]))
             i += 1
     pattern = "".join(parts)
-    m = _re.match("^" + pattern + "$", text)
+    m = _re.fullmatch(pattern, text)
     if m is None:
         return None_
     g = m.groupdict()
@@ -3874,6 +3954,16 @@ def _json_container_bounds(
 # A UTF-16 surrogate code point. A Python str holds an astral character as one
 # code point, so every surrogate in one is unpaired.
 _GENO_LONE_SURROGATE_RE = _re.compile(r"[\ud800-\udfff]")
+
+
+def _require_utf8_text(func_name: str, text: str) -> None:
+    """Reject text that has no UTF-8 encoding, before the host fails on it."""
+    lone = _GENO_LONE_SURROGATE_RE.search(text)
+    if lone is not None:
+        raise RuntimeError(
+            f"{func_name}: text contains the unpaired surrogate "
+            f"U+{ord(lone.group()):04X}, which UTF-8 cannot encode"
+        )
 
 
 def _geno_escape_lone_surrogates(text: str) -> str:
@@ -5525,20 +5615,60 @@ def json_to_string(value) -> str:
 # =============================================================================
 
 
+_CSV_UNQUOTED_RE = _re.compile(r"[^,\r\n]*")
+
+
+def _csv_rows(text: str) -> Any:
+    """Yield the rows of *text* as Python's ``csv.reader`` splits them.
+
+    ``csv.reader`` itself limits a field to 131,072 characters, a setting
+    shared by the whole host process, and rejects NUL on Python 3.10.
+    """
+    pos, end = 0, len(text)
+    row: list[str] = []
+    while pos < end:
+        parts: list[str] = []
+        quoted = text[pos] == '"'
+        if quoted:
+            pos += 1
+            while True:
+                quote = text.find('"', pos)
+                if quote < 0:
+                    parts.append(text[pos:])
+                    pos = end
+                    break
+                parts.append(text[pos:quote])
+                pos = quote + 1
+                if text[pos : pos + 1] != '"':
+                    break
+                parts.append('"')
+                pos += 1
+        rest = _CSV_UNQUOTED_RE.match(text, pos)
+        assert rest is not None  # the pattern matches the empty string
+        parts.append(rest.group())
+        pos = rest.end()
+        separator = text[pos : pos + 1]
+        if row or quoted or parts != [""] or separator == ",":
+            row.append("".join(parts))
+        if separator == ",":
+            pos += 1
+            if pos < end and text[pos] not in "\r\n":
+                continue
+            row.append("")
+        pos += 2 if text.startswith("\r\n", pos) else 1
+        yield row
+        row = []
+
+
 def csv_parse(text: str) -> list:
     """Parse CSV text into a list of rows."""
-    import csv as _csv
-    import io as _io
-
-    reader = _csv.reader(_io.StringIO(text, newline=""))
     rows: list[list[str]] = []
-    for row in reader:
+    for row in _csv_rows(text):
         _check_collection_kind("List", len(rows) + 1)
-        checked_row = list(row)
-        _check_collection_kind("List", len(checked_row))
-        for field in checked_row:
+        _check_collection_kind("List", len(row))
+        for field in row:
             _check_string_result_size("csv_parse", len(field))
-        rows.append(checked_row)
+        rows.append(row)
     return rows
 
 
@@ -5556,20 +5686,32 @@ def _csv_header_row_to_map(headers: list[str], row: list[str]) -> dict[str, str]
 
 def csv_parse_with_headers(text: str) -> list:
     """Parse CSV with first row as headers, returning list of maps."""
-    import csv as _csv
-    import io as _io
-
-    reader = _csv.reader(_io.StringIO(text, newline=""))
-    try:
-        headers = list(next(reader))
-    except StopIteration:
+    reader = _csv_rows(text)
+    headers = next(reader, None)
+    if headers is None:
         return []
 
     rows: list[dict[str, str]] = []
     for row in reader:
         _check_collection_kind("List", len(rows) + 1)
-        rows.append(_csv_header_row_to_map(headers, list(row)))
+        rows.append(_csv_header_row_to_map(headers, row))
     return rows
+
+
+def _require_toml_json_value(value: Any) -> None:
+    """Reject the TOML values a ``JsonValue`` cannot hold."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, float):
+            if not math.isfinite(item):
+                raise ValueError("toml_parse: nan and inf are not supported")
+        elif not isinstance(item, (str, int)):
+            raise ValueError("toml_parse: dates and times are not supported")
 
 
 def toml_parse(text: str):
@@ -5585,9 +5727,13 @@ def toml_parse(text: str):
             )
     try:
         obj = _tomllib.loads(text)
+        _require_toml_json_value(obj)
+        converted = _python_to_json_value(obj)
     except ValueError as e:
         return _check_collection_size(Err(str(e)))
-    return _check_collection_size(Ok(_python_to_json_value(obj)))
+    except RecursionError:
+        return _check_collection_size(Err("toml_parse: input nested too deeply"))
+    return _check_collection_size(Ok(converted))
 
 
 # =============================================================================
@@ -6027,10 +6173,7 @@ def datetime_parse(text, fmt):
 
 def datetime_elapsed(start, end_time):
     _require_cap("clock", "datetime_elapsed")
-    return _require_safe_js_int(
-        int(end_time) - int(start),
-        "datetime_elapsed result",
-    )
+    return _check_int_bits(int(end_time) - int(start))
 
 
 # =============================================================================
@@ -7303,6 +7446,7 @@ def bytes_to_list(data: Any) -> list[int]:
 def bytes_from_utf8(text: Any) -> Any:
     _require_str("bytes_from_utf8", text, "text")
     _check_collection_kind("Bytes", len(text))
+    _require_utf8_text("bytes_from_utf8", text)
     raw = text.encode("utf-8")
     _check_collection_kind("Bytes", len(raw))
     return raw
@@ -7594,7 +7738,7 @@ def fs_list_dir(path: str):
         # Isolated `geno run`: the facade lists a directory inside the roots.
         try:
             entries = host.list_dir(path, "fs_list_dir")
-        except (OSError, RuntimeError) as e:
+        except (OSError, RuntimeError, ValueError) as e:
             return Err(str(e))
         return _check_collection_size(Ok(entries))
     import os
@@ -7602,7 +7746,7 @@ def fs_list_dir(path: str):
     try:
         path = _resolve_fs_path(path, "fs_list_dir")
         entries = sorted(os.listdir(path))
-    except (OSError, RuntimeError) as e:
+    except (OSError, RuntimeError, ValueError) as e:
         return Err(str(e))
     return _check_collection_size(Ok(entries))
 
@@ -7611,13 +7755,17 @@ def fs_exists(path: str) -> bool:
     """Check if a path exists."""
     _require_cap("fs", "fs_exists")
     host = _geno_host_module("fs")
-    if host is not None:
-        # Isolated `geno run`: a path outside the roots raises, as standalone.
-        return bool(host.exists(path, "fs_exists"))
-    import os.path
+    try:
+        if host is not None:
+            # Isolated `geno run`: a path outside the roots raises, as standalone.
+            return bool(host.exists(path, "fs_exists"))
+        import os.path
 
-    path = _resolve_fs_path(path, "fs_exists")
-    return os.path.exists(path)
+        path = _resolve_fs_path(path, "fs_exists")
+        return os.path.exists(path)
+    except ValueError:
+        # No file has a name with a NUL or an unpaired surrogate in it.
+        return False
 
 
 def _file_metadata_from_stat(stat_result: Any, fn_name: str) -> FileMetadata:
@@ -7964,7 +8112,11 @@ def http_fetch_bytes(url: str) -> Any:
 def http_post(url: str, body: str) -> Any:
     """POST JSON to a URL, returning Result[String, String] with the body."""
     _require_cap("http", "http_post")
-    return _http_body("POST", url, body.encode("utf-8"), "http_post")
+    try:
+        data = body.encode("utf-8")
+    except UnicodeEncodeError as e:
+        return Err(str(e))
+    return _http_body("POST", url, data, "http_post")
 
 
 def http_request(method: str, url: str, headers, body):

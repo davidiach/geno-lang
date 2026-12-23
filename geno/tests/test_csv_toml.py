@@ -8,7 +8,15 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
 
+import pytest
+
 import geno
+from geno import _runtime_support
+from geno.builtins import (
+    builtin_csv_parse,
+    builtin_csv_parse_with_headers,
+    builtin_toml_parse,
+)
 from geno.compiler import compile_to_python
 from geno.js_compiler import compile_to_js
 from geno.tests._script_runner import run_node_code
@@ -199,3 +207,44 @@ end func
         result = run_node_code(js_code)
         assert result.returncode == 0
         assert "1" in result.stdout
+
+
+_CSV_CASES = {
+    "long field": ("x" * 131_073, [["x" * 131_073]]),
+    "blank line": ("a\n\nb\n", [["a"], [], ["b"]]),
+    "empty fields": (',\n"",\n""\n', [["", ""], ["", ""], [""]]),
+    "comma last": ("a,", [["a", ""]]),
+    "quote inside": ('a"b,"c""d"e"f\n', [['a"b', 'c"de"f']]),
+    "unterminated": ('"a,\nb', [["a,\nb"]]),
+    "newline forms": ("a\rb\r\nc", [["a"], ["b"], ["c"]]),
+    "nul": ("a\0b", [["a\0b"]]),
+}
+
+
+@pytest.mark.parametrize("text, rows", _CSV_CASES.values(), ids=_CSV_CASES)
+def test_python_backends_split_csv_alike(text, rows):
+    assert builtin_csv_parse(text) == rows
+    assert _runtime_support.csv_parse(text) == rows
+    if rows and rows[0]:
+        with_headers = [
+            {key: row[i] if i < len(row) else "" for i, key in enumerate(rows[0])}
+            for row in rows[1:]
+        ]
+        assert builtin_csv_parse_with_headers(text) == with_headers
+        assert _runtime_support.csv_parse_with_headers(text) == with_headers
+
+
+@pytest.mark.parametrize(
+    "text, message",
+    [
+        ("a = 1979-05-27", "toml_parse: dates and times are not supported"),
+        ("a = [1, {b = 07:32:00}]", "toml_parse: dates and times are not supported"),
+        ("a = nan", "toml_parse: nan and inf are not supported"),
+        ("[t]\na = -inf", "toml_parse: nan and inf are not supported"),
+        ("a = " + "[" * 100_000, "toml_parse: input nested too deeply"),
+    ],
+)
+def test_toml_without_a_json_form_is_err(text, message):
+    interpreted = builtin_toml_parse(text)
+    assert (interpreted.constructor, interpreted.fields) == ("Err", {"error": message})
+    assert _runtime_support.toml_parse(text) == _runtime_support.Err(message)

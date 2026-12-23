@@ -7423,6 +7423,14 @@ class TypeChecker(ExhaustivenessMixin):
                 f"{_display_type(member_type)}, got {_display_type(element_type)}",
                 expr.location,
             )
+        elif builtin != "contains" and self._has_type_vars(member_type):
+            # An empty literal takes the tested value's type.
+            collection, role = (
+                ("Set", "element") if builtin == "set_contains" else ("Map", "key")
+            )
+            self._validate_hashable_key_type(
+                collection, role, element_type, expr.location
+            )
         expr._resolved_builtin_name = builtin
         return _BOOL_TYPE
 
@@ -8119,6 +8127,9 @@ class TypeChecker(ExhaustivenessMixin):
         ) or self._has_type_vars(func_type.return_type)
         subs: dict[str, Type] = {}
         has_never_arg = False
+        # Parameters whose argument left a type open, as `set_from_list([])`
+        # does: another argument can settle it on one that cannot be hashed.
+        open_arguments: list[tuple[Type, SourceLocation]] = []
 
         if has_named_args and param_names:
             ordered_args = self._reorder_call_args(
@@ -8147,6 +8158,7 @@ class TypeChecker(ExhaustivenessMixin):
                     arg_type = self._check_expression(ca.value, env)
                     has_never_arg = has_never_arg or isinstance(arg_type, NeverType)
                     if self._has_type_vars(arg_type):
+                        open_arguments.append((expected_type, ca.value.location))
                         arg_type = self._freshen_type_vars(
                             arg_type,
                             f"__arg{i}_",
@@ -8197,6 +8209,7 @@ class TypeChecker(ExhaustivenessMixin):
                     # collide with the callee's; keep inference placeholders
                     # (see _check_constructor_call), so ``g(Leaf, x)`` for a
                     # generic ``g[T](t: Tree[T], x: T)`` binds ``T``.
+                    open_arguments.append((expected_type, arg.value.location))
                     arg_type = self._freshen_type_vars(
                         arg_type,
                         f"__arg{i}_",
@@ -8254,7 +8267,13 @@ class TypeChecker(ExhaustivenessMixin):
             result_type = self._apply_substitutions(func_type.return_type, subs)
         else:
             result_type = func_type.return_type
+        reported = len(self.errors)
         self._validate_keyed_collection_type(result_type, expr.location)
+        if len(self.errors) == reported:
+            for param_type, location in open_arguments:
+                self._validate_keyed_collection_type(
+                    self._apply_substitutions(param_type, subs), location
+                )
         return result_type
 
     def _settle_call_argument_types(
@@ -8660,6 +8679,10 @@ class TypeChecker(ExhaustivenessMixin):
                 self._error(
                     f"Map key type mismatch: expected {target_type.key_type}, got {index_type}",
                     expr.location,
+                )
+            elif self._has_type_vars(target_type.key_type):
+                self._validate_hashable_key_type(
+                    "Map", "key", index_type, expr.location
                 )
             return target_type.value_type
         elif isinstance(target_type, TupleType):

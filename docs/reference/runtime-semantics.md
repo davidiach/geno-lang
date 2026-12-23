@@ -29,7 +29,22 @@ limit (33,219 bits by default). Keep values inside the portable range when the
 same program must run on every backend.
 
 Ordered comparisons with a `nan` Float operand (`<`, `<=`, `>`, and `>=`)
-are always `false`, including comparisons between two NaN values.
+are always `false`, including comparisons between two NaN values. `nan` equals
+nothing, itself included, and neither does a collection, tuple or constructor
+value that contains one: `xs == xs` is `false` for `[nan]`, and `contains`,
+`list_index_of` and `in` on a list do not find it. Do not use `nan` as a map key
+or set element: whether a lookup finds it differs between the backends.
+
+## Strings and UTF-8
+
+A `String` is a sequence of Unicode code points. `from_char_code` and a JSON
+escape such as `\ud800` can put an unpaired surrogate in one, which UTF-8
+cannot encode. `print` of such a String and `bytes_from_utf8` are runtime
+errors that name the code point, and `fs_write_text` returns `Err`. Inside a
+quoted String, as in `print([s])` or JSON text, it is written as an escape.
+A high surrogate followed by a low one becomes a single character in
+JavaScript only, so build characters above U+FFFF with one `from_char_code`
+call.
 
 ## Values and copies
 
