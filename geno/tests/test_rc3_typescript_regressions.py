@@ -479,9 +479,8 @@ def test_declarations_include_what_the_entry_module_re_exports(tmp_path):
     lines = declarations.splitlines()
     for line in (
         "export declare function max_(red: number): Paint;",
-        "export declare function Leaf(): { readonly _tag: 'Leaf'; };",
-        "export declare function Node<T>(value: T, kids: Array<Tree<T>>): "
-        "{ readonly _tag: 'Node'; readonly value: T; readonly kids: Array<Tree<T>>; };",
+        "export declare function Leaf(): Leaf;",
+        "export declare function Node<T>(value: T, kids: Array<Tree<T>>): Node<T>;",
         "export type Paints = Array<Paint>;",
         "export type Shade = { readonly _tag: 'Rgb'; readonly red: number; "
         "readonly next: { readonly _tag: 'Some'; readonly value: Shade } "
@@ -492,3 +491,92 @@ def test_declarations_include_what_the_entry_module_re_exports(tmp_path):
     exported = (tmp_path / "library.js").read_text(encoding="utf-8")
     names = re.findall(r" as (\w+)", exported[exported.rindex("export {") :])
     assert names == re.findall(r"export declare function (\w+)", declarations)
+
+
+SHAPES = """
+export type Sq = Sq(n: Int)
+export type Shape[T] = Shape(r: Float, tag: T) | Dot
+export type Color = Red | Blue(depth: Int)
+export type Vow = Vow(kept: Bool)
+export func area(s: Sq) -> Int
+    example Sq(3) -> 9
+    return s.n * s.n
+end func
+export func paint(c: Color) -> Color
+    example Red -> Red
+    return c
+end func
+export func dup(c: Color) -> Color
+    example Red -> Red
+    return c
+end func
+"""
+SHAPE_SHOP = """
+export import Shapes (Sq, Sq as Square, Shape, Vow as Promise, Blue as Sky)
+export import Shapes (area, area as surface, paint, dup)
+"""
+REEXPORTS = """
+export import ShapeShop
+type Color = Warm | Cold
+
+@untested("declaration")
+func dup(n: Int) -> Color
+    return Warm
+end func
+
+export @untested("declaration")
+func twice(n: Int) -> Int
+    return n * 2
+end func
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is required")
+def test_declarations_name_what_the_module_reexports(tmp_path):
+    _compile_library(tmp_path, REEXPORTS, ShapeShop=SHAPE_SHOP, Shapes=SHAPES)
+    declarations = (tmp_path / "library.d.ts").read_text(encoding="utf-8")
+    exported = subprocess.run(
+        [
+            "node",
+            "-e",
+            'import("./library.js").then((m) => console.log(Object.keys(m).join()))',
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=GENERATED_PROGRAM_TIMEOUT,
+    )
+    declared = re.findall(r"^export declare function (\w+)", declarations, re.MULTILINE)
+    assert sorted(declared) == exported.stdout.strip().split(",")
+    assert "unknown" not in declarations
+
+
+def test_reexported_definitions_typecheck_and_execute(tmp_path, typescript):
+    _compile_library(tmp_path, REEXPORTS, ShapeShop=SHAPE_SHOP, Shapes=SHAPES)
+    (tmp_path / "consumer.ts").write_text(
+        """
+import {
+    Sq, Square, Shape, Dot, Sky, Promise_g as Vow, area, surface, paint, dup, twice
+} from "./library.js";
+
+const sq: Sq = Sq(3);
+const square: Square = Square(4);
+const shape: Shape<string> = Shape(1.5, "tag");
+const shapes: Shape<string>[] = [shape, Dot()];
+const color = dup(paint(Sky(7)));
+console.log(area(sq), surface(square), twice(5), Vow(true).kept);
+console.log(shapes.map((s) => (s._tag === "Shape" ? s.tag : "dot")).join());
+console.log(color._tag === "Blue" ? color.depth : "red");
+""",
+        encoding="utf-8",
+    )
+    checked = _typecheck(tmp_path, *typescript, "consumer.ts")
+    assert checked.returncode == 0, checked.stdout + checked.stderr
+    executed = subprocess.run(
+        [typescript[0], "consumer.js"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=GENERATED_PROGRAM_TIMEOUT,
+    )
+    assert (executed.stdout, executed.stderr) == ("9 16 10 true\ntag,dot\n7\n", "")
