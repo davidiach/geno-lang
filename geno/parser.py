@@ -11,7 +11,6 @@ from __future__ import annotations
 from typing import Any
 
 from .ast_nodes import (
-    AssertStatement,
     Definition,
     EnsuresClause,
     ExampleClause,
@@ -550,22 +549,16 @@ class Parser(
         statements: list[Statement] = []
         start = self.pos
         opener_line = self.tokens[self.pos - 1].location.line
-        while not self._check(TokenType.END, TokenType.EOF):
-            if statements and self._current().location.line != opener_line:
-                self._reject_second_statement_on_line(start)
-            start = self.pos
-            if self._check(TokenType.ASSERT):
-                statements.append(self._parse_assert_statement())
-            else:
+        self._in_test_block = True
+        try:
+            while not self._check(TokenType.END, TokenType.EOF):
+                if statements and self._current().location.line != opener_line:
+                    self._reject_second_statement_on_line(start)
+                start = self.pos
                 statements.append(self._parse_statement())
+        finally:
+            self._in_test_block = False
         return statements
-
-    def _parse_assert_statement(self) -> AssertStatement:
-        """Parse: assert expression"""
-        location = self._current().location
-        self._expect(TokenType.ASSERT)
-        expr = self._parse_expression()
-        return AssertStatement(location=location, expression=expr)
 
     def _parse_trait_def(self) -> TraitDef:
         """Parse a trait definition.
@@ -1073,7 +1066,11 @@ class Parser(
                     (insert_fix("Insert ':'", [(end, ":")]),),
                 )
             self._expect(TokenType.COLON)
-            param_type = self._parse_type()
+            self._in_lambda_params = allow_inferred_type
+            try:
+                param_type = self._parse_type()
+            finally:
+                self._in_lambda_params = False
         default_value = None
         if self._match(TokenType.ASSIGN):
             default_value = self._parse_expression()

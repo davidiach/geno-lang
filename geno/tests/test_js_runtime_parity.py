@@ -166,8 +166,15 @@ def test_values_match_on_every_backend() -> None:
         ("print(math_cos(-inf))", "math_cos: argument must be finite"),
         (
             'print(regex_find_all(pattern: "a{2}+", text: "aa"))',
-            "regex_find_all: advanced or encoded regex constructs are not supported "
-            "for safety",
+            "regex_find_all: '{2}+' is not supported, because Python and "
+            "JavaScript may read it differently; a quantifier cannot follow another",
+        ),
+        (
+            'print(regex_find_all("[0-9]+-[0-9]+", "2024-05"))',
+            "regex_find_all: '-' after '[0-9]+' is not supported, because matching "
+            "could take too long; a repeated part must end the pattern or its "
+            "group, unless it and the next part are different plain characters, "
+            "as in 'a*b'",
         ),
     ],
 )
@@ -275,11 +282,127 @@ def test_regex_classes_match_without_a_python_warning(pattern, matches) -> None:
 def test_python_versions_agree_on_a_second_quantifier() -> None:
     """`a{2}+` is possessive from Python 3.11 and an error before it."""
     for pattern in ("a{2}+", "a{2}*", "a{2}??", "a{2}{3}"):
-        assert builtins._has_unsupported_regex_construct(pattern), pattern
-        assert runtime._has_unsupported_regex_construct(pattern), pattern
+        assert builtins._unsupported_regex_construct(pattern), pattern
+        assert runtime._unsupported_regex_construct(pattern), pattern
     for pattern in ("a{2}", "a{2}?", "a{2}b", "a{2}[+]"):
-        assert not builtins._has_unsupported_regex_construct(pattern), pattern
-        assert not runtime._has_unsupported_regex_construct(pattern), pattern
+        assert not builtins._unsupported_regex_construct(pattern), pattern
+        assert not runtime._unsupported_regex_construct(pattern), pattern
+
+
+DIFFERS = "is not supported, because Python and JavaScript may read it differently"
+TOO_SLOW = "is not supported, because matching could take too long"
+EMPTY_ALTERNATIVE = (
+    "'|' directly after '(' or '|', directly before ')' or '|', or at an end of the "
+    "pattern is not supported, because an alternative may not be empty"
+)
+FOLLOWED = (
+    f"{TOO_SLOW}; a repeated part must end the pattern or its group, unless it and "
+    "the next part are different plain characters, as in 'a*b'"
+)
+REGEX_REFUSALS = [
+    ("end$", f"'$' {DIFFERS}; write '\\$' for the character itself"),
+    ("a.*b", f"'.' {DIFFERS}; write '\\.' for the character itself"),
+    (
+        r"\d+",
+        f"'\\d' {DIFFERS}; escape only \\ . ^ $ | ? * + ( ) [ ] {{ }} and write a "
+        "character class such as [0-9] for a set of characters",
+    ),
+    (
+        r"[\w]",
+        f"'\\w' in a character class {DIFFERS}; only \\ ^ - ] can be escaped there",
+    ),
+    ("\\\U0001f600", f"'\\\U0001f600' {DIFFERS}; escape only"),
+    ("a\\", "a '\\' at the end of the pattern escapes nothing"),
+    ("[^]a]", f"'[^]' {DIFFERS}; write '\\]' for a ']' in a character class"),
+    ("[a", "'[' has no closing ']'; write '\\[' for the character itself"),
+    (
+        "a{x}",
+        "'{' must start a count such as {2}, {2,} or {2,5} of at most 10000; "
+        "write '\\{' for the character itself",
+    ),
+    ("a++", f"'++' {DIFFERS}; a quantifier cannot follow another"),
+    ("x*{2}", f"'*{{' {DIFFERS}; a quantifier cannot follow another"),
+    # Python and JavaScript word these errors differently.
+    ("*a", "'*' has nothing before it to repeat; write '\\*' for the character itself"),
+    ("(+?)", "'+?' has nothing before it to repeat; write '\\+' for the character"),
+    ("^{2}", "'{2}' has nothing before it to repeat; write '\\{' for the character"),
+    ("(a", "'(' has no closing ')'; write '\\(' for the character itself"),
+    ("a)", "')' has no opening '('; write '\\)' for the character itself"),
+    (
+        "[^a-c\U0001f600-a]",
+        "'\U0001f600-a' in a character class is not supported, because the range runs "
+        "backwards",
+    ),
+    (r"[\]-A]", r"'\]-A' in a character class is not supported, because the range"),
+    ("(?:a)", f"'(?' {DIFFERS}; only plain groups '(...)' are supported"),
+    ("a()", "'()' is not supported, because an empty group matches nothing"),
+    ("(a|)", EMPTY_ALTERNATIVE),
+    (r"(a)\1", f"the backreference '\\1' {TOO_SLOW}"),
+    ("((a+)b){2}", f"repeating '((a+)b)', which has a quantifier inside, {TOO_SLOW}"),
+    ("(a|(b)){2,}", f"repeating '(a|(b))', which has '|' inside, {TOO_SLOW}"),
+    ("[a-z]*?[0-9]{2}", f"'[0-9]{{2}}' after '[a-z]*?' {FOLLOWED}"),
+    ("x(\U0001f600+\U0001f600)", f"'\U0001f600' after '\U0001f600+' {FOLLOWED}"),
+    (
+        "a+b?",
+        f"more than one variable quantifier (*, +, ?, {{m,}} or {{m,n}}) {TOO_SLOW}",
+    ),
+    ("(a|b)(c|d)", f"'|' in more than one place {TOO_SLOW}"),
+    ("^(a|b)", f"'|' together with '^' or a quantifier {TOO_SLOW}"),
+]
+# What the reference lists as accepted; `[|+]` and `\\|` are plain characters.
+REGEX_ACCEPTED = [
+    *(
+        "[0-9]+",
+        "[0-9]{4}-[0-9]{2}",
+        "a|b",
+        "(cat|dog) food",
+        "[^,]+",
+        r"\.",
+        "a*b",
+        "([a-z]+)@",
+        "a*b[0-9]",
+    ),
+    *(
+        "^[a-z]+",
+        "a+[;]",
+        "[--a]",
+        "ab*?c",
+        "(ab){2}",
+        "[a-z]{2,5}",
+        r"[|+]|\|",
+        r"[\]\^\-]",
+        r"\\k<x>",
+    ),
+]
+
+
+def test_python_runtimes_name_the_refused_regex_construct() -> None:
+    for validate in (
+        builtins._validate_regex_pattern,
+        runtime._validate_regex_pattern,
+    ):
+        for pattern, message in REGEX_REFUSALS:
+            with pytest.raises(Exception) as error:
+                validate(pattern, "regex_match")
+            text = str(error.value).removeprefix("Runtime Error: ")
+            assert text.startswith(f"regex_match: {message}"), pattern
+        for pattern in REGEX_ACCEPTED:
+            validate(pattern, "regex_match")
+
+
+@needs_node
+def test_javascript_names_the_refused_regex_construct() -> None:
+    patterns = json.dumps([pattern for pattern, _ in REGEX_REFUSALS] + REGEX_ACCEPTED)
+    process = run_node_code(
+        f"{JS_RUNTIME_PRELUDE}\nprocess.stdout.write(JSON.stringify({patterns}.map("
+        "(pattern) => { try { _validateRegexPattern(pattern, 'regex_match'); "
+        "return null; } catch (error) { return error.message; } })));\n"
+    )
+    assert process.returncode == 0, process.stderr
+    messages = json.loads(process.stdout)
+    for (pattern, message), found in zip(REGEX_REFUSALS, messages):
+        assert found.startswith(f"regex_match: {message}"), pattern
+    assert messages[len(REGEX_REFUSALS) :] == [None] * len(REGEX_ACCEPTED)
 
 
 EQUALITY_TYPES = """

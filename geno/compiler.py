@@ -121,8 +121,10 @@ if TYPE_CHECKING:
 from .ast_nodes import EnsuresClause, RequiresClause
 from .base_compiler import (
     TEST_REGISTRY_NAME,
+    BackendCompileError,
     BaseCompiler,
     top_level_runtime_shadows,
+    unrepresentable_field,
 )
 from .builtin_registry import (
     all_builtin_names,
@@ -143,6 +145,7 @@ from .float_promotion import float_shape
 from .host_names import HOST_NAME_SUFFIX, geno_runtime_names
 from .manifest import validate_module_name
 from .parser_patterns import pattern_bound_names
+from .project_graph import module_display_name
 from .runtime_prelude import RUNTIME_PRELUDE
 from .runtime_report import TRACE_AWAIT_KEY, TRACE_CALL_KEY, TRACE_TABLE_PLACEHOLDER
 from .runtime_report import TraceRecorder as _TraceRecorder
@@ -428,6 +431,17 @@ def compiled_python_name(program: Program, name: str) -> str:
     return Compiler._target_name(name)
 
 
+def _exposed_python_name(name: str) -> str:
+    """The module-level name of a compiled project's entry-module member.
+
+    Every runtime name is renamed, also one the entry module only re-exports:
+    the assignment must not replace the runtime's own definition.
+    """
+    if name in geno_runtime_names():
+        return f"{name}{HOST_NAME_SUFFIX}"
+    return Compiler._target_name(name)
+
+
 @lru_cache(maxsize=1)
 def _python_host_names() -> frozenset[str]:
     """Host and runtime names a Geno identifier is renamed away from (0011).
@@ -510,7 +524,7 @@ _FAST_PATH_TRACE_KEYS = {
 }
 
 
-class CompileError(Exception):
+class CompileError(BackendCompileError):
     """Raised when compilation detects an unsafe or invalid program."""
 
 
@@ -1213,6 +1227,7 @@ class Compiler(BaseCompiler, ASTVisitor):
         self._reset_definition_state()
         self._active_module_bindings = {}
         for program in dep_graph.parsed.values():
+            self._shadow_runtime_names(program)
             self._reserve_user_temp_names(program)
 
             self._validate_runtime_name_collisions(
@@ -1249,8 +1264,7 @@ class Compiler(BaseCompiler, ASTVisitor):
         # Write runtime prelude once
         self.output.write(RUNTIME_PRELUDE)
 
-        # Find the entrypoint module (last in topo order, typically has main())
-        entrypoint = dep_graph.project.entrypoint or dep_graph.sorted_modules[-1]
+        entrypoint = dep_graph.start_module
         entry_main = next(
             (
                 defn
@@ -1289,7 +1303,9 @@ class Compiler(BaseCompiler, ASTVisitor):
                 program, names, module_bindings, CompileError
             )
 
-            self.output.write(f"\n\n# === Module: {mod_name} ===\n")
+            self.output.write(
+                f"\n\n# === Module: {module_display_name(mod_name)} ===\n"
+            )
             self._display_module = None if mod_name == entrypoint else mod_name
             self._test_module = mod_name
             factory_name = f"_geno_module_{self._mangle_name(mod_name)}"
@@ -1330,6 +1346,14 @@ class Compiler(BaseCompiler, ASTVisitor):
             )
             self._dedent()
             self._writeln(f"{module_bindings[mod_name]} = {factory_name}()")
+            if mod_name == entrypoint:
+                # A host that imports the file finds the entry module's
+                # definitions under the names a single-file build gives them.
+                for name in members:
+                    self._writeln(
+                        f"{_exposed_python_name(name)} = "
+                        f"{self._module_member(module_bindings[mod_name], name)}"
+                    )
             self._active_module_bindings = {}
             self._imported_func_param_names = {}
             self._display_module = None
@@ -1470,12 +1494,15 @@ class Compiler(BaseCompiler, ASTVisitor):
         self, type_name: str, type_params: list[str], variant: TypeVariant
     ) -> None:
         """Compile a type variant to a Python dataclass with __slots__."""
-        for field_name, _field_type in variant.fields:
+        for index, (field_name, _field_type) in enumerate(variant.fields):
             # Python renames an attribute `__x` to `_Class__x`.
             if field_name in _PYTHON_KEYWORDS or field_name.startswith("__"):
-                raise CompileError(
-                    f"Record field '{field_name}' cannot be represented safely "
-                    "by the Python backend"
+                raise unrepresentable_field(
+                    CompileError,
+                    type_name,
+                    variant,
+                    index,
+                    "cannot be represented safely by the Python backend",
                 )
 
         # repr=False so Constructor.__repr__ (matching interpreter format) is used
@@ -3013,6 +3040,9 @@ class Compiler(BaseCompiler, ASTVisitor):
                 return f"{name}()"
             return name
 
+        if expr_type is PlaceholderExpr:
+            return self._piped_values[-1]
+
         if expr_type is MapLiteral:
             return self._compile_map_literal(cast(MapLiteral, expr))
 
@@ -3515,8 +3545,7 @@ class Compiler(BaseCompiler, ASTVisitor):
         """
         if (
             isinstance(operand, FunctionCall)
-            and isinstance(operand.function, Identifier)
-            and operand.function.name == LENGTH_FAST_PATH_BUILTIN
+            and operand._resolved_builtin_name == LENGTH_FAST_PATH_BUILTIN
             and len(operand.arguments) == 1
             and operand.arguments[0].name is None
         ):
@@ -3608,17 +3637,13 @@ class Compiler(BaseCompiler, ASTVisitor):
         if expr._resolved_builtin_name == "concat":
             # List + List: concat's arguments, widened like any Int list
             # passed where a Float list is expected.
-            concat = self._BUILTIN_NAME_MAP.get("concat", "concat")
+            concat = self._builtin_reference("concat")
             left = self._compile_call_argument(expr.left)
             right = self._compile_call_argument(expr.right)
             return f"{concat}({left}, {right})"
         if expr.operator == "in":
             member = expr._resolved_builtin_name
-            runtime = (
-                self._BUILTIN_NAME_MAP.get(member, member)
-                if member is not None
-                else "None"
-            )
+            runtime = "None" if member is None else self._builtin_reference(member)
             left = self._compile_expr(expr.left)
             right = self._compile_expr(expr.right)
             return f"_geno_in({left}, {right}, {runtime})"
@@ -4037,7 +4062,9 @@ class Compiler(BaseCompiler, ASTVisitor):
 
     def _compile_pipeline(self, expr: Pipeline) -> str:
         """Compile a pipeline expression."""
-        if _awaits_directly(argument for s in expr.stages for argument in s.arguments):
+        if _awaits_directly(
+            part for s in expr.stages for part in (s.function, *s.arguments)
+        ):
             # _bind_match_value puts what is piped into such a stage in a
             # position where Python rejects assignment expressions.
             self._in_comprehension_iterable += 1
@@ -4053,6 +4080,15 @@ class Compiler(BaseCompiler, ASTVisitor):
 
         for stage in expr.stages:
             current_temp = self._fresh_temp()
+            if stage._call is not None:
+                current = self._bind_match_value(
+                    current_temp,
+                    current,
+                    self._compile_stage_call(stage._call, current_temp),
+                    _awaits_directly(stage.arguments),
+                )
+                current_expr = None
+                continue
             func = self._compile_expr(stage.function)
             piped = self._snapshot_call_value(current_temp, current_expr)
             promotions = stage._piped_promotions
@@ -4081,7 +4117,7 @@ class Compiler(BaseCompiler, ASTVisitor):
                 current_temp,
                 current,
                 self._promote_trait_result(f"{func}({arg_str})", stage.function),
-                _awaits_directly(stage.arguments),
+                _awaits_directly([stage.function, *stage.arguments]),
             )
 
             current_expr = None
@@ -4600,20 +4636,28 @@ def _compiled_main_guard_opening(*, is_async: bool, main_name: str = "main") -> 
 # Proposal 0018: an uncaught failure prints the Geno report, mapped through
 # the program's trace table, instead of a host traceback, and exits 1 as an
 # uncaught exception did. `GENO_TRACEBACK=host` also prints the host
-# traceback, for debugging Geno itself. SystemExit and KeyboardInterrupt are
-# not Exceptions, so they pass through unchanged.
+# traceback, for debugging Geno itself. SystemExit passes through unchanged,
+# and Ctrl+C ends the process by the signal, as geno/exit_status.py's
+# end_by_interrupt does for `geno run`.
 _STANDALONE_FAILURE_HANDLER = """\
-    except Exception as _geno_uncaught:
+    except KeyboardInterrupt:
         import os
+        import signal
+        try:
+            _geno_flush_output()
+        finally:
+            if os.name == "posix":
+                signal.signal(signal.SIGINT, signal.SIG_DFL)
+                os.kill(os.getpid(), signal.SIGINT)
+            raise SystemExit(130)
+    except Exception as _geno_uncaught:
         import sys
-        sys.stdout.flush()
-        _geno_report_uncaught(
-            _geno_uncaught, _GENO_TRACE, _geno_trace_anchor, sys.stderr
-        )
-        if os.environ.get("GENO_TRACEBACK") == "host":
-            import traceback
-            print("Host traceback (GENO_TRACEBACK=host):", file=sys.stderr)
-            traceback.print_exception(_geno_uncaught, file=sys.stderr)
+        try:
+            _geno_flush_output()
+        finally:
+            _geno_report_uncaught(
+                _geno_uncaught, _GENO_TRACE, _geno_trace_anchor, sys.stderr
+            )
         raise SystemExit(1)
 """
 
@@ -4623,10 +4667,25 @@ _STANDALONE_FAILURE_HANDLER = """\
 # 3.12 each frame can also spend C stack, so `main` then runs on a thread
 # whose stack holds that many (execution_limits.call_with_recursion_room;
 # a standalone artifact must not import geno).
+#
+# asyncio.run replaces the default SIGINT handler, and only that one, with a
+# handler that cancels its task, which Geno code never notices: the first
+# Ctrl+C would do nothing. The runner puts an equal handler in its place.
+#
+# An `Async` that nothing awaits is legal and never runs (docs/spec/v0.7.md
+# 6.9.1), so Python's warning about it is not for the user of a Geno program.
 _STANDALONE_RECURSION_FRAMES = DEFAULT_MAX_RECURSION_DEPTH * 6 + 100
 _STANDALONE_DEEP_RUNNER = f"""\
     def _geno_run_deep(body):
+        global _geno_stdout
+        import signal
         import sys
+        import warnings
+        _geno_stdout = sys.stdout
+        warnings.filterwarnings("ignore", "coroutine .* was never awaited")
+        interrupt = signal.default_int_handler
+        if signal.getsignal(signal.SIGINT) is interrupt:
+            signal.signal(signal.SIGINT, lambda *args: interrupt(*args))
         sys.setrecursionlimit({_STANDALONE_RECURSION_FRAMES})
         if sys.version_info >= (3, 12):
             return body()
@@ -4674,8 +4733,10 @@ def _compiled_main_guard(
         opening += (
             "    if isinstance(result, Err):\n"
             "        import sys\n"
-            "        sys.stdout.flush()\n"
-            '        print("Error: " + _geno_format(result.error), file=sys.stderr)\n'
+            "        try:\n"
+            "            _geno_flush_output()\n"
+            "        finally:\n"
+            '            print("Error: " + _geno_format(result.error), file=sys.stderr)\n'
             "        raise SystemExit(1)\n"
             "    result = result.value\n"
         )
@@ -4686,15 +4747,19 @@ def _compiled_main_guard(
         # one definition of the modulo, but a standalone artifact must not
         # import geno, so the expression is inlined here; Python's `%` floors,
         # which is exactly what that module documents, so a negative result
-        # normalizes the same way in both places. `SystemExit` rather than
-        # `os._exit` so buffered output still flushes on the way out.
-        return opening + "    raise SystemExit(result % 256)\n"
+        # normalizes the same way in both places.
+        return (
+            opening
+            + "    _geno_flush_output()\n"
+            + "    raise SystemExit(result % 256)\n"
+        )
     # `Unit` already arrives as `None` and so prints nothing, which is the
     # behaviour the specification asks for; every other kind keeps its display.
     return (
         opening
         + "    if result is not None:\n"
-        + "        print(_geno_format(result))\n"
+        + "        _geno_write_output(_geno_format(result))\n"
+        + "    _geno_flush_output()\n"
     )
 
 

@@ -575,7 +575,13 @@ class SymbolTableBuilder:
             if module is None
             else self._module_local_scopes.get(module, Scope())
         )
-        for location, owner, name in dict.fromkeys(uses):
+        uses = dict.fromkeys(uses)
+        builtin = {location for location, owner, name in uses if not (owner or name)}
+        if builtin:
+            self.table.references[:] = [
+                ref for ref in self.table.references if ref.location not in builtin
+            ]
+        for location, owner, name in uses:
             self.table.unresolved_members.pop(location, None)
             if owner:
                 type_def = self._types.get(owner)
@@ -635,7 +641,7 @@ class SymbolTableBuilder:
                     self._bind_import(defn, scope, modules, resolved, direct=False)
 
         module_def = SymbolDef(
-            module_name,
+            import_stmt._source_name or module_name,
             import_stmt.location,
             "module",
             module_name=module_name,
@@ -1228,9 +1234,7 @@ class SymbolTableBuilder:
         elif isinstance(expr, Pipeline):
             self._resolve_expr(expr.initial, scope)
             for stage in expr.stages:
-                self._resolve_expr(stage.function, scope)
-                for stage_arg in stage.arguments:
-                    self._resolve_expr(stage_arg, scope)
+                self._resolve_call(stage.as_call(), scope)
 
         elif isinstance(expr, WithExpr):
             self._resolve_expr(expr.target, scope)

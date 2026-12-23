@@ -74,11 +74,10 @@ def pkg_add(name: str, url: str | None = None, branch: str | None = None):
 
     try:
         add(name, url, branch=branch_ref, tag=tag)
-        pascal = kebab_to_pascal(name)
         ref = f"tag: {tag}" if tag else f"branch: {branch_ref}"
         print(f"Added {name} ({url}, {ref})")
-        if pascal != name:
-            print(f"  Import as: import {pascal}")
+        if can_map_to_pascal(name):
+            print(f"  Import as: import {kebab_to_pascal(name)}")
     except _PACKAGE_COMMAND_ERRORS as e:
         _exit_with_package_error("Error", e)
 

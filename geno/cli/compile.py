@@ -190,7 +190,7 @@ def compile_file(
         print(f"Manifest Error: {e}", file=sys.stderr)
         sys.exit(1)
     except BackendCompileError as e:
-        print(f"Compile Error: {e}", file=sys.stderr)
+        _print_error("Compile Error", e)
         sys.exit(1)
     except ValueError as e:
         print(f"Error: {e}", file=sys.stderr)

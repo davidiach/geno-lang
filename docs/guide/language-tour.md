@@ -717,9 +717,11 @@ Every collection has `length()`. `xs.sort()` sorts in natural order and
 
 ### Mutable Collections
 
+The functions work on a `let` or a `var`; writing `arr[0] = 42` needs a `var`.
+
 ```geno
 // Array[T] -- fixed size
-let arr: Array[Int] = array_new(size: 10, default: 0)
+var arr: Array[Int] = array_new(size: 10, default: 0)
 array_set(array: arr, index: 0, value: 42)  // or arr[0] = 42
 
 // Vec[T] -- growable
@@ -728,7 +730,7 @@ vec_push(v, 1)
 vec_push(v, 2)
 
 // MutableMap[K, V]
-let mm: MutableMap[String, Int] = mutable_map_new()
+var mm: MutableMap[String, Int] = mutable_map_new()
 mutable_map_set(map: mm, key: "key", value: 42)  // or mm["key"] = 42
 ```
 
@@ -901,9 +903,15 @@ git = "https://github.com/user/my-lib.git"
 
 Then run `geno install`. The module resolver automatically finds imported modules in `geno_modules/`.
 
-The package `my-lib` is imported as `MyLib`. A package whose name has an
-underscore or a digit is imported by the name of its entry module, for example
-`import Lib` for a package whose `geno.toml` says `entrypoint = "Lib"`.
+The package `my-lib` is imported as `MyLib`, and so is a package named `MyLib`.
+A package whose name has an underscore or a digit is imported by the name of its
+entry module, for example `import Lib` for a package whose `geno.toml` says
+`entrypoint = "Lib"`.
+
+An `import` inside a package looks for the module among the package's own
+modules, then the packages its `geno.toml` declares, the standard library and
+the other installed packages. Your project's modules are never among them: a
+`Math.geno` of your own does not change what `import Math` means in a package.
 
 `branch = "..."` or `tag = "..."` picks what to install; the default is the
 `main` branch. `geno install` records the commit in `geno.lock` and installs

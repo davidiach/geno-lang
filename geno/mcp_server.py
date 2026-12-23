@@ -16,7 +16,6 @@ Security model:
 from __future__ import annotations
 
 import contextlib
-import difflib
 import io
 import json
 import math
@@ -26,6 +25,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Mapping, NoReturn
 
+from ._cli_format import rewrite_patch, text_patch
 from ._version import __version__
 from .api import check, check_path, constrain_prefix, fix
 from .dependency_graph import DependencyGraphError
@@ -62,6 +62,7 @@ from .test_runner import (
     SuiteResult,
     default_test_sandbox_config,
     discover_files,
+    discover_own_files,
     find_divergences,
     run_project_test_suite,
     run_test_suite,
@@ -746,19 +747,6 @@ def _render_modules_markdown(modules: list[ModuleDoc], title: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _unified_diff(before: str, after: str, label: str) -> str:
-    if before == after:
-        return ""
-    return "".join(
-        difflib.unified_diff(
-            before.splitlines(keepends=True),
-            after.splitlines(keepends=True),
-            fromfile=label,
-            tofile=label,
-        )
-    )
-
-
 # ---------------------------------------------------------------------------
 # JSON-RPC framing helpers
 # ---------------------------------------------------------------------------
@@ -914,11 +902,11 @@ class GenoMcpServer:
             raise _ToolInputError(f"Path not found: {raw_path}")
         return resolved
 
-    def _workspace_files(self, path: Path) -> list[Path]:
+    def _workspace_files(
+        self, path: Path, discover: Callable[[Path], list[Path]] = discover_files
+    ) -> list[Path]:
         """Validate expanded directory inputs before the first read or write."""
-        return list(
-            dict.fromkeys(self._resolve_path(str(p)) for p in discover_files(path))
-        )
+        return list(dict.fromkeys(self._resolve_path(str(p)) for p in discover(path)))
 
     def _display_path(self, path: Path) -> str:
         try:
@@ -1283,14 +1271,18 @@ class GenoMcpServer:
                 "ok": not (check_only and changed),
                 "changed": changed,
                 "formatted": formatted,
-                "diff": _unified_diff(source, formatted, "Main.geno"),
+                "diff": text_patch(source, formatted, "Main.geno"),
             }
 
         assert raw_path is not None
         if write and self.read_only:
             raise _ToolInputError("Refusing to write files in read-only mode")
         resolved = self._resolve_path(raw_path)
-        files = [resolved] if resolved.is_file() else self._workspace_files(resolved)
+        files = (
+            [resolved]
+            if resolved.is_file()
+            else self._workspace_files(resolved, discover_own_files)
+        )
         if not files:
             raise _ToolInputError(f"No .geno files found in '{raw_path}'")
 
@@ -1312,8 +1304,10 @@ class GenoMcpServer:
 
             changed = formatted != original
             wrote_file = False
+            diff = ""
             if changed:
                 any_changed = True
+                diff = rewrite_patch(filepath, formatted, label)
                 if write:
                     try:
                         rewrite_source(filepath, formatted)
@@ -1328,7 +1322,7 @@ class GenoMcpServer:
                     "path": label,
                     "changed": changed,
                     "wrote": wrote_file,
-                    "diff": _unified_diff(original, formatted, label),
+                    "diff": diff,
                 }
             )
 

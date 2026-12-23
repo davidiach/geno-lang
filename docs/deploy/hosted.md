@@ -51,14 +51,17 @@ call hosted endpoints from a browser.
 
 ## Endpoints
 
-| Endpoint      | Method | Description                             |
-|---------------|--------|-----------------------------------------|
-| `/readyz`     | GET    | Readiness check; HTTP 503 when checks fail |
-| `/healthz`    | GET    | Compatibility alias for readiness       |
-| `/livez`      | GET    | Liveness check; HTTP 200 while serving   |
-| `/metrics`    | GET    | Prometheus-format metrics               |
-| `/run`        | POST   | Execute Geno source, returns JSON result |
-| `/constrain`  | POST   | Validate a Geno prefix and return allowed-next-token guidance |
+| Endpoint      | Method    | Description                             |
+|---------------|-----------|-----------------------------------------|
+| `/readyz`     | GET, HEAD | Readiness check; HTTP 503 when checks fail |
+| `/healthz`    | GET, HEAD | Compatibility alias for readiness       |
+| `/livez`      | GET, HEAD | Liveness check; HTTP 200 while serving   |
+| `/metrics`    | GET, HEAD | Prometheus-format metrics               |
+| `/run`        | POST      | Execute Geno source, returns JSON result |
+| `/constrain`  | POST      | Validate a Geno prefix and return allowed-next-token guidance |
+
+`/` and `/playground` serve the browser playground, to `GET` and `HEAD`. A query
+string does not change the endpoint and is ignored.
 
 Health endpoints are intentionally public for load balancers. When `GENO_API_KEY`
 is configured, unauthenticated readiness checks return only the overall status; send
@@ -85,7 +88,9 @@ On SIGTERM or keyboard interrupt the server stops accepting connections and
 allows active requests to finish for `GENO_SHUTDOWN_GRACE_SECONDS` (default 5
 seconds). At the deadline it closes remaining request sockets and terminates
 their workers, with at most 2 additional seconds for cleanup. Configure the
-deployment's termination grace period to exceed both budgets.
+deployment's termination grace period to exceed both budgets. The process then
+exits 0 after SIGTERM and ends by SIGINT (status 130 in a shell) after a
+keyboard interrupt.
 
 ### POST /run
 

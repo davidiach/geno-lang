@@ -195,7 +195,8 @@ Non-finite `Float` values use `inf`, `-inf`, and `nan` in text output and
 `to_string`, including when nested in collections. These display strings do not
 change the separate JSON serialization rules for non-finite numbers.
 
-A function value is written `<function>`.
+A function value is written `<function>`, and an `Async` value `<async>`, before
+and after it is awaited.
 
 `json_to_string` writes a `Map` key that is not a `String`, `Bool`, `Int` or
 `Float` as the text `to_string` returns for it: `{(1, "a"): 2}` becomes
@@ -228,7 +229,9 @@ the program's behalf.
 Only `main` declared in the selected entry program is invoked. Embedding APIs
 such as `geno.api.run()` return the value in `RunResult` and never terminate the
 host process. Importing generated Python or Node ESM defines and exports the
-program without invoking `main` or exiting the importer.
+program without invoking `main` or exiting the importer. For a program of
+several modules, that is the functions and constructors of the entry module,
+with those it re-exports.
 
 The self-hosted CLI in `selfhost/Main.geno` applies the same normalization at its
 own boundary: an inner program's `Int` result becomes the status that CLI returns,
@@ -314,6 +317,10 @@ it replaced leave no frames: a failure in the 40th step of a tail-recursive
 loop shows the function once, and no count of the replaced calls. Such calls
 do not count toward the recursion depth limit; the step limit and the timeout
 still stop a tail loop that never ends.
+
+A failure in an `http_route` handler does not end the program: the client gets
+`500 Internal Server Error` without details, and the same report is logged on
+stderr after `Unhandled error in serve handler for <METHOD> <path>`.
 
 Set `GENO_TRACEBACK=host` to also print the host's own traceback after the
 report: the interpreter's or the worker's Python traceback on `geno run`, the

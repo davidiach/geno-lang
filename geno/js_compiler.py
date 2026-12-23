@@ -35,7 +35,7 @@ from ._js_generics import (
     plan_specializations,
     substitute_type_params,
 )
-from ._module_names import TypeSymbol, resolve_module_names
+from ._module_names import Symbol, TypeSymbol, resolve_module_names
 from .ast_nodes import (
     FORMAT_OPERATOR,
     SLICE_OPERATOR,
@@ -123,9 +123,12 @@ from .ast_nodes import (
     FunctionType as ASTFunctionType,
 )
 from .base_compiler import (
+    _HOST_ENTRY_NAMES,
     TEST_REGISTRY_NAME,
+    BackendCompileError,
     BaseCompiler,
     top_level_runtime_shadows,
+    unrepresentable_field,
 )
 from .builtin_registry import (
     all_builtin_names,
@@ -137,6 +140,7 @@ from .copy_elision import CopyElisionPlan
 from .host_names import HOST_NAME_SUFFIX, geno_runtime_names
 from .js_runtime_prelude import JS_RUNTIME_PRELUDE
 from .manifest import validate_module_name
+from .project_graph import module_display_name
 from .runtime_report import (
     TRACE_ANY_MARKER,
     TRACE_AWAIT_KEY,
@@ -675,23 +679,24 @@ def _js_renamed_names() -> frozenset[str]:
     return _js_host_names() | {name for name in renamed if not name.startswith("_")}
 
 
-class JSCompileError(Exception):
+class JSCompileError(BackendCompileError):
     """Raised when JS compilation detects an unsafe or invalid program."""
 
 
-def _validate_js_record_field_name(
-    field_name: str, *, context: str, variant_name: str | None = None
-) -> None:
-    """Reject field names that are not inert JS data properties."""
+def _js_record_field_problem(field_name: str) -> str | None:
+    """Why *field_name* is not an inert JS data property, if it is not."""
     if field_name not in _JS_RECORD_FORBIDDEN_FIELD_NAMES:
-        return
-
-    where = f" in variant '{variant_name}'" if variant_name is not None else context
+        return None
     if field_name == "_tag":
-        reason = "conflicts with the JS runtime discriminator"
-    else:
-        reason = "is prototype-sensitive in JavaScript record output"
-    raise JSCompileError(f"Field name '{field_name}' {where} {reason}")
+        return "conflicts with the JS runtime discriminator"
+    return "is prototype-sensitive in JavaScript record output"
+
+
+def _validate_js_record_field_name(field_name: str, *, context: str) -> None:
+    """Reject field names that are not inert JS data properties."""
+    problem = _js_record_field_problem(field_name)
+    if problem is not None:
+        raise JSCompileError(f"Field name '{field_name}' {context} {problem}")
 
 
 # =========================================================================
@@ -1068,7 +1073,7 @@ class JSCompiler(BaseCompiler):
         )
         self._writeln(f"if ({name} !== null && {name} !== undefined) {{")
         self._indent()
-        self._writeln(f"console.log({rendered_main});")
+        self._writeln(f"_genoWriteOutput({rendered_main});")
         self._dedent()
         self._writeln("}")
 
@@ -1116,7 +1121,11 @@ class JSCompiler(BaseCompiler):
         if is_async:
             self._writeln("(async () => {")
             self._indent()
+            if traced:
+                self._writeln("_genoMainRunning = true;")
             self._writeln(f"const _main_result = await {call};")
+            if traced:
+                self._writeln("_genoMainRunning = false;")
         elif traced:
             self._writeln("try {")
             self._indent()
@@ -1407,6 +1416,7 @@ class JSCompiler(BaseCompiler):
         self._shared_formatters = {}
         self._active_module_bindings = {}
         for program in dep_graph.parsed.values():
+            self._shadow_runtime_names(program)
             self._reserve_user_temp_names(program)
             self._validate_runtime_name_collisions(
                 program,
@@ -1441,7 +1451,7 @@ class JSCompiler(BaseCompiler):
         self._mappings = []
         self._deferred_mappings = []
 
-        entrypoint = dep_graph.project.entrypoint or dep_graph.sorted_modules[-1]
+        entrypoint = dep_graph.start_module
         ep_program = dep_graph.parsed.get(entrypoint)
         func_names: set[str] = set()
         main_def: FunctionDef | None = None
@@ -1502,7 +1512,7 @@ class JSCompiler(BaseCompiler):
                 program, names, module_bindings, JSCompileError
             )
 
-            self._write(f"\n\n// === Module: {mod_name} ===\n")
+            self._write(f"\n\n// === Module: {module_display_name(mod_name)} ===\n")
             self._writeln(f"const {module_bindings[mod_name]} = (() => {{")
             self._indent()
 
@@ -1868,7 +1878,7 @@ class JSCompiler(BaseCompiler):
             variant.name: self._fresh_temp() for variant in defn.variants
         }
         for variant in defn.variants:
-            self._compile_variant(variant, formatter_names[variant.name])
+            self._compile_variant(defn.name, variant, formatter_names[variant.name])
         scope = defn._json_constructor_scope or f".{defn.name}"
         if self._registers_json_constructors:
             for variant in defn.variants:
@@ -1898,18 +1908,17 @@ class JSCompiler(BaseCompiler):
             )
         self._writeln()
 
-    def _compile_variant(self, variant: TypeVariant, formatter_name: str) -> None:
-        for field_name, _ in variant.fields:
+    def _compile_variant(
+        self, type_name: str, variant: TypeVariant, formatter_name: str
+    ) -> None:
+        for index, (field_name, _) in enumerate(variant.fields):
+            problem = _js_record_field_problem(field_name)
             if field_name in _JS_RESERVED or field_name == "_withGenoFormatter":
-                raise JSCompileError(
-                    f"Record field '{field_name}' cannot be represented safely "
-                    "by the JavaScript backend"
+                problem = "cannot be represented safely by the JavaScript backend"
+            if problem is not None:
+                raise unrepresentable_field(
+                    JSCompileError, type_name, variant, index, problem
                 )
-            _validate_js_record_field_name(
-                field_name,
-                context="variant field",
-                variant_name=variant.name,
-            )
         function_name = self._mangle_name(variant.name)
         if variant.fields:
             params = ", ".join(name for name, _ in variant.fields)
@@ -3124,14 +3133,7 @@ class JSCompiler(BaseCompiler):
             )
 
         if isinstance(resolved_type, AsyncType):
-            return self._compile_formatted_value(
-                value_ref,
-                resolved_type.result_type,
-                mode=mode,
-                top_level=top_level,
-                active_user_types=active_user_types,
-                seen_ref=seen_ref,
-            )
+            return self._js_string_literal("<async>")
 
         if isinstance(resolved_type, UnitType):
             return self._js_string_literal("()")
@@ -3430,7 +3432,7 @@ class JSCompiler(BaseCompiler):
             return None
         value = self._fresh_temp()
         if name == "json_to_string":
-            func = self._global_reference(name)
+            func = self._builtin_reference(name)
             return f"(({value}) => {func}({value}, {shape}))"
         formatted = self._compile_formatted_value(
             value,
@@ -3439,7 +3441,7 @@ class JSCompiler(BaseCompiler):
             top_level=True,
         )
         func = (
-            self._global_reference(name) if name == "print" else "_checkCollectionSize"
+            self._builtin_reference(name) if name == "print" else "_checkCollectionSize"
         )
         return f"(({value}) => {func}({formatted}))"
 
@@ -3888,6 +3890,9 @@ class JSCompiler(BaseCompiler):
         if isinstance(expr, FunctionCall):
             return self._compile_function_call(expr)
 
+        if isinstance(expr, PlaceholderExpr):
+            return self._piped_values[-1]
+
         if isinstance(expr, IndexAccess):
             target = self._compile_expr(expr.target)
             index = self._compile_expr(expr.index)
@@ -4000,11 +4005,7 @@ class JSCompiler(BaseCompiler):
         right = self._compile_expr(expr.right)
         if expr.operator == "in":
             member = expr._resolved_builtin_name
-            runtime = (
-                self._BUILTIN_NAME_MAP.get(member, member)
-                if member is not None
-                else "undefined"
-            )
+            runtime = "undefined" if member is None else self._builtin_reference(member)
             return f"_geno_in({left}, {right}, {runtime})"
         both_int = self._is_int_expr(expr.left) and self._is_int_expr(expr.right)
         both_numeric = self._is_numeric_expr(expr.left) and self._is_numeric_expr(
@@ -4190,12 +4191,12 @@ class JSCompiler(BaseCompiler):
             value_expr = call_args[0].value
             shape = self._compile_fstring_shape(value_expr._resolved_type)
             if shape != "null":
-                func = self._global_reference("json_to_string")
+                func = self._builtin_reference("json_to_string")
                 return f"{func}({self._compile_expr(value_expr)}, {shape})"
 
         if builtin_name == "print" and len(call_args) == 1:
             formatted = self._compile_formatted_expr(call_args[0].value, mode="display")
-            return f"{self._global_reference('print')}({formatted})"
+            return f"{self._builtin_reference('print')}({formatted})"
 
         if builtin_name == "divide" and len(call_args) == 2:
             left_expr = call_args[0].value
@@ -4464,6 +4465,15 @@ class JSCompiler(BaseCompiler):
 
         for stage in expr.stages:
             current_temp = self._fresh_temp()
+            if stage._call is not None:
+                current = self._bind_match_value(
+                    current_temp,
+                    current,
+                    self._compile_stage_call(stage._call, current_temp),
+                    _awaits_directly(stage.arguments),
+                )
+                current_expr = None
+                continue
             func = self._compile_expr(stage.function)
             argument = self._snapshot_call_value(current_temp, current_expr)
             args = []
@@ -4489,7 +4499,7 @@ class JSCompiler(BaseCompiler):
                 current_temp,
                 current,
                 f"{func}({arg_str})",
-                _awaits_directly(stage.arguments),
+                _awaits_directly([stage.function, *stage.arguments]),
             )
 
             current_expr = None
@@ -4611,7 +4621,7 @@ class JSCompiler(BaseCompiler):
         """
         resolved_type = self._static_type(resolved_type)
         if isinstance(resolved_type, AsyncType):
-            resolved_type = self._static_type(resolved_type.result_type)
+            return '"async"'
         if isinstance(resolved_type, FloatType):
             return '"float"'
         if isinstance(resolved_type, UnitType):
@@ -4703,6 +4713,9 @@ class JSCompiler(BaseCompiler):
 
     def _compile_example_shape(self, result_type: Type | None) -> str:
         """A comparison shape retains Float fields through recursive records."""
+        result_type = self._static_type(result_type)
+        if isinstance(result_type, AsyncType):  # The driver awaits the call.
+            result_type = result_type.result_type
         definitions: dict[UserType, tuple[str, str]] = {}
         shape = self._compile_fstring_shape(result_type, definitions=definitions)
         if not definitions:
@@ -4935,15 +4948,25 @@ class _TypeScriptDeclarations:
         # The module whose annotations are being written.
         self._module = self._ENTRY
         self._shadows = top_level_runtime_shadows(program)
-        self._types = {
-            defn.name
+        own_types = {
+            defn.name: defn
             for defn in program.definitions
             if isinstance(defn, (TypeDef, TypeAlias))
         }
+        # The types that `export import` adds, by their names in the program.
+        self._reexported = {
+            name: symbol
+            for name, symbol in self._modules[self._ENTRY].type_exports.items()
+            if symbol.module != self._ENTRY and name not in own_types
+        }
+        self._types = own_types.keys() | self._reexported.keys()
         # A Geno type may be named like one of TypeScript's.
         declared = self._types | {
             variant.name
-            for defn in program.definitions
+            for defn in [
+                *own_types.values(),
+                *(symbol.definition for symbol in self._reexported.values()),
+            ]
             if isinstance(defn, TypeDef)
             for variant in defn.variants
         }
@@ -4954,14 +4977,18 @@ class _TypeScriptDeclarations:
         # Types of other modules that the declarations mention, by the name
         # each is declared under here.
         self._foreign: dict[TypeSymbol, str] = {}
+        for name, symbol in self._reexported.items():
+            self._foreign.setdefault(symbol, name)
         self._pending: list[TypeSymbol] = []
         self._taken = declared | self._host.keys()
-        # What the program re-exports comes first, so that it keeps its name.
-        for name, symbol in self._modules[self._ENTRY].type_exports.items():
-            self._type_name(symbol, name)
 
     def generate(self) -> str:
         blocks: list[str] = []
+        reexports = {
+            name: symbol
+            for name, symbol in self._modules[self._ENTRY].exports.items()
+            if symbol.module != self._ENTRY
+        }
         for defn in self._program.definitions:
             if isinstance(defn, TypeDef):
                 blocks.extend(self._type_def(defn))
@@ -4972,18 +4999,59 @@ class _TypeScriptDeclarations:
                     f"{self._value(defn.target_type, scope)};"
                 )
             elif isinstance(defn, FunctionDef):
-                blocks.append(self._function(defn, defn.name))
-        for name, member in self._modules[self._ENTRY].exports.items():
-            if member.module != self._ENTRY:
-                self._module = member.module
-                blocks.append(
-                    self._function(member.definition, name)
-                    if isinstance(member.definition, FunctionDef)
-                    else self._foreign_constructor(member.definition, name)
-                )
+                if defn.name in _HOST_ENTRY_NAMES:
+                    reexports.pop(defn.name, None)
+                # The module exports a re-export, not a private namesake.
+                if defn.name not in reexports:
+                    blocks.append(self._function(defn, defn.name))
+        blocks.extend(self._reexports(reexports))
         for symbol in self._pending:  # which grows with the types they mention
             blocks.append(self._foreign_type(symbol))
         return "".join(f"{block}\n\n" for block in blocks)
+
+    def _reexports(self, values: Mapping[str, Symbol]) -> Iterator[str]:
+        """Declare the types and *values* that `export import` adds."""
+        with_type: set[str] = set()
+        for name, type_symbol in self._reexported.items():
+            defn = type_symbol.definition
+            self._module = type_symbol.module
+            first_name = self._foreign[type_symbol]
+            if first_name != name:
+                yield (
+                    f"export type {self._generic(name, defn.type_params)} = "
+                    f"{self._generic(first_name, defn.type_params)};"
+                )
+            elif isinstance(defn, TypeDef) and defn.name == name:
+                yield from self._type_def(defn)
+                with_type.update(variant.name for variant in defn.variants)
+            else:
+                yield self._foreign_type(type_symbol)
+        for name, symbol in values.items():
+            self._module = symbol.module
+            if isinstance(symbol.definition, FunctionDef):
+                yield self._function(symbol.definition, name)
+            elif name not in with_type:
+                yield self._constructor(symbol, name)
+
+    def _constructor(self, symbol: Symbol, name: str) -> str:
+        """Declare a constructor that is exported apart from its type."""
+        variant = cast(TypeVariant, symbol.definition)
+        used = _type_names([annotation for _, annotation in variant.fields])
+        type_params = [
+            param
+            for type_symbol in self._modules[symbol.module].types.values()
+            if isinstance(type_symbol.definition, TypeDef)
+            and any(variant is other for other in type_symbol.definition.variants)
+            for param in type_symbol.definition.type_params
+            if param in used
+        ]
+        scope = frozenset(type_params)
+        js_name = _top_level_js_name(name, self._shadows)
+        return (
+            f"export declare function {self._generic(js_name, type_params)}"
+            f"({self._fields(variant, scope)}): "
+            f"{self._object_type(self._properties(variant, scope))};"
+        )
 
     def _foreign_type(self, symbol: TypeSymbol) -> str:
         """Declare a type of another module, without its constructors."""
@@ -5000,33 +5068,13 @@ class _TypeScriptDeclarations:
         name = self._generic(self._foreign[symbol], defn.type_params)
         return f"export type {name} = {target};"
 
-    def _foreign_constructor(self, variant: TypeVariant, name: str) -> str:
-        """Declare a re-exported constructor, which returns its own variant."""
-        type_params = next(
-            defn.type_params
-            for defn in (
-                t.definition for t in self._modules[self._module].types.values()
-            )
-            if isinstance(defn, TypeDef) and any(v is variant for v in defn.variants)
-        )
-        fields = [
-            (field_name, self._value(annotation, frozenset(type_params)))
-            for field_name, annotation in variant.fields
-        ]
-        used = _type_names([annotation for _, annotation in variant.fields])
-        result = self._object_type(self._properties(variant, frozenset(type_params)))
-        return self._constructor(
-            name, [param for param in type_params if param in used], fields, result
-        )
-
-    def _type_name(self, symbol: TypeSymbol, name: str | None = None) -> str:
-        """The name a type is declared under; *name* is the one it would have."""
+    def _type_name(self, symbol: TypeSymbol) -> str:
         if symbol.module == self._ENTRY:
             return symbol.name
         if symbol not in self._foreign:
-            name = name or symbol.name
+            name = symbol.name
             if name in self._taken:
-                name = f"{symbol.module}_{name}"
+                name = f"{module_display_name(symbol.module)}_{name}"
             while name in self._taken:
                 name += "_"
             self._taken.add(name)
@@ -5043,6 +5091,13 @@ class _TypeScriptDeclarations:
             ),
         ]
 
+    def _fields(self, variant: TypeVariant, scope: frozenset[str]) -> str:
+        """The parameters of a constructor."""
+        return ", ".join(
+            f"{JSCompiler._target_name(name)}: {self._value(annotation, scope)}"
+            for name, annotation in variant.fields
+        )
+
     @staticmethod
     def _object_type(properties: Iterable[str]) -> str:
         return f"{{ {' '.join(properties)} }}"
@@ -5050,10 +5105,7 @@ class _TypeScriptDeclarations:
     def _type_def(self, defn: TypeDef) -> Iterator[str]:
         members: list[str] = []
         for variant in defn.variants:
-            fields = [
-                (name, self._value(annotation, frozenset(defn.type_params)))
-                for name, annotation in variant.fields
-            ]
+            fields = self._fields(variant, frozenset(defn.type_params))
             is_the_type = variant.name == defn.name and len(defn.variants) == 1
             used = _type_names([annotation for _, annotation in variant.fields])
             type_params = [
@@ -5067,28 +5119,19 @@ class _TypeScriptDeclarations:
                 member = self._generic(variant.name, type_params)
                 body = "".join(f"  {line}\n" for line in properties)
                 yield f"export interface {member} {{\n{body}}}"
-            yield self._constructor(variant.name, type_params, fields, member)
+            constructor = JSCompiler._target_name(variant.name)
+            yield (
+                f"export declare function {self._generic(constructor, type_params)}"
+                f"({fields}): {member};"
+            )
             if not is_the_type:
                 members.append(member)
         if members:
             name = self._generic(defn.name, defn.type_params)
             yield f"export type {name} = {' | '.join(members)};"
 
-    def _constructor(
-        self,
-        name: str,
-        type_params: list[str],
-        fields: list[tuple[str, str]],
-        result: str,
-    ) -> str:
-        params = ", ".join(
-            f"{JSCompiler._target_name(field_name)}: {ts_type}"
-            for field_name, ts_type in fields
-        )
-        constructor = self._generic(JSCompiler._target_name(name), type_params)
-        return f"export declare function {constructor}({params}): {result};"
-
     def _function(self, defn: FunctionDef, name: str) -> str:
+        """Declare a function that the program exports as *name*."""
         scope = frozenset(defn.type_params)
         params = ", ".join(
             f"{JSCompiler._target_name(param.name)}"
@@ -5099,9 +5142,9 @@ class _TypeScriptDeclarations:
         result = self._result(defn.return_type, scope)
         if is_async_execution_form(defn):
             result = f"{self._host['Promise']}<{result}>"
-        name = _top_level_js_name(name, self._shadows)
+        js_name = _top_level_js_name(name, self._shadows)
         return (
-            f"export declare function {self._generic(name, defn.type_params)}"
+            f"export declare function {self._generic(js_name, defn.type_params)}"
             f"({params}): {result};"
         )
 

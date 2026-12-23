@@ -43,6 +43,7 @@ The `/api/user` endpoint validates that:
 
 The `/api/echo` endpoint validates that:
 - The request body is non-empty (returns 400 if empty)
+- The request body is valid JSON (returns 400 if invalid)
 
 ## Modules
 

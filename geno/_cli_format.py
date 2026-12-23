@@ -59,36 +59,47 @@ def dim(text: str) -> str:
 _LINE_RE = re.compile(r"[^\n]*\n|[^\n]+")
 
 
-def print_rewrite_diff(path: Path, rewritten: str) -> None:
-    """Print the change from the file at *path* to *rewritten* as a patch.
+def text_patch(original: str, rewritten: str, label: str) -> str:
+    """The change from *original* to *rewritten* as a patch, or ""."""
+    import difflib
+
+    return "".join(
+        line if line.endswith("\n") else f"{line}\n\\ No newline at end of file\n"
+        for line in difflib.unified_diff(
+            _LINE_RE.findall(original),
+            _LINE_RE.findall(rewritten),
+            fromfile=label,
+            tofile=label,
+        )
+    )
+
+
+def rewrite_patch(path: Path, rewritten: str, label: str) -> str:
+    """The change from the file at *path* to *rewritten* as a patch.
 
     The patch applies to the file's exact bytes: it keeps CRLF line endings,
     which a rewrite keeps too, and marks a last line without a newline.
     """
-    import difflib
-
     with path.open(encoding="utf-8", newline="") as handle:
         original = handle.read()
     if original.count("\r\n") * 2 > original.count("\n"):
         rewritten = rewritten.replace("\n", "\r\n")
+    return text_patch(original, rewritten, label)
+
+
+def print_rewrite_diff(path: Path, rewritten: str) -> None:
+    """Print the change from the file at *path* to *rewritten* as a patch."""
+    patch = rewrite_patch(path, rewritten, str(path))
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(newline="\n")  # Windows would write \r\r\n
-    for line in difflib.unified_diff(
-        _LINE_RE.findall(original),
-        _LINE_RE.findall(rewritten),
-        fromfile=str(path),
-        tofile=str(path),
-    ):
-        print(
-            line, end="" if line.endswith("\n") else "\n\\ No newline at end of file\n"
-        )
+    print(patch, end="")
 
 
 def format_files(path: str, check: bool = False, diff: bool = False):
     """Format Geno source files."""
     from .formatter import FormatError, format_source
     from .source_files import rewrite_source
-    from .test_runner import discover_files
+    from .test_runner import discover_own_files
 
     target = Path(path)
     if not target.exists():
@@ -98,7 +109,7 @@ def format_files(path: str, check: bool = False, diff: bool = False):
     if target.is_file():
         files = [target]
     else:
-        files = discover_files(target)
+        files = discover_own_files(target)
 
     if not files:
         print(f"No .geno files found in '{path}'", file=sys.stderr)

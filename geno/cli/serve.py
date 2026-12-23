@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 from .._cli_format import dim as _dim
 from .._cli_format import green as _green
 from .._cli_format import red as _red
+from ..exit_status import end_by_interrupt
 
 _DEV_MAX_CONNECTIONS = 64
 _DEV_MAX_SSE_CLIENTS = 16
@@ -253,7 +254,10 @@ def hosted_main() -> None:
         from ..server import main
     except ValueError as exc:  # The module validates the GENO_* settings.
         raise SystemExit(f"Error: {exc}") from exc
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        raise SystemExit(end_by_interrupt()) from None
 
 
 def serve_runtime(
@@ -438,10 +442,20 @@ def dev_server(
                 reload_event.set()
 
     class DevHandler(http.server.BaseHTTPRequestHandler):
+        def handle(self) -> None:
+            try:
+                super().handle()
+            except ConnectionError:
+                pass  # The client went away, which is no failure of the server.
+
         def do_GET(self):
             active_server = self.server
             assert isinstance(active_server, _BoundedDevHTTPServer)
             active_server.complete_request_headers(self.connection)
+            if self.request_version == "HTTP/0.9":  # no version, so no headers
+                self.request_version = ""  # gives the answer a status line
+                self.send_error(400)
+                return
             header_error = _dev_request_header_error(
                 self.headers, int(active_server.server_address[1])
             )
@@ -503,6 +517,7 @@ def dev_server(
     except KeyboardInterrupt:
         print()
         print(_dim("Dev server stopped."))
+        raise
     finally:
         server.stop()
         server.server_close()

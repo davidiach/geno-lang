@@ -884,8 +884,9 @@ prelude) works in five steps:
    through a function value. For an awaited async
    function (section 2) the compiler also records an `await` candidate (key
    `<await>`) at each `await` expression. In the split form `await pending`,
-   the awaited body is reached through the prelude's `_GenoAsync.__await__`,
-   so the callee key is `__await__`; that key, or a directly following Geno
+   the awaited body is reached through the prelude's `_GenoAsync`, so the
+   callee key is `_first_await` or, when the value was awaited before,
+   `_later_await`; either key, or a directly following Geno
    frame whose host name has no candidate, selects the statement's one
    `<await>` candidate. Otherwise the position is the statement's location. A
    failure raised inline in a Geno frame with no callee resolves to its
@@ -915,17 +916,18 @@ this case on every lane, and the spec documents the precision.
 
 1. flushes stdout;
 2. calls the prelude's `_geno_report_uncaught(exc, _GENO_TRACE,
-   _geno_trace_anchor, sys.stderr)`;
-3. when `os.environ.get("GENO_TRACEBACK") == "host"`, prints
-   `Host traceback (GENO_TRACEBACK=host):` (the CLI lanes' header) and
-   `traceback.print_exception(exc, file=sys.stderr)`, the single-argument form
-   Python 3.10 added, because the worker validates the guard's text too and
-   rejects a `__traceback__` attribute in it;
-4. raises `SystemExit(1)`.
+   _geno_trace_anchor, sys.stderr)`, which `http_listen` also calls for a
+   failed route handler. When `os.environ.get("GENO_TRACEBACK") == "host"`, it
+   then prints `Host traceback (GENO_TRACEBACK=host):` (the CLI lanes' header)
+   and `traceback.print_exception(exc, file=stream)`, the single-argument form
+   Python 3.10 added, because the worker validates this text too and rejects a
+   `__traceback__` attribute in it;
+3. raises `SystemExit(1)`.
 
-The guard imports `os`, `sys` and, when needed, `traceback` locally, as it
-already imports `sys`; the prelude gains no imports. `SystemExit` and
-`KeyboardInterrupt` are not caught. The message rule is the worker's existing
+The reporter imports `os` and, when needed, `traceback` locally, and the guard
+`sys`; the prelude gains no module-level imports. `SystemExit` is not
+caught. A `KeyboardInterrupt` prints nothing: the guard flushes stdout and ends
+the process by SIGINT. The message rule is the worker's existing
 one: `str(e)` for the `RuntimeError` family, otherwise `TypeName: str(e)`. The
 label is always `Runtime Error`. `_GENO_TRACE`, `_geno_trace_anchor` and the
 guard's handler binding `_geno_uncaught` join `_PYTHON_FIXED_GLOBAL_NAMES`;

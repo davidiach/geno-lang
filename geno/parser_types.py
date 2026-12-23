@@ -347,7 +347,7 @@ class TypeParserMixin(ParserBase):
             return_type = self._parse_type()
             effects: list[str] = []
             if self._match(TokenType.WITH):
-                effects = self._parse_effect_list()
+                effects = self._parse_effect_list(in_type=True)
             return FunctionType(
                 location=location,
                 param_types=inner_types,

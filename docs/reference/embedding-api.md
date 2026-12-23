@@ -83,6 +83,24 @@ runtimes to guide code generation.
 result = geno.constrain_prefix("func main() -> ")
 print(result.valid)  # True
 print(result.unclosed_blocks)  # ("func",)
+print(result.allowed_next)
+# AllowedNext(TYPE_IDENT, punct=['('], need_to_close=['func'])
+```
+
+`allowed_next` names the kinds of token that can follow the last token of the
+prefix. It is approximate in one direction only: it may allow a token that
+cannot follow, and it never leaves out one that can.
+
+A prefix may end inside a string, a block comment, a number such as `1e5` or
+the operator `!=`. It is still valid, and `allowed_next.unfinished_token` is true:
+finish that token first, and then one of the named tokens can follow. An ending
+that is a token by itself counts as complete: a word, the number `1`, or the
+`-` of `->`.
+
+```python
+result = geno.constrain_prefix('func main() -> Unit\n    print("hel')
+print(result.valid)  # True
+print(result.allowed_next.unfinished_token)  # True
 ```
 
 ## Configuration: RunConfig
@@ -96,11 +114,19 @@ print(result.unclosed_blocks)  # ("func",)
 | `max_collection_size` | `int` | `10_000_000` | Maximum size for strings and collections. |
 | `max_integer_bits` | `int` | `33_219` | Maximum bit length for integer arithmetic results. |
 | `capabilities` | `set[str] \| None` | `None` | Capability grants. Omitted/`None` = deny all gated builtins. |
+| `env_allowed_names` | `AbstractSet[str] \| None` | `None` | Environment variables the program may read once `env` is granted. `None` in both `env_allowed_*` fields allows every variable; an empty set allows none. |
+| `env_allowed_prefixes` | `AbstractSet[str] \| None` | `None` | Name prefixes it may read. A name that looks like a secret must still be listed in `env_allowed_names`. |
+| `allow_ffi` | `bool` | `False` | Second opt-in that granting `ffi` needs: extern functions run host code outside every limit here. |
 | `host_callbacks` | `dict[str, Callable] \| None` | `None` | Host-provided builtin implementations. |
 | `modules` | `dict[str, str] \| None` | `None` | In-memory module sources for `import` resolution. Standard modules resolve without an entry; an import found in neither place is an error. |
+| `target` | `str \| None` | `None` | Check builtins against this target. `None` means the project's targets in `geno.run_path()` and no check in `geno.run()`. |
 | `check_examples` | `bool` | `True` | Verify example clauses at runtime. |
 | `example_policy` | `str \| None` | `None` | Which functions need an example clause: `"all"`, `"exported"` or `"off"`. `None` means the project's `[checks] examples` in `geno.run_path()` and `"all"` in `geno.run()`. |
 | `monitoring_hook` | `Callable \| None` | `None` | Receives `RunMetrics` after every run. |
+
+Granting `env` without `env_allowed_names` or `env_allowed_prefixes` lets the
+program read every variable of the host process, secrets included. Set one of
+them for code you do not trust.
 
 The JavaScript backend has the tighter portable `Int` range
 `-(2^53 - 1)` through `2^53 - 1`; `max_integer_bits` governs interpreter and
@@ -260,9 +286,84 @@ result = geno.run(
 
 The same explicit-callback rule applies to `fs_metadata`,
 `fs_symlink_metadata`, and `fs_canonicalize`; granting `fs` never installs
-ambient filesystem access in `geno.run()`. Metadata callbacks return the usual
-interpreter `Result` and built-in ADT values (`ConstructorValue` instances), so
-embedders retain full control over path policy and reported metadata.
+ambient filesystem access in `geno.run()`, so embedders retain full control over
+path policy and reported metadata.
+
+### What a callback returns
+
+A callback returns the value that its builtin returns in Geno. For an `Option`,
+a `Result` or a record such as `FileMetadata`, that is a `ConstructorValue` with
+the fields of the Geno type:
+
+| The builtin returns | The callback returns |
+|---------------------|----------------------|
+| `Result`: `fs_read_text`, `fs_write_text`, `http_fetch`, `http_post` | The plain success value. An `OSError`, `ValueError` or `RuntimeError` that it raises becomes `Err(message)`. An `Ok` or `Err` `ConstructorValue` also works. |
+| `Result`: every other builtin, such as `fs_list_dir` or `stdin_read_all` | `ConstructorValue("Ok", {"value": value})` or `ConstructorValue("Err", {"error": "message"})` |
+| `Option`: `env_get`, `clock_parse` | `ConstructorValue("Some", {"value": value})` or `ConstructorValue("None", {})` |
+| `String`, `List`, `Bool` | `str`, `list` or `tuple`, `bool` |
+| `Int`, `Float` | `int`, `float`. Every other Python number is accepted too, see below. |
+| `Unit` | `None` |
+
+```python
+import os
+
+from geno.values import ConstructorValue
+
+
+def env_get(name):
+    value = os.environ.get(name)
+    if value is None:
+        return ConstructorValue("None", {})
+    return ConstructorValue("Some", {"value": value})
+```
+
+A subclass of `str`, `int` or `float`, such as a member of a `StrEnum` or
+`HTTPStatus.OK`, becomes the plain value that it holds, also inside a list or a
+`ConstructorValue`.
+
+For an `Int` or a `Float` the program gets any other Python number unchanged. A
+`clock_now` callback that returns `1.5` gives an `Int` that prints as `1.5` and
+divides without rounding, an `int` for a `Float` prints without a fraction, and
+`True` prints as `true` and is equal to no number. An operation that does not
+take such a number fails later, with an error that does not name the callback:
+a list index that is a `float`, or a `Decimal` added to a `Float`. Convert the
+result with `int()` or `float()` where that matters.
+
+A callback that returns another kind of value ends the run with an error that
+names it: `The host callback for 'env_get' must return ConstructorValue Some or
+None, not a Python str`. The value inside an `Ok` or a `Some` is not checked,
+nor is that of a `Bool` or `Unit` builtin.
+Except for the four builtins of the first row, an exception in a callback ends
+the run too.
+
+### Callbacks that get a function
+
+The callbacks of `fs_each_line`, `fs_each_chunk`, `stdin_each_line` and
+`http_route` get a Geno function as their last argument and can call it with
+Geno values. Its `Result` is a `ConstructorValue`:
+
+```python
+def each_line(path, function):
+    for line in ["first", "second"]:
+        outcome = function(line)
+        if outcome.constructor == "Err":
+            return outcome
+        if outcome.fields["value"] is False:
+            break
+    return ConstructorValue("Ok", {"value": None})
+```
+
+A handler given to `http_route` takes an `HttpRequest` `ConstructorValue` and
+returns an `HttpResponse`. It can also be called after the run, and each call
+has a time limit and a step budget of its own. Call a function only on the
+thread that runs the program, or one call at a time after the run.
+
+What the function prints during the run is part of `RunResult.output` and counts
+towards `max_output_length`. The output of a call after the run is dropped. A
+`print` callback receives each printed value instead, during the run and after
+it.
+
+### Trust
 
 Host callbacks run as trusted code inside the interpreter. They are **not**
 subject to the execution timeout. Implement your own timeouts for I/O

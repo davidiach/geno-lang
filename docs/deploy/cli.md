@@ -51,6 +51,28 @@ first two lines of the program's code, after the runtime prelude, so
 `--source-map` mappings move down by those two lines; the map format is
 unchanged. Libraries without `main` and browser builds carry no table.
 
+## Program output
+
+`geno run` shows a program's output when the program ends. `geno run --unsafe`
+and a Node entry build write each `print` at once. A compiled Python artifact
+writes it at once to a terminal. To a pipe or a file, Python collects it first;
+it is written before the program calls `sleep_ms`, sends an HTTP request, runs
+a process, reads stdin or starts to serve with `http_listen`, and when the
+program ends. A signal such as SIGTERM can lose what was printed since then:
+run `python3 -u app.py` to write every `print` at once.
+
+When the reader of the output leaves (`geno run --unsafe app.geno | head`),
+the program ends quietly with status 1. Output that cannot be written for
+another reason, such as a full disk, ends it with one line on stderr,
+`Error: cannot write output: <reason>`, and status 1. Both hold for the `geno`
+commands and for standalone Python and Node artifacts.
+
+## Interrupting a program
+
+Ctrl+C ends a program without a report: `geno run`, `geno test`, `geno watch`,
+`geno serve` and both compiled artifacts end by SIGINT, which a shell shows as
+status 130. On Windows the Python lanes exit 130.
+
 ## Environment variables
 
 | Variable | Read by | Effect |

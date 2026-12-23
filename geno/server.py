@@ -935,7 +935,8 @@ def _reject_bad_host(handler: BaseHTTPRequestHandler) -> None:
     handler.send_header("Content-Length", str(len(body)))
     _add_security_headers(handler)
     handler.end_headers()
-    handler.wfile.write(body)
+    if handler.command != "HEAD":
+        handler.wfile.write(body)
 
 
 def _header_values(handler: BaseHTTPRequestHandler, name: str) -> tuple[str, ...]:
@@ -1203,7 +1204,8 @@ def _json_response(
     if request_id:
         handler.send_header("X-Request-Id", request_id)
     handler.end_headers()
-    handler.wfile.write(body)
+    if handler.command != "HEAD":
+        handler.wfile.write(body)
     handler.wfile.flush()
 
 
@@ -1218,7 +1220,8 @@ def _text_response(
     handler.send_header("Content-Length", str(len(encoded)))
     _add_security_headers(handler)
     handler.end_headers()
-    handler.wfile.write(encoded)
+    if handler.command != "HEAD":
+        handler.wfile.write(encoded)
     handler.wfile.flush()
 
 
@@ -2272,6 +2275,7 @@ def create_handler(
             finally:
                 self.rfile = original_rfile
             if parsed:
+                self.path = self.path.split("?", 1)[0]  # no endpoint takes a query
                 self._extend_deadline_for_request_body()
             return parsed
 
@@ -2316,6 +2320,12 @@ def create_handler(
                     remaining -= len(chunk)
             except (OSError, ValueError):
                 return
+
+        def handle(self) -> None:
+            try:
+                super().handle()
+            except ConnectionError:
+                pass  # The client went away, which is no failure of the server.
 
         def finish(self) -> None:
             try:
@@ -2381,6 +2391,9 @@ def create_handler(
                 {"error": f"unknown endpoint: {self.path}"},
             )
 
+        def do_HEAD(self) -> None:
+            self.do_GET()  # the response helpers leave the body out
+
         def _serve_playground(self) -> None:
             """Serve the built-in playground HTML page."""
             html = _playground_html()
@@ -2406,7 +2419,8 @@ def create_handler(
             )
             self.send_header("X-Frame-Options", "DENY")
             self.end_headers()
-            self.wfile.write(body)
+            if self.command != "HEAD":
+                self.wfile.write(body)
 
         def do_POST(self) -> None:
             self._headers_complete(expect_body=True)
@@ -3084,7 +3098,11 @@ def serve_forever(
     trusted_proxy: str | None = _TRUSTED_PROXY,
     allow_insecure: bool = False,
 ) -> None:
-    """Run the hosted Geno HTTP server until interrupted."""
+    """Run the hosted Geno HTTP server until SIGTERM, or Ctrl+C.
+
+    Both drain the active requests first. The ``KeyboardInterrupt`` of Ctrl+C
+    then goes on to the caller.
+    """
 
     _enforce_secure_bind(
         host,
@@ -3142,7 +3160,8 @@ def serve_forever(
         startup_errors=errors,
     )
     url_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
-    logger.info("Serving Geno runtime on http://%s:%s", url_host, port)
+    # Port 0 asks the system for a free one.
+    logger.info("Serving Geno runtime on http://%s:%s", url_host, server.server_port)
 
     def _graceful_shutdown(signum: int, _frame: object) -> None:
         logger.info(
@@ -3166,8 +3185,6 @@ def serve_forever(
 
     try:
         server.serve_forever()
-    except KeyboardInterrupt:
-        pass
     finally:
         if installed_sigterm:
             signal.signal(signal.SIGTERM, previous_sigterm)

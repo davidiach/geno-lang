@@ -11,7 +11,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
 
-from geno.project_graph import ProjectGraph, ProjectGraphError
+from geno.project_graph import ProjectGraph, ProjectGraphError, describe_module
 from geno.project_resolution import resolve_project_context
 from geno.test_runner import discover_files
 from geno.tests.project_resolution_fixture_helpers import (
@@ -273,6 +273,14 @@ class TestDependencyResolution:
         assert {f.package_name for f in private_utils} == {"foo-bar", "foo_bar"}
         assert all(f.graph_name is not None for f in private_utils)
         assert len({f.graph_name for f in private_utils}) == 2
+        assert {describe_module(f.graph_key) for f in private_utils} == {
+            "module 'Utils' of package 'foo-bar'",
+            "module 'Utils' of package 'foo_bar'",
+        }
+
+    @pytest.mark.parametrize("name", ["Utils", "GenoDep", "GenoDepUtils", "GenoDep__A"])
+    def test_other_modules_are_described_by_their_name(self, name):
+        assert describe_module(name) == f"module '{name}'"
 
 
 class TestFoldersNamedLikeSources:

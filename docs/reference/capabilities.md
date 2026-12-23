@@ -27,8 +27,8 @@ builtins your program needs. The normative per-surface list is
 
 `ffi` gates no builtin. It gates calls of extern functions
 ([proposal 0025](../proposals/0025-extern-functions.md), section 9.11.2 of the
-0.7), which run host Python or JavaScript code with the full authority
-of the process. It is granted only by `geno run --unsafe --cap ffi`, by a
+[v0.7 specification](../spec/v0.7.md)), which run host Python or JavaScript
+code with the full authority of the process. It is granted only by `geno run --unsafe --cap ffi`, by a
 compiled program run with `--cap ffi`, and by
 `RunConfig(capabilities={..., "ffi"}, allow_ffi=True)`. The default `geno run`
 lane, `geno run --json` and `geno serve` refuse it, and `geno test`,
@@ -101,11 +101,11 @@ full:
   policy"), even if the variable is unset. Names are case-insensitive on
   Windows, as the Windows environment is, and exact elsewhere. `--allow-env`
   needs an explicit `--cap env` and applies only to this lane.
-- **Filesystem writes have quotas.** With `fs`, each `fs_write_text` may write
-  at most `--max-file-size-bytes` and the whole run at most
-  `--max-total-write-bytes`; both default to 64 MiB with `fs` (0 without it,
-  and 0 disables writes). Bytes are counted after newline translation
-  (`\r\n` on Windows), reserved before the file is opened and never refunded,
+- **Filesystem writes have quotas.** With `fs`, each `fs_write_text` or
+  `fs_write_bytes` may write at most `--max-file-size-bytes` and the whole run
+  at most `--max-total-write-bytes`; both default to 64 MiB with `fs` (0
+  without it, and 0 disables writes). Bytes are counted after the newline
+  translation of `fs_write_text` (`\r\n` on Windows), reserved before the file is opened and never refunded,
   even for a rewrite. A quota rejection returns `Err` and leaves the file
   unchanged. The `GENO_FS_*` variables below are read only when `fs` is
   granted; `GENO_HTTP_ALLOW_PRIVATE` only when `http` is.
@@ -184,6 +184,19 @@ If you omit `--cap` with `--unsafe`, the interpreter grants the same defaults
 as the default lane: `clock`, `print` and `random`. No lane leaves capability
 gating disabled.
 
+### Programs that serve HTTP (`http_listen`)
+
+`http_listen(port)` serves the registered routes on `127.0.0.1`, with `geno run
+--unsafe` and in compiled Python, until the program is stopped. Port 0 takes a
+free port; the `Listening on` line shows the one in use.
+
+The server handles one connection at a time, so handlers never run at the same
+time. A client that connects and sends nothing, or sends its request slowly,
+keeps every other client waiting for up to 30 seconds. It is meant for local
+tools and development: put a buffering reverse proxy in front of it if clients
+you do not control can reach it, or run code through [`geno serve`](../deploy/hosted.md),
+which is concurrent.
+
 ### JSON mode (`geno run --json`)
 
 Uses the embedding API in the current process, with cooperative timeout checks.
@@ -226,7 +239,7 @@ builtins are unavailable on `node-cli`; the child process used internally by
 the HTTP bridge is not exposed as process capability. The Node HTTP bridge
 does enforce the scheme, private-address, redirect, and response-size policies
 below, but those checks do not sandbox the artifact. See
-[Security Policy](../../SECURITY.md#javascript-backend-limitations).
+[Security Policy](../../SECURITY.md#javascript-backend-security).
 
 - `fs` paths are resolved under configured filesystem roots. By default the
   only root is the current working directory and absolute paths are rejected.
@@ -251,7 +264,7 @@ below, but those checks do not sandbox the artifact. See
   paths inside those roots. The CLI and compiled Python programs also honor an
   explicitly false `GENO_FS_ALLOW_ABSOLUTE` value when using automatic roots.
   Set `GENO_FS_READ_ONLY=1` to allow filesystem reads
-  while rejecting `fs_write_text`. Symlink escapes are rejected after realpath
+  while rejecting `fs_write_text` and `fs_write_bytes`. Symlink escapes are rejected after realpath
   resolution. `fs_metadata` follows the final link, `fs_symlink_metadata`
   inspects that link itself, and `fs_canonicalize` returns an existing absolute
   real path with `/` separators. A final link inside a root may be inspected,
@@ -261,7 +274,16 @@ below, but those checks do not sandbox the artifact. See
 - `http` requests allow only `http` and `https` and reject loopback,
   link-local, private, multicast, reserved, and unspecified targets by
   default. Redirect targets are checked with the same policy. Set
-  `GENO_HTTP_ALLOW_PRIVATE=1` only for trusted local development.
+  `GENO_HTTP_ALLOW_PRIVATE=1` only for trusted local development. Node's own
+  parser is stricter than the Python lanes about some odd responses: it also
+  returns `Err` for a repeated `Content-Length` with one value, for
+  `Content-Length` together with `Transfer-Encoding`, for header lines that end
+  in a line feed without a carriage return, and for a header value folded over
+  several lines, which the Python lanes join into one line.
+  A request that takes too long returns `Err("timed out")`: the Python lanes
+  allow 30 seconds for each connection attempt and each wait for more data,
+  Node 30 seconds for the whole request, so a long download that keeps
+  arriving can succeed on the first and time out on the second.
 - `process` callbacks require absolute executable paths by default and run
   with a minimal environment unless `env` is also granted. Set
   `GENO_PROCESS_EXECUTABLES` to an `os.pathsep`-separated executable allowlist
@@ -327,6 +349,11 @@ These builtins are pure computation and require no capability grant:
 `string_is_alphanumeric`, `string_is_whitespace`, `string_is_upper`,
 `string_is_lower`
 
+**Bytes operations:**
+`bytes_from_list`, `bytes_to_list`, `bytes_from_utf8`, `bytes_to_utf8`,
+`bytes_from_hex`, `bytes_to_hex`, `bytes_from_base64`, `bytes_to_base64`,
+`bytes_length`, `bytes_slice`, `bytes_concat`
+
 **Math operations:**
 `add`, `subtract`, `multiply`, `divide`, `sqrt`, `floor`, `ceil`, `round`,
 `max`, `min`, `clamp`, `abs`, `bit_or`, `math_abs`, `math_ceil`,
@@ -383,6 +410,34 @@ recognizes canonical Windows drive paths such as `C:/work/file`.
 
 **Character operations:**
 `char_code`, `from_char_code`
+
+## Regular Expression Patterns
+
+`regex_match`, `regex_find_all` and `regex_replace` accept a small dialect that
+reads the same on every backend and cannot take excessively long to match. A
+pattern outside it fails at run time with an error that names the construct,
+for example:
+
+```text
+Runtime Error: regex_find_all: '-' after '[0-9]+' is not supported, because
+matching could take too long; a repeated part must end the pattern or its group,
+unless it and the next part are different plain characters, as in 'a*b'
+```
+
+[Section 9.11 of the specification](../spec/v0.7.md) states the dialect in full.
+Common patterns, and what to write instead:
+
+| Refused | Why | Write |
+|---------|-----|-------|
+| `\d`, `\w`, `\s` | Python and JavaScript read them differently | `[0-9]`, `[A-Za-z0-9_]`, `[ ]` |
+| `\b`, `$`, `.` | as above | a character class such as `[^,]` for `.`; `ends_with` for `$` |
+| `(?:...)`, `(?i)`, lookaheads | as above | a plain group `(...)` |
+| `[a-z]+@` | something follows a variable quantifier | `([a-z]+)@` |
+| `[0-9]+-[0-9]+` | two variable quantifiers | exact counts, `[0-9]{4}-[0-9]{2}`, or two calls |
+| `(cat\|dog)+`, `^(a\|b)` | `\|` with a quantifier or `^` | `(cat\|dog)`, and check the rest in Geno |
+| `(a+)+`, `(a)\1` | matching could take too long | |
+
+A `\` in a string literal is written `\\`, so the pattern `\.` is `"\\."`.
 
 ## Browser Graphics and Input Builtins
 

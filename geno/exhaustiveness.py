@@ -40,9 +40,17 @@ from .types import (
     UserType,
 )
 
+# Case splits spent on the element patterns of the lists of one length. The
+# number needed can grow exponentially; a match that needs more has to have a
+# default arm.
+_MAX_ELEMENT_CASE_SPLITS = 20_000
+
 
 class ExhaustivenessMixin:
     """Mixin for TypeChecker pattern exhaustiveness helpers."""
+
+    # What is left of that budget while element patterns are analysed.
+    _element_case_splits: int | None = None
 
     def _user_type_info(self, type_: UserType) -> TypeDefInfo | None:
         raise NotImplementedError
@@ -67,7 +75,9 @@ class ExhaustivenessMixin:
             return
 
         if isinstance(scrutinee_type, ListType):
-            if self._list_patterns_are_exhaustive(patterns):
+            if not self._find_missing_pattern_vectors(
+                [scrutinee_type], [[pattern] for pattern in patterns], location, limit=1
+            ):
                 return
             self._error(
                 f"Non-exhaustive patterns: match on {scrutinee_type} "
@@ -151,47 +161,6 @@ class ExhaustivenessMixin:
             return self._user_type_info(t) is not None
         return False
 
-    def _list_patterns_are_exhaustive(self, patterns: list[Pattern]) -> bool:
-        """Return whether the list patterns cover every possible list.
-
-        A list pattern only counts toward coverage when every fixed element
-        subpattern is a catch-all. A constrained element (e.g. the literal
-        ``true`` in ``[true, ...rest]``) means the pattern does not cover its
-        whole length class, so treating it as coverage would be unsound; such
-        patterns are skipped, which forces a default arm.
-        """
-        fixed_lengths: set[int] = set()
-        min_rest_length: int | None = None
-
-        for pattern in patterns:
-            if not isinstance(pattern, ListPattern):
-                continue
-
-            fixed_len = 0
-            has_rest = False
-            all_elements_catchall = True
-            for elem in pattern.elements:
-                if isinstance(elem, RestPattern):
-                    has_rest = True
-                else:
-                    fixed_len += 1
-                    if not self._is_catchall_pattern(elem):
-                        all_elements_catchall = False
-
-            if not all_elements_catchall:
-                continue
-
-            if has_rest:
-                if min_rest_length is None or fixed_len < min_rest_length:
-                    min_rest_length = fixed_len
-            else:
-                fixed_lengths.add(fixed_len)
-
-        if min_rest_length is None:
-            return False
-
-        return all(length in fixed_lengths for length in range(min_rest_length))
-
     def _tuple_patterns_are_exhaustive(
         self, patterns: list[Pattern], arity: int
     ) -> bool:
@@ -246,68 +215,101 @@ class ExhaustivenessMixin:
     def _is_catchall_pattern(pattern: Pattern) -> bool:
         return isinstance(pattern, (WildcardPattern, VariablePattern))
 
-    def _safe_list_shape(self, pattern: Pattern) -> tuple[str, int] | None:
-        """Return a sound list-shape descriptor when element values are unconstrained.
+    @staticmethod
+    def _split_list_pattern(
+        pattern: ListPattern,
+    ) -> tuple[list[Pattern], list[Pattern], bool]:
+        """The elements before and after the rest pattern, and if there is one."""
+        for index, element in enumerate(pattern.elements):
+            if isinstance(element, RestPattern):
+                return pattern.elements[:index], pattern.elements[index + 1 :], True
+        return pattern.elements, [], False
 
-        exact(n): matches every list of exactly length n
-        at_least(n): matches every list of length >= n
+    def _find_missing_list_vectors(
+        self,
+        types: list[Type],
+        rows: list[list[Pattern]],
+        location: SourceLocation,
+        limit: int,
+    ) -> list[list[str]]:
+        """``_find_missing_pattern_vectors`` for a first column of lists.
+
+        Each length is a case with one column per element. Past the longest
+        pattern, and once no element is in reach of both a pattern's start and
+        another's end, all longer lists match alike, so one length stands for
+        them.
         """
-        if self._is_catchall_pattern(pattern):
-            return ("at_least", 0)
-        if not isinstance(pattern, ListPattern):
-            return None
-
-        fixed_len = 0
-        has_rest = False
-        for elem in pattern.elements:
-            if isinstance(elem, RestPattern):
-                has_rest = True
-                continue
-            if not self._is_catchall_pattern(elem):
-                return None
-            fixed_len += 1
-
-        return ("at_least", fixed_len) if has_rest else ("exact", fixed_len)
-
-    @staticmethod
-    def _list_shape_matches_length(shape: tuple[str, int], length: int) -> bool:
-        kind, size = shape
-        if kind == "exact":
-            return length == size
-        return length >= size
-
-    def _list_shape_scan(
-        self, rows: list[list[Pattern]]
-    ) -> tuple[list[int], int, bool] | None:
-        """Return representative lengths for sound list-shape analysis."""
-        saw_shape = False
-        max_size = 0
-        has_nonempty_shape = False
-
+        list_rows: list[tuple[list[Pattern], list[Pattern], bool, list[Pattern]]] = []
         for row in rows:
-            shape = self._safe_list_shape(row[0])
-            if shape is None:
-                continue
-            saw_shape = True
-            _kind, size = shape
-            max_size = max(max_size, size)
-            if self._list_shape_matches_length(shape, 1):
-                has_nonempty_shape = True
-
-        if not saw_shape:
-            return None
-
-        return (list(range(max_size + 2)), max_size, has_nonempty_shape)
-
-    @staticmethod
-    def _render_list_length_witness(
-        length: int, max_size: int, has_nonempty_shape: bool
-    ) -> str:
-        if length == 0:
-            return "[]"
-        if length == 1 and max_size == 0 and not has_nonempty_shape:
-            return "[_, ...]"
-        return "[" + ", ".join("_" for _ in range(length)) + "]"
+            if self._is_catchall_pattern(row[0]):
+                list_rows.append(([], [], True, row[1:]))
+            elif isinstance(row[0], ListPattern):
+                list_rows.append((*self._split_list_pattern(row[0]), row[1:]))
+        max_size = max(
+            (len(head) + len(tail) for head, tail, *_ in list_rows), default=0
+        )
+        longest = max(
+            max_size + 1,
+            max((len(head) for head, *_ in list_rows), default=0)
+            + max((len(tail) for _, tail, *_ in list_rows), default=0),
+        )
+        element_type = cast(ListType, types[0]).element_type
+        wildcard = WildcardPattern(location=location)
+        has_rest_pattern = any(has_rest for _, _, has_rest, _ in list_rows)
+        missing: list[list[str]] = []
+        for length in range(longest + 1):
+            columns: list[list[Pattern]] = []
+            others: list[list[Pattern]] = []
+            for head, tail, has_rest, other in list_rows:
+                gap = length - len(head) - len(tail)
+                if gap == 0 or (has_rest and gap > 0):
+                    columns.append([*head, *[wildcard] * gap, *tail])
+                    others.append(other)
+            # A column of catch-alls decides nothing.
+            tested = [
+                index
+                for index in range(length)
+                if not all(self._is_catchall_pattern(row[index]) for row in columns)
+            ]
+            if tested and not self._find_missing_pattern_vectors(
+                types[1:],
+                [
+                    other
+                    for row, other in zip(columns, others)
+                    if all(map(self._is_catchall_pattern, row))
+                ],
+                location,
+                limit=1,
+            ):
+                continue  # covered whatever the elements are
+            starts_budget = bool(tested) and self._element_case_splits is None
+            if starts_budget:
+                self._element_case_splits = _MAX_ELEMENT_CASE_SPLITS
+            try:
+                vectors = self._find_missing_pattern_vectors(
+                    [element_type] * len(tested) + types[1:],
+                    [
+                        [row[index] for index in tested] + other
+                        for row, other in zip(columns, others)
+                    ],
+                    location,
+                    limit=limit - len(missing),
+                )
+            finally:
+                if starts_budget:
+                    self._element_case_splits = None
+            for vector in vectors:
+                if length == 1 and max_size == 0 and not has_rest_pattern:
+                    witness = "[_, ...]"
+                else:
+                    elements = ["_"] * length
+                    for index, element in zip(tested, vector):
+                        elements[index] = element
+                    witness = f"[{', '.join(elements)}]"
+                missing.append([witness, *vector[len(tested) :]])
+                if len(missing) >= limit:
+                    return missing
+        return missing
 
     @staticmethod
     def _default_missing_vector(types: list[Type]) -> list[str]:
@@ -357,6 +359,10 @@ class ExhaustivenessMixin:
         """Return example missing pattern vectors for the given pattern matrix."""
         if not types:
             return [] if rows else [[]]
+        if self._element_case_splits is not None:
+            self._element_case_splits -= 1
+            if self._element_case_splits < 0:
+                return [[self._default_witness_for_type(t) for t in types]]
 
         # A row of catch-alls covers everything the other rows leave. Without this
         # exit, splitting each later column would take exponential time.
@@ -401,34 +407,7 @@ class ExhaustivenessMixin:
             return missing
 
         if isinstance(first_type, ListType):
-            scan = self._list_shape_scan(rows)
-            if scan is not None:
-                representative_lengths, max_size, has_nonempty_shape = scan
-                missing_list: list[list[str]] = []
-                for length in representative_lengths:
-                    specialized = [
-                        list(row[1:])
-                        for row in rows
-                        if (shape := self._safe_list_shape(row[0])) is not None
-                        and self._list_shape_matches_length(shape, length)
-                    ]
-                    for suffix in self._find_missing_pattern_vectors(
-                        rest_types,
-                        specialized,
-                        location,
-                        limit=limit - len(missing_list),
-                    ):
-                        missing_list.append(
-                            [
-                                self._render_list_length_witness(
-                                    length, max_size, has_nonempty_shape
-                                )
-                            ]
-                            + suffix
-                        )
-                        if len(missing_list) >= limit:
-                            return missing_list
-                return missing_list
+            return self._find_missing_list_vectors(types, rows, location, limit)
 
         if isinstance(first_type, TupleType):
             arity = len(first_type.element_types)

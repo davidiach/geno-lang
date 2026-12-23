@@ -332,7 +332,7 @@ class TestSemanticSourceMapValidation:
         )
         _assert_generated_line_has_no_mapping(
             fixture,
-            "console.log(_main_result);",
+            "_genoWriteOutput(_main_result);",
         )
 
     def test_failure_messages_name_generated_span_and_expected_geno_location(self):

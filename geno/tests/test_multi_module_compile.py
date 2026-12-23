@@ -208,6 +208,64 @@ class TestPythonMultiModule:
         assert result.returncode == 0
         assert "green" in result.stdout
 
+    def test_importer_reaches_the_entry_modules_definitions(self, tmp_path):
+        """A project's file exposes what a single-file build of its entry does.
+
+        A name of the runtime (`length`) keeps its `_g` form, also when the
+        entry module only re-exports it: the runtime's own must survive.
+        """
+        (tmp_path / "geno.toml").write_text(
+            'entrypoint = "Kit"\nfiles = ["Core", "Kit"]\n'
+        )
+        (tmp_path / "Core.geno").write_text(
+            "export type Sq = Sq(n: Int)\n"
+            "export func area(s: Sq) -> Int\n"
+            "  example Sq(3) -> 9\n"
+            "  return s.n * s.n\n"
+            "end func\n"
+            "export func reverse(n: Int) -> Int\n"
+            "  example 3 -> -3\n"
+            "  return -n\n"
+            "end func\n"
+        )
+        (tmp_path / "Kit.geno").write_text(
+            "export import Core (Sq, area, reverse)\n"
+            "import Math\n"
+            "export func root(x: Float) -> Float\n"
+            "  example 4.0 -> 2.0\n"
+            "  return Math.sqrt(x)\n"
+            "end func\n"
+            "func length(x: Int) -> Int\n"
+            "  example 1 -> 2\n"
+            "  return x + 1\n"
+            "end func\n"
+            "func class(x: Int) -> Int\n"
+            "  example 1 -> 1\n"
+            "  return x\n"
+            "end func\n"
+            "func main() -> Unit\n"
+            "  return ()\n"
+            "end func\n"
+        )
+        graph = DependencyGraph.resolve(ProjectGraph.discover(tmp_path))
+        (tmp_path / "kit.py").write_text(Compiler().compile_project(graph))
+
+        importer = (
+            "import kit\n"
+            "print(kit.root(4.0), kit.area(kit.Sq(5)), kit.reverse_g(2))\n"
+            "print(kit.length_g(1), kit.class_kw(7), kit.main() is None)\n"
+            "print(kit.length([1, 2, 3]), kit.reverse([1, 2]))\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", importer],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            cwd=tmp_path,
+        )
+        assert result.stderr == "", result.stderr
+        assert result.stdout.splitlines() == ["2.0 25 -2", "2 7 True", "3 [2, 1]"]
+
     def test_duplicate_function_names_do_not_leak_into_module_closures(self, tmp_path):
         """A module function should keep calling same-module helpers."""
         (tmp_path / "geno.toml").write_text(

@@ -209,6 +209,47 @@ end func
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
+def test_an_assert_in_a_nested_block_is_checked(tmp_path, backend):
+    path = _write(
+        tmp_path,
+        """
+test "passes"
+    for x in [1, 2] do
+        if x > 1 then
+            assert x == 2
+        else
+            assert x == 1
+        end if
+    end for
+    let check = fn(x: Int) do
+        assert x > 0
+    end fn
+    check(1)
+end test
+
+test "fails in a loop"
+    for x in [1, -2] do
+        assert x > 0
+    end for
+end test
+
+test "fails in a lambda"
+    let xs = [5].map(fn(x: Int) do
+        assert x > 5
+        return x
+    end fn)
+end test
+""",
+    )
+    harness = _suite(path, backend).file_results[0].harness_result
+    assert [outcome.passed for outcome in harness.outcomes] == [True, False, False]
+    assert [(v.message, v.location.line) for v in harness.violations] == [
+        ("Runtime Error: Assertion failed", 18),
+        ("Runtime Error: Assertion failed", 24),
+    ]
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
 def test_every_backend_reports_the_same_passes_and_failures(tmp_path, backend):
     suite = _suite(_write(tmp_path, MIXED), backend)
 
@@ -285,6 +326,31 @@ def test_an_example_awaits_an_async_result(tmp_path, backend):
     assert [v.function for v in harness.violations if v.kind == "requires"] == ["twice"]
     assert [v.function for v in harness.violations if v.kind == "ensures"] == ["twice"]
     assert (harness.total, harness.failed) == (11, 4)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_an_awaited_float_is_compared_with_the_tolerance(tmp_path, backend):
+    source = """
+async func third() -> Float
+    example () -> 0.333333333333
+    return 1.0 / 3.0
+end func
+
+func start(x: Int) -> Async[Float]
+    example 1 -> later(0.333333333333)
+    example 2 -> later(2.0)
+    return third()
+end func
+
+async func later(x: Float) -> Float
+    example 1.0 -> 1.0
+    return x
+end func
+"""
+    harness = _suite(_write(tmp_path, source), backend).file_results[0].harness_result
+
+    assert (harness.total, harness.failed) == (4, 1)
+    assert harness.violations[0].message == "expected 2.0, got 0.3333333333333333"
 
 
 SLOW = """

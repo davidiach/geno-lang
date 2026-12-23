@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import errno
 import os
+import shlex
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, NoReturn, TextIO
+from typing import TYPE_CHECKING, Any, NoReturn, TextIO
 
 from ..execution_limits import deep_nesting_message
 from ..version_support import is_supported_python, unsupported_python_message
@@ -31,6 +33,23 @@ def _format_source_snippet(location) -> str:
         return ""
 
 
+def _fix_note(error: Any, *, indent: str) -> str:
+    """The line that offers the first fix of *error*, or "".
+
+    It names the command for the file with the error, which need not be the one
+    that the user passed. An installed package is not for the user to edit."""
+    if not getattr(error, "fixes", ()):
+        return ""
+    note = f"\n{indent}fix: {error.fixes[0].title}"
+    path = Path(error.location.filename)
+    if not path.is_file() or "geno_modules" in path.parts:
+        return note
+    if path.is_relative_to(Path.cwd()):
+        path = path.relative_to(Path.cwd())
+    # cmd.exe does not read the quotes that a backslash would need.
+    return f"{note} (`geno check --fix {shlex.quote(path.as_posix())}` applies it)"
+
+
 def _format_error(label: str, error) -> str:
     """Format an error under ``label`` with source snippets if available.
 
@@ -42,10 +61,7 @@ def _format_error(label: str, error) -> str:
 
     lines = []
     for err in getattr(error, "errors", None) or [error]:
-        fix_notes = "".join(
-            f"\n  fix: {fix.title} (`geno check --fix` applies it)"
-            for fix in getattr(err, "fixes", ())[:1]
-        )
+        fix_notes = _fix_note(err, indent="  ")
         for location, message in error_parts(err):
             where = f"{location}: " if location is not None else ""
             snippet = _format_source_snippet(location)
@@ -154,6 +170,43 @@ def write_text_output(
     except OSError as exc:
         print(f"Error: cannot write output file {path}: {exc}", file=sys.stderr)
         sys.exit(1)
+
+
+def _discard_stdout() -> None:
+    """Point stdout at the null device so Python's exit-time flush cannot fail."""
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+    except OSError:
+        return
+    try:
+        os.dup2(devnull, sys.stdout.fileno())
+    except (AttributeError, OSError, ValueError):
+        # stdout is closed, replaced or not backed by a file descriptor.
+        pass
+    finally:
+        os.close(devnull)
+
+
+def is_lost_output(error: OSError) -> bool:
+    """True for a reader that went away, a full device or an exceeded quota."""
+    return isinstance(error, BrokenPipeError) or error.errno in (
+        errno.ENOSPC,
+        errno.EDQUOT,
+        errno.EFBIG,
+    )
+
+
+def end_without_stdout(error: OSError) -> int:
+    """Say why stdout takes no more output, and return the exit status.
+
+    When its reader went away (`geno run app | head`) there is nothing to say:
+    the command ends quietly, as other Unix tools do.
+    """
+    _discard_stdout()
+    if not isinstance(error, BrokenPipeError):
+        reason = error.strerror or error
+        print(f"Error: cannot write output: {reason}", file=sys.stderr)
+    return 1
 
 
 HOST_TRACEBACK_ENV = "GENO_TRACEBACK"
@@ -285,6 +338,7 @@ def _emit_unsupported_python_error(
                             "allow_bool": False,
                             "allow_punct": [],
                             "expected_end_stack": [],
+                            "unfinished_token": False,
                         },
                     },
                     indent=2,

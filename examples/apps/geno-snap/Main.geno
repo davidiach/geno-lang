@@ -1,7 +1,7 @@
 // Main.geno — Entry point for geno-snap API mocker
 // ===================================================
-// Run with: geno run --cap serve,env examples/apps/geno-snap
-// Set port: GENO_PORT=3000 geno run --cap serve,env examples/apps/geno-snap
+// Run with: geno run --unsafe --cap serve,env examples/apps/geno-snap
+// Set port: GENO_PORT=3000 geno run --unsafe --cap serve,env examples/apps/geno-snap
 
 import Routes
 

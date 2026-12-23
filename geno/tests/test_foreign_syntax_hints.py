@@ -236,6 +236,16 @@ def test_a_declaration_habit_gets_a_hint(declaration: str, message: str, title) 
             "        | _ -> print(2)\n    end match",
         ),
         (
+            "let y = match x with\n        case 1 -> 10\n        case _: 20\n"
+            "    end match\n    print(y)",
+            "let y = match x with\n        | 1 -> 10\n        | _ -> 20\n"
+            "    end match\n    print(y)",
+        ),
+        (
+            "print(match x with | 1 -> 10 case _ -> 20 end match)",
+            "print(match x with | 1 -> 10 | _ -> 20 end match)",
+        ),
+        (
             "if (x == 1) then\n        print(1)\n    elif (x == 2):\n"
             "        print(2)\n    end if",
             "if (x == 1) then\n        print(1)\n    else if (x == 2) then\n"

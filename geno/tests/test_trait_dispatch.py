@@ -672,6 +672,85 @@ end func
 ]
 
 
+# No type implements Priced in Lib. `length`, `sort` and `starts_with` are also
+# builtins, which every other call there still means.
+NO_IMPL_TRAIT = """trait Priced
+    func price(self) -> Int
+    func length(self) -> Int
+    func sort(self, by: Int) -> Int
+    func starts_with(self, text: String) -> String
+end trait
+"""
+NO_IMPL_LIB = f"""{NO_IMPL_TRAIT}
+export @untested("no implementation here yet")
+func total[T: Priced](xs: List[T]) -> Int
+    var n = 0
+    for x in xs do
+        let again = fn(y: T) -> y.price() + price(y)
+        n += price(x) + x.price() + (x |> price) + (x |> price()) + again(x)
+        n += length(x) + x.length() + length(self: x) + (x |> length())
+        n += sort(x, 2) + x.sort(2) + (x |> sort(2))
+    end for
+    return n + length([1, 2]) + xs.length() + length([3, 1].sort())
+end func
+export @untested("no implementation here yet")
+func label[T: Priced](x: T) -> String
+    return starts_with(x, "a") + x.starts_with("b") + f"{{starts_with("ab", "a")}}"
+end func
+"""
+NO_IMPL_MAIN = f"""import Lib
+{NO_IMPL_TRAIT}type Cup = Cup(cents: Int)
+impl Priced for Cup
+    func price(self) -> Int
+        example Cup(3) -> 3
+        return self.cents
+    end func
+    func length(self) -> Int
+        example Cup(3) -> 30
+        return self.cents * 10
+    end func
+    func sort(self, by: Int) -> Int
+        example Cup(3), 2 -> 600
+        return self.cents * by * 100
+    end func
+    func starts_with(self, text: String) -> String
+        example Cup(3), "a" -> "<a>"
+        return f"<{{text}}>"
+    end func
+end impl
+func main() -> Unit
+    print(Lib.total([Cup(1)]))
+    print(Lib.label(Cup(1)))
+end func
+"""
+
+
+def test_a_bound_permits_calls_of_a_trait_nothing_implements_yet() -> None:
+    empty = NO_IMPL_LIB.replace("export ", "") + (
+        "func main() -> Unit\n    print(total([]))\nend func\n"
+    )
+    outputs = _outputs(empty)
+    assert outputs == dict.fromkeys(outputs, "4\n")
+    outputs = _outputs({"Lib": NO_IMPL_LIB, "Main": NO_IMPL_MAIN})
+    assert outputs == dict.fromkeys(outputs, "651\n<a><b>true\n")
+
+
+@pytest.mark.parametrize(
+    ("statement", "message"),
+    [
+        ("print(price(5))", "Undefined function: price"),
+        ("print(5 |> price())", "Undefined variable: price"),
+        ("let f = price", "Undefined variable: price"),
+    ],
+)
+def test_a_method_nothing_implements_is_undefined_without_the_bound(
+    statement: str, message: str
+) -> None:
+    source = f"{NO_IMPL_TRAIT}func main() -> Unit\n    {statement}\nend func\n"
+    (error,) = check(source).diagnostics
+    assert error.message.startswith(message)
+
+
 @pytest.mark.parametrize(("program", "expected"), DISPATCH)
 def test_trait_call_runs_the_checked_impl(
     program: str | dict[str, str], expected: str
@@ -778,3 +857,69 @@ def test_a_parameter_with_the_same_bound_passes_to_an_imported_function() -> Non
     }
     outputs = _outputs(program)
     assert outputs == dict.fromkeys(outputs, "7\n")
+
+
+GENERIC_TARGET = """type Stack[T] = Stack(items: List[T])
+trait Container
+    func size({trait_param}) -> Int
+end trait
+impl Container for Stack
+    func size({impl_param}) -> Int
+        example Stack([1]) -> 1
+        return s.items.length()
+    end func
+end impl
+func main() -> Unit
+    print(size(Stack([1, 2])))
+    print(Stack([1]).size())
+end func
+"""
+
+
+@pytest.mark.parametrize(
+    "impl_param", ["self", "s: Stack", "s: Stack[Int]", "s: Self", "s: Int"]
+)
+def test_a_trait_with_self_cannot_be_implemented_for_a_generic_type(
+    impl_param: str,
+) -> None:
+    source = GENERIC_TARGET.format(trait_param="self", impl_param=impl_param)
+    (error,) = check(source).diagnostics
+    assert error.message.startswith(
+        "Trait 'Container' cannot be implemented for 'Stack', a generic type: "
+        "method 'size' uses Self"
+    )
+    assert error.message.endswith("as in func stack_size[T](self: Stack[T])")
+    assert error.location is not None and error.location.line == 5
+
+
+def test_the_function_advised_for_a_generic_type_works_beside_the_trait() -> None:
+    # `func size[T](self: Stack[T])` would conflict with the trait of `Box`.
+    source = """trait Container
+    func size(self) -> Int
+end trait
+type Box = Box(n: Int)
+impl Container for Box
+    func size(self) -> Int
+        example Box(1) -> 1
+        return self.n
+    end func
+end impl
+type Stack[T] = Stack(items: List[T])
+func stack_size[T](self: Stack[T]) -> Int
+    example Stack([1]) -> 1
+    return self.items.length()
+end func
+func main() -> Unit
+    print(Box(4).size())
+    print(Stack(["a", "b"]).stack_size())
+    print(Stack([1]) |> stack_size)
+end func
+"""
+    outputs = _outputs(source)
+    assert outputs == dict.fromkeys(outputs, "4\n2\n1\n")
+
+
+def test_a_trait_of_one_instance_is_implemented_for_a_generic_type() -> None:
+    param = "s: Stack[Int]"
+    outputs = _outputs(GENERIC_TARGET.format(trait_param=param, impl_param=param))
+    assert outputs == dict.fromkeys(outputs, "2\n1\n")

@@ -11,6 +11,7 @@ import pickle
 import queue
 import re
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -223,6 +224,71 @@ def client():
     yield _Client()
     server.shutdown()
     server.server_close()
+
+
+class TestRequestTargets:
+    """``HEAD`` works wherever ``GET`` does, and a query names no endpoint."""
+
+    @pytest.mark.parametrize(
+        ("path", "host", "status"),
+        [
+            ("/", "127.0.0.1", 200),
+            ("/livez", "127.0.0.1", 200),
+            ("/readyz", "127.0.0.1", 200),
+            ("/healthz", "127.0.0.1", 200),
+            ("/metrics", "127.0.0.1", 200),
+            ("/run", "127.0.0.1", 404),
+            ("/livez", "evil.example", 421),
+        ],
+    )
+    def test_head_answers_as_get_without_the_body(self, path, host, status):
+        server = create_server("127.0.0.1", 0, bind_and_activate=True)
+        thread = _start_test_server(server)
+        try:
+            port = server.server_address[1]
+            heads = {}
+            for method in ("GET", "HEAD"):
+                request = f"{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n"
+                answer = _raw_http_exchange(server, request.encode())
+                head, _, body = answer[1].partition(b"\r\n\r\n")
+                assert answer[0] == status
+                assert bool(body) is (method == "GET")
+                heads[method] = [line.split(b":")[0] for line in head.split(b"\r\n")]
+            assert heads["HEAD"] == heads["GET"]
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+    def test_a_client_that_goes_away_is_not_logged(self, capsys):
+        """Each reset connection logged some 30 lines of Python traceback."""
+        server = create_server("127.0.0.1", 0, bind_and_activate=True)
+        thread = _start_test_server(server)
+        try:
+            for request in (b"", b"GET /livez HTTP/1.1\r\n"):
+                with socket.create_connection(server.server_address) as conn:
+                    conn.sendall(request)
+                    # Closing with a linger time of zero sends a reset.
+                    conn.setsockopt(
+                        socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+                    )
+            time.sleep(0.3)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+        assert "Traceback" not in capsys.readouterr().err
+
+    def test_a_query_does_not_change_the_endpoint(self, client):
+        _skip_if_worker_processes_unavailable()
+        assert client.get("/readyz?probe=1")[0] == 200
+        assert client.get("/?theme=dark")[0] == 200
+        source = "func main() -> Int\n    return 1\nend func\n"
+        status, body = client.post("/run?trace=1", {"source": source})
+        assert status == 200, body
+        assert b"trace" not in client.get("/metrics?x=1")[1]
+        status, body = client.get("/nope?x=1")
+        assert (status, json.loads(body)) == (404, {"error": "unknown endpoint: /nope"})
 
 
 class TestHealthz:
@@ -3532,6 +3598,7 @@ class TestStartupChecks:
         # Intercept ``create_server`` so the test doesn't bind a real socket
         # and doesn't actually serve traffic.
         class _FakeServer:
+            server_port = 8000
             server_close_called = False
 
             def serve_forever(self):
@@ -3578,6 +3645,8 @@ class TestStartupChecks:
         captured: dict[str, object] = {}
 
         class _FakeServer:
+            server_port = 8000
+
             def serve_forever(self):
                 pass
 
@@ -3819,6 +3888,8 @@ class TestResponseSerialization:
         from geno.server import _json_response
 
         class _Handler:
+            command = "GET"
+
             def __init__(self):
                 self.wfile = io.BytesIO()
                 self.headers = {}  # _add_cors_headers reads handler.headers
@@ -3857,6 +3928,8 @@ class TestGracefulShutdown:
         calls = []
 
         class _FakeServer:
+            server_port = 8000
+
             def __init__(self):
                 self._stopped = threading.Event()
 
@@ -3968,7 +4041,8 @@ class TestServeLogging:
         assert geno_logger.handlers == [sentinel]
         assert geno_logger.level == logging.CRITICAL
 
-    def test_serve_forever_logs_startup_banner(self, monkeypatch, caplog):
+    @pytest.mark.parametrize("port", [1234, 0])
+    def test_serve_forever_logs_the_port_it_listens_on(self, monkeypatch, caplog, port):
         import logging
 
         import geno.server as srv
@@ -3976,6 +4050,8 @@ class TestServeLogging:
         monkeypatch.setattr(srv, "_run_startup_checks", lambda: [])
 
         class _FakeServer:
+            server_port = 1234
+
             def serve_forever(self):
                 pass
 
@@ -3984,11 +4060,8 @@ class TestServeLogging:
 
         monkeypatch.setattr(srv, "create_server", lambda *a, **kw: _FakeServer())
         with caplog.at_level(logging.INFO, logger="geno.server"):
-            srv.serve_forever(host="127.0.0.1", port=1234)
-        assert any(
-            "Serving Geno runtime" in r.getMessage() and "1234" in r.getMessage()
-            for r in caplog.records
-        )
+            srv.serve_forever(host="127.0.0.1", port=port)
+        assert "Serving Geno runtime on http://127.0.0.1:1234" in caplog.messages
 
 
 # ---------------------------------------------------------------------------

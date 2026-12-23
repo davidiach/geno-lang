@@ -154,7 +154,7 @@ end func
 
 def test_serve_handler_error_returns_generic_500_and_logs(monkeypatch, caplog):
     """M-05: a serve handler exception must return a generic 500 (no leaked
-    handler detail) and be logged server-side with a traceback."""
+    handler detail) and be logged server-side with its Geno location."""
     import http.client
     import http.server as _http_server_mod
     import time
@@ -203,8 +203,11 @@ def test_serve_handler_error_returns_generic_500_and_logs(monkeypatch, caplog):
     # Generic message only — no leaked exception detail (index/bounds/etc.).
     assert body == "Internal Server Error"
     assert "index" not in body.lower()
-    # But the failure is logged server-side with a traceback.
-    assert any(
-        "Unhandled error in serve handler" in rec.message and rec.exc_info is not None
-        for rec in caplog.records
-    )
+    # But the failure is logged server-side, as `geno run` reports one
+    # (proposal 0018): the Geno stack and message, not the interpreter's.
+    (record,) = caplog.records
+    lines = record.message.splitlines()
+    assert lines[0] == "Unhandled error in serve handler for GET /boom"
+    assert "  <stdin>:3:18 in handle" in lines
+    assert lines[-1].startswith("Runtime Error: ") and "index" in lines[-1].lower()
+    assert not record.exc_info

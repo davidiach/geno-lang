@@ -116,7 +116,12 @@ from .exhaustiveness import ExhaustivenessMixin
 from .extern import ExternCodec, ExternShapeBuilder, ExternTypeError
 from .float_promotion import Variants, float_shape, promotion_shape
 from .format_spec import FormatSpecError, parse_format_spec, value_kind
-from .json_shape import JsonTypeError, build_codec, validate_type_json_mapping
+from .json_shape import (
+    JsonTypeError,
+    build_codec,
+    rename_wire_name,
+    validate_type_json_mapping,
+)
 from .manifest import VALID_EXAMPLE_POLICIES, module_example_policy
 from .mutation_ownership import (
     function_owned_names,
@@ -126,9 +131,15 @@ from .mutation_ownership import (
     mutated_stage_argument,
 )
 from .parser_patterns import pattern_bound_names
+from .project_graph import (
+    describe_module,
+    explain_unknown_module,
+    module_display_name,
+)
 from .stdlib_scope import binds_unqualified
+from .tail_calls import _walk
 from .tokens import SourceLocation
-from .typechecker_calls import resolve_call_parameter_info
+from .typechecker_calls import CallParameterInfo, resolve_call_parameter_info
 from .types import (
     _SIMPLE_LEAF_TYPES,
     BUILTIN_BOUNDS,
@@ -136,6 +147,7 @@ from .types import (
     ArrayType,
     AsyncType,
     BoolType,
+    BoundCall,
     BytesType,
     FloatType,
     FuncType,
@@ -242,6 +254,12 @@ _LENGTH_METHODS: dict[type, str] = {
     SetType: "set_size",
 }
 
+# How many arguments a builtin that may omit some can be called with.
+_OPTIONAL_ARGUMENT_COUNTS: dict[str, tuple[int, ...]] = {
+    "range": (1, 2, 3),
+    "sort": (1, 2),
+}
+
 _METHOD_PREFIXES: dict[type, str] = {
     IntType: "int",
     FloatType: "float",
@@ -264,9 +282,6 @@ _METHOD_PREFIXES: dict[type, str] = {
 
 
 _FRESH_TYPE_VAR_PREFIX = "__fresh_"
-_FRESH_TYPE_VAR_NAME = re.compile(r"__fresh_[A-Za-z]+_\d+")
-# What `_freshen_type_vars` puts before a renamed variable: `__arg0_T`.
-_FRESHENED_PREFIX = re.compile(r"\b(?:__(?!fresh_)[a-z]+(?:_arg)?\d*_)+(?=\w)")
 
 
 def _is_fresh_placeholder(type_: Type) -> bool:
@@ -336,9 +351,43 @@ def _fill_fresh_placeholder_fields(
     return dataclasses.replace(left, **combined)
 
 
-def _display_type(type_: Type) -> str:
-    """Render a type for a diagnostic, hiding names the checker made up."""
-    return _FRESH_TYPE_VAR_NAME.sub("_", _FRESHENED_PREFIX.sub("", str(type_)))
+def _ambiguous_type_names(*types: Type) -> set[str]:
+    """The names that stand for user types of two modules within *types*."""
+    scopes: dict[str, set[str]] = {}
+    pending = list(types)
+    while pending:
+        part = pending.pop()
+        if isinstance(part, UserType):
+            scopes.setdefault(part.name, set()).add(part.definition_scope)
+        parts = type_children(part)
+        if parts is not None:
+            pending.extend(parts[0])
+    return {name for name, modules in scopes.items() if len(modules) > 1}
+
+
+def _name_modules(type_: Type, names: set[str]) -> Type:
+    """``type_`` with its module written after each user type in *names*."""
+    named = map_type(type_, lambda part: _name_modules(part, names))
+    if not isinstance(type_, UserType) or type_.name not in names:
+        return named
+    module = type_.definition_scope.rpartition(".")[0]
+    return UserType(f"{named} of {describe_module(module) if module else 'this file'}")
+
+
+_DECLARED = "declared type {}, but the value has type {}"
+
+
+def _mismatch(
+    expected: Type | None, actual: Type, wording: str = "expected {}, got {}"
+) -> str:
+    """Name the two types of a mismatch so that they read as different types.
+
+    Two modules can each have a type `Item`: those are named with their module.
+    """
+    if expected is not None and (names := _ambiguous_type_names(expected, actual)):
+        expected = _name_modules(expected, names)
+        actual = _name_modules(actual, names)
+    return wording.format(expected, actual)
 
 
 def _annotation_example(keyword: str, name: str, inferred: Type) -> str:
@@ -347,7 +396,7 @@ def _annotation_example(keyword: str, name: str, inferred: Type) -> str:
     Each unknown part of ``inferred`` is shown as Int: the example shows where
     the annotation goes, not which element type the program needs.
     """
-    text = _display_type(inferred)
+    text = str(inferred)
     example = re.sub(r"\b(?:[A-Z]|_|__\w+)\b", "Int", text)
     if example == text or "Int" not in example:
         return ""
@@ -440,7 +489,7 @@ class _ModuleImportSummary:
         default_factory=dict
     )
     # The types of each trait's methods, which name the implementing type Self,
-    # and of each impl's, by (trait, type name, type scope).
+    # and of each impl's, with their effects, by (trait, type name, type scope).
     traits: dict[str, dict[str, FuncType]] = dataclasses.field(default_factory=dict)
     impls: dict[tuple[str, str, str], dict[str, FuncType]] = dataclasses.field(
         default_factory=dict
@@ -556,6 +605,18 @@ def _let_bound_lambdas(defn: FunctionDef) -> dict[str, LambdaExpr]:
             if not field_name.startswith("_") and field_name != "location":
                 stack.append(value)
     return {name: lam for name, lam in found.items() if name not in ambiguous}
+
+
+@dataclass(frozen=True)
+class _CallTarget:
+    """What a method call or an overloaded free call calls (spec 7.5.1).
+
+    The program can have a function of a builtin's name, so *builtin* says
+    which of the two is meant.
+    """
+
+    name: str
+    builtin: bool
 
 
 @dataclass(frozen=True)
@@ -1107,6 +1168,14 @@ _REMOVED_BUILTIN_RENAMES = {
 }
 
 
+def _is_stage_call(call: FunctionCall) -> bool:
+    """Whether *call* is what a pipeline stage means.
+
+    A stage may leave its arguments unnamed, however many there are.
+    """
+    return any(isinstance(arg.value, PlaceholderExpr) for arg in call.arguments)
+
+
 def _name_arguments_fix(
     arguments: Sequence[CallArg], param_names: Sequence[str]
 ) -> tuple[Fix, ...]:
@@ -1480,6 +1549,10 @@ class TypeChecker(ExhaustivenessMixin):
         # ``_local_lambdas`` is defined in, by ``id`` of its lambda.
         self._local_lambda_scopes: dict[int, TypeEnv] = {}
         self.errors: list[TypeError] = []
+        # Errors of patterns matched against a type that nothing has decided,
+        # with its variable, and the variables reported where they come from.
+        self._open_pattern_errors: list[tuple[TypeError, str]] = []
+        self._reported_open_types: set[str] = set()
         # Opt-in for tools (the language server): every local the checker
         # binds, as (location of its binding construct, name, type). When set,
         # check_project_graph also keeps each module's checker here.
@@ -1488,7 +1561,8 @@ class TypeChecker(ExhaustivenessMixin):
         self.binding_uses: list[tuple[SourceLocation, SourceLocation]] = []
         # With ``binding_types``: each field or method name written after a
         # `.` or in an update, and what it resolves to, as (location, the
-        # field's type as ``Module.Type``, field) or (location, "", function).
+        # field's type as ``Module.Type``, field) or (location, "", function),
+        # with "" for a builtin, also where a call names one that is hidden.
         self.member_uses: list[tuple[SourceLocation, str, str]] = []
         # Set once every function's inferred effects have settled. They do
         # not when an error stops checking before stabilization, so a tool
@@ -1553,6 +1627,7 @@ class TypeChecker(ExhaustivenessMixin):
         self._access_checked: FieldAccess | None = None
         # The pipeline stage being checked: `xs.name` there is already called.
         self._stage_checked: Expression | None = None
+        self._stage_receiver: Type = _ANY_TYPE  # its first argument, if piped
 
         # Trait support
         self.trait_defs: dict[str, TraitDef] = {}
@@ -1563,6 +1638,9 @@ class TypeChecker(ExhaustivenessMixin):
 
         # Initialize built-in types
         self._init_builtins()
+        # The builtins alone: a program's own function or trait method takes
+        # the name of one in the global environment, not here.
+        self._builtin_env = TypeEnv(bindings=dict(self.global_env.bindings))
 
     def _init_builtins(self) -> None:
         """Initialize built-in types and functions."""
@@ -1760,10 +1838,29 @@ class TypeChecker(ExhaustivenessMixin):
         self.errors.append(error)
         return error
 
+    def _open_type_error(
+        self,
+        type_: Type | None,
+        message: str,
+        location: SourceLocation,
+        error_code: ErrorCode | None = ErrorCode.TYPE_MISMATCH,
+    ) -> None:
+        """Report, where a value of *type_* comes from, that nothing decides it."""
+        variables: dict[str, TypeVar] = {}
+        if type_ is not None:
+            self._freshen_type_vars(type_, "", variables)
+        self._reported_open_types.update(variables)
+        self._error(message, location, error_code)
+
     def _already_reported(self, type_: Type) -> bool:
         """Whether an expression has no type because of an error in it, such as
         an undefined name: what uses it then reports nothing further."""
         return isinstance(type_, AnyType) and bool(self.errors)
+
+    def _usable_as(self, type_: Type, wanted: type[Type]) -> bool:
+        """Whether a value may stand where a ``wanted`` is required: it is one,
+        its expression never returns, or an error in it is already reported."""
+        return isinstance(type_, (wanted, NeverType)) or self._already_reported(type_)
 
     @contextmanager
     def _with_declared_type_defs(
@@ -2166,6 +2263,7 @@ class TypeChecker(ExhaustivenessMixin):
         modules: Mapping[str, Union[Program, _ModuleImportSummary]] | None = None,
         *,
         is_entrypoint: bool = True,
+        declared_entrypoint: bool = True,
         module_name: str | None = None,
     ) -> None:
         """
@@ -2175,19 +2273,23 @@ class TypeChecker(ExhaustivenessMixin):
             program: The main program AST.
             modules: Optional map of module names to parsed Program ASTs or
                 precomputed import summaries.
+            declared_entrypoint: False for an entrypoint that no manifest names.
+                Its project may be a library, which needs no app lifecycle.
             module_name: Defining module of this program in a project graph.
 
         Raises:
             TypeError: If any type errors are found
         """
         self.errors = []
+        self._open_pattern_errors = []
+        self._reported_open_types.clear()
         self.effects_settled = False
         self._resolved_type_cache.clear()
         self._unit_owned_names.clear()
         self._write_classifications.clear()
 
         self._imported_module_names = {
-            defn.module_name: defn.alias
+            module_display_name(defn.module_name): defn.alias
             for defn in program.definitions
             if isinstance(defn, ImportStatement) and defn.items is None
         }
@@ -2281,7 +2383,8 @@ class TypeChecker(ExhaustivenessMixin):
                 self._check_impl_def(defn)
 
         if is_entrypoint:
-            self._validate_browser_entrypoint_lifecycle(program)
+            if declared_entrypoint:
+                self._validate_browser_entrypoint_lifecycle(program)
             self._validate_entrypoint_main(program)
 
         # Collect function names tested by test blocks so they can be
@@ -2309,6 +2412,7 @@ class TypeChecker(ExhaustivenessMixin):
                     )
 
         if not self.errors:
+            self._record_bound_calls(function_defs)
             self._stabilize_function_effects(program)
             self.effects_settled = True
 
@@ -2375,13 +2479,20 @@ class TypeChecker(ExhaustivenessMixin):
                 mod_checker.binding_types = []
             if self.binding_types is not None or retain_module_checkers:
                 self.module_checkers[mod_name] = mod_checker
-            mod_checker.check_program(
-                program,
-                # Even empty: the first module's own imports must still resolve.
-                modules=module_summaries,
-                is_entrypoint=mod_name == dep_graph.project.entrypoint,
-                module_name=mod_name,
-            )
+            try:
+                mod_checker.check_program(
+                    program,
+                    # Even empty: the first module's own imports must still resolve.
+                    modules=module_summaries,
+                    is_entrypoint=mod_name == dep_graph.start_module,
+                    declared_entrypoint=dep_graph.project.entrypoint is not None,
+                    module_name=mod_name,
+                )
+            except TypeError as error:
+                message = explain_unknown_module(error.message, error.location.filename)
+                if message == error.message:
+                    raise
+                raise TypeError(message, error.location) from None
             checked[mod_name] = program
             module_summaries[mod_name] = mod_checker._build_module_import_summary(
                 program, mod_name
@@ -2525,7 +2636,7 @@ class TypeChecker(ExhaustivenessMixin):
             return  # Already imported
         if name not in modules:
             raise TypeError(
-                f"Unknown module: '{name}'",
+                f"Unknown module: '{module_display_name(name)}'",
                 import_stmt.location,
             )
 
@@ -2537,12 +2648,13 @@ class TypeChecker(ExhaustivenessMixin):
                 imported_name = nested_import.module_name
                 if imported_name == name:
                     raise TypeError(
-                        f"Circular import detected: module '{name}' imports itself",
+                        "Circular import detected: module "
+                        f"'{module_display_name(name)}' imports itself",
                         nested_import.location,
                     )
                 if imported_name not in modules:
                     raise TypeError(
-                        f"Unknown module: '{imported_name}'",
+                        f"Unknown module: '{module_display_name(imported_name)}'",
                         nested_import.location,
                     )
                 self._resolve_import(
@@ -2564,7 +2676,8 @@ class TypeChecker(ExhaustivenessMixin):
             if isinstance(defn, ImportStatement):
                 if defn.module_name == name:
                     raise TypeError(
-                        f"Circular import detected: module '{name}' imports itself",
+                        "Circular import detected: module "
+                        f"'{module_display_name(name)}' imports itself",
                         defn.location,
                     )
                 self._resolve_import(
@@ -2687,7 +2800,7 @@ class TypeChecker(ExhaustivenessMixin):
                     continue
                 origin = origins.get(exported, (defn.module_name, exported))
                 sources.setdefault(name, {}).setdefault(
-                    origin, f"{defn.module_name}.{exported}"
+                    origin, f"{module_display_name(defn.module_name)}.{exported}"
                 )
         return {
             name: tuple(owners.values())
@@ -2699,12 +2812,13 @@ class TypeChecker(ExhaustivenessMixin):
     def _ambiguous_reexport_message(
         name: str, module: str, sources: tuple[tuple[str, str], ...]
     ) -> str:
-        source, original = sources[0]
+        original = sources[0][1]
         item = name if original == name else f"{original} as {name}"
+        origins = [module_display_name(source) for source, _name in sources]
         return (
-            f"'{name}' is ambiguous: {module} re-exports it from "
-            f"{' and '.join(source for source, _name in sources)}. Import it "
-            f"from one of them, as in `import {source} ({item})`"
+            f"'{name}' is ambiguous: {module_display_name(module)} re-exports it "
+            f"from {' and '.join(origins)}. Import it "
+            f"from one of them, as in `import {origins[0]} ({item})`"
         )
 
     def _reject_ambiguous_reexport_use(
@@ -2733,21 +2847,38 @@ class TypeChecker(ExhaustivenessMixin):
             scope = scope.parent
         if scope is not self.global_env:
             return False  # A local binding shadows the imports.
-        qualified = " or ".join(owners)
-        if all(owner.endswith(f".{name}") for owner in owners):
-            described = [owner[: -len(name) - 1] for owner in owners]
-            relation, advice = "is exported by", ""
+        sources: list[tuple[str, str]] = []
+        qualified: list[str] = []
+        rename = ""
+        for owner in owners:
+            module, _, exported = owner.rpartition(".")
+            written = module_display_name(module)
+            sources.append((written, exported))
+            if module in self._imported_module_names:
+                namespace = self._imported_module_names[module] or written
+                qualified.append(f"{namespace}.{exported}")
+            else:
+                # `import A (f)` does not make `A.f` a name.
+                rename = f", as in `import {written} ({exported} as other_name)`"
+        if all(exported == name for _module, exported in sources):
+            described = [module for module, _exported in sources]
+            relation = "is exported by"
         else:
-            described = list(owners)
-            relation, advice = "stands for", ", or import it under another name"
+            described = [f"{module}.{exported}" for module, exported in sources]
+            relation = "stands for"
+        if not qualified:
+            advice = f"Import one of them under another name{rename}"
+        else:
+            advice = f"Qualify it as {' or '.join(qualified)}"
+            if rename or relation == "stands for":
+                advice += f", or import it under another name{rename}"
         described_text = (
             f"both {described[0]} and {described[1]}"
             if len(described) == 2
             else ", ".join(described)
         )
         self._error(
-            f"'{name}' is ambiguous: it {relation} {described_text}. "
-            f"Qualify it as {qualified}{advice}",
+            f"'{name}' is ambiguous: it {relation} {described_text}. {advice}",
             location,
             ErrorCode.TYPE_UNDEFINED_FUNC,
         )
@@ -3006,7 +3137,9 @@ class TypeChecker(ExhaustivenessMixin):
                     generic_functions.pop(defn.name, None)
                     generic = self._generic_signature(defn, None)
                     if generic is not None:
-                        generic_functions[defn.name] = generic
+                        generic_functions[defn.name] = self._with_bound_calls(
+                            generic, module_name
+                        )
             type_scopes = {
                 name: info.json_constructor_scope
                 for name, info in self.type_defs.items()
@@ -3015,7 +3148,7 @@ class TypeChecker(ExhaustivenessMixin):
                 type_scopes[type_def.name] = type_def._json_constructor_scope
             impls = {
                 (defn.trait_name, defn.target_type, type_scopes[defn.target_type]): (
-                    self._method_types(defn.methods)
+                    self._impl_method_types(defn)
                 )
                 for defn in program.definitions
                 if isinstance(defn, ImplDef) and defn.target_type in type_scopes
@@ -3059,6 +3192,28 @@ class TypeChecker(ExhaustivenessMixin):
             )
             for method in methods
         }
+
+    def _with_bound_calls(
+        self, generic: GenericSignature, module_name: str
+    ) -> GenericSignature:
+        """*generic*, a function of the module *module_name*, with its bound calls."""
+        if not self.effects_settled:
+            return generic
+        calls = self._generic_functions[generic.name].bound_calls
+        return dataclasses.replace(
+            generic,
+            bound_calls=tuple(
+                dataclasses.replace(call, module=call.module or module_name)
+                for call in calls
+            ),
+        )
+
+    def _impl_method_types(self, impl: ImplDef) -> dict[str, FuncType]:
+        """The type of each method of *impl*, with its settled effects if any."""
+        settled = self.impl_registry.get((impl.trait_name, impl.target_type))
+        if self.effects_settled and settled is not None:
+            return settled
+        return self._method_types(impl.methods)
 
     @staticmethod
     def _find_constructor_owner(
@@ -3108,7 +3263,7 @@ class TypeChecker(ExhaustivenessMixin):
             self._error(
                 f"Constructor '{name}' is already defined by type '{owner.name}'"
                 + (
-                    f" of module '{module}'"
+                    f" of {describe_module(module)}"
                     if module and owner.name == binding.owner.name
                     else ""
                 ),
@@ -3330,13 +3485,14 @@ class TypeChecker(ExhaustivenessMixin):
 
         if orig in summary.private_names:
             self._error(
-                f"Symbol '{orig}' in module '{module_name}' is private and not exported",
+                f"Symbol '{orig}' in module '{module_display_name(module_name)}' "
+                "is private and not exported",
                 loc,
                 ErrorCode.TYPE_UNDEFINED_VAR,
             )
         else:
             self._error(
-                f"Module '{module_name}' does not export '{orig}'",
+                f"Module '{module_display_name(module_name)}' does not export '{orig}'",
                 loc,
                 ErrorCode.TYPE_UNDEFINED_VAR,
             )
@@ -3932,6 +4088,35 @@ class TypeChecker(ExhaustivenessMixin):
             t, lambda child: TypeChecker._substitute_trait_self(child, replacement)
         )
 
+    def _reject_self_of_generic_type(
+        self, defn: ImplDef, trait_def: TraitDef, self_type: UserType
+    ) -> None:
+        """Stop at an impl for a generic type whose trait uses ``Self``.
+
+        ``Self`` would be ``Stack``, which is no type without its arguments, so
+        no way to write the method's types could be right.
+        """
+        type_params = ", ".join(self.type_defs[defn.target_type].type_params)
+        if not type_params:
+            return
+        for sig in trait_def.methods:
+            with self._allow_trait_self_type():
+                types = [self._resolve_type(param.param_type) for param in sig.params]
+                types.append(self._resolve_type(sig.return_type))
+            if any(self._substitute_trait_self(t, self_type) != t for t in types):
+                # Not the method's own name: a type that does implement the
+                # trait makes that name the trait's.
+                prefix = rename_wire_name(defn.target_type, "snake_case")
+                raise TypeError(
+                    f"Trait '{defn.trait_name}' cannot be implemented for "
+                    f"'{defn.target_type}', a generic type: method '{sig.name}' uses "
+                    f"Self, and an impl cannot say which {defn.target_type}"
+                    f"[{type_params}] that is. Write a generic function instead, as in "
+                    f"func {prefix}_{sig.name}[{type_params}]"
+                    f"(self: {defn.target_type}[{type_params}])",
+                    defn._target_location or defn.location,
+                )
+
     def _check_impl_def(self, defn: ImplDef) -> None:
         """Verify and register an impl block."""
         # Verify trait exists
@@ -3986,6 +4171,7 @@ class TypeChecker(ExhaustivenessMixin):
             definition_scope=self.type_defs[defn.target_type].json_constructor_scope,
         )
 
+        self._reject_self_of_generic_type(defn, trait_def, impl_self_type)
         self._validate_impl_method_names(defn)
 
         # Build a map of implemented method names to their FunctionDef nodes;
@@ -4024,7 +4210,7 @@ class TypeChecker(ExhaustivenessMixin):
             if not self._types_strictly_compatible(expected_ret, actual_ret):
                 self._error(
                     f"Method '{sig.name}' return type mismatch: "
-                    f"expected {expected_ret}, got {actual_ret}",
+                    f"{_mismatch(expected_ret, actual_ret)}",
                     impl_method.location,
                 )
 
@@ -4061,7 +4247,7 @@ class TypeChecker(ExhaustivenessMixin):
                 ):
                     self._error(
                         f"Method '{sig.name}' parameter {i + 1} type mismatch: "
-                        f"expected {expected_type}, got {impl_type}",
+                        f"{_mismatch(expected_type, impl_type)}",
                         impl_param.location,
                     )
 
@@ -4186,10 +4372,12 @@ class TypeChecker(ExhaustivenessMixin):
                 continue
             seen.add(name)
             if name in known_types:
+                taken = known_types.union(defn.type_params)
+                free = next((p for p in "TUVWXYZ" if p not in taken), f"{name}Param")
                 self._error(
                     f"Type parameter '{name}' of function '{defn.name}' has the "
                     f"same name as the type '{name}'; choose another name, "
-                    "such as 'T'",
+                    f"such as '{free}'",
                     defn.location,
                     ErrorCode.TYPE_GENERIC_PARAMS,
                 )
@@ -4297,7 +4485,7 @@ class TypeChecker(ExhaustivenessMixin):
                 if not self._types_strictly_compatible(expected_type, default_type):
                     self._error(
                         f"Default value type mismatch for '{param.name}': "
-                        f"expected {expected_type}, got {default_type}"
+                        f"{_mismatch(expected_type, default_type)}"
                         + self._lambda_effect_cause(
                             expected_type,
                             default_type,
@@ -4879,23 +5067,31 @@ class TypeChecker(ExhaustivenessMixin):
 
         For an E300 where *value*, a lambda, has type *actual* and the context
         expects *expected*: the first site in the lambda's body that charges
-        each extra effect, as text to append, or "". *value* is None where
+        each extra effect, as text to append, or "". A generic function used
+        as a value carries those of the methods it calls. *value* is None where
         the value was not written as an expression, as for a pipeline stage
         that receives the previous stage's result.
         """
-        if not (
-            isinstance(value, LambdaExpr)
-            and isinstance(expected, FuncType)
-            and isinstance(actual, FuncType)
+        if isinstance(value, PlaceholderExpr):
+            value = value._piped_value
+        if (
+            value is None
+            or not isinstance(expected, FuncType)
+            or not isinstance(actual, FuncType)
         ):
             return ""
         extra = actual.effects - expected.effects
         if not extra:
             return ""
-        causes = self._local_lambda_causes(value, env, extra)
+        if isinstance(value, LambdaExpr):
+            causes = self._local_lambda_causes(value, env, extra)
+        else:
+            bound = self._bound_effects(value)
+            causes = {effect: bound[effect] for effect in extra & bound.keys()}
         if not causes:
             return ""
-        return ". The lambda carries " + "; ".join(
+        carrier = "lambda" if isinstance(value, LambdaExpr) else "function"
+        return f". The {carrier} carries " + "; ".join(
             f"'{effect}' from {causes[effect]}" for effect in sorted(causes)
         )
 
@@ -4907,7 +5103,7 @@ class TypeChecker(ExhaustivenessMixin):
             return
         lam = self._called_local_lambda(call, env)
         scope = None if lam is None else self._local_lambda_scopes.get(id(lam))
-        inner: dict[str, str] | None = None
+        inner = self._bound_effects(call.function)
         if lam is not None and scope is not None:
             self._lambdas_being_explained.add(id(lam))
             try:
@@ -5256,6 +5452,17 @@ class TypeChecker(ExhaustivenessMixin):
         resolved = self._resolve_trait_call(expr, env)
         return resolved[0].effects if resolved is not None else frozenset()
 
+    def _may_name_trait_method(self, callee: Identifier, env: TypeEnv) -> bool:
+        """Whether *callee* names a trait's method unless a local hides it.
+
+        The first impl binds the name. Until then it is bound nowhere, or to a
+        builtin, and a call through a type parameter's bound still means it.
+        """
+        if callee.name not in self.trait_methods:
+            return False
+        scope = self._name_env(callee, env).binding_scope(callee.name)
+        return scope is None or scope is self.global_env
+
     def _resolve_trait_call(
         self, expr: FunctionCall, env: TypeEnv
     ) -> tuple[FuncType, list[str], list[CallArg | None]] | None:
@@ -5263,9 +5470,7 @@ class TypeChecker(ExhaustivenessMixin):
         callee = expr.function
         if (
             not isinstance(callee, Identifier)
-            or callee.name not in self.trait_methods
-            or self._name_env(callee, env).binding_scope(callee.name)
-            is not self.global_env
+            or not self._may_name_trait_method(callee, env)
             or not expr.arguments
         ):
             return None
@@ -5295,7 +5500,9 @@ class TypeChecker(ExhaustivenessMixin):
     ) -> None:
         """Record the trait whose method *callee* calls on *receiver_type*."""
         callee._trait = trait_name
+        callee._trait_parameter = None
         if isinstance(receiver_type, TypeParam):
+            callee._trait_parameter = receiver_type.name
             # Any impl may run, and one may return Int for the trait's Float.
             callee._trait_result_promotion = float_shape(method_type.return_type)
         if not callee._global_callee:
@@ -5310,10 +5517,8 @@ class TypeChecker(ExhaustivenessMixin):
         unless the stage writes another argument first.
         """
         callee = stage.function
-        if (
-            not isinstance(callee, Identifier)
-            or callee.name not in self.trait_methods
-            or env.binding_scope(callee.name) is not self.global_env
+        if not isinstance(callee, Identifier) or not self._may_name_trait_method(
+            callee, env
         ):
             return None
         receiver_type = piped_type
@@ -5395,6 +5600,8 @@ class TypeChecker(ExhaustivenessMixin):
         caller: FunctionCall | PipelineStage | None = None,
     ) -> set[str]:
         """Effects performed when an effect-polymorphic builtin calls *expr*."""
+        if isinstance(expr, PlaceholderExpr) and expr._piped_value is not None:
+            expr = expr._piped_value
         if isinstance(expr, LambdaExpr):
             lambda_env = env.child()
             for param in expr.params:
@@ -5411,6 +5618,7 @@ class TypeChecker(ExhaustivenessMixin):
                 arg_type.effects,
                 expr.location,
                 lambda: self._describe_callback(expr, caller),
+                self._bound_effects(expr),
             )
             return set(arg_type.effects)
         return set()
@@ -5455,7 +5663,22 @@ class TypeChecker(ExhaustivenessMixin):
             # identifiers and inline lambdas.
             callee = expr.function
             effects |= self._infer_expr_effects(callee, env)
-            callee_type = self._check_expression(callee, env)
+            callee_type: Type | None = None
+            if (
+                not isinstance(callee, Identifier)
+                or callee.name in self._user_defined_names
+                or (
+                    callee._trait is None
+                    and not (
+                        self.errors
+                        and self._name_env(callee, env).lookup(callee.name) is None
+                    )
+                )
+            ):
+                # The name of a trait method that no type implements yet is
+                # unbound, or a builtin's. An undefined function is already
+                # reported as one.
+                callee_type = self._check_expression(callee, env)
             call_effects: frozenset[str] = frozenset()
             if isinstance(callee_type, FuncType):
                 call_effects = callee_type.effects
@@ -5506,7 +5729,12 @@ class TypeChecker(ExhaustivenessMixin):
         elif isinstance(expr, Pipeline):
             effects |= self._infer_expr_effects(expr.initial, env)
             piped: Expression | None = expr.initial
+            piped_type: Type | None = None  # what the stage before returns
             for stage in expr.stages:
+                if stage._call is not None:
+                    effects |= self._infer_expr_effects(stage._call, env)
+                    piped, piped_type = None, stage._resolved_type
+                    continue
                 effects |= self._infer_expr_effects(stage.function, env)
                 callee_type = stage._trait_method_type or self._check_expression(
                     stage.function, env
@@ -5520,16 +5748,29 @@ class TypeChecker(ExhaustivenessMixin):
                         stage_effects,
                         stage.location,
                         partial(self._describe_stage, stage, piped),
+                        self._bound_effects(stage.function),
                     )
                     if callee_type.effect_polymorphic:
-                        effects |= self._callback_expr_effects(expr.initial, env, stage)
+                        if piped is not None:
+                            effects |= self._callback_expr_effects(piped, env, stage)
+                        elif isinstance(piped_type, FuncType):
+                            effects |= piped_type.effects
+                            self._note_effect_origin(
+                                piped_type.effects,
+                                stage.location,
+                                partial(
+                                    self._describe_callback,
+                                    PlaceholderExpr(stage.location),
+                                    stage,
+                                ),
+                            )
                         for stage_arg in stage.arguments:
                             effects |= self._callback_expr_effects(
                                 stage_arg, env, stage
                             )
                 for stage_arg in stage.arguments:
                     effects |= self._infer_expr_effects(stage_arg, env)
-                piped = None
+                piped, piped_type = None, stage._resolved_type
 
         elif isinstance(expr, ConstructorCall):
             for ctor_arg in expr.arguments:
@@ -5619,7 +5860,7 @@ class TypeChecker(ExhaustivenessMixin):
         # Check requires clauses - must be Bool
         for req in defn.specs.requires:
             req_type = self._check_expression(req.condition, env)
-            if not isinstance(req_type, (BoolType, NeverType)):
+            if not self._usable_as(req_type, BoolType):
                 self._error(
                     f"Requires clause must be Bool, got {req_type}",
                     req.condition.location,
@@ -5630,7 +5871,7 @@ class TypeChecker(ExhaustivenessMixin):
         ensures_env.bind("result", self.current_return_type)  # type: ignore[arg-type]
         for ens in defn.specs.ensures:
             ens_type = self._check_expression(ens.condition, ensures_env)
-            if not isinstance(ens_type, (BoolType, NeverType)):
+            if not self._usable_as(ens_type, BoolType):
                 self._error(
                     f"Ensures clause must be Bool, got {ens_type}",
                     ens.condition.location,
@@ -5708,7 +5949,7 @@ class TypeChecker(ExhaustivenessMixin):
                     pass
                 elif not example_compatible(param_types[0], input_type):
                     self._error(
-                        f"Example input type mismatch: expected {shown(param_types[0])}, got {input_type}"
+                        f"Example input type mismatch: {_mismatch(shown(param_types[0]), input_type)}"
                         + lambda_cause(param_types[0], input_type, ex.input_expr),
                         ex.input_expr.location,
                     )
@@ -5730,7 +5971,7 @@ class TypeChecker(ExhaustivenessMixin):
                         ):
                             if not example_compatible(expected, actual):
                                 self._error(
-                                    f"Example input {i + 1} type mismatch: expected {shown(expected)}, got {actual}"
+                                    f"Example input {i + 1} type mismatch: {_mismatch(shown(expected), actual)}"
                                     + lambda_cause(
                                         expected,
                                         actual,
@@ -5747,7 +5988,7 @@ class TypeChecker(ExhaustivenessMixin):
                     if required_count <= 1 <= total_count:
                         if not example_compatible(param_types[0], input_type):
                             self._error(
-                                f"Example input type mismatch: expected {shown(param_types[0])}, got {input_type}"
+                                f"Example input type mismatch: {_mismatch(shown(param_types[0]), input_type)}"
                                 + lambda_cause(
                                     param_types[0], input_type, ex.input_expr
                                 ),
@@ -5779,7 +6020,7 @@ class TypeChecker(ExhaustivenessMixin):
                 output_type = self._check_expression(ex.output_expr, self.global_env)
                 if not example_compatible(return_type, output_type):  # type: ignore[arg-type]
                     self._error(
-                        f"Example output type mismatch: expected {shown(return_type)}, got {output_type}"
+                        f"Example output type mismatch: {_mismatch(shown(return_type), output_type)}"
                         + lambda_cause(return_type, output_type, ex.output_expr),
                         ex.output_expr.location,
                     )
@@ -5921,7 +6162,9 @@ class TypeChecker(ExhaustivenessMixin):
         elif stmt_type is AssertStatement:
             assert_stmt = cast(AssertStatement, stmt)
             expr_type = self._check_expression(assert_stmt.expression, env)
-            if not isinstance(expr_type, (BoolType, NeverType, TypeVar)):
+            if not isinstance(expr_type, TypeVar) and not self._usable_as(
+                expr_type, BoolType
+            ):
                 self._error(
                     f"Assert expression must be Bool, got {expr_type}",
                     stmt.location,
@@ -6043,8 +6286,7 @@ class TypeChecker(ExhaustivenessMixin):
             self._record_expected_runtime_type(stmt.value, declared_type)
             if not self._types_strictly_compatible(declared_type, actual_type):
                 self._error(
-                    f"Type mismatch in 'let {stmt.name}': declared type {declared_type}, "
-                    f"but the value has type {actual_type}"
+                    f"Type mismatch in 'let {stmt.name}': {_mismatch(declared_type, actual_type, _DECLARED)}"
                     + self._lambda_effect_cause(
                         declared_type, actual_type, stmt.value, env
                     )
@@ -6057,9 +6299,10 @@ class TypeChecker(ExhaustivenessMixin):
             if len(self.errors) == errors_before and (
                 self._contains_any(actual_type) or self._has_type_vars(actual_type)
             ):
-                self._error(
+                self._open_type_error(
+                    actual_type,
                     f"Cannot infer a concrete type for 'let {stmt.name}' from "
-                    f"{_display_type(actual_type)}; add an explicit type annotation"
+                    f"{actual_type}; add an explicit type annotation"
                     + _annotation_example("let", stmt.name, actual_type),
                     stmt.location,
                 )
@@ -6098,8 +6341,7 @@ class TypeChecker(ExhaustivenessMixin):
             self._record_expected_runtime_type(defn.value, declared_type)
             if not self._types_strictly_compatible(declared_type, actual_type):
                 self._error(
-                    f"Type mismatch in 'let {defn.name}': declared type "
-                    f"{declared_type}, but the value has type {actual_type}",
+                    f"Type mismatch in 'let {defn.name}': {_mismatch(declared_type, actual_type, _DECLARED)}",
                     defn.location,
                 )
             constant_type = declared_type
@@ -6107,9 +6349,10 @@ class TypeChecker(ExhaustivenessMixin):
             if len(self.errors) == errors_before and (
                 self._contains_any(actual_type) or self._has_type_vars(actual_type)
             ):
-                self._error(
+                self._open_type_error(
+                    actual_type,
                     f"Cannot infer a concrete type for 'let {defn.name}' from "
-                    f"{_display_type(actual_type)}; add an explicit type annotation"
+                    f"{actual_type}; add an explicit type annotation"
                     + _annotation_example("let", defn.name, actual_type),
                     defn.location,
                 )
@@ -6138,8 +6381,7 @@ class TypeChecker(ExhaustivenessMixin):
             self._record_expected_runtime_type(stmt.value, declared_type)
             if not self._types_strictly_compatible(declared_type, actual_type):
                 self._error(
-                    f"Type mismatch in 'var {stmt.name}': declared type {declared_type}, "
-                    f"but the value has type {actual_type}"
+                    f"Type mismatch in 'var {stmt.name}': {_mismatch(declared_type, actual_type, _DECLARED)}"
                     + self._lambda_effect_cause(
                         declared_type, actual_type, stmt.value, env
                     )
@@ -6151,9 +6393,10 @@ class TypeChecker(ExhaustivenessMixin):
             if len(self.errors) == errors_before and (
                 self._contains_any(actual_type) or self._has_type_vars(actual_type)
             ):
-                self._error(
+                self._open_type_error(
+                    actual_type,
                     f"Cannot infer a concrete type for 'var {stmt.name}' from "
-                    f"{_display_type(actual_type)}; add an explicit type annotation"
+                    f"{actual_type}; add an explicit type annotation"
                     + _annotation_example("var", stmt.name, actual_type),
                     stmt.location,
                 )
@@ -6165,15 +6408,20 @@ class TypeChecker(ExhaustivenessMixin):
     ) -> None:
         """Type check a tuple destructuring statement."""
         if isinstance(stmt.type_annotation, InferredType):
+            errors_before = len(self.errors)
             actual_type = self._check_expression(stmt.value, env)
             if self._has_type_vars(actual_type) or self._contains_any(actual_type):
-                if not isinstance(actual_type, AnyType):
-                    self._error(
+                if len(self.errors) == errors_before and not isinstance(
+                    actual_type, AnyType
+                ):
+                    self._open_type_error(
+                        actual_type,
                         "Cannot infer the element types of this tuple "
-                        f"destructuring from {_display_type(actual_type)}; add a "
+                        f"destructuring from {actual_type}; add a "
                         "type annotation, as in `let (a, b): (Int, String) = ...`",
                         stmt.location,
                     )
+                self._bind_tuple_names(stmt, actual_type, env)
                 return
             stmt.type_annotation._inferred = actual_type
             declared_type = actual_type
@@ -6184,43 +6432,56 @@ class TypeChecker(ExhaustivenessMixin):
 
         if not self._types_strictly_compatible(declared_type, actual_type):
             self._error(
-                f"Type mismatch in tuple destructuring: declared type {declared_type}, "
-                f"but the value has type {actual_type}",
+                f"Type mismatch in tuple destructuring: {_mismatch(declared_type, actual_type, _DECLARED)}",
                 stmt.location,
             )
 
         if not isinstance(declared_type, TupleType):
-            self._error(
-                f"Tuple destructuring requires a tuple type, got {declared_type}",
-                stmt.location,
-            )
-            return
-
-        if len(stmt.names) != len(declared_type.element_types):
+            if not self._already_reported(declared_type):
+                self._error(
+                    f"Tuple destructuring requires a tuple type, got {declared_type}",
+                    stmt.location,
+                )
+        elif len(stmt.names) != len(declared_type.element_types):
             self._error(
                 f"Tuple has {len(declared_type.element_types)} elements, "
                 f"but destructuring has {len(stmt.names)} names",
                 stmt.location,
             )
-            return
+        self._bind_tuple_names(stmt, declared_type, env)
 
-        for name, elem_type in zip(stmt.names, declared_type.element_types):
-            self._bind_local(name, elem_type, env, stmt.location, mutable=stmt.mutable)
+    def _bind_tuple_names(
+        self, stmt: TupleDestructureStatement, value_type: Type, env: TypeEnv
+    ) -> None:
+        """Bind the names of a tuple destructuring, those without a type to Any.
+
+        An error left them without one. They are declared all the same, so
+        their uses add no "Undefined variable" error (or a rename fix).
+        """
+        types = value_type.element_types if isinstance(value_type, TupleType) else ()
+        for index, name in enumerate(stmt.names):
+            type_ = types[index] if index < len(types) else _ANY_TYPE
+            self._bind_local(name, type_, env, stmt.location, mutable=stmt.mutable)
 
     def _check_pattern_destructure(
         self, stmt: PatternDestructureStatement, env: TypeEnv
     ) -> None:
         """Type check an irrefutable record destructuring statement."""
         if isinstance(stmt.type_annotation, InferredType):
+            errors_before = len(self.errors)
             actual_type = self._check_expression(stmt.value, env)
             if self._has_type_vars(actual_type) or self._contains_any(actual_type):
-                if not isinstance(actual_type, AnyType):
-                    self._error(
+                if len(self.errors) == errors_before and not isinstance(
+                    actual_type, AnyType
+                ):
+                    self._open_type_error(
+                        actual_type,
                         "Cannot infer the type of this record destructuring "
-                        f"from {_display_type(actual_type)}; add an explicit "
+                        f"from {actual_type}; add an explicit "
                         "type annotation",
                         stmt.location,
                     )
+                self._bind_untyped_names(stmt.pattern, env, mutable=stmt.mutable)
                 return
             stmt.type_annotation._inferred = actual_type
             declared_type = actual_type
@@ -6231,8 +6492,7 @@ class TypeChecker(ExhaustivenessMixin):
 
         if not self._types_strictly_compatible(declared_type, actual_type):
             self._error(
-                f"Type mismatch in record destructuring: declared type "
-                f"{declared_type}, but the value has type {actual_type}",
+                f"Type mismatch in record destructuring: {_mismatch(declared_type, actual_type, _DECLARED)}",
                 stmt.location,
             )
 
@@ -6398,7 +6658,7 @@ class TypeChecker(ExhaustivenessMixin):
         self._record_expected_runtime_type(stmt.value, var_type)
         if not self._types_strictly_compatible(var_type, value_type):
             self._error(
-                f"Type mismatch in assignment: expected {var_type}, got {value_type}"
+                f"Type mismatch in assignment: {_mismatch(var_type, value_type)}"
                 + self._lambda_effect_cause(var_type, value_type, stmt.value, env),
                 stmt.location,
             )
@@ -6508,28 +6768,28 @@ class TypeChecker(ExhaustivenessMixin):
         if isinstance(target_type, (ArrayType, VecType, MutableMapType)):
             self._set_write_classification(stmt, classification)
         if isinstance(target_type, ArrayType):
-            if not isinstance(index_type, (IntType, NeverType)):
+            if not self._usable_as(index_type, IntType):
                 self._error(f"Array index must be Int, got {index_type}", stmt.location)
             self._record_expected_runtime_type(stmt.value, target_type.element_type)
             if not self._types_strictly_compatible(
                 target_type.element_type, value_type
             ):
                 self._error(
-                    f"Type mismatch: expected {target_type.element_type}, got {value_type}"
+                    f"Type mismatch: {_mismatch(target_type.element_type, value_type)}"
                     + self._lambda_effect_cause(
                         target_type.element_type, value_type, stmt.value, env
                     ),
                     stmt.location,
                 )
         elif isinstance(target_type, VecType):
-            if not isinstance(index_type, (IntType, NeverType)):
+            if not self._usable_as(index_type, IntType):
                 self._error(f"Vec index must be Int, got {index_type}", stmt.location)
             self._record_expected_runtime_type(stmt.value, target_type.element_type)
             if not self._types_strictly_compatible(
                 target_type.element_type, value_type
             ):
                 self._error(
-                    f"Type mismatch: expected {target_type.element_type}, got {value_type}"
+                    f"Type mismatch: {_mismatch(target_type.element_type, value_type)}"
                     + self._lambda_effect_cause(
                         target_type.element_type, value_type, stmt.value, env
                     ),
@@ -6539,13 +6799,13 @@ class TypeChecker(ExhaustivenessMixin):
             self._record_expected_runtime_type(stmt.index, target_type.key_type)
             if not self._types_strictly_compatible(target_type.key_type, index_type):
                 self._error(
-                    f"Map key type mismatch: expected {target_type.key_type}, got {index_type}",
+                    f"Map key type mismatch: {_mismatch(target_type.key_type, index_type)}",
                     stmt.location,
                 )
             self._record_expected_runtime_type(stmt.value, target_type.value_type)
             if not self._types_strictly_compatible(target_type.value_type, value_type):
                 self._error(
-                    f"Map value type mismatch: expected {target_type.value_type}, got {value_type}"
+                    f"Map value type mismatch: {_mismatch(target_type.value_type, value_type)}"
                     + self._lambda_effect_cause(
                         target_type.value_type, value_type, stmt.value, env
                     ),
@@ -6563,6 +6823,8 @@ class TypeChecker(ExhaustivenessMixin):
                     "xs = xs.set_at(index: i, value: v), or keep the elements in "
                     "an Array (array_from_list) or a Vec to change them in place"
                 )
+            elif self._already_reported(target_type):
+                return
             else:
                 hint = ""
             self._error(
@@ -6579,6 +6841,9 @@ class TypeChecker(ExhaustivenessMixin):
         target_type = self._check_expression(stmt.target, env)
         classification = self._classify_container_write(stmt.target, env)
 
+        if self._already_reported(target_type):
+            self._check_expression(stmt.value, env)
+            return
         if not isinstance(target_type, UserType):
             self._error(
                 f"Cannot assign field '{stmt.field_name}' on type {target_type}",
@@ -6645,8 +6910,7 @@ class TypeChecker(ExhaustivenessMixin):
         self._record_expected_runtime_type(stmt.value, expected_field_type)
         if not self._types_strictly_compatible(expected_field_type, value_type):
             self._error(
-                f"Type mismatch: field '{stmt.field_name}' expects "
-                f"{expected_field_type}, got {value_type}"
+                f"Type mismatch: field '{stmt.field_name}' {_mismatch(expected_field_type, value_type, 'expects {}, got {}')}"
                 + self._lambda_effect_cause(
                     expected_field_type, value_type, stmt.value, env
                 ),
@@ -6666,7 +6930,7 @@ class TypeChecker(ExhaustivenessMixin):
     def _check_if_statement(self, stmt: IfStatement, env: TypeEnv) -> None:
         """Type check an if statement."""
         cond_type = self._check_expression(stmt.condition, env)
-        if not isinstance(cond_type, (BoolType, NeverType)):
+        if not self._usable_as(cond_type, BoolType):
             self._error(
                 f"If condition must be Bool, got {cond_type}"
                 + _condition_hint(cond_type),
@@ -6684,7 +6948,7 @@ class TypeChecker(ExhaustivenessMixin):
     def _check_while_statement(self, stmt: WhileStatement, env: TypeEnv) -> None:
         """Type check a while statement."""
         cond_type = self._check_expression(stmt.condition, env)
-        if not isinstance(cond_type, (BoolType, NeverType)):
+        if not self._usable_as(cond_type, BoolType):
             self._error(
                 f"While condition must be Bool, got {cond_type}"
                 + _condition_hint(cond_type),
@@ -6717,7 +6981,11 @@ class TypeChecker(ExhaustivenessMixin):
         declared_type = self._resolve_type(stmt.var_type)
         if not self._types_strictly_compatible(declared_type, elem_type):
             self._error(
-                f"For variable type {declared_type} doesn't match list element type {elem_type}",
+                _mismatch(
+                    declared_type,
+                    elem_type,
+                    "For variable type {} doesn't match list element type {}",
+                ),
                 stmt.location,
             )
 
@@ -6760,7 +7028,7 @@ class TypeChecker(ExhaustivenessMixin):
 
             if arm.guard is not None:
                 guard_type = self._check_expression(arm.guard, arm_env)
-                if not isinstance(guard_type, (BoolType, NeverType)):
+                if not self._usable_as(guard_type, BoolType):
                     self._error(
                         f"Match guard must be Bool, got {guard_type}", arm.location
                     )
@@ -6856,10 +7124,10 @@ class TypeChecker(ExhaustivenessMixin):
             if not hint and isinstance(self.current_return_type, UnitType):
                 hint = (
                     ". This function declares no result: write 'return' alone, "
-                    f"or declare one, as in -> {_display_type(value_type)}"
+                    f"or declare one, as in -> {value_type}"
                 )
             self._error(
-                f"Return type mismatch: expected {self.current_return_type}, got {value_type}"
+                f"Return type mismatch: {_mismatch(self.current_return_type, value_type)}"
                 + self._lambda_effect_cause(
                     self.current_return_type, value_type, stmt.value, env
                 )
@@ -6900,8 +7168,7 @@ class TypeChecker(ExhaustivenessMixin):
             )
             if wanted is not None and not self._types_compatible(wanted, argument_type):
                 self._error(
-                    f"Argument '{slot}' type mismatch: expected {wanted}, "
-                    f"got {argument_type}",
+                    f"Argument '{slot}' type mismatch: {_mismatch(wanted, argument_type)}",
                     argument.value.location,
                 )
         if len(ordered) != len(param_names):
@@ -6924,7 +7191,10 @@ class TypeChecker(ExhaustivenessMixin):
             expr._json_target = target
             return ResultType(target, _STRING_TYPE)
         # Fresh for each call: two calls in one expression, as in a tuple,
-        # may decode different types.
+        # may decode different types. A lambda's body is checked again.
+        previous = expr._resolved_type
+        if isinstance(previous, ResultType) and isinstance(previous.ok_type, TypeVar):
+            return previous
         return ResultType(self._fresh_type_var(), _STRING_TYPE)
 
     def _record_json_target(self, expr: Expression, target: Type) -> None:
@@ -6965,7 +7235,8 @@ class TypeChecker(ExhaustivenessMixin):
             if name == "json_decode":
                 target = call._json_target
                 if target is None:
-                    self._error(
+                    self._open_type_error(
+                        call._resolved_type,
                         "Cannot tell which type json_decode produces here; name "
                         "it, as in json_decode[User](text), or give the result a "
                         "type, as in `let user: User = json_decode(text)?`",
@@ -6978,6 +7249,8 @@ class TypeChecker(ExhaustivenessMixin):
                 target = getattr(value, "_resolved_type", None)
                 if not isinstance(target, Type):
                     continue
+                if self.errors and self._contains_any(target):
+                    continue  # an error in the value is already reported
             try:
                 call._json_codec = build_codec(
                     target, codec_defs, encoding=name != "json_decode"
@@ -7195,6 +7468,91 @@ class TypeChecker(ExhaustivenessMixin):
             )
         return None
 
+    def _refer_to_generic(
+        self, expr: Expression, target: GenericSignature, type_: Type
+    ) -> Type:
+        """The type of *expr*, which names the generic function *target*.
+
+        Its effects include those of the instance recorded for *expr* by an
+        earlier check.
+        """
+        expr._generic_target = target
+        self._generic_value_refs.append(expr)
+        effects = self._bound_effects(expr)
+        if not effects or not isinstance(type_, FuncType):
+            return type_
+        return dataclasses.replace(type_, effects=type_.effects | effects.keys())
+
+    def _bound_effects(self, expr: Expression) -> dict[str, str]:
+        """The effects that the types chosen at *expr*, a generic function, add.
+
+        The function's type has the effects of the impls its own module sees.
+        Each effect comes with the method that has it, for a diagnostic.
+        """
+        target, instance = expr._generic_target, expr._generic_instance
+        effects: dict[str, str] = {}
+        if target is None or instance is None:
+            return effects
+        for call in target.bound_calls:
+            arg = instance.type_args[call.parameter]
+            # The function being checked is itself charged where it is called
+            # with a type for its type parameter (``_record_bound_calls``).
+            if call.module is None or not isinstance(arg, UserType):
+                continue
+            for impl in self._impls_run_by(call.module, call.trait, arg):
+                method = impl.get(call.method)
+                for effect in method.effects if method is not None else ():
+                    effects.setdefault(effect, f"method '{call.method}' of {arg}")
+        return effects
+
+    def _record_bound_calls(self, functions: Iterable[FunctionDef]) -> None:
+        """Record the bound calls of this module's checked generic functions.
+
+        A function also has those of each generic function its body passes a
+        type parameter on to.
+        """
+        names = {
+            defn.name: (
+                defn.type_params,
+                [n for n in _walk(defn) if isinstance(n, (Identifier, FieldAccess))],
+            )
+            for defn in functions
+            if defn.type_param_bounds
+        }
+        callers: dict[str, dict[str, None]] = {name: {} for name in names}
+        for name, (_, nodes) in names.items():
+            for node in nodes:
+                target = node._generic_target
+                if target and target.module is None and target.name in callers:
+                    callers[target.name][name] = None
+        calls: dict[str, tuple[BoundCall, ...]] = dict.fromkeys(names, ())
+        pending = dict.fromkeys(names)
+        while pending:
+            name, _ = pending.popitem()
+            type_params, nodes = names[name]
+            found: dict[BoundCall, None] = {}
+            for node in nodes:
+                if isinstance(node, Identifier) and node._trait_parameter:
+                    index = type_params.index(node._trait_parameter)
+                    assert node._trait is not None
+                    found[BoundCall(index, None, node._trait, node.name)] = None
+                target, instance = node._generic_target, node._generic_instance
+                if target is None or instance is None:
+                    continue
+                own = target.module is None and target.name in calls
+                for call in calls[target.name] if own else target.bound_calls:
+                    arg = instance.type_args[call.parameter]
+                    if isinstance(arg, TypeParam):
+                        index = type_params.index(arg.name)
+                        found[dataclasses.replace(call, parameter=index)] = None
+            if len(found) != len(calls[name]):
+                calls[name] = tuple(found)
+                pending.update(callers[name])
+        for name, bound_calls in calls.items():
+            self._generic_functions[name] = dataclasses.replace(
+                self._generic_functions[name], bound_calls=bound_calls
+            )
+
     @staticmethod
     def _generic_instance(
         target: GenericSignature,
@@ -7246,18 +7604,28 @@ class TypeChecker(ExhaustivenessMixin):
             return type_.has_bound(bound) and self._own_trait_fits(bound, module)
         if not isinstance(type_, UserType):
             return False
-        key = (bound, type_.name, type_.definition_scope)
-        if key in summary.impls:
+        if (bound, type_.name, type_.definition_scope) in summary.impls:
             return True
-        impls = [
-            s.impls[key] for s in self._module_summaries.values() if key in s.impls
-        ]
-        own = self._impl_for(bound, type_)
-        if own is not None:
-            impls.append(own)
+        impls = self._impls_run_by(module, bound, type_)
         return bool(impls) and all(
             self._methods_fit(required, impl, type_) for impl in impls
         )
+
+    def _impls_run_by(
+        self, module: str, trait_name: str, type_: UserType
+    ) -> list[dict[str, FuncType]]:
+        """The impls for *type_* that a call through *module*'s trait can run."""
+        key = (trait_name, type_.name, type_.definition_scope)
+        summary = self._module_summaries.get(module)
+        if summary is not None and key in summary.impls:
+            return [summary.impls[key]]
+        impls = [
+            s.impls[key] for s in self._module_summaries.values() if key in s.impls
+        ]
+        own = self._impl_for(trait_name, type_)
+        if own is not None:
+            impls.append(own)
+        return impls
 
     def _own_trait_fits(self, trait_name: str, module: str) -> bool:
         """Whether this module's trait can stand for *module*'s of the same name."""
@@ -7317,7 +7685,7 @@ class TypeChecker(ExhaustivenessMixin):
                 else:
                     hint = _bound_hint(bound, arg)
                 self._error(
-                    f"Type {_display_type(arg)} does not satisfy the bound "
+                    f"Type {arg} does not satisfy the bound "
                     f"'{bound}' on type parameter {param} of '{target.name}'{hint}",
                     location,
                     ErrorCode.TYPE_UNSATISFIED_BOUND,
@@ -7330,6 +7698,7 @@ class TypeChecker(ExhaustivenessMixin):
         hint = _bound_hint(bound, type_)
         if self._own_trait_fits(bound, module):
             return hint
+        module = module_display_name(module)
         if bound in self.trait_defs:
             return (
                 f"; the bound means trait {bound} of module {module}, and the "
@@ -7412,18 +7781,23 @@ class TypeChecker(ExhaustivenessMixin):
 
         An or-pattern arm's body is checked once per alternative, so a
         mistake inside it would otherwise be reported once per alternative.
+        A pattern matched against a type that nothing has decided is not
+        reported beside the error that says so where the type comes from.
         """
-        seen: set[tuple[str, int, int, str]] = set()
+
+        def key(error: TypeError) -> tuple[str, int, int, str]:
+            at = error.location
+            return str(at.filename), at.line, at.column, error.message
+
+        seen = {
+            key(error)
+            for error, open_type in self._open_pattern_errors
+            if open_type in self._reported_open_types
+        }
         unique: list[TypeError] = []
         for error in self.errors:
-            key = (
-                str(error.location.filename),
-                error.location.line,
-                error.location.column,
-                error.message,
-            )
-            if key not in seen:
-                seen.add(key)
+            if key(error) not in seen:
+                seen.add(key(error))
                 unique.append(error)
         self.errors = unique
 
@@ -7514,6 +7888,8 @@ class TypeChecker(ExhaustivenessMixin):
             return self._check_field_access(cast(FieldAccess, expr), env)
         elif expr_type is Pipeline:
             return self._check_pipeline(cast(Pipeline, expr), env)
+        elif expr_type is PlaceholderExpr:
+            return cast(PlaceholderExpr, expr)._piped_type or _ANY_TYPE
         elif expr_type is LambdaExpr:
             return self._check_lambda(cast(LambdaExpr, expr), env)
         elif expr_type is ConstructorCall:
@@ -7564,6 +7940,8 @@ class TypeChecker(ExhaustivenessMixin):
             module
             for module, summary in self._import_summaries.items()
             if module not in self._imported_module_names
+            # Only the package itself can import its private modules.
+            and module == module_display_name(module)
             and (
                 name in summary.reexported_constructors
                 or self._find_constructor_owner(summary, name) is not None
@@ -7610,8 +7988,10 @@ class TypeChecker(ExhaustivenessMixin):
                 if env.lookup("self") is not None:
                     fixes = (replace_fix(expr.location, "this", "self"),)
             else:
-                hint, fixes = _rename_fixes(
-                    expr.name, self._env_names(env), expr.location
+                hint, fixes = (
+                    self._stage_name_hint(expr, env)
+                    if expr is self._stage_checked
+                    else _rename_fixes(expr.name, self._env_names(env), expr.location)
                 )
                 message = f"Undefined variable: {expr.name}{'.' if hint else ''}{hint}"
                 member = self._member_read_from(expr)
@@ -7651,9 +8031,37 @@ class TypeChecker(ExhaustivenessMixin):
                 self._typed_json_names.append(expr)
         target = self._generic_target(expr, env)
         if target is not None:
-            expr._generic_target = target
-            self._generic_value_refs.append(expr)
+            return self._refer_to_generic(expr, target, type_)
         return type_
+
+    def _stage_name_hint(
+        self, stage: Identifier, env: TypeEnv
+    ) -> tuple[str, tuple[Fix, ...]]:
+        """The hint for an undefined name used as a pipeline stage, and its fix.
+
+        As for a method, what another language calls by the name counts only if
+        the first argument has it: `get` is `unwrap` for an Option, not a Map.
+        """
+        name, receiver = stage.name, self._stage_receiver
+        if not isinstance(receiver, AnyType):
+            method = self._method_target(name, receiver)
+            if method is not None:
+                hint = (
+                    f" It is a method of {receiver}: write value.{name}(...), "
+                    f"or name its function here: {method.name}"
+                )
+                return hint, ()
+            for target in _FOREIGN_NAMES.get(name, ()):
+                method = self._method_target(target, receiver)
+                if method is not None:
+                    function = method.name
+                    if env.binding_scope(target) is self.global_env:
+                        function = target
+                    fix = replace_fix(stage.location, name, function)
+                    return f" Did you mean '{function}'?", (fix,)
+        if name in _FOREIGN_NAMES:
+            return "", ()
+        return _rename_fixes(name, self._env_names(env), stage.location)
 
     def _record_captured_binding(
         self, name: str, env: TypeEnv, *, require_mutable: bool = False
@@ -7698,6 +8106,8 @@ class TypeChecker(ExhaustivenessMixin):
 
     def _identifier_resolves_to_builtin(self, name: str, env: TypeEnv) -> bool:
         """Return True when an identifier still refers to a builtin function."""
+        if env is self._builtin_env:
+            return name in env.bindings
         if name not in self.builtin_types or name in self._user_defined_names:
             return False
 
@@ -7784,8 +8194,26 @@ class TypeChecker(ExhaustivenessMixin):
                 ),
             )
             return _ANY_TYPE
+        if bound is not None:
+            fields = bound.owner.variants[bound.name]
+            names = ", ".join(field_name for field_name, _ in fields)
+            self._error(
+                f"Constructor {expr.name} takes {_count_noun(len(fields), 'argument')} "
+                f"and is not a function value: write {expr.name}(...), or "
+                f"fn({names}) -> {expr.name}({names}) where a function is expected",
+                expr.location,
+            )
+            return _ANY_TYPE
         hint = self._missing_import_hint(expr.name, constructor=True)
         fixes: tuple[Fix, ...] = ()
+        member = self._member_read_from(expr)
+        if (
+            member is not None
+            and expr.name in self._import_summaries
+            and expr.name not in self._imported_module_names
+        ):
+            # `A.g` with only `import A (f)`, which binds `f` and not `A`.
+            hint = f" To write {expr.name}.{member}, add 'import {expr.name}'"
         if not hint:
             hint, fixes = _rename_fixes(
                 expr.name, self._all_constructors(), expr.location
@@ -7838,7 +8266,7 @@ class TypeChecker(ExhaustivenessMixin):
         for i, t in enumerate(elem_types):
             if not self._types_compatible(elem_type, t):
                 self._error(
-                    f"List element type mismatch: expected {elem_type}, got {t}"
+                    f"List element type mismatch: {_mismatch(elem_type, t)}"
                     + self._lambda_effect_cause(elem_type, t, expr.elements[i], env),
                     expr.elements[i].location,
                 )
@@ -7874,9 +8302,12 @@ class TypeChecker(ExhaustivenessMixin):
         chosen = types[0]
         for candidate in types[1:]:
             narrows = self._has_type_vars(chosen) and not self._has_type_vars(candidate)
-            if (
-                narrows or not self._types_compatible(chosen, candidate)
-            ) and self._types_compatible(candidate, chosen):
+            if not narrows and self._types_compatible(chosen, candidate):
+                continue
+            instantiated = self._instantiated_beside(chosen, candidate)
+            if instantiated is not None:
+                chosen = instantiated
+            elif self._types_compatible(candidate, chosen):
                 chosen = candidate
         if not any(self._placeholder_identity_mapping(t) for t in types):
             return chosen
@@ -7909,12 +8340,12 @@ class TypeChecker(ExhaustivenessMixin):
         for entry, k_type, v_type in zip(expr.entries, key_types, value_types):
             if not self._types_compatible(key_type, k_type):
                 self._error(
-                    f"Map key type mismatch: expected {key_type}, got {k_type}",
+                    f"Map key type mismatch: {_mismatch(key_type, k_type)}",
                     entry.key.location,
                 )
             if not self._types_compatible(value_type, v_type):
                 self._error(
-                    f"Map value type mismatch: expected {value_type}, got {v_type}"
+                    f"Map value type mismatch: {_mismatch(value_type, v_type)}"
                     + self._lambda_effect_cause(value_type, v_type, entry.value, env),
                     entry.value.location,
                 )
@@ -7955,7 +8386,7 @@ class TypeChecker(ExhaustivenessMixin):
             member = ("mutable_map_contains", container_type.key_type)
         if member is None:
             self._error(
-                f"Cannot test membership in {_display_type(container_type)}: "
+                f"Cannot test membership in {container_type}: "
                 "'in' tests an element of a List or Set, a substring of a "
                 "String, or a key of a Map",
                 expr.location,
@@ -7964,8 +8395,8 @@ class TypeChecker(ExhaustivenessMixin):
         builtin, member_type = member
         if not self._types_compatible(member_type, element_type):
             self._error(
-                f"'in' on {_display_type(container_type)} needs "
-                f"{_display_type(member_type)}, got {_display_type(element_type)}",
+                f"'in' on {container_type} "
+                + _mismatch(member_type, element_type, "needs {}, got {}"),
                 expr.location,
             )
         elif builtin != "contains" and self._has_type_vars(member_type):
@@ -7996,8 +8427,11 @@ class TypeChecker(ExhaustivenessMixin):
             result = right
         else:
             self._error(
-                f"Cannot concatenate {_display_type(left)} and "
-                f"{_display_type(right)}: both lists need the same element type",
+                _mismatch(
+                    left,
+                    right,
+                    "Cannot concatenate {} and {}: both lists need the same element type",
+                ),
                 expr.location,
             )
             return left
@@ -8055,13 +8489,13 @@ class TypeChecker(ExhaustivenessMixin):
             bound_type = self._check_expression(bound, env)
             if not isinstance(bound_type, (IntType, AnyType, NeverType)):
                 self._error(
-                    f"Slice {name} must be Int, got {_display_type(bound_type)}",
+                    f"Slice {name} must be Int, got {bound_type}",
                     bound.location,
                 )
         if isinstance(target_type, (ListType, StringType, BytesType, AnyType)):
             return target_type
         self._error(
-            f"Cannot slice {_display_type(target_type)}: a slice takes part of "
+            f"Cannot slice {target_type}: a slice takes part of "
             "a List, a String, or Bytes",
             expr.location,
         )
@@ -8137,12 +8571,12 @@ class TypeChecker(ExhaustivenessMixin):
 
         # Bitwise operators (Int only)
         if expr.operator in ("&", "^", "<<", ">>"):
-            if not isinstance(left_type, (IntType, NeverType)):
+            if not self._usable_as(left_type, IntType):
                 self._error(
                     f"Left operand of '{expr.operator}' must be Int, got {left_type}",
                     expr.location,
                 )
-            if not isinstance(right_type, (IntType, NeverType)):
+            if not self._usable_as(right_type, IntType):
                 self._error(
                     f"Right operand of '{expr.operator}' must be Int, got {right_type}",
                     expr.location,
@@ -8226,7 +8660,7 @@ class TypeChecker(ExhaustivenessMixin):
                     )
                     missing = "None" if isinstance(wrapper, OptionType) else "an Err"
                     hint = (
-                        f". The {_display_type(wrapper)} may be {missing}: take its "
+                        f". The {wrapper} may be {missing}: take its "
                         "value first, with value.unwrap_or(default) or a match"
                     )
                 self._error(
@@ -8245,7 +8679,7 @@ class TypeChecker(ExhaustivenessMixin):
                 or self._types_compatible(right_type, left_type)
             ):
                 self._error(
-                    f"Cannot compare {left_type} with {right_type}"
+                    _mismatch(left_type, right_type, "Cannot compare {} with {}")
                     + self._comparison_hint(left_type, right_type),
                     expr.location,
                 )
@@ -8265,12 +8699,12 @@ class TypeChecker(ExhaustivenessMixin):
 
         # Logical operators
         if expr.operator in ("and", "or"):
-            if not isinstance(left_type, (BoolType, NeverType)):
+            if not self._usable_as(left_type, BoolType):
                 self._error(
                     f"Left operand of '{expr.operator}' must be Bool, got {left_type}",
                     expr.location,
                 )
-            if not isinstance(right_type, (BoolType, NeverType)):
+            if not self._usable_as(right_type, BoolType):
                 self._error(
                     f"Right operand of '{expr.operator}' must be Bool, got {right_type}",
                     expr.location,
@@ -8328,8 +8762,13 @@ class TypeChecker(ExhaustivenessMixin):
                 return _INT_TYPE
             elif isinstance(operand_type, FloatType):
                 return _FLOAT_TYPE
-            elif isinstance(operand_type, NeverType) or (
-                isinstance(operand_type, TypeParam) and operand_type.has_bound("Num")
+            elif (
+                isinstance(operand_type, NeverType)
+                or self._already_reported(operand_type)
+                or (
+                    isinstance(operand_type, TypeParam)
+                    and operand_type.has_bound("Num")
+                )
             ):
                 return operand_type
             elif expr._decrement is not None:
@@ -8350,12 +8789,12 @@ class TypeChecker(ExhaustivenessMixin):
                 return _ANY_TYPE
 
         if expr.operator == "not":
-            if not isinstance(operand_type, (BoolType, NeverType)):
+            if not self._usable_as(operand_type, BoolType):
                 self._error(f"'not' requires Bool, got {operand_type}", expr.location)
             return _BOOL_TYPE
 
         if expr.operator == "~":
-            if not isinstance(operand_type, (IntType, NeverType)):
+            if not self._usable_as(operand_type, IntType):
                 self._error(f"'~' requires Int, got {operand_type}", expr.location)
             return _INT_TYPE
 
@@ -8383,9 +8822,13 @@ class TypeChecker(ExhaustivenessMixin):
         )
         arguments = expr.arguments
         callee_env = self._name_env(func_expr, env)
+        # Type checking and effect inference resolve the same lexical receiver.
+        trait_call = self._resolve_trait_call(expr, env)
         builtin_name = None
-        if identifier_func is not None and self._identifier_resolves_to_builtin(
-            identifier_func.name, callee_env
+        if (
+            identifier_func is not None
+            and trait_call is None
+            and self._identifier_resolves_to_builtin(identifier_func.name, callee_env)
         ):
             builtin_name = identifier_func.name
             expr._resolved_builtin_name = builtin_name
@@ -8418,7 +8861,7 @@ class TypeChecker(ExhaustivenessMixin):
                 )
             for arg in arguments:
                 arg_type = self._check_expression(arg.value, env)
-                if not isinstance(arg_type, (IntType, NeverType)):
+                if not self._usable_as(arg_type, IntType):
                     self._error(
                         f"range expects Int arguments, got {arg_type}",
                         arg.value.location,
@@ -8462,8 +8905,6 @@ class TypeChecker(ExhaustivenessMixin):
                 )
             return ListType(_ANY_TYPE)
 
-        # Type checking and effect inference resolve the same lexical receiver.
-        trait_call = self._resolve_trait_call(expr, env)
         if trait_call is not None:
             impl_func_type, trait_param_names, ordered_trait_args = trait_call
             assert identifier_func is not None
@@ -8474,7 +8915,7 @@ class TypeChecker(ExhaustivenessMixin):
                 1 for arg in arguments[receiver:] if arg.name is None
             )
             written = max(len(arguments), len(impl_func_type.param_types)) - receiver
-            if written >= 3 and positional_count > 0:
+            if written >= 3 and positional_count > 0 and not _is_stage_call(expr):
                 self._error(
                     f"Function '{method_name}' has {len(impl_func_type.param_types)} parameters; use named arguments for clarity (e.g., param_name: value)",
                     expr.location,
@@ -8502,8 +8943,7 @@ class TypeChecker(ExhaustivenessMixin):
                 self._record_expected_runtime_type(call_arg.value, expected_type)
                 if not self._types_compatible(expected_type, arg_type):
                     self._error(
-                        f"Argument {i + 1} type mismatch: expected {expected_type}, "
-                        f"got {arg_type}"
+                        f"Argument {i + 1} type mismatch: {_mismatch(expected_type, arg_type)}"
                         + self._lambda_effect_cause(
                             expected_type, arg_type, call_arg.value, env
                         ),
@@ -8521,6 +8961,9 @@ class TypeChecker(ExhaustivenessMixin):
             and callee_env.lookup(identifier_func.name) is None
             and identifier_func.name not in self._target_rejected
         ):
+            if identifier_func is self._stage_checked:
+                # Say what a stage without named arguments is told.
+                return self._check_expression(func_expr, env)
             name = identifier_func.name
             fixes: tuple[Fix, ...] = ()
             hint = (
@@ -8560,7 +9003,9 @@ class TypeChecker(ExhaustivenessMixin):
 
         if self._already_reported(func_type):
             for argument in arguments:
-                self._check_expression(argument.value, env)
+                # The unknown function would say what a lambda is given.
+                if not self._needs_context(argument.value):
+                    self._check_expression(argument.value, env)
             return _ANY_TYPE
 
         if not isinstance(func_type, FuncType):
@@ -8572,15 +9017,7 @@ class TypeChecker(ExhaustivenessMixin):
             return _ANY_TYPE
 
         # Check argument count (with default parameter support)
-        call_param_info = resolve_call_parameter_info(
-            func_expr,
-            self.func_param_names,
-            self._module_param_names,
-            self.func_default_counts,
-            self._module_default_counts,
-            lexical_env=callee_env,
-            global_env=self.global_env,
-        )
+        call_param_info = self._call_parameter_info(func_expr, callee_env)
         func_name_for_defaults = call_param_info.default_lookup_name
         num_defaults = call_param_info.default_count
         min_args = len(func_type.param_types) - num_defaults
@@ -8637,10 +9074,11 @@ class TypeChecker(ExhaustivenessMixin):
 
         # For LLM-friendliness: a call that writes, or must write, three or more
         # arguments names them. A method call's receiver is written before the
-        # dot, so it is not one of them: `xs.fold(0, f)` stays positional.
+        # dot, so it is not one of them: `xs.fold(0, f)` stays positional. A
+        # function value has no parameter names to write.
         receiver = 1 if expr._method_call is not None else 0
         required_param_count = max(len(arguments), min_args) - receiver
-        if required_param_count >= 3:
+        if required_param_count >= 3 and param_names and not _is_stage_call(expr):
             positional_count = sum(
                 1 for arg in arguments[receiver:] if arg.name is None
             )
@@ -8694,6 +9132,17 @@ class TypeChecker(ExhaustivenessMixin):
         open_arguments: list[tuple[Type, SourceLocation]] = []
 
         if has_named_args and param_names:
+            if (
+                any(arg.name and arg.name not in param_names for arg in arguments)
+                and arguments[0].name is None
+                and not self._needs_context(arguments[0].value)
+            ):
+                # The names may be those of the method call this one spells.
+                first_type = self._check_expression(arguments[0].value, env)
+                if not self._types_compatible(func_type.param_types[0], first_type):
+                    target = self._overload_target(expr, first_type, env)
+                    if target is not None:
+                        return self._check_overloaded_call(expr, target, env)
             ordered_args = self._reorder_call_args(
                 arguments, param_names, func_type.param_types, expr.location
             )
@@ -8726,27 +9175,28 @@ class TypeChecker(ExhaustivenessMixin):
                             f"__arg{i}_",
                             self._placeholder_identity_mapping(arg_type),
                         )
-                    if use_subs:
-                        if not self._types_compatible_with_subs(
-                            expected_type, arg_type, subs
-                        ):
-                            resolved = self._apply_substitutions(expected_type, subs)
-                            self._error(
-                                f"Argument '{param_names[i]}' type mismatch: expected {_display_type(resolved)}, got {_display_type(arg_type)}"
-                                + self._lambda_effect_cause(
-                                    resolved, arg_type, ca.value, env
-                                ),
-                                ca.value.location,
-                            )
-                    else:
-                        if not self._types_compatible(expected_type, arg_type):
-                            self._error(
-                                f"Argument '{param_names[i]}' type mismatch: expected {_display_type(expected_type)}, got {_display_type(arg_type)}"
-                                + self._lambda_effect_cause(
-                                    expected_type, arg_type, ca.value, env
-                                ),
-                                ca.value.location,
-                            )
+                    accepted = (
+                        self._types_compatible_with_subs(expected_type, arg_type, subs)
+                        if use_subs
+                        else self._types_compatible(expected_type, arg_type)
+                    )
+                    if not accepted and i == 0:
+                        target = self._overload_target(expr, arg_type, env)
+                        if target is not None:
+                            return self._check_overloaded_call(expr, target, env)
+                    if not accepted:
+                        resolved = (
+                            self._apply_substitutions(expected_type, subs)
+                            if use_subs
+                            else expected_type
+                        )
+                        self._error(
+                            f"Argument '{param_names[i]}' type mismatch: {_mismatch(resolved, arg_type)}"
+                            + self._lambda_effect_cause(
+                                resolved, arg_type, ca.value, env
+                            ),
+                            ca.value.location,
+                        )
                     self._record_expected_runtime_type(
                         ca.value,
                         self._apply_substitutions(expected_type, subs),
@@ -8799,7 +9249,7 @@ class TypeChecker(ExhaustivenessMixin):
                         else expected_type
                     )
                     self._error(
-                        f"{label} type mismatch: expected {_display_type(resolved)}, got {_display_type(arg_type)}"
+                        f"{label} type mismatch: {_mismatch(resolved, arg_type)}"
                         + self._lambda_effect_cause(resolved, arg_type, arg.value, env)
                         + self._mismatch_hint(resolved, arg_type),
                         arg.value.location,
@@ -8827,14 +9277,30 @@ class TypeChecker(ExhaustivenessMixin):
             result_type = self._apply_substitutions(func_type.return_type, subs)
         else:
             result_type = func_type.return_type
-        reported = len(self.errors)
-        self._validate_keyed_collection_type(result_type, expr.location)
-        if len(self.errors) == reported:
-            for param_type, location in open_arguments:
-                self._validate_keyed_collection_type(
-                    self._apply_substitutions(param_type, subs), location
-                )
+        self._validate_call_collections(
+            result_type, expr.location, open_arguments, subs
+        )
         return result_type
+
+    def _validate_call_collections(
+        self,
+        result_type: Type,
+        location: SourceLocation,
+        open_arguments: list[tuple[Type, SourceLocation]],
+        subs: dict[str, Type],
+    ) -> None:
+        """Reject a call that settles a keyed collection on a type it cannot hold.
+
+        *open_arguments* are the parameter types of the arguments that left a
+        type open, with where each argument is written.
+        """
+        reported = len(self.errors)
+        self._validate_keyed_collection_type(result_type, location)
+        if len(self.errors) == reported:
+            for param_type, argument_location in open_arguments:
+                self._validate_keyed_collection_type(
+                    self._apply_substitutions(param_type, subs), argument_location
+                )
 
     def _record_call_instance(
         self,
@@ -8939,9 +9405,12 @@ class TypeChecker(ExhaustivenessMixin):
             and self._has_type_vars(result)
             and self._types_compatible_with_subs(result, expected, substitutions)
         ):
-            self._settle_generic_call(stage, expected)
-            self._settle_callee(stage.function, substitutions)
-            self._settle_call_argument_types(stage.arguments, substitutions)
+            if stage._call is not None:
+                self._settle_open(stage._call, expected)
+            else:
+                self._settle_generic_call(stage, expected)
+                self._settle_callee(stage.function, substitutions)
+                self._settle_call_argument_types(stage.arguments, substitutions)
             self._settle_pipeline(
                 expr,
                 stages - 1,
@@ -8996,13 +9465,13 @@ class TypeChecker(ExhaustivenessMixin):
         method_name = callee.field_name
         chosen = self._method_target(method_name, receiver_type)
         if (
-            chosen == "map_get"
+            chosen == _CallTarget("map_get", True)
             and len(expr.arguments) == 2
-            and self._identifier_resolves_to_builtin("map_get_or", self.global_env)
+            and "map_get_or" in self._builtin_env.bindings
         ):
             # `m.get(key, default)`: the value, or the default, as Python's
             # dict.get; `m.get(key)` stays an Option.
-            chosen = "map_get_or"
+            chosen = _CallTarget("map_get_or", True)
         if chosen is None:
             if not callee._method_error_reported:
                 candidates = self._method_names_for(receiver_type)
@@ -9020,7 +9489,7 @@ class TypeChecker(ExhaustivenessMixin):
                 if special is not None:
                     hint, fixes = special, ()
                 self._error(
-                    f"Type {_display_type(receiver_type)} has no method "
+                    f"Type {receiver_type} has no method "
                     f"'{method_name}'{'.' if hint else ''}{hint}",
                     name_location,
                     ErrorCode.TYPE_UNKNOWN_FIELD,
@@ -9042,8 +9511,9 @@ class TypeChecker(ExhaustivenessMixin):
             return _ANY_TYPE
 
         if self.binding_types is not None and callee.name_location is not None:
-            self.member_uses.append((callee.name_location, "", chosen))
-        receiver_param = self._first_param_name(chosen)
+            function = "" if chosen.builtin else chosen.name
+            self.member_uses.append((callee.name_location, "", function))
+        receiver_param = next(iter(self._target_param_names(chosen)), None)
         named = any(arg.name is not None for arg in expr.arguments)
         expr._method_call = method_name
         expr.function = self._global_callee(chosen, callee.location)
@@ -9053,22 +9523,45 @@ class TypeChecker(ExhaustivenessMixin):
         ]
         return self._check_function_call(expr, env)
 
-    @staticmethod
-    def _global_callee(name: str, location: SourceLocation) -> Identifier:
-        """The callee of a call resolved to top-level function or builtin *name*."""
-        callee = Identifier(name=name, location=location)
+    def _global_callee(
+        self, target: _CallTarget, location: SourceLocation
+    ) -> Identifier:
+        """The callee of a call resolved to the top-level function or builtin."""
+        callee = Identifier(name=target.name, location=location)
         callee._global_callee = True
+        callee._builtin_callee = (
+            target.builtin and target.name in self._user_defined_names
+        )
         return callee
+
+    def _call_parameter_info(
+        self, callee: Expression, env: TypeEnv
+    ) -> CallParameterInfo:
+        """The parameter names and defaults of what *callee* calls in scope *env*."""
+        if isinstance(callee, Identifier) and callee._builtin_callee:
+            names = tuple(self._target_param_names(_CallTarget(callee.name, True)))
+            return CallParameterInfo(callee.name, 0, names, callee.name)
+        return resolve_call_parameter_info(
+            callee,
+            self.func_param_names,
+            self._module_param_names,
+            self.func_default_counts,
+            self._module_default_counts,
+            lexical_env=env,
+            global_env=self.global_env,
+        )
 
     def _name_env(self, expr: Expression, env: TypeEnv) -> TypeEnv:
         """The environment the name *expr* is looked up in, from scope *env*."""
+        if isinstance(expr, Identifier) and expr._builtin_callee:
+            return self._builtin_env
         if isinstance(expr, Identifier) and expr._global_callee:
             return self.global_env
         return env
 
     def _overload_target(
         self, expr: FunctionCall, first_type: Type, env: TypeEnv
-    ) -> str | None:
+    ) -> _CallTarget | None:
         """What `x.name(args)` would call, for a `name(x, args)` that rejects `x`.
 
         Proposal 0010: a free call whose first argument the named top-level
@@ -9078,7 +9571,11 @@ class TypeChecker(ExhaustivenessMixin):
         rejected, so no program that checks without it changes meaning.
         """
         callee = expr.function
-        if not isinstance(callee, Identifier) or expr._method_call is not None:
+        if (
+            not isinstance(callee, Identifier)
+            or callee._builtin_callee
+            or expr._method_call is not None
+        ):
             return None
         if not expr.arguments or expr.arguments[0].name is not None:
             return None
@@ -9091,83 +9588,95 @@ class TypeChecker(ExhaustivenessMixin):
         if scope is not self.global_env:
             return None  # a local binding is not overloaded
         chosen = self._method_target(name, first_type)
-        if chosen is None or chosen == name:
+        if chosen is None or chosen == _CallTarget(
+            name, name not in self._user_defined_names
+        ):
             return None
         # Only a function that takes as many arguments as the call writes:
         # `max(xs)` is `xs.max()`, but `max(xs, 2, 3)` stays a call of `max`.
-        chosen_type = self.global_env.lookup(chosen)
+        chosen_type = self._target_type(chosen)
+        written = len(expr.arguments)
         if not (
             isinstance(chosen_type, FuncType)
-            and len(chosen_type.param_types) == len(expr.arguments)
+            and (
+                len(chosen_type.param_types) == written
+                or written in _OPTIONAL_ARGUMENT_COUNTS.get(chosen.name, ())
+            )
         ):
             return None
         return chosen
 
     def _check_overloaded_call(
-        self, expr: FunctionCall, target: str, env: TypeEnv
+        self, expr: FunctionCall, target: _CallTarget, env: TypeEnv
     ) -> Type:
         """Check *expr* again as a call of *target* (see ``_overload_target``)."""
+        expr.function._generic_callee = True  # not a function used as a value
+        if self.binding_types is not None and target.builtin:
+            # The program's function of the name is not used, nor its parameters.
+            names = [arg._name_location for arg in expr.arguments]
+            for location in (expr.function.location, *names):
+                if location is not None:
+                    self.member_uses.append((location, "", ""))
         expr.function = self._global_callee(target, expr.function.location)
         return self._check_function_call(expr, env)
 
-    def _method_target(self, method_name: str, receiver_type: Type) -> str | None:
+    def _method_target(
+        self, method_name: str, receiver_type: Type
+    ) -> _CallTarget | None:
         """Choose the function a method call on *receiver_type* calls.
 
         In order: a trait method implemented for the receiver, a function the
         program defines or imports whose first parameter accepts it, the
         receiver type's own builtin (`option_map` for an Option), and any
         other builtin whose first parameter accepts it. A local variable of
-        the name is never chosen, and hides none of these (spec 7.5.1).
+        the name is never chosen, and hides none of these; nor does a function
+        of the program that does not accept the receiver (spec 7.5.1).
         """
-        env = self.global_env
         if method_name in self.trait_methods and self._receiver_implements(
             method_name, receiver_type
         ):
-            return method_name
-
-        if method_name == "length" and isinstance(
-            receiver_type, (ListType, StringType, BytesType, ArrayType)
-        ):
-            # `length` is checked specially: it takes a list, string or array.
-            if self._identifier_resolves_to_builtin("length", env):
-                return "length"
-        size_builtin = _LENGTH_METHODS.get(type(receiver_type))
-        if (
-            method_name == "length"
-            and size_builtin is not None
-            and self._identifier_resolves_to_builtin(size_builtin, env)
-        ):
-            return size_builtin
+            return _CallTarget(method_name, False)
 
         if (
             method_name in self._user_defined_names
             and method_name not in self._ambiguous_imported_names
             and method_name not in self._ambiguous_reexports
-            and self._first_param_accepts(env.lookup(method_name), receiver_type)
+            and self._first_param_accepts(
+                self.global_env.lookup(method_name), receiver_type
+            )
         ):
-            return method_name
+            return _CallTarget(method_name, False)
 
+        builtin = self._builtin_method(method_name, receiver_type)
+        return None if builtin is None else _CallTarget(builtin, True)
+
+    def _builtin_method(self, method_name: str, receiver_type: Type) -> str | None:
+        """The builtin a method call on *receiver_type* calls, if there is one."""
+        builtins = self._builtin_env.bindings
+        if method_name == "length":
+            # `length` is checked specially: it takes a list, string or array.
+            special = (
+                "length"
+                if isinstance(
+                    receiver_type, (ListType, StringType, BytesType, ArrayType)
+                )
+                else _LENGTH_METHODS.get(type(receiver_type))
+            )
+            if special in builtins:
+                return special
         if (
             method_name == "sum"
             and isinstance(receiver_type, ListType)
             and isinstance(receiver_type.element_type, FloatType)
-            and self._identifier_resolves_to_builtin("float_sum", env)
+            and "float_sum" in builtins
         ):
             # `sum` takes a List[Int]; a List[Float] sums from 0.0.
             return "float_sum"
 
-        prefix = _METHOD_PREFIXES.get(type(receiver_type))
-        if prefix is not None:
-            prefixed = f"{prefix}_{method_name}"
-            if self._identifier_resolves_to_builtin(
-                prefixed, env
-            ) and self._first_param_accepts(env.lookup(prefixed), receiver_type):
-                return prefixed
-
-        if self._identifier_resolves_to_builtin(
-            method_name, env
-        ) and self._first_param_accepts(env.lookup(method_name), receiver_type):
-            return method_name
+        prefix = _METHOD_PREFIXES.get(type(receiver_type), "")
+        for name in (f"{prefix}_{method_name}", method_name):
+            if self._first_param_accepts(builtins.get(name), receiver_type):
+                return name
         return None
 
     def _receiver_implements(self, method_name: str, receiver_type: Type) -> bool:
@@ -9189,12 +9698,14 @@ class TypeChecker(ExhaustivenessMixin):
             actual = self._freshen_type_vars(actual, "__receiver_")
         return self._types_compatible_with_subs(first, actual, {})
 
-    def _first_param_name(self, function_name: str) -> str | None:
-        names = self.func_param_names.get(function_name)
-        if names is None:
-            builtin = self.builtin_types.get(function_name)
-            names = builtin[1] if builtin is not None else None
-        return names[0] if names else None
+    def _target_type(self, target: _CallTarget) -> Type | None:
+        env = self._builtin_env if target.builtin else self.global_env
+        return env.lookup(target.name)
+
+    def _target_param_names(self, target: _CallTarget) -> Sequence[str]:
+        if target.builtin:
+            return self.builtin_types[target.name][1]
+        return self.func_param_names.get(target.name, ())
 
     def _method_names_for(self, receiver_type: Type) -> list[str]:
         """Method names a call on *receiver_type* could use, for suggestions."""
@@ -9203,7 +9714,9 @@ class TypeChecker(ExhaustivenessMixin):
         for name in self.builtin_types:
             if prefix is not None and name.startswith(prefix + "_"):
                 names.add(name[len(prefix) + 1 :])
-            elif self._first_param_accepts(self.global_env.lookup(name), receiver_type):
+            elif self._first_param_accepts(
+                self._builtin_env.lookup(name), receiver_type
+            ):
                 names.add(name)
         for name in self._user_defined_names:
             if self._first_param_accepts(self.global_env.lookup(name), receiver_type):
@@ -9330,27 +9843,27 @@ class TypeChecker(ExhaustivenessMixin):
         index_type = self._check_expression(expr.index, env)
 
         if isinstance(target_type, ListType):
-            if not isinstance(index_type, (IntType, NeverType)):
+            if not self._usable_as(index_type, IntType):
                 self._error(f"List index must be Int, got {index_type}", expr.location)
             return target_type.element_type
         elif isinstance(target_type, ArrayType):
-            if not isinstance(index_type, (IntType, NeverType)):
+            if not self._usable_as(index_type, IntType):
                 self._error(f"Array index must be Int, got {index_type}", expr.location)
             return target_type.element_type
         elif isinstance(target_type, StringType):
-            if not isinstance(index_type, (IntType, NeverType)):
+            if not self._usable_as(index_type, IntType):
                 self._error(
                     f"String index must be Int, got {index_type}", expr.location
                 )
             return StringType()
         elif isinstance(target_type, BytesType):
-            if not isinstance(index_type, (IntType, NeverType)):
+            if not self._usable_as(index_type, IntType):
                 self._error(f"Bytes index must be Int, got {index_type}", expr.location)
             return _INT_TYPE
         elif isinstance(target_type, MapType):
             if not self._types_compatible(target_type.key_type, index_type):
                 self._error(
-                    f"Map key type mismatch: expected {target_type.key_type}, got {index_type}",
+                    f"Map key type mismatch: {_mismatch(target_type.key_type, index_type)}",
                     expr.location,
                 )
             elif self._has_type_vars(target_type.key_type):
@@ -9372,7 +9885,7 @@ class TypeChecker(ExhaustivenessMixin):
             if not 0 <= position < arity:
                 self._error(
                     f"Tuple index {position} is out of range for "
-                    f"{_display_type(target_type)}, which has {arity} elements",
+                    f"{target_type}, which has {arity} elements",
                     expr.location,
                 )
                 return _ANY_TYPE
@@ -9422,8 +9935,7 @@ class TypeChecker(ExhaustivenessMixin):
                 if sym_type is not None:
                     target = self._generic_target(expr, env)
                     if target is not None:
-                        expr._generic_target = target
-                        self._generic_value_refs.append(expr)
+                        return self._refer_to_generic(expr, target, sym_type)
                     return sym_type
             self._error(
                 f"Module '{ns_name}' has no exported symbol '{expr.field_name}'",
@@ -9459,6 +9971,8 @@ class TypeChecker(ExhaustivenessMixin):
                 if field_type is not None:
                     return field_type
 
+        if self._already_reported(target_type):
+            return target_type
         known_fields: set[str] = set()
         if isinstance(target_type, UserType):
             info = self._user_type_info(target_type)
@@ -9635,10 +10149,13 @@ class TypeChecker(ExhaustivenessMixin):
                 self.current_return_type.err_type, operand_type.err_type
             ):
                 self._error(
-                    f"Error type mismatch in '?': function returns "
-                    f"Result[_, {self.current_return_type.err_type}] "
-                    f"but '?' propagates {operand_type.err_type}. Convert the "
-                    "error first: value.map_err(fn(e) -> ...)?",
+                    "Error type mismatch in '?': function returns "
+                    + _mismatch(
+                        self.current_return_type.err_type,
+                        operand_type.err_type,
+                        "Result[_, {}] but '?' propagates {}",
+                    )
+                    + ". Convert the error first: value.map_err(fn(e) -> ...)?",
                     expr.location,
                 )
             self._record_propagated_type(expr, operand_type, self.current_return_type)
@@ -9667,10 +10184,11 @@ class TypeChecker(ExhaustivenessMixin):
         target_type = self._check_expression(expr.target, env)
 
         if not isinstance(target_type, UserType):
-            self._error(
-                f"'with' expression requires a user-defined type, got {target_type}",
-                expr.location,
-            )
+            if not self._already_reported(target_type):
+                self._error(
+                    f"'with' expression requires a user-defined type, got {target_type}",
+                    expr.location,
+                )
             return AnyType()
 
         type_info = self._user_type_info(target_type)
@@ -9728,7 +10246,7 @@ class TypeChecker(ExhaustivenessMixin):
             self._record_expected_runtime_type(value_expr, expected_type)
             if not self._types_strictly_compatible(expected_type, value_type):
                 self._error(
-                    f"Field '{field_name}' expects {expected_type}, got {value_type}"
+                    f"Field '{field_name}' {_mismatch(expected_type, value_type, 'expects {}, got {}')}"
                     + self._lambda_effect_cause(
                         expected_type, value_type, value_expr, env
                     ),
@@ -9741,10 +10259,11 @@ class TypeChecker(ExhaustivenessMixin):
         """Type check a list comprehension: [expr for var: Type in iterable if cond]."""
         iterable_type = self._check_expression(expr.iterable, env)
         if not isinstance(iterable_type, ListType):
-            self._error(
-                f"List comprehension requires List iterable, got {iterable_type}",
-                expr.iterable.location,
-            )
+            if not self._already_reported(iterable_type):
+                self._error(
+                    f"List comprehension requires List iterable, got {iterable_type}",
+                    expr.iterable.location,
+                )
             elem_type: Type = AnyType()
         else:
             elem_type = iterable_type.element_type
@@ -9756,7 +10275,11 @@ class TypeChecker(ExhaustivenessMixin):
         var_type = self._resolve_type(expr.var_type)
         if not self._types_strictly_compatible(var_type, elem_type):
             self._error(
-                f"Loop variable type mismatch: declared {var_type}, iterable has {elem_type}",
+                _mismatch(
+                    var_type,
+                    elem_type,
+                    "Loop variable type mismatch: declared {}, iterable has {}",
+                ),
                 expr.iterable.location,
             )
         self._record_iterated_type(expr.iterable, iterable_type, var_type)
@@ -9766,7 +10289,7 @@ class TypeChecker(ExhaustivenessMixin):
         # Check condition if present
         if expr.condition is not None:
             cond_type = self._check_expression(expr.condition, comp_env)
-            if not isinstance(cond_type, (BoolType, NeverType)):
+            if not self._usable_as(cond_type, BoolType):
                 self._error(
                     f"Comprehension condition must be Bool, got {cond_type}",
                     expr.condition.location,
@@ -9800,224 +10323,288 @@ class TypeChecker(ExhaustivenessMixin):
     def _check_pipeline(self, expr: Pipeline, env: TypeEnv) -> Type:
         """Type check a pipeline expression."""
         current_type = self._check_expression(expr.initial, env)
+        for index in range(len(expr.stages)):
+            current_type = self._check_stage(expr, index, current_type, env)
+        return current_type
+
+    def _check_stage(
+        self, expr: Pipeline, index: int, current_type: Type, env: TypeEnv
+    ) -> Type:
+        """Type check the stage at *index*, into which a *current_type* is piped."""
+        stage = expr.stages[index]
         # The expression the piped value is written as: only the first stage
         # receives one; a later stage receives what the stage before returns.
-        piped_value: Expression | None = expr.initial
-
-        for index, stage in enumerate(expr.stages):
-            self._stage_checked = stage.function
+        piped_value = expr.initial if index == 0 else None
+        self._stage_checked = stage.function
+        placeholders = [isinstance(arg, PlaceholderExpr) for arg in stage.arguments]
+        self._stage_receiver = (
+            current_type
+            if not any(placeholders)
+            # `_` with a name can be any parameter, wherever it is written.
+            or (placeholders[0] and not (stage.argument_names or [None])[0])
+            else _ANY_TYPE
+        )
+        if stage.argument_names is None:
+            checked_as, stage._call = stage._call, None
             stage._trait_method_type = self._resolve_trait_stage(
                 stage, current_type, env
             )
-            func_type = stage._trait_method_type or self._check_expression(
-                stage.function, env
-            )
             if (
-                isinstance(stage.function, Identifier)
-                and stage.function._resolved_builtin_name in MUTATED_ARGUMENTS
+                stage._trait_method_type is None
+                and isinstance(stage.function, Identifier)
+                and stage.function.name in TYPED_JSON_BUILTINS
+                and self._identifier_resolves_to_builtin(
+                    stage.function.name, self._name_env(stage.function, env)
+                )
             ):
-                self._classify_builtin_write(
-                    stage, mutated_stage_argument(stage, piped_value), env
+                # Every check of the stage is of one call: the context can
+                # settle the type of a `json_decode` checked earlier.
+                stage._call = checked_as or stage.as_call()
+        # A method cannot be a stage, so a qualified name is resolved first.
+        if stage._call is not None and not isinstance(stage.function, FieldAccess):
+            return self._check_stage_as_call(
+                expr, index, stage._call, current_type, env
+            )
+        func_type = stage._trait_method_type or self._check_expression(
+            stage.function, env
+        )
+        if (
+            isinstance(stage.function, Identifier)
+            and stage.function._resolved_builtin_name in MUTATED_ARGUMENTS
+        ):
+            self._classify_builtin_write(
+                stage, mutated_stage_argument(stage, piped_value), env
+            )
+        if self._already_reported(func_type):
+            for arg_expr in stage.arguments:
+                if not (
+                    isinstance(arg_expr, PlaceholderExpr)
+                    or self._needs_context(arg_expr)
+                ):
+                    self._check_expression(arg_expr, env)
+            return _ANY_TYPE
+        if stage._call is not None:
+            return self._check_stage_as_call(
+                expr, index, stage._call, current_type, env
+            )
+        if not isinstance(func_type, FuncType):
+            self._error(
+                f"Pipeline stage must be function, got {func_type}", stage.location
+            )
+            return current_type
+
+        if len(func_type.param_types) == 0:
+            as_call = self._check_rejected_stage(expr, index, current_type, env)
+            if as_call is not None:
+                return as_call
+            self._error(
+                "Pipeline function must take at least one argument", stage.location
+            )
+            return current_type
+
+        use_subs = any(
+            self._has_type_vars(pt) for pt in func_type.param_types
+        ) or self._has_type_vars(func_type.return_type)
+        subs: dict[str, Type] = {}
+        open_arguments: list[tuple[Type, SourceLocation]] = []
+        piped_open = self._has_type_vars(current_type)
+        if piped_open:
+            # As for an argument: the piped value's variables are not the
+            # stage function's.
+            current_type = self._freshen_type_vars(
+                current_type,
+                "__pipe_",
+                self._placeholder_identity_mapping(current_type),
+            )
+
+        placeholder_positions = {
+            i
+            for i, arg_expr in enumerate(stage.arguments)
+            if isinstance(arg_expr, PlaceholderExpr)
+        }
+
+        # Build expected argument count based on whether placeholders
+        # consume the piped value or whether it is prepended.
+        if placeholder_positions:
+            expected_arg_count = len(stage.arguments)
+        else:
+            expected_arg_count = len(stage.arguments) + 1
+
+        max_args = len(func_type.param_types)
+        min_args = max_args
+        if stage._trait_method_type is None:
+            min_args -= self._call_parameter_info(stage.function, env).default_count
+        if not min_args <= expected_arg_count <= max_args:
+            as_call = self._check_rejected_stage(expr, index, current_type, env)
+            if as_call is not None:
+                return as_call
+            wanted = (
+                f"{max_args}" if min_args == max_args else f"{min_args} to {max_args}"
+            )
+            self._error(
+                f"Pipeline stage expects {wanted} arguments, got {expected_arg_count}",
+                stage.location,
+                ErrorCode.TYPE_WRONG_ARITY,
+            )
+            return func_type.return_type
+
+        for param_index in sorted(placeholder_positions or {0}):
+            expected_piped_type = func_type.param_types[param_index]
+            if piped_open:
+                open_arguments.append((expected_piped_type, stage.location))
+            accepted = (
+                self._types_compatible_with_subs(
+                    expected_piped_type, current_type, subs
                 )
-            if self._already_reported(func_type):
-                for arg_expr in stage.arguments:
-                    if not isinstance(arg_expr, PlaceholderExpr):
-                        self._check_expression(arg_expr, env)
-                current_type = _ANY_TYPE
-                piped_value = None
-                continue
-            if not isinstance(func_type, FuncType):
+                if use_subs
+                else self._types_compatible(expected_piped_type, current_type)
+            )
+            if not accepted:
+                as_call = self._check_rejected_stage(expr, index, current_type, env)
+                if as_call is not None:
+                    return as_call
+                resolved = self._apply_substitutions(expected_piped_type, subs)
                 self._error(
-                    f"Pipeline stage must be function, got {func_type}", stage.location
-                )
-                continue
-
-            if len(func_type.param_types) == 0:
-                self._error(
-                    "Pipeline function must take at least one argument", stage.location
-                )
-                continue
-
-            use_subs = any(
-                self._has_type_vars(pt) for pt in func_type.param_types
-            ) or self._has_type_vars(func_type.return_type)
-            subs: dict[str, Type] = {}
-            if self._has_type_vars(current_type):
-                # As for an argument: the piped value's variables are not the
-                # stage function's.
-                current_type = self._freshen_type_vars(
-                    current_type,
-                    "__pipe_",
-                    self._placeholder_identity_mapping(current_type),
-                )
-
-            placeholder_positions = {
-                i
-                for i, arg_expr in enumerate(stage.arguments)
-                if isinstance(arg_expr, PlaceholderExpr)
-            }
-
-            # Build expected argument count based on whether placeholders
-            # consume the piped value or whether it is prepended.
-            if placeholder_positions:
-                expected_arg_count = len(stage.arguments)
-            else:
-                expected_arg_count = len(stage.arguments) + 1
-
-            max_args = len(func_type.param_types)
-            min_args = max_args
-            if stage._trait_method_type is None:
-                min_args -= resolve_call_parameter_info(
-                    stage.function,
-                    self.func_param_names,
-                    self._module_param_names,
-                    self.func_default_counts,
-                    self._module_default_counts,
-                    lexical_env=env,
-                    global_env=self.global_env,
-                ).default_count
-            if not min_args <= expected_arg_count <= max_args:
-                wanted = (
-                    f"{max_args}"
-                    if min_args == max_args
-                    else f"{min_args} to {max_args}"
-                )
-                self._error(
-                    f"Pipeline stage expects {wanted} arguments, got {expected_arg_count}",
+                    f"Pipeline type mismatch: function {_mismatch(resolved, current_type, 'expects {}, got {}')}"
+                    + self._lambda_effect_cause(
+                        resolved, current_type, piped_value, env
+                    ),
                     stage.location,
-                    ErrorCode.TYPE_WRONG_ARITY,
                 )
-                current_type = func_type.return_type
-                piped_value = None
+
+        # As in a call, a lambda whose parameters need context waits
+        # until the piped value and the other arguments have bound what
+        # they can: `xs |> fold(_, 0, fn(acc, x) -> acc + x)`.
+        for i in sorted(
+            range(len(stage.arguments)),
+            key=lambda index: self._needs_context(stage.arguments[index]),
+        ):
+            arg_expr = stage.arguments[i]
+            if i in placeholder_positions:
                 continue
 
-            if placeholder_positions:
-                for param_index in sorted(placeholder_positions):
-                    expected_piped_type = func_type.param_types[param_index]
-                    if use_subs:
-                        if not self._types_compatible_with_subs(
-                            expected_piped_type, current_type, subs
-                        ):
-                            resolved = self._apply_substitutions(
-                                expected_piped_type, subs
-                            )
-                            self._error(
-                                f"Pipeline type mismatch: function expects {_display_type(resolved)}, got {_display_type(current_type)}"
-                                + self._lambda_effect_cause(
-                                    resolved, current_type, piped_value, env
-                                ),
-                                stage.location,
-                            )
-                    elif not self._types_compatible(expected_piped_type, current_type):
-                        self._error(
-                            f"Pipeline type mismatch: function expects {_display_type(expected_piped_type)}, got {_display_type(current_type)}"
-                            + self._lambda_effect_cause(
-                                expected_piped_type, current_type, piped_value, env
-                            ),
-                            stage.location,
-                        )
-            else:
-                expected_piped_type = func_type.param_types[0]
-                if use_subs:
-                    if not self._types_compatible_with_subs(
-                        expected_piped_type, current_type, subs
-                    ):
-                        resolved = self._apply_substitutions(expected_piped_type, subs)
-                        self._error(
-                            f"Pipeline type mismatch: function expects {_display_type(resolved)}, got {_display_type(current_type)}"
-                            + self._lambda_effect_cause(
-                                resolved, current_type, piped_value, env
-                            ),
-                            stage.location,
-                        )
-                elif not self._types_compatible(expected_piped_type, current_type):
-                    self._error(
-                        f"Pipeline type mismatch: function expects {_display_type(expected_piped_type)}, got {_display_type(current_type)}"
-                        + self._lambda_effect_cause(
-                            expected_piped_type, current_type, piped_value, env
-                        ),
-                        stage.location,
-                    )
-
-            # As in a call, a lambda whose parameters need context waits
-            # until the piped value and the other arguments have bound what
-            # they can: `xs |> fold(_, 0, fn(acc, x) -> acc + x)`.
-            for i in sorted(
-                range(len(stage.arguments)),
-                key=lambda index: self._needs_context(stage.arguments[index]),
-            ):
-                arg_expr = stage.arguments[i]
-                if i in placeholder_positions:
-                    continue
-
-                param_index = i if placeholder_positions else i + 1
-                self._prime_lambda(
-                    arg_expr,
-                    self._apply_substitutions(func_type.param_types[param_index], subs),
-                )
-                arg_type = self._check_expression(arg_expr, env)
-                if self._has_type_vars(arg_type):
-                    arg_type = self._freshen_type_vars(
-                        arg_type, f"__pipe{param_index}_"
-                    )
-                expected_type = func_type.param_types[param_index]
-                if use_subs:
-                    if not self._types_compatible_with_subs(
-                        expected_type, arg_type, subs
-                    ):
-                        resolved = self._apply_substitutions(expected_type, subs)
-                        self._error(
-                            f"Pipeline argument type mismatch: expected {_display_type(resolved)}, got {_display_type(arg_type)}"
-                            + self._lambda_effect_cause(
-                                resolved, arg_type, arg_expr, env
-                            ),
-                            stage.location,
-                        )
-                elif not self._types_compatible(expected_type, arg_type):
-                    self._error(
-                        f"Pipeline argument type mismatch: expected {_display_type(expected_type)}, got {_display_type(arg_type)}"
-                        + self._lambda_effect_cause(
-                            expected_type, arg_type, arg_expr, env
-                        ),
-                        stage.location,
-                    )
-                self._record_expected_runtime_type(
-                    arg_expr, self._apply_substitutions(expected_type, subs)
-                )
-
-            # A stage is a call: a generic stage function and a generic
-            # function passed to it are instantiated by its substitution, as
-            # in `xs |> List.take(1)` and `xs |> map(show)`.
-            generic_target = getattr(stage.function, "_generic_target", None)
-            if generic_target is not None:
-                stage.function._generic_callee = True
-                self._record_call_instance(
-                    stage.function, generic_target, subs, stage.location
-                )
-            self._record_builtin_callee_type(stage.function, func_type, subs)
-            self._settle_callee(stage.function, subs)
-            self._settle_call_argument_types(stage.arguments, subs)
-            stage._piped_promotions = {
-                index: self._promotion_shape(
-                    self._apply_substitutions(func_type.param_types[index], subs),
-                    current_type,
-                )
-                for index in placeholder_positions or {0}
-            }
-
-            current_type = (
-                self._apply_substitutions(func_type.return_type, subs)
-                if use_subs and subs
-                else func_type.return_type
+            param_index = i if placeholder_positions else i + 1
+            self._prime_lambda(
+                arg_expr,
+                self._apply_substitutions(func_type.param_types[param_index], subs),
             )
-            stage._resolved_type = current_type
-            stage._piped_type = self._apply_substitutions(
-                func_type.param_types[min(placeholder_positions or {0})], subs
+            arg_type = self._check_expression(arg_expr, env)
+            expected_type = func_type.param_types[param_index]
+            if self._has_type_vars(arg_type):
+                open_arguments.append((expected_type, arg_expr.location))
+                arg_type = self._freshen_type_vars(arg_type, f"__pipe{param_index}_")
+            accepted = (
+                self._types_compatible_with_subs(expected_type, arg_type, subs)
+                if use_subs
+                else self._types_compatible(expected_type, arg_type)
             )
-            self._settle_pipeline(expr, index, stage._piped_type)
-            piped_value = None
+            if not accepted and 0 not in (placeholder_positions or {0}):
+                as_call = self._check_rejected_stage(expr, index, current_type, env)
+                if as_call is not None:
+                    return as_call
+            if not accepted:
+                resolved = self._apply_substitutions(expected_type, subs)
+                self._error(
+                    f"Pipeline argument type mismatch: {_mismatch(resolved, arg_type)}"
+                    + self._lambda_effect_cause(resolved, arg_type, arg_expr, env),
+                    stage.location,
+                )
+            self._record_expected_runtime_type(
+                arg_expr, self._apply_substitutions(expected_type, subs)
+            )
 
+        # A stage is a call: a generic stage function and a generic
+        # function passed to it are instantiated by its substitution, as
+        # in `xs |> List.take(1)` and `xs |> map(show)`.
+        generic_target = getattr(stage.function, "_generic_target", None)
+        if generic_target is not None:
+            stage.function._generic_callee = True
+            self._record_call_instance(
+                stage.function, generic_target, subs, stage.location
+            )
+        self._record_builtin_callee_type(stage.function, func_type, subs)
+        self._settle_callee(stage.function, subs)
+        self._settle_call_argument_types(stage.arguments, subs)
+        stage._piped_promotions = {
+            index: self._promotion_shape(
+                self._apply_substitutions(func_type.param_types[index], subs),
+                current_type,
+            )
+            for index in placeholder_positions or {0}
+        }
+
+        current_type = (
+            self._apply_substitutions(func_type.return_type, subs)
+            if use_subs and subs
+            else func_type.return_type
+        )
+        self._validate_call_collections(
+            current_type, stage.location, open_arguments, subs
+        )
+        stage._resolved_type = current_type
+        stage._piped_type = self._apply_substitutions(
+            func_type.param_types[min(placeholder_positions or {0})], subs
+        )
+        self._settle_pipeline(expr, index, stage._piped_type)
         return current_type
+
+    def _check_stage_as_call(
+        self,
+        expr: Pipeline,
+        index: int,
+        call: FunctionCall,
+        piped_type: Type,
+        env: TypeEnv,
+    ) -> Type:
+        """Type check the stage at *index* as *call*, the call it means."""
+        placeholders = [
+            argument.value
+            for argument in call.arguments
+            if isinstance(argument.value, PlaceholderExpr)
+        ]
+        for placeholder in placeholders:
+            placeholder._piped_type = piped_type
+            placeholder._piped_value = expr.initial if index == 0 else None
+        stage = expr.stages[index]
+        result = self._check_expression(call, env)
+        stage._resolved_type = result
+        stage.function = call.function  # the overload the call chose
+        stage._piped_type = placeholders[0]._expected_runtime_type or piped_type
+        self._settle_pipeline(expr, index, stage._piped_type)
+        return result
+
+    def _check_rejected_stage(
+        self, expr: Pipeline, index: int, piped_type: Type, env: TypeEnv
+    ) -> Type | None:
+        """Check a stage its function's type rejects as a call, if that may differ.
+
+        The call `f(x, a)` may mean another function (``_overload_target``),
+        have rules of its own (`range(n)`, the `length` of a String), or, in
+        `x |> f(a, _)`, take the types of `a` first. Returns None otherwise.
+        """
+        stage = expr.stages[index]
+        call = stage.as_call()
+        name = stage.function.name if isinstance(stage.function, Identifier) else ""
+        if (
+            isinstance(call.arguments[0].value, PlaceholderExpr)
+            and self._overload_target(call, piped_type, env) is None
+            and not (
+                self._identifier_resolves_to_builtin(
+                    name, self._name_env(stage.function, env)
+                )
+                and (
+                    (name == "range" and len(call.arguments) in (1, 3))
+                    or (name == "sort" and len(call.arguments) == 1)
+                    or (
+                        name == "length"
+                        and isinstance(piped_type, (StringType, BytesType, ArrayType))
+                    )
+                )
+            )
+        ):
+            return None
+        stage._call = call
+        return self._check_stage_as_call(expr, index, call, piped_type, env)
 
     @contextmanager
     def _function_context(
@@ -10088,7 +10675,11 @@ class TypeChecker(ExhaustivenessMixin):
                     ):
                         self._error(
                             "Error type mismatch in '?': lambda returns "
-                            f"{return_type} but '?' propagates {propagated.err_type}",
+                            + _mismatch(
+                                return_type,
+                                propagated.err_type,
+                                "{} but '?' propagates {}",
+                            ),
                             expr.location,
                         )
             return_type = self._apply_substitutions(return_type, substitutions)
@@ -10153,8 +10744,11 @@ class TypeChecker(ExhaustivenessMixin):
                     merged_type = self._merge_match_expr_result_types(return_type, rt)
                     if merged_type is None:
                         self._error(
-                            f"Inconsistent return types in block lambda: "
-                            f"{return_type} vs {rt}",
+                            _mismatch(
+                                return_type,
+                                rt,
+                                "Inconsistent return types in block lambda: {} vs {}",
+                            ),
                             expr.location,
                         )
                     else:
@@ -10337,8 +10931,7 @@ class TypeChecker(ExhaustivenessMixin):
                         )
                         self._error(
                             f"Constructor argument {i + 1} type mismatch: "
-                            f"expected {_display_type(expected_type)}, "
-                            f"got {_display_type(arg_type)}"
+                            f"{_mismatch(expected_type, arg_type)}"
                             + self._lambda_effect_cause(
                                 expected_type, arg_type, field_arg, env
                             ),
@@ -10347,7 +10940,7 @@ class TypeChecker(ExhaustivenessMixin):
                 elif not self._types_strictly_compatible(field_type, arg_type):
                     self._error(
                         f"Constructor argument {i + 1} type mismatch: "
-                        f"expected {field_type}, got {_display_type(arg_type)}"
+                        f"{_mismatch(field_type, arg_type)}"
                         + self._lambda_effect_cause(
                             field_type, arg_type, field_arg, env
                         ),
@@ -10445,7 +11038,7 @@ class TypeChecker(ExhaustivenessMixin):
         if expr.from_if and not isinstance(scrutinee_type, (BoolType, AnyType)):
             if not isinstance(scrutinee_type, NeverType):
                 self._error(
-                    f"If condition must be Bool, got {_display_type(scrutinee_type)}",
+                    f"If condition must be Bool, got {scrutinee_type}",
                     expr.scrutinee.location,
                 )
             scrutinee_type = _BOOL_TYPE
@@ -10458,7 +11051,7 @@ class TypeChecker(ExhaustivenessMixin):
 
             if arm.guard is not None:
                 guard_type = self._check_expression(arm.guard, arm_env)
-                if not isinstance(guard_type, (BoolType, NeverType)):
+                if not self._usable_as(guard_type, BoolType):
                     self._error(
                         f"Match guard must be Bool, got {guard_type}", arm.location
                     )
@@ -10486,8 +11079,7 @@ class TypeChecker(ExhaustivenessMixin):
                         "If branch" if expr.from_if or expr.from_if_let else "Match arm"
                     )
                     self._error(
-                        f"{what} type mismatch: expected "
-                        f"{_display_type(result_type)}, got {_display_type(arm_type)}",
+                        f"{what} type mismatch: {_mismatch(result_type, arm_type)}",
                         arm.location,
                     )
                 else:
@@ -10509,6 +11101,9 @@ class TypeChecker(ExhaustivenessMixin):
             return left
         if self._types_strictly_compatible(right, left):
             return right
+        instantiated = self._instantiated_beside(left, right)
+        if instantiated is not None:
+            return instantiated
         # Arms that build different variants of one generic type each leave
         # the other parameter as an inference placeholder: `Err("zero")` is
         # `Result[_, String]` and `Ok(n)` is `Result[Int, _]`.  Fill each
@@ -10517,6 +11112,24 @@ class TypeChecker(ExhaustivenessMixin):
         # `Ok(1)`, `Err("x")`, `Ok(2.5)` gives `Result[Float, String]` in any
         # arm order.
         return _fill_fresh_placeholders(left, right, self._common_arm_type)
+
+    def _instantiated_beside(self, left: Type, right: Type) -> Type | None:
+        """The type of a generic function value beside a function value.
+
+        ``show: (T) -> Int with io`` beside ``fn(x: X) -> 1`` is used as an
+        ``(X) -> Int with io``, which is a type of the other one as well.
+        """
+        if self._has_type_vars(right):
+            left, right = right, left
+        if (
+            not isinstance(left, FuncType)
+            or not isinstance(right, FuncType)
+            or not self._has_type_vars(left)
+            or self._has_type_vars(right)
+        ):
+            return None
+        joined = dataclasses.replace(right, effects=left.effects | right.effects)
+        return joined if self._types_strictly_compatible(joined, left) else None
 
     def _common_arm_type(self, left: Type, right: Type) -> Type | None:
         if self._types_strictly_compatible(left, right):
@@ -10618,6 +11231,25 @@ class TypeChecker(ExhaustivenessMixin):
             return bound.name, True
         return pattern.constructor, False
 
+    def _bind_untyped_names(
+        self, pattern: Pattern, env: TypeEnv, *, mutable: bool
+    ) -> None:
+        """Bind the names of a pattern whose types an error leaves unknown.
+
+        The names still exist, so their uses do not add "Undefined variable"
+        errors (or a rename fix) to that one.
+        """
+        for name in sorted(pattern_bound_names(pattern)):
+            self._bind_local(name, _ANY_TYPE, env, pattern.location, mutable=mutable)
+
+    def _pattern_mismatch(
+        self, message: str, pattern: Pattern, expected_type: Type
+    ) -> None:
+        """Report a pattern that no value of *expected_type* has the form of."""
+        error = self._error(message, pattern.location, ErrorCode.TYPE_PATTERN_MISMATCH)
+        if isinstance(expected_type, TypeVar):
+            self._open_pattern_errors.append((error, expected_type.name))
+
     def _check_pattern(
         self,
         pattern: Pattern,
@@ -10637,10 +11269,10 @@ class TypeChecker(ExhaustivenessMixin):
         elif isinstance(pattern, LiteralPattern):
             literal_type = self._literal_type(pattern.value)
             if not self._types_strictly_compatible(expected_type, literal_type):
-                self._error(
-                    f"Pattern type mismatch: expected {expected_type}, got {literal_type}",
-                    pattern.location,
-                    ErrorCode.TYPE_PATTERN_MISMATCH,
+                self._pattern_mismatch(
+                    f"Pattern type mismatch: {_mismatch(expected_type, literal_type)}",
+                    pattern,
+                    expected_type,
                 )
         elif isinstance(pattern, ConstructorPattern):
             type_name: str | None = None
@@ -10657,17 +11289,15 @@ class TypeChecker(ExhaustivenessMixin):
                 type_info = self.type_defs.get(type_name)
 
             if self._already_reported(expected_type):
-                for name in sorted(pattern_bound_names(pattern)):
-                    self._bind_local(
-                        name, _ANY_TYPE, env, pattern.location, mutable=mutable
-                    )
+                self._bind_untyped_names(pattern, env, mutable=mutable)
                 return
             if type_info is None:
-                self._error(
+                self._pattern_mismatch(
                     f"Constructor pattern {pattern.constructor} is not valid for type {expected_type}",
-                    pattern.location,
-                    ErrorCode.TYPE_PATTERN_MISMATCH,
+                    pattern,
+                    expected_type,
                 )
+                self._bind_untyped_names(pattern, env, mutable=mutable)
                 return
 
             ctor_name, in_scope = self._pattern_constructor(pattern, type_info)
@@ -10680,6 +11310,7 @@ class TypeChecker(ExhaustivenessMixin):
                     pattern.location,
                     ErrorCode.TYPE_PATTERN_MISMATCH,
                 )
+                self._bind_untyped_names(pattern, env, mutable=mutable)
                 return
 
             # Build type parameter substitution map
@@ -10698,6 +11329,7 @@ class TypeChecker(ExhaustivenessMixin):
             if pattern.field_names is not None and not self._order_named_fields(
                 pattern, [name for name, _type in fields]
             ):
+                self._bind_untyped_names(pattern, env, mutable=mutable)
                 return
             if len(pattern.subpatterns) != len(fields):
                 self._error(
@@ -10710,6 +11342,8 @@ class TypeChecker(ExhaustivenessMixin):
                 self._check_pattern(
                     subpat, resolved, env, pattern.location, mutable=mutable
                 )
+            for subpat in pattern.subpatterns[len(fields) :]:
+                self._bind_untyped_names(subpat, env, mutable=mutable)
         elif isinstance(pattern, ListPattern):
             if isinstance(expected_type, ListType):
                 for elem_pattern in pattern.elements:
@@ -10732,11 +11366,13 @@ class TypeChecker(ExhaustivenessMixin):
                             mutable=mutable,
                         )
             else:
-                self._error(
-                    f"List pattern used with non-list type: {expected_type}",
-                    pattern.location,
-                    ErrorCode.TYPE_PATTERN_MISMATCH,
-                )
+                if not self._already_reported(expected_type):
+                    self._pattern_mismatch(
+                        f"List pattern used with non-list type: {expected_type}",
+                        pattern,
+                        expected_type,
+                    )
+                self._bind_untyped_names(pattern, env, mutable=mutable)
         elif isinstance(pattern, TuplePattern):
             if isinstance(expected_type, TupleType):
                 if len(pattern.elements) != len(expected_type.element_types):
@@ -10752,21 +11388,20 @@ class TypeChecker(ExhaustivenessMixin):
                     self._check_pattern(
                         elem_pattern, elem_type, env, pattern.location, mutable=mutable
                     )
+                for elem_pattern in pattern.elements[
+                    len(expected_type.element_types) :
+                ]:
+                    self._bind_untyped_names(elem_pattern, env, mutable=mutable)
             else:
                 # Any is a value that already failed to check (such as the
                 # element of `for (a, b) in 5`), reported where it failed.
                 if not isinstance(expected_type, AnyType):
-                    self._error(
+                    self._pattern_mismatch(
                         f"Tuple pattern used with non-tuple type: {expected_type}",
-                        pattern.location,
-                        ErrorCode.TYPE_PATTERN_MISMATCH,
+                        pattern,
+                        expected_type,
                     )
-                # The names still exist in the arm, so their uses do not add
-                # "Undefined variable" errors (or a rename fix) to this one.
-                for name in sorted(pattern_bound_names(pattern)):
-                    self._bind_local(
-                        name, _ANY_TYPE, env, pattern.location, mutable=mutable
-                    )
+                self._bind_untyped_names(pattern, env, mutable=mutable)
         elif isinstance(pattern, RestPattern):
             # Rest pattern at top level (shouldn't happen, but handle gracefully)
             if pattern.name is not None:
@@ -11402,6 +12037,12 @@ class TypeChecker(ExhaustivenessMixin):
                 return True
 
         if isinstance(expected, AnyType) or isinstance(actual, AnyType):
+            if in_recovery and self._already_reported(actual):
+                # What this argument was to decide is unknown for the same
+                # reason: a result that uses it reports nothing further.
+                unknown: dict[str, TypeVar] = {}
+                self._freshen_type_vars(expected, "", unknown)
+                subs.update(dict.fromkeys(unknown, actual))
             return in_recovery
         # Never is bottom: it should satisfy any expected type without
         # constraining generic substitutions to Never.
@@ -11600,5 +12241,5 @@ def infer_return_types(program: Program) -> dict[int, str]:
             if isinstance(annotation, InferredType) and isinstance(
                 annotation._inferred, Type
             ):
-                inferred[id(annotation)] = _display_type(annotation._inferred)
+                inferred[id(annotation)] = str(annotation._inferred)
     return inferred

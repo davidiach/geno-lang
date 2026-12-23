@@ -5,6 +5,7 @@ Geno Type System
 Type representations used by the type checker.
 """
 
+import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any, Optional, cast
@@ -194,6 +195,12 @@ class SetType(Type):
         return f"Set[{self.element_type}]"
 
 
+# Names the checker makes up: `__fresh_T_3` for a type nothing has decided yet,
+# and `__arg0_T` for a `T` it keeps apart from another one.
+_FRESH_TYPE_VAR = re.compile(r"__fresh_[A-Za-z]+_\d+")
+_RENAMED_PREFIX = re.compile(r"\b(?:__(?!fresh_)[a-z]+(?:_arg)?\d*_)+(?=\w)")
+
+
 @dataclass(frozen=True)
 class TypeVar(Type):
     """Type variable for polymorphism.
@@ -206,7 +213,8 @@ class TypeVar(Type):
     numeric: bool = False
 
     def __str__(self) -> str:
-        return self.name
+        """The name as a diagnostic shows it, without what the checker made up."""
+        return _FRESH_TYPE_VAR.sub("_", _RENAMED_PREFIX.sub("", self.name))
 
 
 # Built-in bounds a type parameter can declare, and what each one implies:
@@ -249,17 +257,35 @@ class TypeParam(Type):
 
 
 @dataclass(frozen=True)
+class BoundCall:
+    """A trait method that a generic function runs on a type parameter's values.
+
+    ``parameter`` is the position among the function's type parameters.
+    ``module`` is the one the call is in, whose trait it names, or ``None``
+    for the module being checked.
+    """
+
+    parameter: int
+    module: str | None
+    trait: str
+    method: str
+
+
+@dataclass(frozen=True)
 class GenericSignature:
     """A generic function as its callers see it, for checking each use.
 
     ``module`` is the defining module, or ``None`` for the module being
     checked; ``bounds`` lists each type parameter's declared bounds.
+    ``bound_calls`` are the trait methods a call runs on values of the type
+    parameters, known once the defining module's functions are checked.
     """
 
     module: str | None
     name: str
     type_params: tuple[str, ...]
     bounds: tuple[tuple[str, ...], ...] = ()
+    bound_calls: tuple[BoundCall, ...] = ()
 
     def bounds_of(self, index: int) -> tuple[str, ...]:
         return self.bounds[index] if index < len(self.bounds) else ()
@@ -304,7 +330,7 @@ class AnyType(Type):
     """Type for holes and unknown types."""
 
     def __str__(self) -> str:
-        return "Any"
+        return "_"
 
 
 @dataclass(frozen=True)

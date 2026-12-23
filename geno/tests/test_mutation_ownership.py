@@ -217,6 +217,16 @@ class TestPermittedPositions:
             return k + y + length(xs) + c + u + set_size(both)
         """) == frozenset({"a", "s1", "s2"})
 
+    def test_pipeline_value_passed_with_named_arguments(self):
+        assert _owned_in("""
+            var a = array_new(3, 0)
+            var kept = array_new(3, 0)
+            a |> array_set(index: 0, value: 5)
+            0 |> array_set(a, index: _, value: 6)
+            let boxed = kept |> append(list: [param], element: _)
+            return a |> array_get(index: 0)
+        """) == frozenset({"a"})
+
     def test_pipeline_value_returned_through_a_borrowing_builtin(self):
         assert _owned("""\
 func f(xs: List[Int]) -> List[Int]

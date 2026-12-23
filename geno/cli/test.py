@@ -546,19 +546,18 @@ def _run_tests_watch(
     print()
 
     try:
-        suite_result, elapsed = _run_test_suite_once(
-            path,
-            filter_pattern,
-            target_name=target_name,
-            sandbox_config=sandbox_config,
-            properties=properties,
-            backend=backend,
-        )
-        _print_test_results(suite_result, elapsed, verbose=verbose)
-    except Exception as e:
-        print(f"Error: {e}", file=sys.stderr)
-
-    try:
+        try:
+            suite_result, elapsed = _run_test_suite_once(
+                path,
+                filter_pattern,
+                target_name=target_name,
+                sandbox_config=sandbox_config,
+                properties=properties,
+                backend=backend,
+            )
+            _print_test_results(suite_result, elapsed, verbose=verbose)
+        except Exception as e:
+            print(f"Error: {e}", file=sys.stderr)
         while True:
             time.sleep(0.5)
             current_mtimes = _get_mtimes()
@@ -583,3 +582,4 @@ def _run_tests_watch(
     except KeyboardInterrupt:
         print()
         print(_dim("Watch mode stopped."))
+        raise

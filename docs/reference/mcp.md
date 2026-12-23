@@ -56,7 +56,7 @@ Every tool returns both human-readable JSON text (`content`) and structured JSON
 | `geno_fix` | `source` or `path`, optional `filename`, `modules`, `target`, `max_rounds`, `write` | Applies unambiguous compiler fixes iteratively and re-checks. Returns `source`, `applied`, `changed`, `wrote`, and remaining `diagnostics`. Writes disk files only when `write: true`. |
 | `geno_test` | `source` or `path`, optional `filter`, `target`, `backend`, `properties`, `trials`, `seed`, `timeout`, `max_steps` | Runs `example` clauses, `test` blocks, and optional property checks under sandboxed limits (`interpreter`, `python`, `js`, or `all`). Returns the `geno test --json` schema. |
 | `geno_fmt` | `source` or `path`, optional `check`, `write` | Formats source or workspace `.geno` files canonically and returns unified diffs. Writes disk files only when `write: true` and `check: false`. |
-| `geno_constrain` | `prefix` | Returns next-token constraints, prefix validity, and open block endings (`unclosed_blocks`) for guided generation. |
+| `geno_constrain` | `prefix` | Returns next-token constraints, prefix validity, and open block endings (`unclosed_blocks`) for guided generation. `allowed_next.unfinished_token` is true when the prefix ends inside a string, block comment, number or `!=`. |
 | `geno_doc` | `source` or `path`, optional `filename`, `format` (`json` \| `markdown` \| `html`), `title` | Extracts module signatures, types, traits, contracts, examples, and doc comments. |
 
 With `path`, imports resolve from the files around it, and `modules` adds to

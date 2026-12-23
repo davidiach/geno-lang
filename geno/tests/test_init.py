@@ -105,6 +105,12 @@ class TestCreateProject:
     def test_api_template(self, tmp_path):
         project = tmp_path / "myapi"
         files = create_project(project, "api")
+        texts = "".join(
+            (project / name).read_text() for name in ("README.md", "Main.geno")
+        )
+        # main prints one response; the template has no server to deploy.
+        assert "API server" not in texts
+        assert "Deploy" not in texts
 
         assert (project / "geno.toml").exists()
         assert (project / "Main.geno").exists()
@@ -369,7 +375,9 @@ class TestScaffoldCommands:
             assert "--js" not in readme or "--target js" in readme
 
 
-@pytest.mark.parametrize("name", ["my-lib", "mylib", "my_lib", "utf8", "Utils"])
+@pytest.mark.parametrize(
+    "name", ["my-lib", "mylib", "my_lib", "utf8", "Utils", "MyLib"]
+)
 def test_library_readme_shows_an_import_that_works(tmp_path, name):
     import geno
 

@@ -1449,6 +1449,56 @@ class TestClosedStdoutPipe:
         assert proc.returncode == 1
 
 
+@pytest.mark.skipif(not os.path.exists("/dev/full"), reason="needs /dev/full")
+class TestFullStdoutDevice:
+    """Output that cannot be written ends the CLI with one line and status 1."""
+
+    _SOURCE = 'func main() -> Unit\n    print("hello")\nend func\n'
+
+    @pytest.mark.parametrize("buffered", [True, False], ids=["buffered", "unbuffered"])
+    @pytest.mark.parametrize(
+        "command",
+        [
+            ["run"],
+            ["run", "--unsafe"],
+            ["run", "--json", "--cap", "print"],
+            ["check"],
+            ["test"],
+        ],
+        ids=lambda command: "-".join(command[:2]).replace("---", "-"),
+    )
+    def test_a_full_device_is_reported_once(self, tmp_path, command, buffered):
+        app = tmp_path / "app.geno"
+        app.write_text(self._SOURCE)
+        self._assert_reported([*command, str(app)], buffered)
+
+    @pytest.mark.parametrize("buffered", [True, False], ids=["buffered", "unbuffered"])
+    @pytest.mark.parametrize(
+        "args", [["--version"], ["--help"], ["constrain", "--help"]], ids=" ".join
+    )
+    def test_help_and_version_report_a_full_device(self, args, buffered):
+        self._assert_reported(args, buffered)
+
+    @staticmethod
+    def _assert_reported(args, buffered):
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"}
+        if not buffered:
+            env["PYTHONUNBUFFERED"] = "1"
+        with open("/dev/full", "wb") as full:
+            result = subprocess.run(
+                [sys.executable, "-m", "geno", *args],
+                stdout=full,
+                stderr=subprocess.PIPE,
+                env=env,
+                timeout=GENERATED_PROGRAM_TIMEOUT,
+                check=False,
+            )
+        assert result.stderr == (
+            b"Error: cannot write output: No space left on device\n"
+        )
+        assert result.returncode == 1
+
+
 class TestGenoCheck:
     """Test the 'geno check' command."""
 
@@ -1617,6 +1667,26 @@ class TestGenoConstrain:
         assert data["valid"] is True
         assert "func" in data["unclosed_blocks"]
         assert data["allowed_next"]["allow_identifier"] is True
+
+    def test_constrain_accepts_a_prefix_that_ends_inside_a_string(self):
+        import json
+
+        prefix = 'func main() -> Unit\n    print("hel'
+        for option, expected in (("--validate", "valid"), ("--json", None)):
+            result = subprocess.run(
+                [sys.executable, "-m", "geno", "constrain", option],
+                input=prefix,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            assert result.returncode == 0, result.stderr
+            if expected is not None:
+                assert result.stdout.strip() == expected
+        data = json.loads(result.stdout)
+        assert data["valid"] is True
+        assert data["unclosed_blocks"] == ["func"]
+        assert data["allowed_next"]["unfinished_token"] is True
 
     def test_constrain_invalid_prefix_returns_nonzero_json(self):
         import json
@@ -2863,6 +2933,26 @@ class TestGenoBundle:
             )
             assert result.returncode == 0
 
+    def test_bundle_rejects_an_import_of_a_missing_module(self, tmp_path):
+        """The artifact would lack the module, so nothing is written."""
+        (tmp_path / "geno.toml").write_text('entrypoint = "Main"\n')
+        main = tmp_path / "Main.geno"
+        main.write_text(
+            "import Nope\nfunc main() -> Int\n    return Nope.f()\nend func\n"
+        )
+
+        result = subprocess.run(
+            [sys.executable, "-m", "geno", "bundle", "-o", "bundle.json"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            cwd=tmp_path,
+        )
+
+        assert result.returncode == 1
+        assert f"Type Error: {main}:1:1: Unknown module: 'Nope'" in result.stderr
+        assert not (tmp_path / "bundle.json").exists()
+
     def test_bundle_invalid_manifest_field_type_is_rejected(self):
         """Bundle should use shared manifest validation for known fields."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -3074,6 +3164,31 @@ class TestUnreadableSource:
         monkeypatch.setattr("builtins.print", closed)
         with pytest.raises(BrokenPipeError):
             compile_file(str(path))
+
+
+@pytest.mark.parametrize("command", ["fmt", "migrate"])
+def test_rewriting_a_directory_leaves_installed_packages(
+    tmp_path, monkeypatch, capsys, command
+):
+    """`geno install` replaces a package whose content changed."""
+    monkeypatch.chdir(tmp_path)
+    source = 'func risky( ) -> Int with throw\n    throw "bad"\nend func\n'
+    own = Path("sub", "Own.geno")
+    installed = Path("geno_modules", "kit", "Kit.geno")
+    for path in (own, installed):
+        path.parent.mkdir(parents=True)
+        path.write_text(source)
+
+    assert _exit_status([command, "--check", "."]) == 1
+    assert "geno_modules" not in capsys.readouterr().out
+    assert not _exit_status([command, "."])
+    assert not _exit_status([command, "--check", "."])
+    assert own.read_text() != source
+    assert installed.read_text() == source
+
+    # A path that names the package is used as it is.
+    assert not _exit_status([command, "geno_modules"])
+    assert installed.read_text() == own.read_text()
 
 
 class TestRewriteDiffs:
@@ -3485,6 +3600,35 @@ class TestGenoDevServerBuild:
 
         assert _dev_request_header_error(headers, 3210) == 403
 
+    def test_dev_rejects_a_request_line_without_a_version(self, tmp_path):
+        import socket
+        import struct
+
+        app = tmp_path / "App.geno"
+        app.write_text("func main() -> Unit\n    print(1)\nend func\n")
+        server = subprocess.Popen(
+            [sys.executable, "-u", "-m", "geno", "dev", str(app), "--port", "0"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert server.stdout is not None
+            port = int(server.stdout.readline().rstrip().rpartition(":")[2])
+            with socket.create_connection(("127.0.0.1", port)) as client:
+                # A client that goes away, here with a reset, is not logged.
+                client.setsockopt(
+                    socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+                )
+            with socket.create_connection(("127.0.0.1", port), timeout=30) as client:
+                client.sendall(b"GET /\r\n\r\n")
+                response = client.recv(65536)
+        finally:
+            server.kill()
+            _, stderr = server.communicate(timeout=30)
+        assert response.startswith(b"HTTP/1.0 400 Bad Request\r\n"), response
+        assert stderr == ""
+
     def test_dev_header_completion_and_expiry_have_single_winner(self):
         import socket
         import threading
@@ -3692,7 +3836,8 @@ class TestCliWatchResolution:
         monkeypatch.setattr(run_mod, "run_file", fake_run_file)
         monkeypatch.setattr(time, "sleep", stop_watch)
 
-        watch_run(str(app))
+        with pytest.raises(KeyboardInterrupt):
+            watch_run(str(app))
 
         assert calls
         assert calls[0][1]["unsafe"] is False
@@ -3718,7 +3863,8 @@ class TestCliWatchResolution:
         monkeypatch.setattr(run_mod, "run_file", fake_run_file)
         monkeypatch.setattr(time, "sleep", stop_watch)
 
-        watch_run(str(app), unsafe=True)
+        with pytest.raises(KeyboardInterrupt):
+            watch_run(str(app), unsafe=True)
 
         assert calls
         assert calls[0][1]["unsafe"] is True

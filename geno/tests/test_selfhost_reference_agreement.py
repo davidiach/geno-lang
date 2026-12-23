@@ -115,6 +115,11 @@ func minus(a: Int, b: Int) -> Int
     return a - b
 end func
 
+@untested("callback")
+func between(f: (Int, Int, Int) -> Bool) -> Bool
+    return f(1, 2, 3)
+end func
+
 func sum_pair(p: (Int, Int)) -> Int
     example (1, 2) -> 3
     let (a, b): (Int, Int) = p
@@ -139,6 +144,7 @@ func main() -> Unit
     print(label(Box("a", ["b"])))
     print(relabel(Box("a", ["b"])))
     print(sum_pair((3, 4)))
+    print(between(fn(low: Int, n: Int, high: Int) -> low < n and n < high))
     print(swap())
     print(5 |> double(_))
     print(5 |> minus(_, 1))

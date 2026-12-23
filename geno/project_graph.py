@@ -14,9 +14,10 @@ Produces a flat list of resolved file paths — no graph analysis yet.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, List
+from typing import TYPE_CHECKING, Dict, FrozenSet, List
 
 from .workspace_boundary import project_ancestors
 
@@ -98,6 +99,95 @@ def dependency_private_graph_name(package_name: str, module_name: str) -> str:
     return f"GenoDep{safe_package}__{safe_module}"
 
 
+def std_private_graph_name(module_name: str) -> str:
+    """Build the graph key of a standard-library module only packages import.
+
+    It is needed when the application or a package defines a module of the same
+    name, which holds the plain key. No package has an empty name."""
+    return dependency_private_graph_name("", module_name)
+
+
+_PRIVATE_GRAPH_NAME_RE = re.compile(
+    r"GenoDep(Empty|[0-9A-F]{2}(?:_[0-9A-F]{2})*)__([0-9A-F]{2}(?:_[0-9A-F]{2})*)"
+)
+
+
+def _split_graph_name(graph_key: str) -> tuple[str | None, str]:
+    """Return the package, if the key names one, and the module of *graph_key*."""
+    match = _PRIVATE_GRAPH_NAME_RE.fullmatch(graph_key)
+    if match is None:
+        return None, graph_key
+    package, module = (
+        "std"
+        if part == "Empty"
+        else "".join(chr(int(code, 16)) for code in part.split("_"))
+        for part in match.groups()
+    )
+    return package, module
+
+
+def module_display_name(graph_key: str) -> str:
+    """Return the name an ``import`` uses for the module with *graph_key*."""
+    return _split_graph_name(graph_key)[1]
+
+
+def module_source_label(graph_key: str) -> str:
+    """Name the module with *graph_key* apart from every other of the program.
+
+    Reports use it where only a file name tells two modules apart."""
+    package, module = _split_graph_name(graph_key)
+    return module if package is None else f"{package}/{module}"
+
+
+def describe_module(graph_key: str) -> str:
+    """Name the module with *graph_key* for a message, with its package if private."""
+    package, module = _split_graph_name(graph_key)
+    return f"module '{module}'" + (f" of package '{package}'" if package else "")
+
+
+def _has_list_without(manifest_path: Path, module_file: Path) -> bool:
+    """Whether *manifest_path* has a ``files`` list that lacks *module_file*."""
+    from .manifest import parse_manifest
+
+    files = parse_manifest(manifest_path).files
+    listed = {
+        _file_entry_to_path(manifest_path.parent, name).resolve() for name in files
+    }
+    return bool(listed) and module_file.resolve() not in listed
+
+
+def explain_unknown_module(
+    message: str, importer: str, *, manifest_path: Path | None = None
+) -> str:
+    """Add to an "Unknown module" *message* why a project lacks the module.
+
+    A program run by its file finds a module next to it, in any letter case. A
+    project has the files its manifest lists, or else all of its directory,
+    under their exact names. *importer* is the file with the import, and
+    *manifest_path* the manifest of its project if that is not its geno.toml."""
+    unknown = re.fullmatch(r"Unknown module: '(\w+)'", message)
+    if unknown is None or not Path(importer).is_file():
+        return message
+    wanted = f"{unknown[1]}.geno"
+    siblings = [
+        path.name
+        for path in _source_files_in(Path(importer).parent)
+        if path.name.lower() == wanted.lower()
+    ]
+    if wanted in siblings:
+        if manifest_path is None:
+            root = _find_project_root(Path(importer))
+            manifest_path = root / "geno.toml" if root is not None else None
+        if manifest_path is not None and _has_list_without(
+            manifest_path, Path(importer).with_name(wanted)
+        ):
+            return f"{message}. `files` in {manifest_path.name} does not list {wanted}"
+        return message
+    if siblings:
+        return f"{message}. The file {siblings[0]} must be named {wanted}"
+    return message
+
+
 @dataclass
 class ProjectGraph:
     """Result of project file discovery."""
@@ -107,6 +197,14 @@ class ProjectGraph:
     files: List[ResolvedFile]
     dependencies: Dict[str, Path]  # dep_name -> dep_dir
     example_policy: str = "all"
+    # dep_name -> the packages its own manifest declares
+    package_dependencies: Dict[str, List[str]] = field(default_factory=dict)
+    # Every module the application defines, also when ``files`` is narrowed
+    application_modules: FrozenSet[str] = frozenset()
+    # Old import name of a package (old_package_import_name) -> its import name
+    import_aliases: Dict[str, str] = field(default_factory=dict)
+    # The targets that geno.toml declares, as it writes them
+    targets: List[str] = field(default_factory=list)
 
     @property
     def file_paths(self) -> List[Path]:
@@ -185,7 +283,12 @@ class ProjectGraph:
             )
 
         # Parse manifest
-        from .manifest import kebab_to_pascal, package_import_name, parse_manifest
+        from .manifest import (
+            kebab_to_pascal,
+            old_package_import_name,
+            package_import_name,
+            parse_manifest,
+        )
 
         manifest_path = manifest_path or root / "geno.toml"
         manifest = parse_manifest(manifest_path)
@@ -232,6 +335,8 @@ class ProjectGraph:
 
         # Resolve dependencies from geno_modules/
         resolved_deps: Dict[str, Path] = {}
+        package_dependencies: Dict[str, List[str]] = {}
+        import_aliases: Dict[str, str] = {}
         geno_modules_dir = root / "geno_modules"
         if geno_modules_dir.is_symlink():
             raise ProjectGraphError(
@@ -260,13 +365,9 @@ class ProjectGraph:
             registered_stems: set[str] = set()
             registered_paths: set[Path] = set()
             if dep_entry is not None:
-                entry_mod_name = _validated_module_name(
-                    package_import_name(dep_name, dep_entry.stem),
-                    source=str(dep_entry),
-                )
                 resolved_files.append(
                     ResolvedFile(
-                        module_name=entry_mod_name,
+                        module_name=old_package_import_name(dep_name, dep_entry.stem),
                         path=dep_entry,
                         is_dependency=True,
                         package_name=dep_name,
@@ -276,6 +377,7 @@ class ProjectGraph:
                 registered_paths.add(dep_entry.resolve())
 
             if dep_manifest is not None:
+                package_dependencies[dep_name] = list(dep_manifest.dependencies)
                 for file_name in dep_manifest.files:
                     file_path = _file_entry_to_path(resolved_dep_dir, file_name)
                     resolved_file = _resolve_contained_path(file_path, resolved_dep_dir)
@@ -343,6 +445,19 @@ class ProjectGraph:
                     if resolved_dep.package_name == dep_name:
                         resolved_dep.example_policy = dep_manifest.checks_examples
 
+        # A package takes its import name unless another module has that name,
+        # as it could while the package had the old one.
+        names = {rf.graph_key for rf in resolved_files}
+        for rf in resolved_files:
+            if rf.package_name is None or rf.graph_name is not None:
+                continue
+            import_name = package_import_name(rf.package_name, rf.path.stem)
+            if import_name not in names:
+                import_aliases[rf.module_name] = import_name
+                rf.module_name = import_name
+                names.add(import_name)
+            _validated_module_name(rf.module_name, source=str(rf.path))
+
         # Check for module name collisions
         seen_modules: Dict[str, ResolvedFile] = {}
         for rf in resolved_files:
@@ -361,6 +476,16 @@ class ProjectGraph:
             files=resolved_files,
             dependencies=resolved_deps,
             example_policy=manifest.checks_examples,
+            package_dependencies=package_dependencies,
+            application_modules=frozenset(
+                rf.module_name for rf in resolved_files if not rf.is_dependency
+            ),
+            import_aliases={
+                old_name: import_name
+                for old_name, import_name in import_aliases.items()
+                if old_name not in seen_modules
+            },
+            targets=manifest.targets,
         )
 
 
@@ -411,11 +536,17 @@ def _resolve_dependency_entry(
     dep_manifest: Manifest | None = None,
 ) -> Path | None:
     """Find the entry file for a dependency package."""
+    from .manifest import old_package_import_name
+
     dep_root = dep_dir.resolve()
 
     for label, candidate in (
         ("default entrypoint", dep_dir / f"{pascal_name}.geno"),
         ("package-name entrypoint", dep_dir / f"{dep_name}.geno"),
+        (
+            "old default entrypoint",
+            dep_dir / f"{old_package_import_name(dep_name, dep_name)}.geno",
+        ),
     ):
         if candidate.is_file():
             resolved = _resolve_contained_path(candidate, dep_root)

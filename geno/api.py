@@ -14,12 +14,14 @@ from __future__ import annotations
 
 import logging
 import math
+import operator
 import os
 import re
 import time
 import warnings
 from dataclasses import asdict, dataclass, field, replace
 from itertools import pairwise
+from numbers import Number
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -45,13 +47,19 @@ from .execution_limits import (
 from .lexer import LexerError
 from .manifest import module_example_policy
 from .parser_base import ParseError, ParseErrors
-from .project_graph import ProjectGraphError
+from .project_graph import (
+    ProjectGraphError,
+    explain_unknown_module,
+    module_display_name,
+    module_source_label,
+)
 from .project_resolution import (
     ProjectResolutionError,
     describe_project_resolution_error,
     resolve_project_context,
 )
 from .tokens import SourceLocation
+from .types import FloatType, IntType, ListType, OptionType, ResultType, StringType
 
 if TYPE_CHECKING:
     from .ast_nodes import Program
@@ -585,7 +593,7 @@ def _module_filename(name: str, source: str) -> str:
         raise ValueError(
             f"Invalid module name {name!r}: expected a simple PascalCase identifier"
         )
-    stdlib_path = (_STDLIB_DIR / f"{name}.geno").resolve()
+    stdlib_path = (_STDLIB_DIR / f"{module_display_name(name)}.geno").resolve()
     if not stdlib_path.is_relative_to(_STDLIB_DIR):
         raise ValueError(f"Invalid module name {name!r}")
     try:
@@ -593,7 +601,7 @@ def _module_filename(name: str, source: str) -> str:
             return str(stdlib_path)
     except OSError:
         pass
-    return f"<module:{name}>"
+    return f"<module:{module_source_label(name)}>"
 
 
 def _imported_module_names(source: str) -> list[str]:
@@ -676,12 +684,15 @@ def _parse_modules(modules: dict[str, str]) -> dict[str, Program]:
 
 
 def _check_modules(
-    parsed_modules: dict[str, Program],
+    parsed_modules: Mapping[str, Program],
     target_profile: Any,
     example_policy: str | None,
     module_policies: Mapping[str, str] | None = None,
+    *,
+    entrypoint: str | None = None,
+    declared_entrypoint: bool = True,
 ) -> Mapping[str, Any]:
-    """Check each imported module's body; return what the entry check imports.
+    """Check each module's body; return what a program that imports them needs.
 
     Modules are checked dependencies first, each against the summaries of the
     modules checked before it, as ``check_project_graph`` does for a project,
@@ -689,6 +700,7 @@ def _check_modules(
     3.5). When the imports form a cycle, every module is checked against the
     others' unchecked programs instead, which reports the cycle.
     ``module_policies`` holds the example policy of installed dependencies.
+    ``entrypoint`` names the module that is the program, if it is one of them.
     """
     from .dependency_graph import _extract_imports, _topological_sort
     from .typechecker import TypeChecker
@@ -716,7 +728,8 @@ def _check_modules(
             mod_ast,
             # Even empty: the first module's own imports must still resolve.
             modules=dict(summaries),
-            is_entrypoint=False,
+            is_entrypoint=mod_name == entrypoint,
+            declared_entrypoint=declared_entrypoint,
             module_name=mod_name,
         )
         summaries[mod_name] = mod_checker._build_module_import_summary(
@@ -796,7 +809,10 @@ def _remap_module_diagnostic_locations(
     user-facing overlay name, so overlays resolved onto internal graph keys
     surface under the name the caller supplied.
     """
-    preserved = overlay_modules or {}
+    preserved = {
+        module_source_label(key): name for key, name in (overlay_modules or {}).items()
+    }
+    paths = {module_source_label(key): path for key, path in module_paths.items()}
 
     def remap(location: SourceLocation | None) -> SourceLocation | None:
         if (
@@ -812,7 +828,7 @@ def _remap_module_diagnostic_locations(
                 return location
             filename = f"<module:{display_name}>"
         else:
-            path = module_paths.get(module_name)
+            path = paths.get(module_name)
             if path is None:
                 return location
             filename = path
@@ -821,6 +837,10 @@ def _remap_module_diagnostic_locations(
     remapped: list[Diagnostic] = []
     for diagnostic in diagnostics:
         location = remap(diagnostic.location)
+        if location is not None:
+            message = explain_unknown_module(diagnostic.message, location.filename)
+            if message != diagnostic.message:
+                diagnostic = replace(diagnostic, message=message)
         stack = diagnostic.stack
         if stack is not None:
             from .runtime_report import display_location, display_stack
@@ -852,6 +872,8 @@ def run(
     filename: Union[str, RunConfig] = "<api>",
     config: RunConfig | None = None,
     *,
+    _module_name: str | None = None,
+    _declared_entrypoint: bool = True,
     _module_policies: Mapping[str, str] | None = None,
 ) -> RunResult:
     """
@@ -882,7 +904,6 @@ def run(
         TimeoutError,
     )
     from .target_profile import TargetProfile
-    from .typechecker import TypeChecker
     from .types import TypeError as GenoTypeError
     from .types import TypeErrors as GenoTypeErrors
     from .values import RuntimeError as GenoRuntimeError
@@ -974,15 +995,17 @@ def run(
     t_tc = time.perf_counter()
     try:
         target_profile = TargetProfile.load(cfg.target) if cfg.target else None
-        checker = TypeChecker(
-            target_profile=target_profile, example_policy=cfg.example_policy
+        # Check the other modules' bodies too (not just the entrypoint), so
+        # type errors in them are caught before execution. A module that the
+        # entrypoint does not reach, such as its tests, may import it.
+        _check_modules(
+            {**parsed_modules, _module_name or "": program},
+            target_profile,
+            cfg.example_policy,
+            _module_policies,
+            entrypoint=_module_name or "",
+            declared_entrypoint=_declared_entrypoint,
         )
-        # Check imported modules' bodies too (not just the entrypoint),
-        # so type errors in them are caught before execution.
-        checked_modules = _check_modules(
-            parsed_modules, target_profile, cfg.example_policy, _module_policies
-        )
-        checker.check_program(program, modules=checked_modules)
     except (ValueError, RuntimeError) as e:
         _finalize_timing(timing, "typecheck_ms", t_tc, t0)
         diagnostics.append(
@@ -1255,6 +1278,8 @@ def run_path(path: str, config: RunConfig | None = None) -> RunResult:
         for target_name in target_names:
             check_result = check(
                 resolved.source,
+                _module_name=resolved.entrypoint,
+                _declared_entrypoint=resolved.project.entrypoint is not None,
                 _module_policies=resolved.dependency_example_policies,
                 filename=resolved.filename,
                 modules=effective_modules,
@@ -1284,6 +1309,8 @@ def run_path(path: str, config: RunConfig | None = None) -> RunResult:
     effective_target = target_names[0] if target_names else None
     result = run(
         resolved.source,
+        _module_name=resolved.entrypoint,
+        _declared_entrypoint=resolved.project.entrypoint is not None,
         _module_policies=resolved.dependency_example_policies,
         filename=resolved.filename,
         config=replace(
@@ -1309,6 +1336,7 @@ def check(
     *,
     example_policy: str = "all",
     _module_name: str | None = None,
+    _declared_entrypoint: bool = True,
     _module_policies: Mapping[str, str] | None = None,
     _check_default_run: bool = False,
     _lint_modules: Collection[str] | None = None,
@@ -1338,7 +1366,6 @@ def check(
         validate_default_run_lowering_for_program,
         validate_program_collection_for_target,
     )
-    from .typechecker import TypeChecker
     from .types import TypeError, TypeErrors
 
     diagnostics: list[Diagnostic] = []
@@ -1417,14 +1444,15 @@ def check(
     t_tc = time.perf_counter()
     try:
         target_profile = TargetProfile.load(target) if target else None
-        checker = TypeChecker(
-            target_profile=target_profile, example_policy=example_policy
+        # Check the other modules' bodies too (not just the entrypoint)
+        _check_modules(
+            {**parsed_modules, _module_name or "": program},
+            target_profile,
+            example_policy,
+            _module_policies,
+            entrypoint=_module_name or "",
+            declared_entrypoint=_declared_entrypoint,
         )
-        # Check imported modules' bodies too (not just the entrypoint)
-        checked_modules = _check_modules(
-            parsed_modules, target_profile, example_policy, _module_policies
-        )
-        checker.check_program(program, modules=checked_modules)
         entrypoint_name = _module_name
         if entrypoint_name is None and filename and not filename.startswith("<"):
             entrypoint_name = Path(filename).stem or None
@@ -1641,6 +1669,7 @@ def check_path(
             target=target_name,
             example_policy=resolved.project.example_policy,
             _module_name=resolved.entrypoint,
+            _declared_entrypoint=resolved.project.entrypoint is not None,
             _module_policies=resolved.dependency_example_policies,
             _lint_modules=lint_modules,
             _parsed_program=parsed_program,
@@ -1721,18 +1750,158 @@ _RESULT_HOST_CALLBACKS = frozenset(
     {"fs_read_text", "fs_write_text", "http_fetch", "http_post"}
 )
 
+# Builtins that take a function, which their host callback calls.
+_FUNCTION_HOST_CALLBACKS = frozenset(
+    {"fs_each_line", "fs_each_chunk", "stdin_each_line", "http_route"}
+)
+
+
+def _plain_host_value(value: Any) -> Any:
+    """*value* without subclasses of str, int, float, list and tuple.
+
+    Values are equal, and patterns match, by the exact type. A member of a
+    StrEnum or IntEnum gives its value.
+    """
+    from .values import ConstructorValue
+
+    kind = type(value)
+    if kind in (str, int, float, bool, bytes):
+        return value
+    if isinstance(value, str):
+        return str.__str__(value)
+    if isinstance(value, int):
+        return int.__int__(value)
+    if isinstance(value, float):
+        return float.__float__(value)
+    if isinstance(value, (list, tuple)):
+        plain = [_plain_host_value(item) for item in value]
+        if kind in (list, tuple) and all(map(operator.is_, plain, value)):
+            return value
+        return plain if isinstance(value, list) else tuple(plain)
+    if isinstance(value, ConstructorValue):
+        fields = {k: _plain_host_value(v) for k, v in value.fields.items()}
+        if any(fields[k] is not v for k, v in value.fields.items()):
+            return ConstructorValue(value.constructor, fields)
+    return value
+
 
 def _result_host_callback(callback: Callable) -> Callable:
     from .values import ConstructorValue
 
     def call(*args: Any) -> Any:
         try:
-            value = callback(*args)
+            value = _plain_host_value(callback(*args))
         except (OSError, ValueError, RuntimeError) as exc:
             return ConstructorValue("Err", {"error": str(exc)})
         if isinstance(value, ConstructorValue) and value.constructor in {"Ok", "Err"}:
             return value
         return ConstructorValue("Ok", {"value": value})
+
+    return call
+
+
+class _HostFunction:
+    """A Geno function as a host callback gets it: the host can call it.
+
+    ``value`` is the interpreter's function value; its attributes show through.
+    """
+
+    def __init__(self, interp: Interpreter, value: Any, *, route: bool) -> None:
+        self.value = value
+        self._interp = interp
+        self._route = route
+
+    def __call__(self, *args: Any) -> Any:
+        interp, value = self._interp, self.value
+        plain = [_plain_host_value(arg) for arg in args]
+        if not self._route:
+            return interp._call_function(value, plain)
+        # A route handler outlives the call that installs it, and can outlive
+        # the run: each request has its own budget and stack, as under
+        # `geno run --unsafe`.
+        from ._serve import _run_serve_handler
+
+        return interp.run_with_recursion_room(
+            lambda: _run_serve_handler(interp, value, *plain)
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__"):  # copy looks these up before `value` is set
+            raise AttributeError(name)
+        return getattr(self.value, name)
+
+    def __repr__(self) -> str:
+        return repr(self.value)
+
+
+def _made_by(value: Any, *constructors: str) -> bool:
+    from .values import ConstructorValue
+
+    return isinstance(value, ConstructorValue) and value.constructor in constructors
+
+
+# What a callback returns, by the type its builtin returns. A Bool or Unit
+# builtin takes any value, and the four of _RESULT_HOST_CALLBACKS are wrapped.
+_HOST_RESULT_KINDS: tuple[tuple[type, str, Callable[[Any], bool]], ...] = (
+    (
+        OptionType,
+        "ConstructorValue Some or None",
+        lambda value: _made_by(value, "Some", "None"),
+    ),
+    (
+        ResultType,
+        "ConstructorValue Ok or Err",
+        lambda value: _made_by(value, "Ok", "Err"),
+    ),
+    (StringType, "a str", lambda value: isinstance(value, str)),
+    (ListType, "a list", lambda value: isinstance(value, list)),
+    (IntType, "a number", lambda value: isinstance(value, Number)),
+    (FloatType, "a number", lambda value: isinstance(value, Number)),
+)
+
+
+def _checked_host_callback(name: str, callback: Callable) -> Callable:
+    from .builtin_registry import source_builtin_specs
+    from .values import ConstructorValue
+    from .values import RuntimeError as GenoRuntimeError
+
+    signature = source_builtin_specs()[name].signature
+    result = None if signature is None else signature.return_type
+    checks = [kind[1:] for kind in _HOST_RESULT_KINDS if isinstance(result, kind[0])]
+    if not checks:
+        return lambda *args: _plain_host_value(callback(*args))
+    [(expected, accepts)] = checks
+
+    def call(*args: Any) -> Any:
+        value = callback(*args)
+        if isinstance(value, tuple) and isinstance(result, ListType):
+            value = list(value)
+        if accepts(value):
+            return _plain_host_value(value)
+        kind = f"a Python {type(value).__name__}"
+        if isinstance(value, ConstructorValue):
+            kind = f"ConstructorValue {value.constructor}"
+        raise GenoRuntimeError(
+            f"The host callback for '{name}' must return {expected}, not {kind}"
+        )
+
+    return call
+
+
+def _function_host_callback(
+    interp: Interpreter, name: str, callback: Callable
+) -> Callable:
+    from .builtins import _FUNCTION_VALUES
+
+    def call(*args: Any) -> Any:
+        return callback(
+            *(
+                _HostFunction(interp, arg, route=name == "http_route")
+                if isinstance(arg, _FUNCTION_VALUES)
+                else arg
+                for arg in args
+            )
+        )
 
     return call
 
@@ -1767,13 +1936,15 @@ def _install_host_callbacks(
         # Only install if the builtin exists in the environment
         current = env.bindings.get(name)
         if isinstance(current, BuiltinFunction):
+            if name in _RESULT_HOST_CALLBACKS:
+                callback = _result_host_callback(callback)
+            else:
+                callback = _checked_host_callback(name, callback)
+            if name in _FUNCTION_HOST_CALLBACKS:
+                callback = _function_host_callback(interp, name, callback)
             env.bindings[name] = BuiltinFunction(
                 name=current.name,
-                func=(
-                    _result_host_callback(callback)
-                    if name in _RESULT_HOST_CALLBACKS
-                    else callback
-                ),
+                func=callback,
                 arity=current.arity,
                 param_names=current.param_names,
             )

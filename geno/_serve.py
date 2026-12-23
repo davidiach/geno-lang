@@ -11,6 +11,7 @@ argument parsing and dispatch.
 
 import logging
 import re
+import sys
 from collections.abc import Callable, Iterable
 from typing import Any, cast
 
@@ -892,6 +893,48 @@ def _write_http_request(
     )
 
 
+class _HttpHeadLines:
+    """The stream of a response while ``http.client`` reads its head.
+
+    ``http.client`` drops every header after a line it cannot parse and takes a
+    bare CR for a line end, which can lose the length of the body.
+    """
+
+    def __init__(self, stream: Any) -> None:
+        self.stream = stream
+        self._line_number = 0
+
+    def close(self) -> None:
+        self.stream.close()
+
+    def readline(self, limit: int) -> bytes:
+        from http.client import HTTPException
+
+        line = cast(bytes, self.stream.readline(limit))
+        self._line_number += 1
+        if len(line) == limit or (not line and self._line_number == 1):
+            return line  # http.client refuses both.
+        if not line.endswith(b"\n"):
+            raise HTTPException("incomplete headers")
+        text = line[:-1].removesuffix(b"\r").decode("latin-1")
+        valid = bool(_HEADER_VALUE_RE.fullmatch(text))
+        if self._line_number == 1:
+            # http.client checks the fields of the status line, and Node lets the
+            # reason phrase contain any character but a line end.
+            valid = "\r" not in text
+        elif not text:
+            self._line_number = 0  # Another head follows an interim response.
+        elif text[0] in " \t":
+            valid = valid and self._line_number > 2  # Folds the line before it.
+        else:
+            name, colon, _ = text.partition(":")
+            named = colon and _HEADER_NAME_RE.fullmatch(name)
+            valid = valid and bool(named)
+        if not valid:
+            raise HTTPException("malformed header line")
+        return line
+
+
 class _HttpResponseReader:
     """A received response whose read failures the builtins return as ``Err``.
 
@@ -983,6 +1026,39 @@ def _open_validated_http_request(
                     raise TimeoutError("timed out")
             raise RuntimeError(f"{fn_name}: too many interim responses")
 
+        def begin(self) -> None:
+            stream = self.fp
+            self.fp: Any = _HttpHeadLines(stream)
+            try:
+                super().begin()
+            finally:
+                if self.fp is not None:  # http.client closed it otherwise.
+                    self.fp = stream
+            # http.client keeps the line breaks and trailing blanks of a value,
+            # and reads past a Content-Length it cannot parse.
+            fields = [
+                (name, re.sub(r"[ \t]*\r?\n[ \t]*", " ", value).strip(" \t"))
+                for name, value in self.headers.items()
+            ]
+            lengths = {v for name, v in fields if name.lower() == "content-length"}
+            if len(lengths) > 1 or not all(re.fullmatch("[0-9]+", v) for v in lengths):
+                raise http.client.HTTPException("bad Content-Length header")
+            for name, _ in fields:
+                del self.headers[name]
+            for name, value in fields:
+                self.headers.add_header(name, value)
+            # The last transfer coding frames the body. http.client compares the
+            # whole value of the first header, and also expects chunks after a
+            # status that never has a body.
+            codings = ",".join(
+                v for name, v in fields if v and name.lower() == "transfer-encoding"
+            )
+            last_coding = codings.rpartition(",")[2].strip(" \t").lower()
+            bodyless = self.status in (101, 204, 304)
+            self.chunked = last_coding == "chunked" and not bodyless
+            if self.chunked:
+                self.chunk_left = self.length = None
+
     class _ExactRequest:
         response_class: Any = _FinalResponse
 
@@ -1066,6 +1142,9 @@ def _open_validated_http_request(
                 r"[\x80-\xff]", lambda match: f"%{ord(match[0]):02X}", location
             )
             target_url = urljoin(request.full_url, location)
+            if re.match(r"[^?#]*\?(#|$)", location):
+                # urljoin ignores an empty query, which replaces the old one.
+                target_url = re.sub(r"(\?[^#]*)?(#.*)?$", r"?\2", target_url, count=1)
             _validate_http_target(
                 target_url, fn_name, allow_private_networks=allow_private_networks
             )
@@ -1789,6 +1868,9 @@ def _run_serve_handler(interp: Any, handler: Any, request: Any) -> Any:
     failure through the output channel. The interpreter's prior state is restored
     afterwards so nothing leaks between requests.
 
+    A handler that the host of the embedding API calls during the run is the
+    exception: what it prints is part of the run's output, and of its limit.
+
     This save/reset/restore of shared interpreter state is only correct because
     the serve HTTP server is single-threaded (``HTTPServer``, requests handled
     serially). A threaded server would need per-request interpreter state.
@@ -1797,10 +1879,12 @@ def _run_serve_handler(interp: Any, handler: Any, request: Any) -> Any:
     saved_steps = interp.steps
     saved_output = list(interp.output_buffer)
     saved_output_length = interp._output_length
+    own_output = interp.output_sink is not None or not interp.is_running
     interp._deadline = None
     interp.steps = 0
-    interp.output_buffer.clear()
-    interp._output_length = 0
+    if own_output:
+        interp.output_buffer.clear()
+        interp._output_length = 0
     try:
         return interp.call_function(
             handler, [request], timeout=interp.sandbox_config.timeout
@@ -1808,8 +1892,9 @@ def _run_serve_handler(interp: Any, handler: Any, request: Any) -> Any:
     finally:
         interp._deadline = saved_deadline
         interp.steps = saved_steps
-        interp.output_buffer[:] = saved_output
-        interp._output_length = saved_output_length
+        if own_output:
+            interp.output_buffer[:] = saved_output
+            interp._output_length = saved_output_length
 
 
 def install_serve_callbacks(interpreter):
@@ -1822,7 +1907,12 @@ def install_serve_callbacks(interpreter):
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
-    from .sandbox import SandboxError
+    from .cli._util import (
+        end_without_stdout,
+        host_traceback_requested,
+        runtime_report_lines,
+    )
+    from .sandbox import SandboxError, StepLimitExceeded, TimeoutError
     from .values import BuiltinFunction, GenoRuntimeError
 
     routes: list[tuple[str, str, Any]] = []
@@ -1872,6 +1962,12 @@ def install_serve_callbacks(interpreter):
                     deadline = getattr(self, "_absolute_request_deadline", None)
                     if deadline is not None:
                         deadline.cancel()
+
+            def handle(self) -> None:
+                try:
+                    super().handle()
+                except OSError:
+                    pass  # The client went away, which is no failure of the server.
 
             def _handle(self):
                 host_values = self.headers.get_all("Host", failobj=[]) or []
@@ -1934,19 +2030,27 @@ def install_serve_callbacks(interpreter):
                             bodyless = _validate_http_response_status(
                                 status, response_body
                             )
-                        except SandboxError:
-                            # The limit stays an error of the server, which
-                            # logs it; the client still gets an answer.
-                            _plain_response(self, 500, "Internal Server Error")
-                            raise
-                        except Exception:
-                            # Log the failure server-side (with traceback) but
-                            # return a generic 500 — never leak handler internals
-                            # (exception message/type) to the HTTP client (M-05).
-                            logger.exception(
-                                "Unhandled error in serve handler for %s %s",
+                        except Exception as exc:
+                            # Log the failure server-side as `geno run` reports
+                            # one (proposal 0018) but return a generic 500 —
+                            # never leak handler internals (exception
+                            # message/type) to the HTTP client (M-05).
+                            if isinstance(exc, (TimeoutError, StepLimitExceeded)):
+                                label = "Limit Error"
+                            elif isinstance(exc, SandboxError):
+                                label = "Sandbox Error"
+                            else:
+                                label = "Runtime Error"
+                            report = runtime_report_lines(exc, label)
+                            host_traceback = host_traceback_requested()
+                            if host_traceback:
+                                report.append("Host traceback (GENO_TRACEBACK=host):")
+                            logger.error(
+                                "Unhandled error in serve handler for %s %s\n%s",
                                 self.command,
-                                self.path,
+                                path,
+                                "\n".join(report),
+                                exc_info=host_traceback,
                             )
                             _plain_response(self, 500, "Internal Server Error")
                             return
@@ -1964,6 +2068,12 @@ def install_serve_callbacks(interpreter):
                 _plain_response(self, 404, "Not Found")
 
             def do_GET(self):
+                if self.request_version == "HTTP/0.9":
+                    # No version, so no headers to check either. Answer with a
+                    # status line, as http.server does for a malformed request.
+                    self.request_version = ""
+                    _plain_response(self, 400, "Request line has no HTTP version")
+                    return
                 self._handle()
 
             def do_POST(self):
@@ -1995,11 +2105,17 @@ def install_serve_callbacks(interpreter):
             def log_message(self, format, *args):
                 pass  # Suppress default logging
 
+        if not 0 <= port <= 65535:
+            raise GenoRuntimeError("http_listen: port must be between 0 and 65535")
         try:
             server = HTTPServer(("127.0.0.1", port), Handler)
         except OSError as e:
-            raise RuntimeError(f"Cannot bind to port {port}: {e}")
-        print(f"Listening on http://127.0.0.1:{port}")
+            raise RuntimeError(f"http_listen: failed to bind port {port}: {e}") from e
+        # Port 0 asks the system for a free one.
+        try:
+            print(f"Listening on http://127.0.0.1:{server.server_port}", flush=True)
+        except OSError as exc:
+            sys.exit(end_without_stdout(exc))
         server.serve_forever()
         return None
 

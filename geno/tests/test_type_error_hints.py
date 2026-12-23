@@ -7,6 +7,8 @@ where the rewrite is certain it carries a fix.
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 import geno
@@ -329,3 +331,385 @@ def test_void_and_none_returns_become_unit() -> None:
         source = f'func f(x: Int) -> {name} with io\n    example (1) -> ()\n    print("a")\nend func\n'
         fixed = geno.fix(source)
         assert "-> Unit with io" in fixed.source
+
+
+@pytest.mark.parametrize(
+    ("statement", "message"),
+    [
+        ("let (n, x2) = nope(1)", "Undefined function: nope"),
+        ("var (n, x2) = nope(1)", "Undefined function: nope"),
+        ("let (n, x2) = (nope(1), None)", "Undefined function: nope"),
+        ("let (n, x2) = (5, None)", "Cannot infer the element types"),
+        ("let (n, x2) = 5", "requires a tuple type, got Int"),
+        ("let (n, x2): Int = 5", "requires a tuple type, got Int"),
+        ("let (n, x2) = (1, 2, 3)", "Tuple has 3 elements"),
+        ("let (n, n2, x2) = (1, 2)", "Tuple has 2 elements"),
+        ("let Pt(n, x2) = nope(1)", "Undefined function: nope"),
+        ("let Pt(n, x2) = One(1)", "Constructor Pt does not belong to type One"),
+        ("let One(n, x2) = One(1)", "Constructor One expects 1 fields, got 2"),
+        ("let Pt(px: n, z: x2) = Pt(1, 2)", "Constructor Pt has no field 'z'"),
+    ],
+)
+def test_a_wrong_destructuring_still_declares_its_names(
+    statement: str, message: str
+) -> None:
+    source = (
+        "type Pt = Pt(px: Int, py: Int)\ntype One = One(n: Int)\n"
+        f"func main() -> Unit\n    let x = 100\n    {statement}\n"
+        "    print(x2)\n    print(n + x)\nend func\n"
+    )
+    (error,) = geno.check(source).diagnostics
+    assert message in error.message
+    assert not error.fixes
+
+
+@pytest.mark.parametrize(
+    ("scrutinee", "pattern", "message"),
+    [
+        ("One(1)", "One(n, x2)", "Constructor One expects 1 fields, got 2"),
+        ("One(1)", "Two(x2)", "Constructor Two does not belong to type One"),
+        ("5", "Some(x2)", "Constructor pattern Some is not valid for type Int"),
+        ("5", "[x2]", "List pattern used with non-list type: Int"),
+        ("(1, 2)", "(n, m, x2)", "Tuple pattern expects 2 elements, got 3"),
+        ("nope(1)", "[x2]", "Undefined function: nope"),
+    ],
+)
+def test_a_wrong_pattern_still_declares_its_names(
+    scrutinee: str, pattern: str, message: str
+) -> None:
+    source = (
+        "type One = One(n: Int)\n"
+        f"func main() -> Unit\n    let x = 100\n    match {scrutinee} with\n"
+        f"        | {pattern} -> print(x2)\n        | _ -> print(x)\n"
+        "    end match\nend func\n"
+    )
+    (error,) = geno.check(source).diagnostics
+    assert message in error.message
+    assert not error.fixes
+
+
+@pytest.mark.parametrize("pattern", ["[x, ...r]", "(x, r)", "Some(x)", "3"])
+def test_a_pattern_adds_no_error_to_a_type_nothing_decides(pattern: str) -> None:
+    decode = (
+        'func main() -> Unit\n    match json_decode("[3]") with\n'
+        f"        | Ok({pattern}) -> print(1)\n        | Ok(_) -> print(2)\n"
+        "        | Err(_) -> print(3)\n    end match\nend func\n"
+    )
+    (error,) = geno.check(decode).diagnostics
+    assert "Cannot tell which type json_decode produces here" in error.message
+
+    bound = (
+        "func main() -> Unit\n    let n = None\n    match n with\n"
+        f"        | Some({pattern}) -> print(1)\n        | _ -> print(2)\n"
+        "    end match\nend func\n"
+    )
+    (error,) = geno.check(bound).diagnostics
+    assert "Cannot infer a concrete type for 'let n'" in error.message
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        'let y: Int = "s"',
+        "let n = []\n    for (a, b) in n do\n        print(a)\n    end for",
+    ],
+)
+def test_an_error_elsewhere_does_not_hide_a_pattern_on_an_undecided_type(
+    other: str,
+) -> None:
+    source = (
+        "func main() -> Unit\n    match None with\n"
+        "        | Some([x]) -> print(1)\n        | _ -> print(2)\n"
+        f"    end match\n    {other}\nend func\n"
+    )
+    pattern, unrelated = geno.check(source).diagnostics
+    assert pattern.message == "List pattern used with non-list type: _"
+    assert "in 'let y'" in unrelated.message or "for 'let n'" in unrelated.message
+
+
+def test_a_pattern_in_a_lambda_adds_no_error_to_an_undecided_json_type() -> None:
+    source = (
+        "func main() -> Unit\n    print([1].map(fn(n) do\n"
+        '        match json_decode("[3]") with\n'
+        "            | Ok([x]) -> return n\n            | _ -> return 0\n"
+        "        end match\n    end fn))\nend func\n"
+    )
+    (error,) = geno.check(source).diagnostics
+    assert "Cannot tell which type json_decode produces here" in error.message
+
+
+def test_a_pattern_on_an_undecided_type_is_reported_when_nothing_else_is() -> None:
+    source = (
+        "func main() -> Unit\n    match None with\n"
+        "        | Some([x]) -> print(1)\n        | _ -> print(2)\n"
+        "    end match\nend func\n"
+    )
+    (error,) = geno.check(source).diagnostics
+    assert error.message == "List pattern used with non-list type: _"
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "if nope(1) then print(1) end if",
+        "while nope(1) do print(1) end while",
+        "print(nope(1) and true)",
+        "print(false or nope(1))",
+        "print(not nope(1))",
+        "print(-nope(1))",
+        "print(~nope(1))",
+        "print(1 & nope(1))",
+        "print(nope(1).foo.bar)",
+        "print([n for n in nope(1)])",
+        "print([n for n in xs if nope(n)])",
+        "print([p.x for p in nope(1)])",
+        "match 1 with\n    | n when nope(n) -> print(n)\n    | _ -> print(0)\n    end match",
+        "print(match 1 with | n when nope(n) -> n | _ -> 0 end match)",
+        "print(xs[nope(1)])",
+        "arr[nope(1)] = 1",
+        "nope[0] = 1",
+        "nope.x = 1",
+        "nope.x += 1",
+        "var q = nope(1)\n    q[0].x = 1",
+        "print(nope(1) with (x: 2))",
+        "print(range(nope(1)))",
+        "print(Some(nope(1)).unwrap().foo)",
+        "print(array_new(2, nope(1))[0].foo)",
+        "print(map(nope(1), fn(n) -> n.foo))",
+        "print(map(xs, fn(n) -> nope(n)))",
+        "print(xs |> nope(fn(n) -> n + 1))",
+        "print(xs |> nope(f: fn(n) -> n + 1))",
+        "print(nope(1)(fn(n) -> n + 1))",
+        "print(json_encode(nope(1)))",
+        "print([nope(1)] |> json_encode)",
+        "print(json_encode_pretty((1, nope(1)), 2))",
+    ],
+)
+def test_an_undefined_name_is_the_only_error(statement: str) -> None:
+    source = (
+        "func main() -> Unit\n    let xs = [1, 2]\n    var arr = array_new(1, 0)\n"
+        f"    print(xs)\n    {statement}\nend func\n"
+    )
+    (error,) = geno.check(source).diagnostics
+    assert re.match(r"Undefined (function|variable): nope", error.message)
+
+
+def test_conditions_of_a_contract_report_an_undefined_function_once() -> None:
+    source = (
+        "func f(x: Int) -> Int\n    requires nope1(x)\n    ensures nope2(result)\n"
+        "    example 1 -> 1\n    return x\nend func\n"
+        'test "t"\n    assert nope3(f(1))\nend test\n'
+    )
+    assert [error.message for error in geno.check(source).diagnostics] == [
+        "Undefined function: nope1",
+        "Undefined function: nope2",
+        "Undefined function: nope3",
+    ]
+
+
+def test_unknown_methods_cause_no_errors_about_their_results() -> None:
+    source = (
+        "type Row = Row(n: Int)\nfunc main() -> Unit\n    let xs = [Row(3), Row(1)]\n"
+        '    if xs.is_sorted() then print("sorted") end if\n'
+        "    let ns = xs.select(fn(r) -> r.n)\n"
+        "    print([n for n in xs.numbers()])\nend func\n"
+    )
+    assert [error.message for error in geno.check(source).diagnostics] == [
+        f"Type List[Row] has no method '{name}'"
+        for name in ("is_sorted", "select", "numbers")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("statement", "message"),
+    [
+        (
+            'print([Left(1), Right("a"), Right(3)])',
+            "List element type mismatch: expected Either[Int, String], "
+            "got Either[_, Int]",
+        ),
+        ("n = None", "Type mismatch in assignment: expected Int, got Option[_]"),
+        ("let y: Int = []", "declared type Int, but the value has type List[_]"),
+        ("let (a, b): (Int, Int) = (None, 1)", "has type (Option[_], Int)"),
+        ('print({"a": None, "b": 1})', "expected Option[_], got Int"),
+        ("if None then print(1) end if", "must be Bool, got Option[_]"),
+        ("print(None.foo)", "Unknown field 'foo' on type Option[_]"),
+        ('print(None["a"])', "Cannot index into Option[_]"),
+        ("for i in None do print(i) end for", "requires List or Array, got Option[_]"),
+        ("return None", "Return type mismatch: expected Unit, got Option[_]"),
+    ],
+)
+def test_messages_hide_the_type_names_the_checker_makes_up(
+    statement: str, message: str
+) -> None:
+    source = (
+        "type Either[L, R] = Left(value: L) | Right(value: R)\n"
+        f"func main() -> Unit\n    var n = 1\n    {statement}\n    print(n)\nend func\n"
+    )
+    (error,) = geno.check(source).diagnostics
+    assert message in error.message
+
+
+def test_the_unknown_part_of_a_tuple_type_is_shown_as_unknown() -> None:
+    source = "func main() -> Unit\n    print((nope(1), 1).bar)\nend func\n"
+    assert [error.message for error in geno.check(source).diagnostics] == [
+        "Undefined function: nope",
+        "Unknown field 'bar' on type (_, Int)",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("use", "message"),
+    [
+        ("[1, 2].map(Changed)", "write Changed(...), or fn(n) -> Changed(n) where"),
+        ("[1, 2].map(Some)", "Constructor Some takes 1 argument and is not a function"),
+        ("Spot", "Constructor Spot takes 2 arguments and is not a function value"),
+        ("5 |> Some", "Constructor Some takes 1 argument and is not a function value"),
+    ],
+)
+def test_a_constructor_used_as_a_function_is_not_called_unknown(
+    use: str, message: str
+) -> None:
+    source = (
+        "type Signal = Changed(n: Int) | Change | Stop | Spot(x: Int, y: Int)\n"
+        f"func main() -> Unit\n    print({use})\nend func\n"
+    )
+    (error,) = geno.check(source).diagnostics
+    assert message in error.message
+    # It is the right name: a similar one is not what the program means.
+    assert not error.fixes
+
+
+@pytest.mark.parametrize(
+    ("stage", "message", "fixed"),
+    [
+        (
+            'ages |> get("ann")',
+            "Undefined variable: get. It is a method of Map[String, Int]: "
+            "write value.get(...), or name its function here: map_get",
+            None,
+        ),
+        ("[1, 2] |> get(0)", "or name its function here: list_get", None),
+        ("5 |> get", "Undefined variable: get", None),
+        ("0 |> get([1, 2], _)", "Undefined variable: get", None),
+        ("Some(1) |> get", "Did you mean 'unwrap'?", "Some(1) |> unwrap"),
+        ("[1, 2] |> len", "Did you mean 'length'?", "[1, 2] |> length"),
+        (
+            'ages |> has("ann")',
+            "Did you mean 'map_contains_key'?",
+            'ages |> map_contains_key("ann")',
+        ),
+        ("[1, 2] |> lenght", "Did you mean 'length'?", "[1, 2] |> length"),
+        (
+            'ages |> has(key: "ann")',
+            "Did you mean 'map_contains_key'?",
+            'ages |> map_contains_key(key: "ann")',
+        ),
+        ('ages |> get(key: "ann")', "or name its function here: map_get", None),
+        ("0 |> get(list: [1, 2], index: _)", "Undefined variable: get", None),
+        ('"ann" |> has(key: _, map: ages)', "Undefined variable: has", None),
+    ],
+)
+def test_an_unknown_pipeline_stage_is_renamed_to_what_the_value_has(
+    stage: str, message: str, fixed: str | None
+) -> None:
+    line = 'let ages = {"ann": 31}\n    print(ages)\n    print(%s)'
+    source = _source(line % stage)
+    (error,) = geno.check(source).diagnostics
+    assert error.message.endswith(message)
+    result = geno.fix(source)
+    assert result.source == (source if fixed is None else _source(line % fixed))
+    assert geno.check(result.source).ok is (fixed is not None)
+
+
+_ITEM_MODULES = {
+    module: f"export type Item = {module}(n: Int)\n"
+    f"export func mk(n: Int) -> Item\n    example 1 -> {module}(1)\n"
+    f"    return {module}(n)\nend func\n"
+    f"export func use(x: Item) -> Int\n    example {module}(1) -> 1\n"
+    "    return x.n\nend func\n"
+    for module in ("Eu", "Us")
+}
+
+
+@pytest.mark.parametrize(
+    ("statement", "message"),
+    [
+        ("print(E.use(U.mk(1)))", "expected {}, got {}"),
+        ("print(U.mk(1) |> E.use)", "function expects {}, got {}"),
+        ("item = U.mk(1)", "Type mismatch in assignment: expected {}, got {}"),
+        ("let x: Item = U.mk(1)", "type {}, but the value has type {}"),
+        ("print([item, U.mk(1)])", "List element type mismatch: expected {}, got {}"),
+        ("print(item == U.mk(1))", "Cannot compare {} with {}"),
+        ("print(E.use(1))", "expected Item, got Int"),
+        (
+            "print(first(Box(item), Box(U.mk(1))))",
+            "expected Box[{}], got Box[{}]",
+        ),
+        (
+            'let x: (Item, Int) = (U.mk(1), "a")',
+            "declared type ({}, Int), but the value has type ({}, String)",
+        ),
+        ("print(U.mk(1) in [item])", "'in' on List[Item] needs {}, got {}"),
+        (
+            "print(U.mk(1) in {item: 1})",
+            "'in' on Map[Item, Int] needs {}, got {}",
+        ),
+    ],
+)
+def test_types_of_two_modules_with_one_name_are_told_apart(
+    statement: str, message: str
+) -> None:
+    source = (
+        "import Eu as E\nimport Us as U\nimport Eu (Item)\n"
+        "type Box[T] = Box(item: T)\n"
+        "func first[T](a: T, b: T) -> T\n    example 1, 2 -> 1\n    return a\nend func\n"
+        f"func main() -> Unit\n    var item = E.mk(1)\n    {statement}\n"
+        "    print(E.use(item))\nend func\n"
+    )
+    (error,) = geno.check(source, modules=_ITEM_MODULES).diagnostics
+    names = "Item of module 'Eu'", "Item of module 'Us'"
+    assert error.message.endswith(message.format(*names))
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        (
+            "return Ok(parsed?)",
+            "function returns Result[_, {}] but '?' propagates {}. "
+            "Convert the error first: value.map_err(fn(e) -> ...)?",
+        ),
+        (
+            "let f = fn(n: Int) do\n"
+            "        if n > 1 then\n            return Err(E.mk(n))\n"
+            "        end if\n        return Ok(parsed? + n)\n    end fn\n"
+            "    return f(1)",
+            "lambda returns Result[Int, {}] but '?' propagates {}",
+        ),
+    ],
+)
+def test_errors_of_two_modules_with_one_name_are_told_apart(
+    body: str, message: str
+) -> None:
+    source = (
+        "import Eu as E\nimport Us as U\nimport Eu (Item)\n"
+        '@untested("t")\nfunc f(text: String) -> Result[Int, Item]\n'
+        "    let parsed = parse_int(text).to_result(U.mk(1))\n"
+        f"    {body}\nend func\n"
+    )
+    (error,) = geno.check(source, modules=_ITEM_MODULES).diagnostics
+    names = "Item of module 'Eu'", "Item of module 'Us'"
+    assert error.message == "Error type mismatch in '?': " + message.format(*names)
+
+
+def test_a_type_of_this_file_is_told_apart_from_an_imported_one() -> None:
+    source = (
+        "import Us as U\ntype Item = Item(n: Int)\n"
+        "func make() -> Item\n    example () -> Item(1)\n    return U.mk(1)\n"
+        "end func\nfunc main() -> Unit\n    print(make())\nend func\n"
+    )
+    (error,) = geno.check(source, modules=_ITEM_MODULES).diagnostics
+    assert error.message == (
+        "Return type mismatch: expected Item of this file, got Item of module 'Us'"
+    )

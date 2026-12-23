@@ -4,18 +4,22 @@ import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import time
 from contextlib import contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from threading import Thread
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 import pytest
 
 from geno.api import RunConfig, run
+from geno.compiler import compile_to_python
 from geno.diagnostics import ErrorCode
+from geno.js_compiler import compile_to_js
 
 
 @contextmanager
@@ -987,6 +991,10 @@ class TestCompiledHttpListenHardening:
 
 _EARLY_HINTS = b"HTTP/1.1 103 Early Hints\r\nLocation: /ssh\r\n\r\n"
 _FINAL = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfinal"
+# The end of a response whose body is shorter than its Content-Length.
+_LONGER = b"\r\nContent-Length: 100\r\n\r\nabc"
+
+_ONE_CHUNK = b"\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
 
 # Raw responses of ``_raw_http_server`` by path; every other path echoes the
 # request line, its headers in name order and its body.
@@ -1012,6 +1020,50 @@ _RAW_RESPONSES = {
     b"/to-utf8": b"HTTP/1.1 302 Found\r\nLocation: /echo/\xc3\xa9\r\n\r\n",
     b"/303": b"HTTP/1.1 303 See Other\r\nLocation: /echo\r\n\r\n",
     b"/307": b"HTTP/1.1 307 Moved\r\nLocation: /echo\r\n\r\n",
+    b"/to-blank": b"HTTP/1.1 302 Found\r\nLocation: /echo \t\r\n\r\n",
+    b"/to-empty-query": b"HTTP/1.1 302 Found\r\nLocation: /echo?#x\r\n\r\n",
+    b"/drop-query?q=1": b"HTTP/1.1 302 Found\r\nLocation: ?\r\n\r\n",
+    b"/drop-query?": b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\ndropped",
+    b"/length-negative": b"HTTP/1.1 200 OK\r\nContent-Length: -5\r\n\r\nabc",
+    b"/length-text": b"HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\nabc",
+    b"/length-underscore": b"HTTP/1.1 200 OK\r\nContent-Length: 0_3\r\n\r\nabc",
+    b"/length-twice": b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 3"
+    b"\r\n\r\nabc",
+    b"/length-blank": b"HTTP/1.1 200 OK\r\nContent-Length: 3 \r\n\r\nabc",
+    b"/chunked-blank": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked \r\n"
+    b"\r\n3\r\nabc\r\n0\r\n\r\n",
+    b"/chunked-last": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, Chunked"
+    + _ONE_CHUNK,
+    b"/chunked-last-line": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n"
+    b"Transfer-Encoding: chunked" + _ONE_CHUNK,
+    b"/chunked-first": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+    b"Transfer-Encoding: gzip\r\n\r\nabc",
+    b"/chunked-length": b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n"
+    b"Transfer-Encoding: gzip, chunked" + _ONE_CHUNK,
+    b"/chunked-empty-line": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+    b"Transfer-Encoding:" + _ONE_CHUNK,
+    b"/chunked-204": b"HTTP/1.1 204 None\r\nTransfer-Encoding: chunked \r\n\r\n",
+    b"/chunked-304": b"HTTP/1.1 304 Same\r\nTransfer-Encoding: chunked\r\n\r\n",
+    b"/chunked-101": b"HTTP/1.1 101 Up\r\nTransfer-Encoding: gzip, chunked"
+    + _ONE_CHUNK,
+    b"/blank-value": b"HTTP/1.1 200 OK\r\nX-A: a b \t\r\nX-B:\r\n"
+    b"Content-Length: 0\r\n\r\n",
+    b"/folded-value": b"HTTP/1.1 200 OK\r\nX-A: a \r\n  b\r\n\tc\r\n"
+    b"Content-Length: 0\r\n\r\n",
+    b"/bare-lf": b"HTTP/1.1 200 OK\nX-A: a\nContent-Length: 0\n\n",
+    b"/multipart": b"HTTP/1.1 200 OK\r\nContent-Type: multipart/mixed\r\n"
+    b"Content-Length: 3\r\n\r\nabc",
+    b"/line-without-colon": b"HTTP/1.1 200 OK\r\nbroken line" + _LONGER,
+    b"/line-without-name": b"HTTP/1.1 200 OK\r\n: a" + _LONGER,
+    b"/line-blank-before-colon": b"HTTP/1.1 200 OK\r\nX-A : a" + _LONGER,
+    b"/line-bare-cr": b"HTTP/1.1 200 OK\r\nX-A: a\rb" + _LONGER,
+    b"/line-control": b"HTTP/1.1 200 OK\r\nX-A: a\0b" + _LONGER,
+    b"/line-indented": b"HTTP/1.1 200 OK\r\n X-A: a" + _LONGER,
+    b"/line-status": b"HTTP/1.1 200 OK\rX-A: a" + _LONGER,
+    b"/line-interim": b"HTTP/1.1 103 Early Hints\r\nbroken line\r\n\r\n" + _FINAL,
+    b"/reason-control": b"HTTP/1.1 200 O\0\x1b\x7fK\r\nContent-Length: 3\r\n\r\nabc",
+    b"/cut-head": b"HTTP/1.1 200 OK\r\nX-A: a\r\n",
+    b"/cut-line": b"HTTP/1.1 200 OK\r\nContent-Length: 0",
 }
 
 
@@ -1026,7 +1078,7 @@ def _raw_http_server():
         shown = [
             line
             for line in lines
-            if line.lower().startswith((b"content-", b"host: x", b"x-"))
+            if line.lower().startswith((b"content-", b"cookie", b"host: x", b"x-"))
         ]
         shown.sort(key=lambda line: line.split(b":")[0].lower())
         echo = b" | ".join([request_line[:-9], *shown, body])
@@ -1069,6 +1121,9 @@ def _http_request_call(method: str, path: str, headers: str = "[]", body: str = 
     )
 
 
+_BAD_LENGTH = "ERR http_fetch: invalid HTTP response: bad Content-Length header"
+_BAD_LINE = "ERR http_fetch: invalid HTTP response: malformed header line"
+_CUT_HEAD = "ERR http_fetch: invalid HTTP response: incomplete headers"
 _TWICE = '[("X-A", "1"), ("Content-Type", "t"), ("X-A", "2")]'
 
 # (call, the line every backend prints); an "ERR" line's text is the Python
@@ -1088,9 +1143,33 @@ _HTTP_CLIENT_CASES = [
         _http_request_call("GET", "/short"),
         "ERR http_request: incomplete response body",
     ),
+    ('http_fetch("{base}/length-negative")', _BAD_LENGTH),
+    ('http_fetch("{base}/length-text")', _BAD_LENGTH),
+    ('http_fetch("{base}/length-underscore")', _BAD_LENGTH),
+    ('http_fetch("{base}/length-twice")', _BAD_LENGTH),
+    ('http_fetch("{base}/length-blank")', "OK abc"),
+    ('http_fetch("{base}/chunked-blank")', "OK abc"),
+    ('http_fetch("{base}/chunked-last")', "OK abc"),
+    ('http_fetch("{base}/chunked-last-line")', "OK abc"),
+    ('http_fetch("{base}/chunked-first")', "OK abc"),
+    (_http_request_call("GET", "/chunked-204"), "OK 204 "),
+    (_http_request_call("GET", "/chunked-304"), "OK 304 "),
+    (_http_request_call("GET", "/chunked-101"), "OK 101 "),
     ('http_fetch("{base}/close")', "OK until close"),
     ('http_fetch("{base}/bom")', "OK \ufeffhi"),
     (_http_request_call("GET", "/upgrade"), "OK 101 "),
+    ('http_fetch("{base}/multipart")', "OK abc"),
+    ('http_fetch("{base}/line-without-colon")', _BAD_LINE),
+    ('http_fetch("{base}/line-without-name")', _BAD_LINE),
+    ('http_fetch("{base}/line-blank-before-colon")', _BAD_LINE),
+    ('http_fetch("{base}/line-bare-cr")', _BAD_LINE),
+    ('http_fetch("{base}/line-control")', _BAD_LINE),
+    ('http_fetch("{base}/line-indented")', _BAD_LINE),
+    ('http_fetch("{base}/line-status")', _BAD_LINE),
+    ('http_fetch("{base}/line-interim")', _BAD_LINE),
+    ('http_fetch("{base}/reason-control")', "OK abc"),
+    ('http_fetch("{base}/cut-head")', _CUT_HEAD),
+    ('http_fetch("{base}/cut-line")', _CUT_HEAD),
     # Interim responses.
     ('http_fetch("{base}/103")', "OK final"),
     ('http_post("{base}/103", "b")', "OK final"),
@@ -1112,6 +1191,9 @@ _HTTP_CLIENT_CASES = [
     ),
     ('http_fetch("{base}/no-location")', "OK body"),
     ('http_fetch("{base}/to-utf8")', "OK GET /echo/%C3%A9 | "),
+    ('http_fetch("{base}/to-blank")', "OK GET /echo | "),
+    ('http_fetch("{base}/to-empty-query")', "OK GET /echo? | "),
+    ('http_fetch("{base}/drop-query?q=1")', "OK dropped"),
     (
         _http_request_call("POST", "/303", _TWICE, "b"),
         "OK 200 GET /echo | X-A: 1 | X-A: 2 | ",
@@ -1125,6 +1207,8 @@ _HTTP_CLIENT_CASES = [
     ('http_fetch("{base}/a\\rb#c")', "OK GET /ab | "),
     ('http_fetch("{base}/a/../b/./%2e%2E/c/..")', "OK GET / | "),
     ('http_fetch("{base}?q=%41")', "OK GET /?q=%41 | "),
+    ('http_fetch("{base}/a?#b")', "OK GET /a? | "),
+    ('http_fetch("{base}/a#b?")', "OK GET /a | "),
     (
         'http_fetch("http://127.0.0.1:{wrapped}/")',
         "ERR http_fetch: invalid port in URL",
@@ -1146,6 +1230,14 @@ _HTTP_CLIENT_CASES = [
     (
         _http_request_call("patch", "/e", '[("Host", "x.test")]', "é"),
         "OK 200 PATCH /e | Content-Length: 2 | Host: x.test | é",
+    ),
+    (
+        _http_request_call("GET", "/e", '[("Cookie", "a=b"), ("Cookie", "c=d")]'),
+        "OK 200 GET /e | Cookie: a=b | Cookie: c=d | ",
+    ),
+    (
+        _http_request_call("GET", "/e", '[("Host", "x.a"), ("host", "x.b")]'),
+        "OK 200 GET /e | Host: x.a | host: x.b | ",
     ),
     # Header values are Latin-1, whatever the body: these two characters are
     # the UTF-8 bytes of the echoed "é".
@@ -1209,20 +1301,15 @@ def _run_http_client_lane(lane: str, directory) -> list[str]:
     return output.splitlines()
 
 
-@pytest.mark.parametrize(
-    "lane",
-    [
-        "isolated",
-        "unsafe",
-        "python",
-        pytest.param(
-            "node",
-            marks=pytest.mark.skipif(
-                shutil.which("node") is None, reason="Node.js not available"
-            ),
-        ),
-    ],
+_NODE_LANE = pytest.param(
+    "node",
+    marks=pytest.mark.skipif(
+        shutil.which("node") is None, reason="Node.js not available"
+    ),
 )
+
+
+@pytest.mark.parametrize("lane", ["isolated", "unsafe", "python", _NODE_LANE])
 def test_http_client_results_agree_on_every_backend(tmp_path, lane):
     with _raw_http_server() as port:
         lines = []
@@ -1251,6 +1338,65 @@ def test_http_client_results_agree_on_every_backend(tmp_path, lane):
         actual = ["ERR" if line.startswith("ERR ") else line for line in actual]
         expected = ["ERR" if line.startswith("ERR ") else line for line in expected]
     assert actual == expected
+
+
+@pytest.mark.parametrize("lane", ["isolated", "unsafe", "python", _NODE_LANE])
+def test_response_header_values_have_no_surrounding_blanks(tmp_path, lane):
+    with _raw_http_server() as port:
+        calls = "".join(
+            f"""    match {_http_request_call("GET", path)} with
+        | Ok(response) -> print(response.headers)
+        | Err(error) -> print("ERR")
+    end match
+""".replace("{base}", f"http://127.0.0.1:{port}")
+            for path in ("/blank-value", "/folded-value", "/bare-lf")
+        )
+        source = f"func main() -> Unit\n{calls}end func\n"
+        (tmp_path / "c.geno").write_text(source, encoding="utf-8")
+        blank, folded, bare_lf = _run_http_client_lane(lane, tmp_path)
+    assert blank == '[("X-A", "a b"), ("X-B", ""), ("Content-Length", "0")]'
+    # Node's parser refuses a folded value and a bare line feed.
+    if lane == "node":
+        assert (folded, bare_lf) == ("ERR", "ERR")
+    else:
+        assert folded == '[("X-A", "a b c"), ("Content-Length", "0")]'
+        assert bare_lf == '[("X-A", "a"), ("Content-Length", "0")]'
+
+
+@pytest.mark.parametrize("lane", ["unsafe", "python"])
+@pytest.mark.parametrize("path", ["/chunked-length", "/chunked-empty-line"])
+def test_chunks_that_node_refuses_are_decoded(tmp_path, lane, path):
+    """A Content-Length or an empty Transfer-Encoding does not frame the body."""
+    with _raw_http_server() as port:
+        source = f"""func main() -> Unit
+    print(http_fetch("http://127.0.0.1:{port}{path}"))
+end func
+"""
+        (tmp_path / "c.geno").write_text(source, encoding="utf-8")
+        assert _run_http_client_lane(lane, tmp_path) == ['Ok(value: "abc")']
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not available")
+@pytest.mark.parametrize("builtin", ["http_fetch", "http_fetch_bytes"])
+def test_a_node_request_that_times_out_says_so(tmp_path, builtin):
+    """Not that Geno's own child process was stopped."""
+    with socket.create_server(("127.0.0.1", 0)) as silent:
+        url = f"http://127.0.0.1:{silent.getsockname()[1]}/"
+        source = f'func main() -> Unit\n    print({builtin}("{url}"))\nend func\n'
+        code = compile_to_js(source)
+        assert "timeout: 30000," in code
+        program = tmp_path / "app.js"
+        program.write_text(
+            code.replace("timeout: 30000,", "timeout: 1000,"), encoding="utf-8"
+        )
+        result = subprocess.run(
+            ["node", str(program), "--cap", "http,print"],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "GENO_HTTP_ALLOW_PRIVATE": "1"},
+            timeout=60,
+        )
+    assert result.stdout == 'Err(error: "timed out")\n', result.stderr
 
 
 @pytest.mark.parametrize("lane", ["interpreter", "compiled"])
@@ -1301,41 +1447,64 @@ end func
 """
 
 
-@pytest.mark.parametrize("lane", ["unsafe", "python"])
-def test_http_listen_serves_every_method_and_survives_handler_limits(tmp_path, lane):
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    (tmp_path / "s.geno").write_text(_SERVE_PROGRAM.replace("PORT", str(port)))
-    geno = [sys.executable, "-m", "geno"]
-    caps = ["--cap", "serve,http,print"]
-    if lane == "unsafe":
-        command = [*geno, "run", "--unsafe", *caps, "s.geno"]
-    else:
-        subprocess.run(
-            [*geno, "compile", "--target", "python", "-o", "s.py", "s.geno"],
-            cwd=tmp_path,
-            check=True,
-            capture_output=True,
-            timeout=60,
-        )
-        command = [sys.executable, "s.py", *caps]
+class _Listening(NamedTuple):
+    """A program that is serving, and what it printed so far."""
 
-    def exchange(method: str, path: str) -> tuple[int, bytes]:
-        """Return the status and every byte after the head of the response."""
-        with socket.create_connection(("127.0.0.1", port), timeout=60) as conn:
-            conn.sendall(
-                f"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode()
-            )
+    port: int
+    process: subprocess.Popen
+    stdout: Path
+    stderr: Path
+
+    def send(self, request: bytes) -> bytes:
+        """The whole answer to the raw *request*."""
+        with socket.create_connection(("127.0.0.1", self.port), timeout=60) as conn:
+            conn.sendall(request)
             response = b""
             while chunk := conn.recv(65_536):
                 response += chunk
+        return response
+
+    def exchange(self, method: str, path: str) -> tuple[int, bytes]:
+        """Return the status and every byte after the head of the response."""
+        response = self.send(
+            f"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n\r\n".encode()
+        )
         head, _, rest = response.partition(b"\r\n\r\n")
         assert b"Content-Length: " in head, (method, path, response)
         return int(head.split()[1]), rest
 
-    with (tmp_path / "log").open("wb") as log:
-        server = subprocess.Popen(command, cwd=tmp_path, stdout=log, stderr=log)
+
+def _serve_command(directory: Path, lane: str, source: str) -> list[str]:
+    """The command that runs the server *source* on *lane* in *directory*."""
+    (directory / "s.geno").write_text(source)
+    geno = [sys.executable, "-m", "geno"]
+    caps = ["--cap", "serve,http,print,fs"]
+    if lane == "unsafe":
+        return [*geno, "run", "--unsafe", *caps, "s.geno"]
+    subprocess.run(
+        [*geno, "compile", "--target", "python", "-o", "s.py", "s.geno"],
+        cwd=directory,
+        check=True,
+        capture_output=True,
+        timeout=60,
+    )
+    return [sys.executable, "s.py", *caps]
+
+
+@contextmanager
+def _listening(directory, lane: str, source: str, **env: str):
+    """Serve the program *source*, which listens on ``PORT``, in its own process."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    command = _serve_command(directory, lane, source.replace("PORT", str(port)))
+    environment = {**os.environ, **env}
+    environment.pop("PYTHONUNBUFFERED", None)
+    out, err = directory / "out", directory / "err"
+    with out.open("wb") as stdout, err.open("wb") as stderr:
+        server = subprocess.Popen(
+            command, cwd=directory, stdout=stdout, stderr=stderr, env=environment
+        )
         try:
             deadline = time.monotonic() + 60
             while server.poll() is None and time.monotonic() < deadline:
@@ -1344,11 +1513,245 @@ def test_http_listen_serves_every_method_and_survives_handler_limits(tmp_path, l
                     break
                 except OSError:
                     time.sleep(0.05)
-            assert exchange("GET", "/deep") == (500, b"Internal Server Error")
-            assert exchange("GET", "/ok") == (200, b"fine")
-            assert exchange("HEAD", "/ok") == (201, b"")
-            assert exchange("HEAD", "/missing") == (404, b"")
-            assert exchange("PURGE", "/ok") == (200, b"PURGE")
+            yield _Listening(port, server, out, err)
         finally:
             server.kill()
             server.wait(timeout=10)
+
+
+@pytest.mark.parametrize("lane", ["unsafe", "python"])
+def test_http_listen_serves_every_method_and_survives_handler_limits(tmp_path, lane):
+    with _listening(tmp_path, lane, _SERVE_PROGRAM) as server:
+        assert server.exchange("GET", "/deep") == (500, b"Internal Server Error")
+        assert server.exchange("GET", "/ok") == (200, b"fine")
+        assert server.exchange("HEAD", "/ok") == (201, b"")
+        assert server.exchange("HEAD", "/missing") == (404, b"")
+        assert server.exchange("PURGE", "/ok") == (200, b"PURGE")
+
+
+_EFFECTFUL_HANDLERS = """
+@untested("handler")
+func read_file(req: HttpRequest) -> HttpResponse
+  print("read " + req.path)
+  return http_respond(status: 200, headers: [], body: fs_read_text("data.txt").unwrap_or("none"))
+end func
+
+@untested("server")
+func main() -> Unit with http, io, fs, mutation
+  var hits: MutableMap[String, Int] = mutable_map_new()
+  http_route(method: "GET", path: "/file", handler: read_file)
+  http_route(method: "GET", path: "/count", handler: fn(req: HttpRequest) do
+    hits[req.path] = hits.get(req.path).unwrap_or(0) + 1
+    return http_respond(status: 200, headers: [], body: to_string(hits.length() + hits.get(req.path).unwrap_or(0)))
+  end fn)
+  http_listen(PORT)
+end func
+"""
+
+
+@pytest.mark.parametrize("lane", ["unsafe", "python"])
+def test_http_handlers_may_print_read_files_and_keep_state(tmp_path, lane):
+    (tmp_path / "data.txt").write_text("from disk")
+    with _listening(tmp_path, lane, _EFFECTFUL_HANDLERS) as server:
+        assert server.exchange("GET", "/file") == (200, b"from disk")
+        assert server.exchange("GET", "/count") == (200, b"2")
+        assert server.exchange("GET", "/count") == (200, b"3")
+
+
+_FAILING_HANDLER = """@untested("handler")
+func boom(req: HttpRequest) -> HttpResponse
+  let n = req.path.length() - 5
+  return http_respond(status: 200 / n, headers: [], body: "x")
+end func
+
+@untested("server")
+func main() -> Unit
+  http_route(method: "GET", path: "/boom", handler: boom)
+  http_listen(PORT)
+end func
+"""
+
+
+@pytest.mark.parametrize("switch", ["", "host"])
+@pytest.mark.parametrize("lane", ["unsafe", "python"])
+def test_a_failing_handler_is_logged_as_a_geno_report(tmp_path, lane, switch):
+    """The host traceback needs the documented GENO_TRACEBACK=host (0018)."""
+    with _listening(tmp_path, lane, _FAILING_HANDLER, GENO_TRACEBACK=switch) as server:
+        # The query is the client's text, here with a terminal control sequence.
+        assert server.exchange("GET", "/boom?\x1b[2J")[0] == 500
+        assert server.exchange("GET", "/boom") == (500, b"Internal Server Error")
+        log = server.stderr.read_text(encoding="utf-8")
+
+    assert "\x1b" not in log
+    log = log[log.rindex("Unhandled error") :]
+    report, header, host = log.partition("Host traceback (GENO_TRACEBACK=host):\n")
+    lines = report.splitlines()
+    assert lines[:2] == [
+        "Unhandled error in serve handler for GET /boom",
+        "Stack trace (most recent call last):",
+    ]
+    assert re.fullmatch(r"  (.*/)?s\.geno:4:31 in boom", lines[3 - (lane == "python")])
+    assert lines[-1].startswith("Runtime Error: Division by zero")
+    assert "Traceback" not in report
+    if switch:
+        assert header and host.startswith("Traceback (most recent call last):\n")
+    else:
+        assert not header
+
+
+@pytest.mark.parametrize("lane", ["unsafe", "python"])
+def test_a_request_line_without_a_version_is_a_bad_request(tmp_path, lane):
+    with _listening(tmp_path, lane, _SERVE_PROGRAM) as server:
+        host = f"Host: 127.0.0.1:{server.port}\r\n\r\n".encode()
+        response = server.send(b"GET /ok\r\n" + host)
+        assert response.startswith(b"HTTP/1.0 400 Bad Request\r\n"), response
+        assert response.endswith(b"\r\n\r\nRequest line has no HTTP version")
+        assert server.exchange("GET", "/ok") == (200, b"fine")
+        assert server.stderr.read_bytes() == b""
+
+
+@pytest.mark.parametrize("lane", ["unsafe", "python"])
+def test_a_client_that_goes_away_is_not_logged(tmp_path, lane):
+    """Each reset connection logged some 30 lines of Python traceback."""
+    with _listening(tmp_path, lane, _SERVE_PROGRAM) as server:
+        for request in (b"", b"GET /ok", b"GET /ok HTTP/1.1\r\n"):
+            with socket.create_connection(("127.0.0.1", server.port)) as conn:
+                conn.sendall(request)
+                # Closing with a linger time of zero sends a reset.
+                conn.setsockopt(
+                    socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+                )
+        assert server.exchange("GET", "/ok") == (200, b"fine")
+        assert server.stderr.read_bytes() == b""
+
+
+def _wait_for_output(path: Path, expected: bytes) -> bytes:
+    """What *path* holds once it holds *expected*, or after ten seconds."""
+    deadline = time.monotonic() + 10
+    while (content := path.read_bytes()) != expected and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return content
+
+
+@pytest.mark.parametrize("lane", ["unsafe", "python"])
+def test_a_server_writes_its_output_while_it_runs(tmp_path, lane):
+    """Not only at exit: a log file would stay empty, and a signal loses it."""
+    source = """@untested("server")
+func main() -> Unit
+  print("starting")
+  http_listen(PORT)
+end func
+"""
+    with _listening(tmp_path, lane, source) as server:
+        banner = f"starting\nListening on http://127.0.0.1:{server.port}\n".encode()
+        assert _wait_for_output(server.stdout, banner) == banner
+
+
+_PRINTING_HANDLERS = """@untested("handler")
+func log(req: HttpRequest) -> HttpResponse
+  print("request " + req.path)
+  let n = 4 - req.path.length()
+  return http_respond(status: 200 / n, headers: [], body: "x")
+end func
+
+@untested("server")
+func main() -> Unit
+  http_route(method: "GET", path: "/ok", handler: log)
+  http_route(method: "GET", path: "/bad", handler: log)
+  http_listen(PORT)
+end func
+"""
+
+
+@pytest.mark.parametrize("lane", ["unsafe", "python"])
+def test_what_a_handler_prints_is_written_before_its_response(tmp_path, lane):
+    with _listening(tmp_path, lane, _PRINTING_HANDLERS) as server:
+        expected = f"Listening on http://127.0.0.1:{server.port}\n".encode()
+        for path, status in (("/ok", 200), ("/bad", 500)):
+            assert server.exchange("GET", path)[0] == status
+            expected += f"request {path}\n".encode()
+            assert server.stdout.read_bytes() == expected
+
+
+@pytest.mark.parametrize("lane", ["unsafe", "python"])
+def test_port_zero_announces_the_port_it_got(tmp_path, lane):
+    source = "func main() -> Unit\n    http_listen(0)\nend func\n"
+    server = subprocess.Popen(
+        _serve_command(tmp_path, lane, source),
+        cwd=tmp_path,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert server.stdout is not None
+        banner = server.stdout.readline()
+        assert banner.startswith("Listening on http://127.0.0.1:")
+        port = int(banner.rpartition(":")[2])
+        socket.create_connection(("127.0.0.1", port), timeout=30).close()
+    finally:
+        server.kill()
+        server.communicate(timeout=30)
+
+
+@pytest.mark.parametrize("port", [-1, 65536])
+@pytest.mark.parametrize("lane", ["unsafe", "python"])
+def test_an_impossible_port_is_a_geno_error(tmp_path, lane, port):
+    source = f"func main() -> Unit\n    http_listen({port})\nend func\n"
+    result = subprocess.run(
+        _serve_command(tmp_path, lane, source),
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 1
+    assert result.stderr.endswith(
+        "\nRuntime Error: http_listen: port must be between 0 and 65535\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "wait",
+    [
+        "sleep_ms(60000)",
+        'match http_fetch("http://127.0.0.1:PORT/") with\n'
+        "        | _ -> ()\n"
+        "    end match",
+        'match spawn("PYTHON", ["-c", "import time; time.sleep(60)"]) with\n'
+        "        | _ -> ()\n"
+        "    end match",
+        "match stdin_read_all() with\n        | _ -> ()\n    end match",
+        "match stdin_each_line(fn(line: String) -> Ok(true)) with\n"
+        "        | _ -> ()\n"
+        "    end match",
+    ],
+    ids=["sleep", "http", "process", "stdin", "stdin-lines"],
+)
+def test_compiled_python_writes_its_output_before_it_waits(tmp_path, wait):
+    out = tmp_path / "out"
+    with socket.create_server(("127.0.0.1", 0)) as silent, out.open("wb") as stdout:
+        wait = wait.replace("PORT", str(silent.getsockname()[1]))
+        source = f"""func main() -> Unit
+    print("before")
+    {wait.replace("PYTHON", Path(sys.executable).as_posix())}
+end func
+"""
+        program = tmp_path / "app.py"
+        program.write_text(compile_to_python(source), encoding="utf-8")
+        env = {**os.environ, "GENO_HTTP_ALLOW_PRIVATE": "1"}
+        env.pop("PYTHONUNBUFFERED", None)
+        caps = "print,clock,http,process,stdin"
+        process = subprocess.Popen(
+            [sys.executable, str(program), "--cap", caps],
+            stdin=subprocess.PIPE,
+            stdout=stdout,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        try:
+            assert _wait_for_output(out, b"before\n") == b"before\n"
+            assert process.poll() is None, process.communicate()[1]
+        finally:
+            process.kill()
+            process.communicate()

@@ -56,9 +56,18 @@ and repeat the last three commands. See [Common Pitfalls](../reference/common-pi
 for the named-argument and example rules.
 
 `geno run` invokes `main` in the entry module. The manifest's `entrypoint`
-selects a module. Selecting another function such as `cli_main` is tracked in
-[#80](https://github.com/davidiach/geno-lang/issues/80). A returned `String` is
-displayed and exits 0. A returned `Int` sets the exit status modulo 256.
+selects a module. Without it, the entry module is the only module of the
+project that defines `main`, or the `init`, `update` and `render` of a browser
+app, or `Main` when several do and it is one of them. In a project with targets
+that do not include `browser`, only `main` counts. Every command uses the same
+rule. A `main` with parameters is an ordinary function in a module that
+another one of the project imports. If a module other than a test module, which
+has `test` blocks and no `export`, imports the only module with a `main`, the
+project is a library and that `main` does not run, unless its module is `Main`.
+Selecting another function such as `cli_main` is tracked in
+[#80](https://github.com/davidiach/geno-lang/issues/80).
+A returned `String` is displayed and exits 0. A returned `Int` sets the exit
+status modulo 256.
 
 If you add `cli_args()`, use `geno run Main.geno --cap env -- input.csv`.
 This grants exactly `env` inside the process sandbox. Include `print` in
@@ -99,13 +108,14 @@ Check a file for type errors without running it:
 ```bash
 geno check hello.geno
 # Type check passed: hello.geno
-#   2 definitions
+#   2 definitions, 1 module
 ```
 
 When an error has an unambiguous correction, such as a misspelled name, the
 message says so (`fix: Change 'lenght' to 'length'`). `geno check --fix
-hello.geno` applies every such fix and then checks again; editors offer them
-as quick fixes.
+hello.geno` applies every such fix and then checks again. Given a directory, it
+fixes the files of that project, but not those of installed packages. Editors
+offer the fixes as quick fixes.
 
 ## Formatting
 
@@ -116,6 +126,9 @@ geno fmt .            # rewrite files in place
 geno fmt --check .    # exit 1 if any file would change (for CI)
 geno fmt --diff .     # show the changes without writing them
 ```
+
+Installed packages in `geno_modules/` are left as they are, unless the path is
+inside that directory.
 
 The layout is four-space indentation per block, with:
 
@@ -188,6 +201,9 @@ Returning the integer 42 instead would exit 42 without displaying it. See
 [Entrypoint results and imports](../reference/runtime-semantics.md#entrypoint-results-and-imports).
 
 Import resolution looks for `ModuleName.geno` in the same directory as the importing file.
+A command given the project's directory, such as `geno run .`, takes only the
+modules that `files` in `geno.toml` lists, or every `.geno` file next to
+`geno.toml` when it has no `files`.
 
 ## Capabilities
 

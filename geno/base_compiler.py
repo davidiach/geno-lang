@@ -45,6 +45,7 @@ from .ast_nodes import (
     Parameter,
     Pattern,
     PatternDestructureStatement,
+    PipelineStage,
     Program,
     RestPattern,
     ReturnStatement,
@@ -73,6 +74,7 @@ from .copy_elision import CopyElisionPlan
 from .entrypoint import _awaits_directly
 from .host_names import HOST_NAME_SUFFIX, geno_runtime_names
 from .parser_patterns import pattern_bound_names
+from .project_graph import module_display_name
 from .tokens import SourceLocation
 from .types import TupleType, UserType
 
@@ -124,13 +126,15 @@ _BUILTIN_VARIANTS: list[TypeVariant] = [
 
 
 def top_level_runtime_shadows(program: Program) -> frozenset[str]:
-    """Geno runtime names a program defines as top-level functions or constants."""
-    return frozenset(
-        defn.name
-        for defn in program.definitions
-        if isinstance(defn, (FunctionDef, ModuleConstant))
-        and defn.name in geno_runtime_names()
-    )
+    """Geno runtime names a program gives a function, a constant, or the
+    dispatcher of the trait methods it implements."""
+    names: set[str] = set()
+    for defn in program.definitions:
+        if isinstance(defn, (FunctionDef, ModuleConstant)):
+            names.add(defn.name)
+        elif isinstance(defn, ImplDef):
+            names.update(method.name for method in defn.methods)
+    return geno_runtime_names() & names
 
 
 # The functions a compiled project's own code calls in the entry module.
@@ -139,6 +143,33 @@ _HOST_ENTRY_NAMES = frozenset({"main", "init", "update", "render"})
 # The array compiled output registers its examples and test blocks in, when it
 # is built for `geno test --backend python|js` (proposal 0024).
 TEST_REGISTRY_NAME = "_geno_tests"
+
+
+class BackendCompileError(Exception):
+    """A program one compiler backend cannot represent."""
+
+    def __init__(self, message: str, location: SourceLocation | None = None) -> None:
+        self.message = message
+        self.location = location
+        super().__init__(message if location is None else f"{location}: {message}")
+
+
+def unrepresentable_field(
+    error_type: type[BackendCompileError],
+    type_name: str,
+    variant: TypeVariant,
+    index: int,
+    problem: str,
+) -> BackendCompileError:
+    """The error for a record field a backend refuses, which says how to rename it."""
+    name = variant.fields[index][0]
+    message = f"Record field '{name}' of type '{type_name}' {problem}. Rename it"
+    if name not in variant.field_json_names:
+        message += (
+            f"; @json(name: \"{name}\") before the new name keeps '{name}' in JSON"
+        )
+    locations = variant._field_locations
+    return error_type(message, locations[index] if locations else variant.location)
 
 
 @dataclass(frozen=True)
@@ -212,6 +243,9 @@ class BaseCompiler(ABC):
         # JSON builtin, in which case each type definition registers its
         # constructors for `json_decode` to build values with.
         self._registers_json_constructors = False
+        # What the `_` of each pipeline stage call being compiled stands for,
+        # innermost last.
+        self._piped_values: list[str] = []
         self._test_module: str | None = None
         self._test_impl: tuple[str, str, str] | None = None
         # The function a trace table is being recorded for, and the names it
@@ -308,14 +342,23 @@ class BaseCompiler(ABC):
         for variant in _BUILTIN_VARIANTS:
             self._constructor_to_variant[variant.name] = variant
 
-    def _shadow_runtime_names(self, program: Program) -> None:
-        """Rename a program's top-level definitions of Geno runtime names.
+    def _shadow_runtime_names(
+        self, program: Program, imports: Mapping[str, Symbol] | None = None
+    ) -> None:
+        """Rename the runtime names *program* defines or imports.
 
-        A single-file program shares the runtime's global scope, so its own
-        ``max`` must not replace the runtime's (proposal 0011). Project
-        modules compile into their own scopes and need no renaming.
+        Its own ``max`` must not replace the runtime's (proposal 0011), nor
+        hide it from the code that still calls the builtin: an operator, or a
+        method call on a type the program's ``max`` does not accept.
         """
-        self._shadowed_runtime_names = top_level_runtime_shadows(program)
+        imported = {
+            name
+            for name, symbol in (imports or {}).items()
+            if isinstance(symbol.definition, FunctionDef)
+        }
+        self._shadowed_runtime_names = top_level_runtime_shadows(program) | (
+            geno_runtime_names() & imported
+        )
 
     def _reserve_user_temp_names(self, node: object) -> None:
         """Reserve identifiers that appear in the AST before generating temps."""
@@ -504,11 +547,12 @@ class BaseCompiler(ABC):
 
     def _validate_renamed_identifiers(
         self, program: Program, error_type: type[Exception]
-    ) -> None:
+    ) -> dict[str, str]:
         """Reject two source names that compile to one target name.
 
         A name renamed away from a host name (``len`` becomes ``len_g``, see
         host_names.py) must not meet a name the program spells that way.
+        Returns the source name of each target name.
         """
         names: set[str] = set()
         named_types = {
@@ -540,7 +584,7 @@ class BaseCompiler(ABC):
                 continue
             if vtype in named_types:
                 vname = value.name
-                if vname:
+                if vname and not (vtype is Identifier and value._builtin_callee):
                     names.add(vname)
                 if (
                     vtype is Identifier
@@ -552,6 +596,8 @@ class BaseCompiler(ABC):
                 names.add(value.variable)
             elif vtype is TupleDestructureStatement:
                 names.update(value.names)
+            elif vtype is ConstructorCall or vtype is ConstructorPattern:
+                names.add(value.constructor)
             field_names = get_fields(vtype)
             if field_names:
                 for fname in field_names:
@@ -569,6 +615,7 @@ class BaseCompiler(ABC):
                     f"'{renamed}' and '{spelled}' would both compile to "
                     f"'{emitted}'; rename one of them"
                 )
+        return sources
 
     def _validate_reserved_local_names(
         self,
@@ -740,14 +787,22 @@ class BaseCompiler(ABC):
             for local, module in names.namespaces.items()
             if module in module_bindings
         }
-        imported = self._members_with_copies(names.imports)
+        self._shadow_runtime_names(program, names.imports)
+        sources = self._validate_renamed_identifiers(program, error_type)
+        # An import can share its target name with another name (`max_g` with a
+        # `max` defined here) only if the module never spells one of the two.
+        # That one stays unbound.
+        imported = {
+            name: member
+            for name, member in self._members_with_copies(names.imports).items()
+            if sources.setdefault(self._mangle_name(name), name) == name
+        }
         self._validate_reserved_local_names(
             program,
             self._active_module_bindings.keys(),
             error_type,
             imported_names=imported.keys(),
         )
-        self._validate_renamed_identifiers(program, error_type)
 
         self._module_param_names = {
             local: self._function_param_names(self._module_names[module].exports)
@@ -828,6 +883,8 @@ class BaseCompiler(ABC):
             return None
 
         if func_name is not None:
+            if cast(Identifier, expr.function)._builtin_callee:
+                return builtin_param_name_lists()[func_name]
             trait_name = cast(Identifier, expr.function)._trait
             if trait_name is not None:
                 return self._trait_param_names(trait_name, func_name)
@@ -1049,6 +1106,14 @@ class BaseCompiler(ABC):
     def _compile_call_argument(self, value: Expression) -> str:
         """Compile one argument, preserving the value read at the call site."""
         return self._snapshot_call_value(self._compile_expr(value), value)
+
+    def _compile_stage_call(self, call: FunctionCall, piped: str) -> str:
+        """Compile the *call* a pipeline stage means; *piped* names its `_`."""
+        self._piped_values.append(piped)
+        try:
+            return self._compile_expr(call)
+        finally:
+            self._piped_values.pop()
 
     def _snapshot_call_value(self, value: str, expr: Expression | None) -> str:
         # Field writes already unshare each descendant in the write path.
@@ -1503,6 +1568,8 @@ class BaseCompiler(ABC):
                     return True
                 stack.append(node.function)
                 stack.extend(argument.value for argument in node.arguments)
+            elif ntype is PipelineStage and node._call is not None:
+                stack.append(node._call)
             elif (
                 ntype is FunctionDef
                 and node._extern_shapes is not None
@@ -1666,7 +1733,7 @@ class BaseCompiler(ABC):
         if self._display_name_override is not None:
             return self._display_name_override
         if self._display_module is not None:
-            return f"{self._display_module}.{defn.name}"
+            return f"{module_display_name(self._display_module)}.{defn.name}"
         return defn.name
 
     @contextmanager
@@ -1698,7 +1765,14 @@ class BaseCompiler(ABC):
         target = self._active_module_bindings.get(name)
         if target is not None:
             return target
-        target = self._mangle_name(name)
+        return self._module_level_name(name, self._mangle_name(name))
+
+    def _builtin_reference(self, name: str) -> str:
+        """The host name that reads builtin *name* here, also in a program with
+        a function of that name (see ``_shadow_runtime_names``)."""
+        return self._module_level_name(name, self._target_name(name))
+
+    def _module_level_name(self, name: str, target: str) -> str:
         if name not in self._bound_names():
             return target
         alias = self._global_aliases.get(target)
@@ -1710,6 +1784,8 @@ class BaseCompiler(ABC):
         """The host name of a function the typechecker chose, or ``None``."""
         if callee._trait is not None:
             return self._trait_method_reference(callee._trait, callee.name)
+        if callee._builtin_callee:
+            return self._builtin_reference(callee.name)
         if callee._global_callee:
             return self._global_reference(callee.name)
         return None

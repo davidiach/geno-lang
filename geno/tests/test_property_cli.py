@@ -746,12 +746,13 @@ class TestWatch:
             raise KeyboardInterrupt
 
         monkeypatch.setattr(time, "sleep", stop)
-        _run_tests_watch(
-            str(path),
-            properties=_property_config(
-                trials=None, seed=None, timeout=5.0, max_steps=1_000_000
-            ),
-        )
+        with pytest.raises(KeyboardInterrupt):
+            _run_tests_watch(
+                str(path),
+                properties=_property_config(
+                    trials=None, seed=None, timeout=5.0, max_steps=1_000_000
+                ),
+            )
 
         out = capsys.readouterr().out
         assert "Properties (seed 0, 100 trials per function)" in out

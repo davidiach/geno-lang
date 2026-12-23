@@ -56,6 +56,7 @@ from ._util import (
     _format_source_snippet,
     _print_error,
     _print_runtime_error,
+    end_without_stdout,
     format_unreadable_source,
     host_traceback_requested,
     report_deep_nesting_error,
@@ -87,10 +88,11 @@ def _write_program_output(text: str) -> None:
     try:
         sys.stdout.write(text)
         sys.stdout.flush()
-    except BrokenPipeError:
-        # The reader left (`geno run app | head`), which is not an error of the
-        # program's: end the command as `main` in __main__.py does.
-        sys.exit(1)
+    except OSError as exc:
+        # The reader left (`geno run app | head`) or the device is full, which
+        # is not an error of the program's: end the command as `main` in
+        # __main__.py does.
+        sys.exit(end_without_stdout(exc))
 
 
 def _select_run_mode(*, unsafe: bool, json_output: bool) -> RunMode:
@@ -786,7 +788,7 @@ def _format_process_frontend_error(
         # Backend rejections (reserved runtime names, unsupported constructs)
         # carry the only actionable text, so surface the same message the
         # `geno compile` path prints instead of the opaque frontend fallback.
-        return f"Compile Error: {error}"
+        return _format_error("Compile Error", error)
     if isinstance(error, SecurityViolation):
         return f"Security Error: {error}"
     if isinstance(error, RecursionError):
@@ -1177,7 +1179,8 @@ def run_file(
                 print(run_output, end="")
             status, display, main_error = _read_process_run_envelope(result)
             if main_error is not None:
-                sys.stdout.flush()
+                if sys.stdout is not None:  # Python's value for a closed stdout.
+                    sys.stdout.flush()
                 print(f"Error: {main_error}", file=sys.stderr)
             if display is not None:
                 print(f"=> {display}")

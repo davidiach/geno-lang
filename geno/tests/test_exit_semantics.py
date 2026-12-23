@@ -14,6 +14,10 @@ has a process status is compared against the others in ``conformance/v0.5``.
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import signal
+import socket
 import subprocess
 import sys
 import time
@@ -22,9 +26,11 @@ from pathlib import Path
 import pytest
 
 from geno.api import RunConfig, run
-from geno.compiler import compile_and_exec
+from geno.compiler import compile_and_exec, compile_to_python
 from geno.entrypoint import EntrypointResultKind
 from geno.exit_status import exit_status_for_int_result
+from geno.js_compiler import compile_to_js
+from geno.tests._script_runner import GENERATED_PROGRAM_TIMEOUT
 
 _MODE_ARGS = [
     pytest.param((), id="process"),
@@ -266,7 +272,7 @@ def test_an_unawaited_async_result_is_not_a_status(
     )
 
     assert result.returncode == 0, result.stderr
-    assert result.stdout.startswith("=> ")
+    assert result.stdout == "=> <async>\n"
 
 
 @pytest.mark.parametrize("mode_args", _MODE_ARGS)
@@ -365,8 +371,292 @@ def test_watch_reports_a_nonzero_status_and_keeps_watching(
     # sleeps and the poll below is the only caller.
     monkeypatch.setattr(time, "sleep", stop_after_the_first_run)
 
-    watch_command.watch_run(str(app), unsafe=True)
+    with pytest.raises(KeyboardInterrupt):  # `main` ends the process by SIGINT
+        watch_command.watch_run(str(app), unsafe=True)
 
     captured = capsys.readouterr().out
     assert "Process exited with status 7" in captured
     assert "Watch mode stopped." in captured
+
+
+# ---------------------------------------------------------------------------
+# Ctrl+C
+# ---------------------------------------------------------------------------
+
+_SPIN = """func spin(n: Int) -> Int
+    example 1 -> 1
+    var i = n
+    while true do
+        i = (i + 1) % 1000
+    end while
+    return i
+end func
+
+{prefix}func main() -> Unit
+    print("start")
+    print(spin(1))
+end func
+"""
+
+# Runs a host program and presses Ctrl+C, for this process alone, once a thread
+# is inside the function named by the first argument. Before Python 3.12 the
+# interpreter runs a program on a thread of its own, with a larger stack.
+_CTRL_C = """
+import os, signal, sys, threading, time
+
+def press(name):
+    while True:
+        for frame in sys._current_frames().values():
+            while frame is not None:
+                if frame.f_code.co_name == name:
+                    os.kill(os.getpid(), signal.SIGINT)
+                    return
+                frame = frame.f_back
+        time.sleep(0.01)
+
+threading.Thread(target=press, args=(sys.argv.pop(1),), daemon=True).start()
+from geno.__main__ import main
+raise SystemExit(main(sys.argv[1:]))
+"""
+
+
+def _assert_ended_by_ctrl_c(status: int, stderr: str) -> None:
+    assert stderr == ""
+    # Ended by the signal itself, which a shell reports as status 130.
+    assert status == (-signal.SIGINT if os.name == "posix" else 130)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
+@pytest.mark.parametrize(
+    ("command", "inside", "stdout"),
+    [
+        pytest.param(["run"], "_wait_for_worker_tree", "", id="run"),
+        pytest.param(["run", "--unsafe"], "_exec_while", "start\n", id="unsafe"),
+        pytest.param(
+            ["run", "--json", "--cap", "print", "--max-steps", "999999999"],
+            "_exec_while",
+            "",
+            id="json",
+        ),
+        pytest.param(["test"], "_exec_while", "", id="test"),
+        pytest.param(
+            ["test", "--backend", "python"], "_run_cases", "", id="test-python"
+        ),
+        pytest.param(["test", "--watch"], "_exec_while", None, id="test-watch"),
+        pytest.param(["watch"], "_wait_for_worker_tree", None, id="watch"),
+        pytest.param(["watch", "--unsafe"], "_exec_while", None, id="watch-unsafe"),
+    ],
+)
+def test_ctrl_c_ends_a_command_without_a_traceback(
+    tmp_path: Path, command: list[str], inside: str, stdout: str | None
+) -> None:
+    app = tmp_path / "App.geno"
+    app.write_text(_SPIN.format(prefix=""), encoding="utf-8")
+    if command[0] == "run":
+        command = [*command, "--no-check-examples"]
+    result = subprocess.run(
+        [sys.executable, "-c", _CTRL_C, inside, *command, str(app)],
+        capture_output=True,
+        text=True,
+        timeout=GENERATED_PROGRAM_TIMEOUT,
+    )
+    _assert_ended_by_ctrl_c(result.returncode, result.stderr)
+    if stdout is None:
+        assert result.stdout.endswith("\nWatch mode stopped.\n")
+    else:
+        assert result.stdout == stdout
+
+
+def test_a_second_ctrl_c_ends_a_command_as_the_first_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`npm run` passes Ctrl+C on to a command that the terminal interrupts too."""
+    from geno import __main__ as cli
+
+    presses = iter([True, True, False])
+
+    def press(*_args: object) -> int:
+        if next(presses):
+            raise KeyboardInterrupt
+        return 130
+
+    monkeypatch.setattr(cli, "dispatch_args", press)
+    monkeypatch.setattr(cli, "end_by_interrupt", press)
+    assert cli.main(["check", "App.geno"]) == 130
+
+
+def _compiled_command(tmp_path: Path, backend: str, source: str) -> list[str]:
+    """Compile *source* and return the command that runs it, output unbuffered."""
+    if backend == "python":
+        artifact = tmp_path / "app.py"
+        artifact.write_text(compile_to_python(source), encoding="utf-8")
+        return [sys.executable, "-u", str(artifact), "--cap", "print"]
+    if shutil.which("node") is None:
+        pytest.skip("Node.js not found")
+    artifact = tmp_path / "app.js"
+    artifact.write_text(compile_to_js(source), encoding="utf-8")
+    return ["node", str(artifact), "--cap", "print"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
+@pytest.mark.parametrize("prefix", ["", "async "], ids=["sync", "async"])
+@pytest.mark.parametrize("backend", ["python", "js"])
+def test_ctrl_c_ends_a_compiled_program_without_a_traceback(
+    tmp_path: Path, backend: str, prefix: str
+) -> None:
+    """An async ``main`` ends too: ``asyncio.run`` would only cancel its task."""
+    command = _compiled_command(tmp_path, backend, _SPIN.format(prefix=prefix))
+    process = subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    try:
+        assert process.stdout is not None
+        assert process.stdout.readline() == "start\n"
+        process.send_signal(signal.SIGINT)
+        _, stderr = process.communicate(timeout=GENERATED_PROGRAM_TIMEOUT)
+    finally:
+        process.kill()
+        process.wait()
+    _assert_ended_by_ctrl_c(process.returncode, stderr)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
+@pytest.mark.parametrize(
+    "program",
+    [
+        "from geno.__main__ import main; raise SystemExit(main(['serve', *argv]))",
+        "from geno.cli.serve import hosted_main; hosted_main()",
+    ],
+    ids=["geno-serve-command", "geno-serve-script"],
+)
+def test_ctrl_c_ends_the_hosted_server_after_its_shutdown(program: str) -> None:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = str(probe.getsockname()[1])
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            f"from sys import argv; argv = argv[1:]; {program}",
+            "--port",
+            port,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "GENO_SKIP_STARTUP_CHECKS": "1"},
+    )
+    try:
+        assert process.stderr is not None
+        while "Serving Geno runtime" not in process.stderr.readline():
+            assert process.poll() is None
+        process.send_signal(signal.SIGINT)
+        _, stderr = process.communicate(timeout=GENERATED_PROGRAM_TIMEOUT)
+    finally:
+        process.kill()
+        process.wait()
+    _assert_ended_by_ctrl_c(process.returncode, stderr)
+
+
+# ---------------------------------------------------------------------------
+# Output that cannot be written
+# ---------------------------------------------------------------------------
+
+_ENDLESS = """\
+{prefix}func main() -> Unit
+    var i = 0
+    while true do
+        print(i)
+        i += 1
+    end while
+end func
+"""
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX pipes")
+@pytest.mark.parametrize("prefix", ["", "async "], ids=["sync", "async"])
+@pytest.mark.parametrize("backend", ["python", "js"])
+def test_a_compiled_program_ends_quietly_when_its_reader_leaves(
+    tmp_path: Path, backend: str, prefix: str
+) -> None:
+    """``program | head -1`` ends, also for a program that never would."""
+    command = _compiled_command(tmp_path, backend, _ENDLESS.format(prefix=prefix))
+    process = subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    try:
+        assert process.stdout is not None
+        assert process.stdout.readline() == "0\n"
+        process.stdout.close()
+        assert process.wait(timeout=GENERATED_PROGRAM_TIMEOUT) == 1
+        assert process.stderr is not None
+        assert process.stderr.read() == ""
+    finally:
+        process.kill()
+        process.communicate()
+
+
+def _run_on_a_full_device(command: list[str]) -> subprocess.CompletedProcess[str]:
+    if not os.path.exists("/dev/full"):
+        pytest.skip("needs /dev/full")
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"}
+    with open("/dev/full", "wb") as full:
+        return subprocess.run(
+            command,
+            stdout=full,
+            stderr=subprocess.PIPE,
+            env=env,
+            text=True,
+            timeout=GENERATED_PROGRAM_TIMEOUT,
+            check=False,
+        )
+
+
+@pytest.mark.parametrize("buffered", [True, False], ids=["buffered", "unbuffered"])
+@pytest.mark.parametrize(
+    "source",
+    [
+        'func main() -> Unit\n    print("hello")\nend func\n',
+        'func main() -> String\n    return "hello"\nend func\n',
+        'func main() -> Int\n    print("hello")\n    return 7\nend func\n',
+    ],
+    ids=["print", "result", "status"],
+)
+@pytest.mark.parametrize("backend", ["python", "js"])
+def test_a_compiled_program_reports_output_it_cannot_write(
+    tmp_path: Path, backend: str, source: str, buffered: bool
+) -> None:
+    command = _compiled_command(tmp_path, backend, source)
+    if buffered and backend == "python":
+        command.remove("-u")
+    result = _run_on_a_full_device(command)
+    assert result.stderr.startswith("Error: cannot write output: ")
+    assert "no space left on device" in result.stderr.lower()
+    assert result.stderr.count("\n") == 1
+    assert result.returncode == 1
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        (
+            "    let xs = [1]\n    print(xs[4])\n    return Ok(())\n",
+            "Runtime Error: Index 4 out of bounds for list of length 1\n",
+        ),
+        ('    return Err("bad")\n', "Error: bad\n"),
+    ],
+    ids=["failure", "err"],
+)
+def test_lost_output_does_not_hide_why_a_compiled_program_failed(
+    tmp_path: Path, body: str, message: str
+) -> None:
+    source = (
+        f'func main() -> Result[Unit, String]\n    print("hello")\n{body}end func\n'
+    )
+    command = _compiled_command(tmp_path, "python", source)
+    command.remove("-u")
+    result = _run_on_a_full_device(command)
+    assert result.stderr.startswith("Error: cannot write output: ")
+    assert result.stderr.endswith(message)
+    assert "Traceback" not in result.stderr
+    assert result.returncode == 1

@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, fields, is_dataclass
 from itertools import pairwise
 
 from .lexer import Lexer, LexerError, string_literal_end
-from .tokens import SourceLocation, TokenType
+from .tokens import KEYWORDS, SourceLocation, TokenType
 
 
 class FormatError(ValueError):
@@ -177,6 +177,19 @@ _ALWAYS_OPENS = {"while", "match", "trait", "impl", "test"}
 # indented one step further.
 _CONTINUES_LINE = {"=", "+", "-", "*", "/", "%", "<", ">", "&", "^", "|>", "->"}
 _CONTINUES_LINE_WORDS = {"and", "or", "not"}
+# A line starting with one of these continues the line above. So does ``==``,
+# ``!=``, ``not in``, and a ``-`` that is not a sign.
+_STARTS_WITH_OPERATOR = {"+", "*", "/", "%", "<", ">", "&", "^", "and", "or", "in"}
+# After one of these, an ``if`` or ``match`` is an expression. After ``then``,
+# ``else`` or ``->`` it can also be a statement.
+_TAKES_OPERAND = (
+    (_CONTINUES_LINE - {"->"})
+    | _CONTINUES_LINE_WORDS
+    | _OPEN_BRACKETS.keys()
+    | {",", ":", "return", "in"}
+)
+# The keyword that ends the condition, subject or loop header of a block.
+_ENDS_HEADER = {"if": "then", "while": "do", "for": "do", "match": "with"}
 # A frame for the body of a match arm written below its ``| pattern ->``.
 _ARM = "arm"
 # A frame for a type definition's lines below ``type``; no ``end`` closes it.
@@ -192,6 +205,10 @@ class _Frame:
     kind: str
     inner: int
     is_lambda_params: bool = False
+    # An ``if`` or ``match`` written where an operand is expected.
+    is_operand: bool = False
+    # The keyword that ends the block's header, until it was read.
+    header_end: str = ""
 
 
 @dataclass(slots=True)
@@ -230,7 +247,7 @@ def _format_lines(source: str, *, normalize_spacing: bool = True) -> str:
     scanned = _scan_lines(lines)
     token_findall = _TOKEN_RE.findall
     line_tokens = [token_findall(scan.code) if scan.code else [] for scan in scanned]
-    next_tokens = _next_first_tokens(line_tokens)
+    next_tokens = _next_line_tokens(line_tokens)
     else_if_lines = _else_if_continuation_lines(lines, scanned, line_tokens)
     result: list[str] = []
     blocks = _Blocks()
@@ -257,7 +274,8 @@ def _format_lines(source: str, *, normalize_spacing: bool = True) -> str:
         if first_token == "export" and len(tokens) > 1:  # noqa: S105
             first_token = tokens[1]
         # A comment is laid out with the code below it.
-        leads = first_token or next_tokens[index]
+        lead_tokens = tokens or next_tokens[index]
+        leads = first_token or (lead_tokens[0] if lead_tokens else "")
         if (
             stack
             and stack[-1].kind == _TYPE
@@ -282,18 +300,27 @@ def _format_lines(source: str, *, normalize_spacing: bool = True) -> str:
             line_depth = _closing_depth(stack, first_token)
         elif first_token == "else":  # noqa: S105
             line_depth = max(0, depth - 1)
-        elif first_token in ("|>", ".") and tokens[1:2] != ["."]:
+        elif leads in ("|>", ".") and lead_tokens[1:2] != ["."]:
             # Pipelines and method chains continue the line above.
             line_depth = depth + 1
-        elif continues and tokens and first_token != "|":  # noqa: S105
+        elif continues and lead_tokens and leads != "|":
             line_depth = depth + 1
+        elif _starts_with_operator(lead_tokens, blocks.previous):
+            # An open bracket or block header already indents what follows.
+            top = stack[-1] if stack else None
+            if top is None or not (top.header_end or top.kind in _CLOSE_BRACKETS):
+                line_depth = depth + 1
 
         if scan.starts_in_comment:
             result.append(_shift_line(line, comment_shift))
         else:
             if normalize_spacing and tokens:
                 if _normalize_spacing is _DEFAULT_NORMALIZE_SPACING:
-                    stripped = _normalize_spacing(stripped, scan=scan)
+                    stripped = _normalize_spacing(
+                        stripped,
+                        scan=scan,
+                        after_operand=_starts_with_operator(tokens, blocks.previous),
+                    )
                 else:
                     stripped = _normalize_spacing(stripped)
             result.append(_indent(line_depth) + stripped)
@@ -378,14 +405,17 @@ class _Piece:
     tight: bool = False  # the ``:`` of a slice, written without spaces: ``xs[1:3]``
 
 
-def _normalize_spacing(stripped: str, *, scan: _ScannedLine | None = None) -> str:
+def _normalize_spacing(
+    stripped: str, *, scan: _ScannedLine | None = None, after_operand: bool = False
+) -> str:
     """Put canonical spaces between the tokens of one stripped source line.
 
     One space around binary operators and ``->``, after ``,`` and ``:``, none
     inside brackets, before a call's ``(``, after a sign or around a slice's
     ``:``. Token text,
     strings and comments are copied exactly; a line the lexer cannot read on
-    its own is left as it is.
+    its own is left as it is. *after_operand* tells that a leading ``+`` or
+    ``-`` is a binary operator whose left operand ends the line above.
     """
     if scan is None:
         scan = _scan_line(stripped)
@@ -438,7 +468,7 @@ def _normalize_spacing(stripped: str, *, scan: _ScannedLine | None = None) -> st
             or (previous.kind is _T.QUESTION and not previous.prefix)
         )
         prefix = (token.type in _SIGNS or token.type is _T.QUESTION) and (
-            not operand_before
+            not operand_before and not (after_operand and previous is None)
         )
         if token.type in (_T.LPAREN, _T.LBRACKET, _T.LBRACE):
             # `func name[T: Bound]` declares type parameters; its `:` is a
@@ -538,14 +568,13 @@ def _scan_lines(lines: list[str]) -> list[_ScannedLine]:
     return scanned
 
 
-def _next_first_tokens(line_tokens: list[list[str]]) -> list[str]:
-    """For each line, the first token of code on the lines below it."""
-    following = ""
-    result = [""] * len(line_tokens)
+def _next_line_tokens(line_tokens: list[list[str]]) -> list[list[str]]:
+    """For each line, the tokens of the next line below it that has code."""
+    following: list[str] = []
+    result = [following] * len(line_tokens)
     for index in range(len(line_tokens) - 1, -1, -1):
         result[index] = following
-        if line_tokens[index]:
-            following = line_tokens[index][0]
+        following = line_tokens[index] or following
     return result
 
 
@@ -623,7 +652,9 @@ def _apply_line_tokens(
         top = stack[-1] if stack else None
         in_bracket = top is not None and top.kind in _CLOSE_BRACKETS
         if token == "end":  # noqa: S105
-            _pop_block(stack, _end_kind(tokens, index))
+            frame = _pop_block(stack, _end_kind(tokens, index))
+            if frame is not None and frame.is_operand:
+                blocks.previous = ")"  # an operand ends here, as with a bracket
             index += 2
             continue
         if token in _OPEN_BRACKETS:
@@ -639,7 +670,7 @@ def _apply_line_tokens(
                 blocks.after_lambda_params = top.is_lambda_params
                 stack.pop()
         elif token in _ALWAYS_OPENS:
-            stack.append(_Frame(token, inner))
+            stack.append(_block_frame(token, inner, previous))
         elif token == "func":  # noqa: S105
             # Trait bodies hold signatures only; they never get ``end func``.
             if top is None or top.kind != "trait":
@@ -656,31 +687,72 @@ def _apply_line_tokens(
         elif token == "if":  # noqa: S105
             # An ``if`` on the line after ``else`` is chained only at its column.
             chained = skip_first_if if index == 0 else previous == "else"
-            # A comprehension's ``if`` filter has no ``end if``.
-            if not chained and not in_bracket:
-                stack.append(_Frame(token, inner))
+            # A comprehension's ``if`` filter has no ``end if``. It follows an
+            # operand, where an ``if`` expression cannot stand.
+            is_filter = in_bracket and (previous == "end" or _ends_operand(previous))
+            if chained and top is not None and top.kind == token:
+                top.header_end = _ENDS_HEADER[token]
+            elif not chained and not is_filter:
+                stack.append(_block_frame(token, inner, previous))
         elif token == "for":  # noqa: S105
             # Neither a comprehension's ``for`` nor ``impl T for U`` opens a block.
             if not in_bracket and not starts_with_impl:
-                stack.append(_Frame(token, inner))
-        elif token == "do":  # noqa: S105
-            if after_lambda_params:
-                stack.append(_Frame("fn", inner))
+                stack.append(_block_frame(token, inner, previous))
+        elif token == "do" and after_lambda_params:  # noqa: S105
+            stack.append(_Frame("fn", inner))
+        elif top is not None and token == top.header_end:
+            top.header_end = ""
         index += 1
 
 
-def _pop_block(stack: list[_Frame], kind: str) -> None:
-    """Close the innermost block named ``kind`` and any brackets left inside it."""
+def _block_frame(kind: str, inner: int, previous: str) -> _Frame:
+    """The frame of a block whose keyword follows the token ``previous``."""
+    return _Frame(
+        kind,
+        inner,
+        is_operand=previous in _TAKES_OPERAND,
+        header_end=_ENDS_HEADER.get(kind, ""),
+    )
+
+
+def _starts_with_operator(tokens: list[str], previous: str) -> bool:
+    """Whether a line of ``tokens`` below ``previous`` starts with an operator
+    that takes the line above as its left operand."""
+    if not tokens:
+        return False
+    if tokens[0] == "-":
+        return _ends_operand(previous)
+    return tokens[0] in _STARTS_WITH_OPERATOR or tokens[:2] in (
+        ["=", "="],
+        ["!", "="],
+        ["not", "in"],
+    )
+
+
+def _ends_operand(token: str) -> bool:
+    """Whether ``token`` can be the last one of an expression."""
+    if token in _CLOSE_BRACKETS or token in ('"', "?", "true", "false"):
+        return True
+    return (token[:1].isalnum() or token[:1] == "_") and token not in KEYWORDS
+
+
+def _pop_block(stack: list[_Frame], kind: str) -> _Frame | None:
+    """Close the innermost block named ``kind`` and any brackets left inside it.
+
+    Return the block's frame, if one was open.
+    """
     for position in range(len(stack) - 1, -1, -1):
         if stack[position].kind == kind:
+            frame = stack[position]
             del stack[position:]
-            return
+            return frame
         if stack[position].kind not in _IMPLIED_CLOSE:
             break
     # A misspelled ``end`` still closes a block, but a lambda the tracker did
     # not see open must not close the function around it.
     if stack and kind != "fn":
         stack.pop()
+    return None
 
 
 def _else_if_continuation_lines(

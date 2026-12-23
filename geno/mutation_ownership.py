@@ -224,14 +224,15 @@ def mutated_argument(call: FunctionCall) -> Expression | None:
     if written is None:
         return None
     name, position = written
+    collection = next((arg.value for arg in call.arguments if arg.name == name), None)
     for index, argument in enumerate(call.arguments):
-        if argument.name == name:
-            return argument.value
         if argument.name is not None:
             break
         if index == position:
-            return argument.value
-    return next((arg.value for arg in call.arguments if arg.name == name), None)
+            collection = argument.value
+    if isinstance(collection, PlaceholderExpr):
+        return collection._piped_value
+    return collection
 
 
 def mutated_stage_argument(
@@ -345,6 +346,8 @@ class _OwnershipWalker:
         as an escape, so `array_length(if c then a else b end if)` still
         counts `a` and `b` as escaping.
         """
+        if isinstance(expr, PlaceholderExpr) and expr._piped_value is not None:
+            expr = expr._piped_value
         if isinstance(expr, Identifier) and self._lambda_depth == 0:
             return
         self._value(expr)
@@ -463,7 +466,10 @@ class _OwnershipWalker:
             self.expression(stmt.value, returned)
 
     def _no_operands(self, _node: Any, _returned: bool) -> None:
-        """Break, continue, literals and placeholders mention no name."""
+        """Break, continue and literals mention no name."""
+
+    def _placeholder(self, expr: PlaceholderExpr, _returned: bool) -> None:
+        self._value(expr._piped_value)
 
     def _expression_statement(self, stmt: ExpressionStatement, _returned: bool) -> None:
         self._value(stmt.expression)
@@ -552,13 +558,19 @@ class _OwnershipWalker:
         # parameter they fill, as in a call. Later stages receive the
         # previous stage's result, which is no name of this unit.
         stages = expr.stages
-        if stages and _stage_borrows_piped_value(stages[0]):
+        first_call = stages[0]._call if stages else None
+        if first_call is not None and _resolved_builtin(first_call) is not None:
+            pass  # visited where the call's `_` stands
+        elif stages and _stage_borrows_piped_value(stages[0]):
             self._permitted(expr.initial)
         elif stages and _stage_builtin(stages[0]) in _RENDERING_BUILTINS:
             self._rendered(expr.initial)
         else:
             self._value(expr.initial)
         for stage in stages:
+            if stage._call is not None:
+                self._value(stage._call)
+                continue
             self._value(stage.function)
             borrowed = _stage_borrowed_positions(stage)
             piped_first = not _stage_placeholders(stage)
@@ -767,7 +779,7 @@ _EXPRESSION_HANDLERS: dict[type[Expression], _NodeHandler] = {
     IndexAccess: _OwnershipWalker._index_access,
     FieldAccess: _OwnershipWalker._field_access,
     Pipeline: _OwnershipWalker._pipeline,
-    PlaceholderExpr: _OwnershipWalker._no_operands,
+    PlaceholderExpr: _OwnershipWalker._placeholder,
     LambdaExpr: _OwnershipWalker._lambda,
     MatchExpr: _OwnershipWalker._match_expr,
     ConstructorCall: _OwnershipWalker._constructor_call,

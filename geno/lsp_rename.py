@@ -474,7 +474,8 @@ def _reject_changed_bindings(
                     f"{refusal}: '{defn.name}' at {_place(place)} would then refer "
                     f"to the {defn.kind} declared at {_place(defn.written_at)}"
                 )
-        if len(definitions) != len(meant):
+        # A package's import may declare two names of a module in one place.
+        if len({(defn.written_at, defn.kind) for defn in definitions}) != len(meant):
             raise RenameRefused(
                 f"{refusal}: the name at {_place(place)} would lose its definition"
             )

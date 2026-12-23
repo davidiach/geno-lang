@@ -196,7 +196,7 @@ def test_every_host_traceback_header_is_the_same_text() -> None:
 
     root = Path(runtime_report.__file__).parent
     header = "Host traceback (GENO_TRACEBACK=host):"
-    for relative in ("cli/run.py", "compiler.py"):
+    for relative in ("cli/run.py", "_serve.py", "_runtime_support.py"):
         assert header in (root / relative).read_text(encoding="utf-8"), relative
     assert re.search(
         r'^const _GENO_HOST_TRACEBACK_HEADER = "' + re.escape(header) + r'";$',

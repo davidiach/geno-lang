@@ -22,7 +22,7 @@ rendering pipeline. It does **not** generate real HTML `<form>` elements.
 # Type check
 geno check --target browser examples/apps/geno-form
 
-# Run self-tests (22 example clauses on pure functions)
+# Run self-tests (the example clauses on pure functions)
 geno test examples/apps/geno-form
 
 # Build to HTML

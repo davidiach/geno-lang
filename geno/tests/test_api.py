@@ -9,6 +9,9 @@ step counting, timing, capabilities, error codes, and JSON serialization.
 import json
 import sys
 import time
+from copy import copy
+from enum import Enum
+from http import HTTPStatus
 from pathlib import Path
 
 import pytest
@@ -35,6 +38,19 @@ from geno.values import (
     ConstructorValue,
     value_to_json,
 )
+
+
+class _Text(str, Enum):
+    X = "x"
+
+
+class _Half(float):
+    pass
+
+
+class _Texts(list):
+    pass
+
 
 # =============================================================================
 # geno.run() - Basic execution
@@ -1663,6 +1679,330 @@ class TestHostCallbacks:
             if d.code == ErrorCode.RUNTIME_HOST_CALLBACK_MISSING
         ]
         assert len(missing) > 0
+
+    @pytest.mark.parametrize(
+        ("name", "call", "returned", "message"),
+        [
+            (
+                "env_get",
+                'env_get("A")',
+                "v",
+                "ConstructorValue Some or None, not a Python str",
+            ),
+            (
+                "env_get",
+                'env_get("A")',
+                None,
+                "ConstructorValue Some or None, not a Python NoneType",
+            ),
+            (
+                "fs_list_dir",
+                'fs_list_dir("A")',
+                ["f"],
+                "ConstructorValue Ok or Err, not a Python list",
+            ),
+            (
+                "stdin_read_all",
+                "stdin_read_all()",
+                ConstructorValue("Some", {"value": "v"}),
+                "ConstructorValue Ok or Err, not ConstructorValue Some",
+            ),
+            (
+                "fs_each_line",
+                'fs_each_line("A", fn(l: String) -> Ok(true))',
+                None,
+                "ConstructorValue Ok or Err, not a Python NoneType",
+            ),
+            (
+                "env_get_or",
+                'env_get_or("A", "b")',
+                None,
+                "a str, not a Python NoneType",
+            ),
+            ("cli_args", "cli_args()", "a", "a list, not a Python str"),
+            ("clock_now", "clock_now()", "1", "a number, not a Python str"),
+        ],
+    )
+    def test_the_error_for_a_wrong_result_names_the_callback(
+        self, name, call, returned, message
+    ):
+        config = RunConfig(
+            capabilities={"print", "fs", "env", "stdin", "clock"},
+            host_callbacks={name: lambda *args: returned},
+        )
+        result = run(f"func main() -> Unit\n    print({call})\nend func", config=config)
+        assert [(d.message, d.location.line) for d in result.diagnostics] == [
+            (f"The host callback for '{name}' must return {message}", 2)
+        ]
+
+    @pytest.mark.parametrize(
+        ("name", "call", "returned", "output"),
+        [
+            ("env_get", 'env_get("A")', ConstructorValue("None", {}), "None"),
+            ("fs_exists", 'fs_exists("A") and true', None, "false"),
+            ("cli_args", "cli_args().length()", ("a", "b"), "2"),
+            ("clock_now", "(clock_now(), clock_now() / 2)", 1.5, "(1.5, 0.75)"),
+            ("clock_now", "(clock_now(), clock_now() == 1)", True, "(true, false)"),
+            ("random_float", "random_float()", 1, "1"),
+            ("sleep_ms", "sleep_ms(1)", 7, "7"),
+        ],
+    )
+    def test_the_results_a_callback_may_return(self, name, call, returned, output):
+        config = RunConfig(
+            capabilities={"print", "fs", "env", "clock", "random"},
+            host_callbacks={name: lambda *args: returned},
+        )
+        result = run(f"func main() -> Unit\n    print({call})\nend func", config=config)
+        assert result.output == output + "\n", result.diagnostics
+
+    @pytest.mark.parametrize(
+        ("name", "expression", "returned"),
+        [
+            ("env_get_or", 'env_get_or("A", "") == "x"', _Text.X),
+            ("random_int", "random_int(1, 9) == 200", HTTPStatus.OK),
+            ("random_float", 'f"{random_float():.1f}" == "0.5"', _Half(0.5)),
+            ("cli_args", 'cli_args() == ["x"]', _Texts([_Text.X])),
+            (
+                "env_get",
+                'env_get("A") == Some("x")',
+                ConstructorValue("Some", {"value": _Text.X}),
+            ),
+            ("fs_read_text", 'fs_read_text("a") == Ok("x")', _Text.X),
+            (
+                "http_respond",
+                'http_respond(status: 1, headers: [], body: "").body == "x"',
+                ConstructorValue(
+                    "HttpResponse", {"status": 200, "headers": [], "body": _Text.X}
+                ),
+            ),
+            (
+                "http_request",
+                'http_request(method: "GET", url: "u", headers: [], body: "")'
+                ".map(fn(r: HttpResponse) -> (r.status, r.headers))"
+                ' == Ok((200, [("x", "x")]))',
+                ConstructorValue(
+                    "Ok",
+                    {
+                        "value": ConstructorValue(
+                            "HttpResponse",
+                            {
+                                "status": HTTPStatus.OK,
+                                "headers": [(_Text.X, "x")],
+                                "body": "",
+                            },
+                        )
+                    },
+                ),
+            ),
+        ],
+    )
+    def test_a_subclass_a_callback_returns_is_the_value_it_holds(
+        self, name, expression, returned
+    ):
+        config = RunConfig(
+            capabilities={"print", "fs", "env", "http", "random", "serve"},
+            host_callbacks={name: lambda *args: returned},
+        )
+        source = f"func main() -> Unit\n    print({expression})\nend func"
+        result = run(source, config=config)
+        assert result.output == "true\n", result.diagnostics
+
+    def test_a_subclass_a_callback_passes_to_a_function_is_the_value_it_holds(self):
+        source = """
+        @untested("http")
+        func handle(req: HttpRequest) -> HttpResponse
+            let body = to_string(req.method == "x")
+            return http_respond(status: 200, headers: [], body: body)
+        end func
+
+        @untested("io")
+        func main() -> Unit with io, fs, http
+            print(fs_each_line("x", fn(line: String) -> Ok(line == "x")))
+            http_route(method: "GET", path: "/", handler: handle)
+        end func
+        """
+        bodies = []
+
+        def route(method, path, handler):
+            fields = {"method": _Text.X, "path": path, "query": "", "headers": []}
+            request = ConstructorValue("HttpRequest", {**fields, "body": ""})
+            bodies.append(handler(request).fields["body"])
+
+        config = RunConfig(
+            capabilities={"print", "fs", "serve", "http"},
+            host_callbacks={
+                "fs_each_line": lambda path, function: function(_Text.X),
+                "http_route": route,
+            },
+        )
+        result = run(source, config=config)
+        assert result.output == "Ok(value: true)\n", result.diagnostics
+        assert bodies == ["true"]
+
+    @staticmethod
+    def _each(*args):
+        """fs_each_line, fs_each_chunk and stdin_each_line of a host."""
+        for item in ("a", "stop", "b") if len(args) < 3 else (b"a", b"stop", b"b"):
+            outcome = args[-1](item)
+            if outcome.constructor == "Err":
+                return outcome
+            if outcome.fields["value"] is False:
+                break
+        return ConstructorValue("Ok", {"value": None})
+
+    def test_a_callback_can_call_the_function_it_is_given(self):
+        source = """
+        @untested("io")
+        func show(line: String) -> Result[Bool, String] with io
+            print(line)
+            return Ok(line != "stop")
+        end func
+
+        func refuse(line: String) -> Result[Bool, String]
+            requires line != "stop"
+            example "a" -> Ok(true)
+            return Ok(true)
+        end func
+
+        @untested("io")
+        func main() -> Unit with io, fs, stdin
+            print(fs_each_line("x", show))
+            print(stdin_each_line(fn(line: String) -> Err("no " + line)))
+            print(fs_each_chunk(path: "x", chunk_size: 4, callback: fn(b: Bytes) -> Ok(bytes_length(b) > 1)))
+            print(fs_each_line("x", refuse))
+        end func
+        """
+        names = ("fs_each_line", "fs_each_chunk", "stdin_each_line")
+        config = RunConfig(
+            capabilities={"print", "fs", "stdin"},
+            host_callbacks=dict.fromkeys(names, self._each),
+        )
+        result = run(source, config=config)
+        assert result.output == (
+            'a\nstop\nOk(value: ())\nErr(error: "no a")\nOk(value: ())\n'
+        )
+        # An error of the function goes through the callback to the program.
+        assert [d.message for d in result.diagnostics] == [
+            'Precondition failed: refuse(line: "stop") requires line != "stop"'
+        ]
+
+    def test_a_route_handler_can_be_called_during_and_after_the_run(self):
+        """Every call has its own step budget and enough stack."""
+        source = """
+        func depth(n: Int) -> Int
+            example 2 -> 2
+            if n == 0 then
+                return 0
+            end if
+            return 1 + depth(n - 1)
+        end func
+
+        @untested("http")
+        func handle(req: HttpRequest) -> HttpResponse with http
+            return http_respond(
+                status: 200,
+                headers: [],
+                body: req.path + to_string(depth(2000))
+            )
+        end func
+
+        @untested("http")
+        func main() -> Unit with http
+            http_route(method: "GET", path: "/", handler: handle)
+            http_listen(80)
+        end func
+        """
+        handlers = []
+        bodies = []
+
+        def request(path):
+            fields = {"method": "GET", "path": path, "query": "", "headers": []}
+            response = handlers[0](
+                ConstructorValue("HttpRequest", {**fields, "body": ""})
+            )
+            bodies.append(response.fields["body"])
+
+        config = RunConfig(
+            capabilities={"serve", "http"},
+            host_callbacks={
+                "http_route": lambda method, path, handler: handlers.append(handler),
+                "http_listen": lambda port: [request("/a") for _ in range(4)][4:],
+            },
+            max_steps=60_000,
+        )
+        result = run(source, config=config)
+        assert result.ok, result.diagnostics
+        request("/late")
+        assert bodies == ["/a2000"] * 4 + ["/late2000"]
+        assert (handlers[0].name, repr(handlers[0])) == ("handle", "<function handle>")
+        assert copy(handlers[0]).value is handlers[0].value
+
+    def _run_printing_handler(self, listen, **config):
+        """Run a program whose http_listen is ``listen(request)``.
+
+        ``request(path)`` calls the handler, which prints the path. "/a" calls
+        it again for "/b" before it ends, and "/bad" fails."""
+        source = """
+        @untested("http")
+        func handle(req: HttpRequest) -> HttpResponse with http, io, env
+            print("in " + req.path)
+            let nested = env_get_or(req.path, "")
+            print("out " + req.path)
+            return http_respond(status: 200 / (4 - req.path.length()), headers: [], body: nested)
+        end func
+
+        @untested("http")
+        func main() -> Unit with http, io, env
+            http_route(method: "GET", path: "/", handler: handle)
+            print("listening")
+            http_listen(80)
+            print("stopped")
+        end func
+        """
+        handlers = []
+
+        def request(path):
+            fields = {"method": "GET", "path": path, "query": "", "headers": []}
+            response = handlers[0](
+                ConstructorValue("HttpRequest", {**fields, "body": ""})
+            )
+            return response.fields["body"]
+
+        config = RunConfig(
+            capabilities={"serve", "http", "print", "env"},
+            host_callbacks={
+                "http_route": lambda method, path, handler: handlers.append(handler),
+                "http_listen": lambda port: listen(request),
+                "env_get_or": lambda path, _: request("/b") if path == "/a" else "x",
+            },
+            **config,
+        )
+        return run(source, config=config), request
+
+    def test_what_a_handler_prints_during_the_run_is_output_of_the_run(self):
+        def listen(request):
+            assert request("/a") == "x"
+            with pytest.raises(geno.values.RuntimeError, match="Division by zero"):
+                request("/bad")
+
+        result, _ = self._run_printing_handler(listen)
+        assert result.ok, result.diagnostics
+        printed = ["listening", "in /a", "in /b", "out /b", "out /a"]
+        printed += ["in /bad", "out /bad", "stopped"]
+        assert result.output.splitlines() == printed
+
+    def test_what_a_handler_prints_counts_towards_the_output_limit_of_the_run(self):
+        def listen(request):
+            for _ in range(10):
+                request("/b")
+
+        result, request = self._run_printing_handler(listen, max_output_length=40)
+        assert result.output == "listening\n" + "in /b\nout /b\n" * 2
+        assert [d.message for d in result.diagnostics] == [
+            "Output limit exceeded (40 characters)"
+        ]
+        # After the run every call has the whole limit.
+        assert [request("/b") for _ in range(10)] == ["x"] * 10
 
 
 class TestTimeoutBehavior:

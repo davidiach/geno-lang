@@ -146,9 +146,9 @@ def watch_run(
     print(_dim(f"Watching resolved files for {target}... (Ctrl+C to stop)"))
     print(f"Execution mode: {mode_label}")
     print()
-    _run_once()
 
     try:
+        _run_once()
         while True:
             time.sleep(0.5)
             current_mtimes = _snapshot_watch_mtimes(target)
@@ -161,3 +161,4 @@ def watch_run(
     except KeyboardInterrupt:
         print()
         print(_dim("Watch mode stopped."))
+        raise

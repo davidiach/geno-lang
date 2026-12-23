@@ -4909,6 +4909,25 @@ end func
         'Precondition failed: t(p: (1, "x"), o: Some(value: 2.0), '
         "xs: [1.0, 2.5], q: Point(x: 3.0, y: 4), f: <function>) requires p.0 > 5",
     ),
+    "async-argument": (
+        """
+async func half() -> Float
+    return 0.5
+end func
+
+@untested("t")
+func f(a: Async[Float], n: Int) -> Int
+    requires n > 5
+    return n
+end func
+
+func main() -> Unit
+    print(to_string(f(half(), 1)))
+    return ()
+end func
+""",
+        "Precondition failed: f(a: <async>, n: 1) requires n > 5",
+    ),
     "float-result-and-method": (
         """
 type Account = Account(balance: Float)

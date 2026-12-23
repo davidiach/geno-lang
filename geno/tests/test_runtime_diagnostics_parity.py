@@ -335,6 +335,37 @@ async func main() -> Int
 end func
 """
 
+# An `Async` made in one statement and awaited in another, and one that awaits
+# itself: the frame is positioned at the `await`.
+STORED_ASYNC = """async func work(n: Int) -> Int
+    return 1 / n
+end func
+
+async func helper(pending: Async[Int]) -> Int
+    let v = 1 + await pending
+    return v
+end func
+
+func main() -> Int
+    let pending = work(0)
+    let outer = helper(pending)
+    return 2 + await outer
+end func
+"""
+
+SELF_AWAIT = """async func again(tasks: Vec[Async[Int]]) -> Int
+    let task = vec_get(tasks, 0)
+    return 1 + await task
+end func
+
+func main() -> Int
+    let tasks: Vec[Async[Int]] = vec_new()
+    let task = again(tasks)
+    vec_push(tasks, task)
+    return 2 + await task
+end func
+"""
+
 OUTPUT_FIRST = """func check(n: Int) -> Int
     example 1 -> 1
     if n > 1 then
@@ -934,6 +965,28 @@ class TestParity:
             ("async_main.geno:15:19", "main"),
             ("async_main.geno:9:19", "helper"),
             ("async_main.geno:3:9", "work"),
+        )
+
+    @pytest.mark.parametrize(
+        ("name", "source", "frames"),
+        [
+            (
+                "stored.geno",
+                STORED_ASYNC,
+                (("13:16", "main"), ("6:17", "helper"), ("2:12", "work")),
+            ),
+            ("itself.geno", SELF_AWAIT, (("10:16", "main"), ("3:16", "again"))),
+        ],
+        ids=["stored", "itself"],
+    )
+    def test_an_async_awaited_later(
+        self, tmp_path: Path, name: str, source: str, frames: Any
+    ) -> None:
+        runs = _lanes(_write(tmp_path, name, source), tmp_path, esm=False)
+        runs.pop("node", None)  # JavaScript starts the body at the call.
+        report = _assert_parity(runs, same_message=False)
+        assert report.frames == tuple(
+            (f"{name}:{position}", function) for position, function in frames
         )
 
     def test_a_module_project(self, tmp_path: Path) -> None:

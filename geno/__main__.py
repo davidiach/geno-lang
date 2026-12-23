@@ -30,6 +30,8 @@ from .capabilities import (
 )
 from .cli._util import (
     _check_python_version,
+    end_without_stdout,
+    is_lost_output,
 )
 from .cli._util import (
     _emit_unsupported_python_error as _emit_unsupported_python_error,
@@ -53,6 +55,7 @@ from .execution_limits import (
     DEFAULT_TEST_TIMEOUT,
     MAX_PROPERTY_TRIALS,
 )
+from .exit_status import end_by_interrupt
 
 # Subcommand implementations are imported lazily: eagerly importing every
 # subcommand made each CLI invocation pay for all of them. dispatch_args
@@ -173,11 +176,22 @@ def _positive_float_arg(value: str) -> float:
     return parsed
 
 
+class _ArgumentParser(argparse.ArgumentParser):
+    """A parser whose ``--help`` and ``--version`` can fail as commands do."""
+
+    def _print_message(self, message: str, file: Any = None) -> None:
+        # argparse ignores an error in writing it, as on unbuffered stdout.
+        if file is not None and file is sys.stdout:
+            file.write(message)
+        else:
+            super()._print_message(message, file)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the Geno command-line parser without executing a command."""
     from . import __version__
 
-    parser = argparse.ArgumentParser(
+    parser = _ArgumentParser(
         description="Geno - LLM-Native Programming Language", prog="geno"
     )
     parser.add_argument(
@@ -271,8 +285,9 @@ def build_parser() -> argparse.ArgumentParser:
         type=_non_negative_int_arg,
         default=None,
         help=(
-            "Process sandbox limit on the bytes fs_write_text may write in one "
-            "run, examples and main together; 0 disables file writes "
+            "Process sandbox limit on the bytes fs_write_text and "
+            "fs_write_bytes may write in one run, examples and main together; "
+            "0 disables file writes "
             "(default: 0, or 64 MiB with --cap fs)"
         ),
     )
@@ -344,7 +359,7 @@ def build_parser() -> argparse.ArgumentParser:
     check_parser = subparsers.add_parser(
         "check", help="Check types and target compatibility"
     )
-    check_parser.add_argument("file", help="Source file to check")
+    check_parser.add_argument("file", help="Source file or project to check")
     check_parser.add_argument(
         "--target",
         choices=["python-cli", "node-cli", "browser", "python-hosted"],
@@ -920,21 +935,27 @@ def main(argv: list[str] | None = None) -> int | None:
     """
     parser = build_parser()
     argv = sys.argv[1:] if argv is None else argv
-    args, extra = parser.parse_known_args(argv)
-    if args.command == "run":
-        extra = _program_args(argv, args.file, extra)
     try:
         try:
+            args, extra = parser.parse_known_args(argv)
+            if args.command == "run":
+                extra = _program_args(argv, args.file, extra)
             status = dispatch_args(parser, args, extra)
         finally:
             # Flush inside the guard, on sys.exit() too: buffered output whose
             # reader left would otherwise fail again at interpreter exit.
             _flush_stdout()
-    except BrokenPipeError:
-        # The reader of stdout went away (`geno run app | head`). Nothing more
-        # can reach it, so end without a traceback, as other Unix tools do.
-        _discard_stdout()
-        return 1
+    except OSError as exc:
+        if not is_lost_output(exc):
+            raise
+        return end_without_stdout(exc)
+    except KeyboardInterrupt:
+        # The commands have stopped their workers and servers on the way here.
+        while True:
+            try:
+                return end_by_interrupt()
+            except KeyboardInterrupt:  # a second Ctrl+C, just before it took effect
+                pass
     return status
 
 
@@ -957,21 +978,6 @@ def _flush_stdout() -> None:
     if stream is None or getattr(stream, "closed", False):
         return
     stream.flush()
-
-
-def _discard_stdout() -> None:
-    """Point stdout at the null device so Python's exit-time flush cannot fail."""
-    try:
-        devnull = os.open(os.devnull, os.O_WRONLY)
-    except OSError:
-        return
-    try:
-        os.dup2(devnull, sys.stdout.fileno())
-    except (AttributeError, OSError, ValueError):
-        # stdout is closed, replaced or not backed by a file descriptor.
-        pass
-    finally:
-        os.close(devnull)
 
 
 if __name__ == "__main__":

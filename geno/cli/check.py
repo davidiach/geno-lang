@@ -10,6 +10,7 @@ if TYPE_CHECKING:
     from ..diagnostics import Fix
 
 from ._util import (
+    _fix_note,
     _format_source_snippet,
     _print_error,
     _print_warning,
@@ -76,7 +77,7 @@ def check_file(filename: str, target: str | None = None):
                         if target_name is None
                         else f"Target Error (target: {target_name})"
                     )
-                    _print_error(label, error.backend_message)
+                    _print_error(label, error.backend_error)
                 elif target_name is None:
                     _print_error("Type Error", error)
                 else:
@@ -139,10 +140,7 @@ def check_file(filename: str, target: str | None = None):
         print(f"Parse Errors ({len(e.errors)} errors):", file=sys.stderr)
         for err in e.errors:
             snippet = _format_source_snippet(getattr(err, "location", None))
-            fix_note = "".join(
-                f"\n    fix: {fix.title} (`geno check --fix` applies it)"
-                for fix in err.fixes[:1]
-            )
+            fix_note = _fix_note(err, indent="    ")
             print(f"  {err}{snippet}{fix_note}", file=sys.stderr)
         sys.exit(1)
     except ParseError as e:
@@ -156,37 +154,51 @@ def check_file(filename: str, target: str | None = None):
 
 
 # A fix can expose the next error (a misspelled name in a call that also lacks
-# argument names); a few rounds settle any realistic file.
+# argument names); a few rounds settle any realistic file. The type checker
+# stops at the first module of a project that has errors.
 _MAX_FIX_ROUNDS = 10
 
 
 def fix_file(filename: str, target: str | None = None) -> None:
     """Apply every unambiguous fix the diagnostics of ``filename`` carry.
 
-    Then report what remains exactly as ``geno check`` does.
+    A file is the only one edited; for a directory, the project's own files
+    are. Then report what remains exactly as ``geno check`` does.
     """
     from ..diagnostics import apply_fixes
     from ..source_files import rewrite_source
 
     path = Path(filename)
+    editable = _project_files(path) if path.is_dir() else {path.resolve()}
     applied = 0
-    for _round in range(_MAX_FIX_ROUNDS):
-        fixes = _available_fixes(path)
-        if not fixes:
+    for _round in range(_MAX_FIX_ROUNDS * len(editable)):
+        applied_before = applied
+        for file_path, fixes in _available_fixes(path, editable).items():
+            source = file_path.read_text(encoding="utf-8")
+            fixed, count = apply_fixes(source, fixes)
+            if count > 0 and fixed != source:
+                rewrite_source(file_path, fixed)
+                applied += count
+        if applied == applied_before:
             break
-        source = path.read_text(encoding="utf-8")
-        fixed, count = apply_fixes(source, fixes)
-        if count == 0 or fixed == source:
-            break
-        rewrite_source(path, fixed)
-        applied += count
     noun = "fix" if applied == 1 else "fixes"
     print(f"Applied {applied} {noun} to {filename}")
     check_file(filename, target=target)
 
 
-def _available_fixes(path: Path) -> list[Fix]:
-    """The first fix of each error in ``path`` that has one."""
+def _project_files(directory: Path) -> set[Path]:
+    """The files of the project at ``directory``, without installed packages."""
+    from ..project_graph import ProjectGraph, ProjectGraphError
+
+    try:
+        files = ProjectGraph.discover(directory).files
+    except (ProjectGraphError, OSError, ValueError):
+        return set()  # check_file reports it
+    return {file.path.resolve() for file in files if not file.is_dependency}
+
+
+def _available_fixes(path: Path, editable: set[Path]) -> dict[Path, list[Fix]]:
+    """The first fix of each error in an ``editable`` file, by file."""
     from ..dependency_graph import DependencyGraphError
     from ..lexer import LexerError
     from ..parser import ParseError, ParseErrors
@@ -194,11 +206,10 @@ def _available_fixes(path: Path) -> list[Fix]:
     from ..project_resolution import ProjectResolutionError, resolve_project_context
     from ..typechecker import TypeChecker, TypeError
 
-    target = path.resolve()
     try:
         resolved = resolve_project_context(str(path))
         TypeChecker().check_project_graph(resolved.dependency_graph)
-        return []
+        return {}
     except (LexerError, ParseError, ParseErrors, TypeError) as error:
         # A lexer error carries fixes too (`&&` -> `and`, `'a'` -> `"a"`).
         errors = getattr(error, "errors", None) or [error]
@@ -210,17 +221,17 @@ def _available_fixes(path: Path) -> list[Fix]:
         ValueError,
         RecursionError,
     ):
-        return []
+        return {}
 
-    def in_file(err: Exception) -> bool:
+    fixes: dict[Path, list[Fix]] = {}
+    for err in errors:
         location = getattr(err, "location", None)
-        if location is None:
-            return False
+        if location is None or not getattr(err, "fixes", ()):
+            continue
         try:
-            return bool(Path(location.filename).resolve() == target)
+            file_path = Path(location.filename).resolve()
         except (OSError, ValueError):
-            return False
-
-    return [
-        err.fixes[0] for err in errors if getattr(err, "fixes", ()) and in_file(err)
-    ]
+            continue
+        if file_path in editable:
+            fixes.setdefault(file_path, []).append(err.fixes[0])
+    return fixes

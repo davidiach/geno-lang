@@ -163,7 +163,7 @@ def test_result_constants_remain_private_in_project_contracts(backend):
             ),
         },
         sorted_modules=["Lib", "App"],
-        project=SimpleNamespace(entrypoint="App"),
+        start_module="App",
     )
     _, compiler_type, runner = backend
     completed = runner(compiler_type().compile_project(graph))

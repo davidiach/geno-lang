@@ -106,7 +106,14 @@ class TestPrimitiveTypes:
         assert str(UnitType()) == "Unit"
 
     def test_any_str(self):
-        assert str(AnyType()) == "Any"
+        # A message shows what an error left unknown; Geno has no type `Any`.
+        assert str(AnyType()) == "_"
+        assert str(TupleType((AnyType(), IntType()))) == "(_, Int)"
+
+    def test_made_up_type_variable_str(self):
+        assert str(ListType(TypeVar("__fresh_elem_2"))) == "List[_]"
+        assert str(TypeVar("__arg0_T")) == "T"
+        assert str(TypeVar("__pipe0___fresh_T_3")) == "_"
 
     def test_int_equality(self):
         assert IntType() == IntType()

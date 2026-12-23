@@ -685,6 +685,8 @@ class _ProjectView:
     path_to_module: dict[str, str]
     project_paths: frozenset[str]
     indexed_modules: tuple[_IndexedProjectModule, ...] = ()
+    # The old import name of a package -> its import name
+    import_aliases: Mapping[str, str] = field(default_factory=dict)
 
 
 def _scoped_project_view(view: _ProjectView, current_path: Path) -> _ProjectView:
@@ -719,10 +721,20 @@ def _scoped_project_view(view: _ProjectView, current_path: Path) -> _ProjectView
         for module in view.indexed_modules
         if module.scope is None or module.scope == focus_scope
     ]
-    # Same-directory imports win before package lookup in the resolver. Add
-    # global modules first so the matching root/package-local alias replaces
-    # any public dependency or stdlib module with the same display name.
-    visible_modules.sort(key=lambda module: module.scope is not None)
+    # Of the modules with one name, the last is the one an import finds. A
+    # package that this view covers has no manifest that declares another one
+    # (see _dependency_package_module_maps), so its imports of the standard
+    # library come before the other packages.
+    in_package = focus_scope != _ROOT_PROJECT_SCOPE
+
+    def import_rank(module: _IndexedProjectModule) -> int:
+        if module.scope is not None or module.owner_package == focus_scope:
+            return 3
+        if module.owner_package is None:  # the standard library
+            return 1
+        return 0 if in_package else 2
+
+    visible_modules.sort(key=import_rank)
     for module in visible_modules:
         project_modules[module.display_name] = (
             module.path,
@@ -742,6 +754,7 @@ def _scoped_project_view(view: _ProjectView, current_path: Path) -> _ProjectView
         path_to_module,
         view.project_paths,
         view.indexed_modules,
+        view.import_aliases,
     )
 
 
@@ -811,7 +824,7 @@ def _load_project_view_unlocked(
             source_overrides=graph_overrides,
         )
         return _project_view_from_graph(
-            project.files,
+            project,
             dependency_graph.sorted_modules,
             dependency_graph.file_map,
             dependency_graph.original_sources,
@@ -825,7 +838,7 @@ def _load_project_view_unlocked(
         source_overrides=normalized_overrides,
     )
     return _project_view_from_graph(
-        context.project.files,
+        context.project,
         context.dependency_graph.sorted_modules,
         context.dependency_graph.file_map,
         context.dependency_graph.original_sources,
@@ -869,7 +882,7 @@ def _load_validation_project(
 
 
 def _project_view_from_graph(
-    project_files: Iterable[Any],
+    project: Any,
     sorted_modules: Iterable[str],
     file_map: Mapping[str, Any],
     module_sources: Mapping[str, str],
@@ -885,7 +898,7 @@ def _project_view_from_graph(
     """
     project_paths = frozenset(
         str(resolved_file.path.resolve())
-        for resolved_file in project_files
+        for resolved_file in project.files
         if not _is_stdlib_path(resolved_file.path)
     )
     if len(project_paths) <= 1:
@@ -935,7 +948,9 @@ def _project_view_from_graph(
                 source_fingerprint=_source_fingerprint(module_source),
             )
         )
-    return _ProjectView({}, {}, {}, project_paths, tuple(indexed_modules))
+    return _ProjectView(
+        {}, {}, {}, project_paths, tuple(indexed_modules), project.import_aliases
+    )
 
 
 def _load_project_module_index(
@@ -2565,10 +2580,11 @@ class GenoLanguageServer:
 
         # Module dot-access: check if target_name is a module alias
         project_view = self._project_view_for_uri(uri)
+        module_name = project_view.import_aliases.get(target_name, target_name)
         for mod_name, (_, _all, exported) in self._current_completion_modules(
             project_view
         ).items():
-            if mod_name == target_name or mod_name.split("/")[-1] == target_name:
+            if mod_name == module_name or mod_name.split("/")[-1] == module_name:
                 for symbol in exported:
                     items.append(
                         types.CompletionItem(

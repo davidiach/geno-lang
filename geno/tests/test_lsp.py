@@ -772,6 +772,58 @@ class TestDependencyPrivateModuleVisibility:
         assert "Import 'Alt'" not in action_titles(app_file)
         assert "Import 'Alt'" in action_titles(alpha_file)
 
+    @pytest.mark.parametrize("name", ["MyLib", "Mylib"])
+    def test_a_package_is_found_by_either_import_name(
+        self, tmp_path, monkeypatch, name
+    ):
+        # The package MyLib was imported as Mylib until Geno 0.7.
+        (tmp_path / "geno.toml").write_text(
+            '[dependencies.MyLib]\ngit = "https://example.com/my-lib.git"\n'
+        )
+        package = tmp_path / "geno_modules" / "MyLib"
+        package.mkdir(parents=True)
+        (package / "MyLib.geno").write_text(
+            "export func one() -> Int\n  example () -> 1\n  return 1\nend func\n"
+        )
+        path = tmp_path / "Main.geno"
+        source = f"import {name}\nfunc main() -> Int\n  return {name}.one()\nend func\n"
+        path.write_text(source)
+        server = create_server(diag_debounce_sec=0)
+        server.lsp._workspace = Workspace(
+            None, sync_kind=types.TextDocumentSyncKind.Full
+        )
+        monkeypatch.setattr(server, "publish_diagnostics", lambda _u, _d: None)
+        server.lsp._get_handler(types.TEXT_DOCUMENT_DID_OPEN)(
+            types.DidOpenTextDocumentParams(
+                types.TextDocumentItem(path.as_uri(), "geno", 1, source)
+            )
+        )
+
+        def ask(method, params, line, character, **options):
+            return server.lsp._get_handler(method)(
+                params(
+                    text_document=types.TextDocumentIdentifier(path.as_uri()),
+                    position=types.Position(line, character),
+                    **options,
+                )
+            )
+
+        members = ask(
+            types.TEXT_DOCUMENT_COMPLETION, types.CompletionParams, 2, len(name) + 10
+        )
+        assert [item.label for item in members.items] == ["one"]
+        hover = ask(types.TEXT_DOCUMENT_HOVER, types.HoverParams, 0, 8)
+        assert f"import {name}" in hover.contents.value
+        found = ask(
+            types.TEXT_DOCUMENT_REFERENCES,
+            types.ReferenceParams,
+            0,
+            8,
+            context=types.ReferenceContext(include_declaration=True),
+        )
+        starts = [(at.range.start.line, at.range.start.character) for at in found]
+        assert starts == [(0, 7), (2, 9)]
+
 
 class TestDocumentSymbols:
     """Tests for textDocument/documentSymbol."""
@@ -4881,7 +4933,12 @@ class TestDocumentSyncDiagnostics:
         latest = {uri: diags for uri, diags in published}
         messages = [diag.message for diag in latest[main_file.as_uri()]]
         assert any("safe integer range" in message for message in messages)
-        assert any("cannot be represented safely" in message for message in messages)
+        [field] = [
+            diag
+            for diag in latest[main_file.as_uri()]
+            if "cannot be represented safely" in diag.message
+        ]
+        assert (field.range.start.line, field.range.start.character) == (1, 15)
 
     def test_did_open_reports_multiple_project_type_errors(
         self, tmp_path, monkeypatch

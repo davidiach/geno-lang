@@ -33,6 +33,7 @@ def kebab_to_pascal(name: str) -> str:
         "json-parser" -> "JsonParser"
         "url" -> "Url"
         "my-lib" -> "MyLib"
+        "MyLib" -> "MyLib"
 
     If the name can't cleanly map (empty segments, non-alpha characters),
     returns the original name unchanged.
@@ -40,7 +41,7 @@ def kebab_to_pascal(name: str) -> str:
     parts = name.split("-")
     if any(not part or not part.isalpha() for part in parts):
         return name
-    return "".join(part.capitalize() for part in parts)
+    return "".join(part[0].upper() + part[1:] for part in parts)
 
 
 def pascal_to_kebab(name: str) -> str:
@@ -65,8 +66,19 @@ def package_import_name(name: str, entry_module: str) -> str:
     A name that does not convert to PascalCase (``my_lib``, ``utf8``) leaves
     the package's entry module under the name of its file.
     """
-    pascal = kebab_to_pascal(name)
-    return pascal if pascal != name else entry_module
+    return kebab_to_pascal(name) if can_map_to_pascal(name) else entry_module
+
+
+def old_package_import_name(name: str, entry_module: str) -> str:
+    """The name that ``package_import_name`` gave until Geno 0.7.
+
+    It lowercased the inner capitals of ``MyLib`` and took ``Utils`` for a name
+    that does not convert. Programs that import such a package still use it.
+    """
+    if not can_map_to_pascal(name):
+        return entry_module
+    old_name = "".join(part.capitalize() for part in name.split("-"))
+    return old_name if old_name != name else entry_module
 
 
 def can_map_to_pascal(name: str) -> bool:

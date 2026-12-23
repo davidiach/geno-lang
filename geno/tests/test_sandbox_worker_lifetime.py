@@ -82,6 +82,7 @@ def _is_running(pid: int) -> bool:
     [
         ("SIGTERM", True),
         ("SIGHUP", True),
+        ("SIGINT", True),
         pytest.param(
             "SIGKILL",
             False,

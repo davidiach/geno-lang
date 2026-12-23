@@ -1549,11 +1549,53 @@ def map_get(m: dict[Any, Any], key: Any) -> Any:
     return None_
 
 
+# A standalone program's stdout: its `__main__` guard sets this. Elsewhere the
+# host owns stdout, and decides when it is flushed and what a failed write means.
+_geno_stdout: Any = None
+
+
+def _geno_write_output(text: str, flush: bool = False) -> None:
+    """Print a line of the program's output."""
+    try:
+        print(text, flush=flush)
+    except OSError as exc:
+        if _geno_stdout is None:
+            raise
+        _geno_end_without_stdout(exc)
+
+
+def _geno_flush_output() -> None:
+    """Let a standalone program's output out, before it waits or ends."""
+    if _geno_stdout is not None:
+        try:
+            _geno_stdout.flush()
+        except OSError as exc:
+            _geno_end_without_stdout(exc)
+
+
+def _geno_end_without_stdout(exc: Any) -> None:
+    """End a standalone program whose stdout takes no more output.
+
+    When its reader went away (`program | head`) there is nothing to say: it
+    ends quietly, as `geno run` and other Unix tools do.
+    """
+    import errno
+    import os
+    import sys
+
+    # Python's own flush at exit must not fail again.
+    os.dup2(os.open(os.devnull, os.O_WRONLY), _geno_stdout.fileno())
+    if exc.errno != errno.EPIPE:
+        reason = exc.strerror or exc
+        print(f"Error: cannot write output: {reason}", file=sys.stderr)
+    sys.exit(1)
+
+
 def print_(value: Any) -> None:
     _require_cap("print", "print")
     text = _geno_format(value)
     _require_utf8_text("print", text)
-    print(text)
+    _geno_write_output(text)
     return None
 
 
@@ -2632,37 +2674,49 @@ class _GenoAsync:
     A Python coroutine can only be awaited once. The first await runs it;
     an await that arrives while that run is in flight waits for it, and a
     later await gets its result, or its error raised again, as a
-    JavaScript Promise does.
+    JavaScript Promise does. An await that the run itself reaches would wait
+    forever, so it is an error.
     """
 
-    __slots__ = ("_awaitable", "_done", "_error", "_result", "_started")
+    __slots__ = ("_awaitable", "_done", "_error", "_result", "_run")
 
     def __init__(self, awaitable):
         self._awaitable = awaitable
-        self._started = False
+        self._run: Any = None
         self._done = False
         self._result = None
         self._error = None
 
+    def __repr__(self) -> str:
+        return "<async>"
+
     def __await__(self):
-        if not self._started:
-            self._started = True
-            finished = False
-            try:
-                self._result = yield from self._awaitable.__await__()
-                finished = True
-            except (RuntimeError, IndexError) as exc:
-                # A panic: an awaiter that is already waiting sees it too.
-                self._error = exc
-                finished = True
-                raise
-            finally:
-                if not finished:
-                    # Cancelled or interrupted: later awaiters must not
-                    # wait forever or read a result that never came.
-                    self._error = RuntimeError("Async value did not finish")
-                self._done = True
-            return self._result
+        if self._run is None:
+            self._run = self._first_await()
+            return self._run
+        return self._later_await()
+
+    def _first_await(self) -> Any:
+        finished = False
+        try:
+            self._result = yield from self._awaitable.__await__()
+            finished = True
+        except (RuntimeError, IndexError) as exc:
+            # A panic: an awaiter that is already waiting sees it too.
+            self._error = exc
+            finished = True
+            raise
+        finally:
+            if not finished:
+                # Cancelled or interrupted: later awaiters must not
+                # wait forever or read a result that never came.
+                self._error = RuntimeError("Async value did not finish")
+            self._done = True
+        return self._result
+
+    def _later_await(self) -> Any:
+        if self._run.gi_running:
+            raise RuntimeError("An Async value cannot await itself")
         while not self._done:
             # Another awaiter is driving the run: hand control back to the
             # event loop until it finishes. No asyncio import: the sandbox
@@ -2861,6 +2915,7 @@ def sleep_ms(ms):
         )
     if ms == 0:
         return None
+    _geno_flush_output()
     _runtime_time.sleep(ms / 1000.0)
     return None
 
@@ -3200,6 +3255,11 @@ _MAX_REGEX_TEXT_LEN = 10_000
 _MAX_REGEX_REPEAT = _MAX_REGEX_TEXT_LEN
 _MAX_REGEX_GROUP_DEPTH = 128
 _BACKREF_RE = _re.compile(r"\\[1-9]|\(\?P=[A-Za-z_][A-Za-z0-9_]*\)")
+# Why the validator refuses a construct; the JavaScript runtime says the same.
+_REGEX_DIFFERS = (
+    "is not supported, because Python and JavaScript may read it differently"
+)
+_REGEX_TOO_SLOW = "is not supported, because matching could take too long"
 
 _PORTABLE_REGEX_LITERAL_ESCAPES = frozenset(r"\.^$|?*+()[]{}")
 _PORTABLE_REGEX_CLASS_ESCAPES = frozenset(r"\^-]")
@@ -3256,79 +3316,113 @@ def _portable_regex_quantifier_end(pattern: str, start: int) -> int | None:
     end = i + 1
     if end < len(pattern) and pattern[end] == "?":
         end += 1
-    # Python 3.11 reads a second quantifier as possessive (`a{2}+`); Python 3.10
-    # and JavaScript refuse it.
-    if end < len(pattern) and pattern[end] in "*+?{":
-        return None
     return end
 
 
-def _has_unsupported_regex_construct(pattern: str) -> bool:
+def _unsupported_regex_construct(pattern: str) -> str | None:
     i = 0
     in_class = False
-    has_alternation = False
-    has_quantifier = False
-    has_start_anchor = False
+    class_start = 0
+    open_groups = 0
+    repeatable = False
     while i < len(pattern):
         ch = pattern[i]
         if ch == "\\":
             if i + 1 >= len(pattern):
-                return True
+                return "a '\\' at the end of the pattern escapes nothing"
             escaped = pattern[i + 1]
-            allowed = (
-                _PORTABLE_REGEX_CLASS_ESCAPES
-                if in_class
-                else _PORTABLE_REGEX_LITERAL_ESCAPES
-            )
-            if escaped not in allowed:
-                return True
+            if in_class and escaped not in _PORTABLE_REGEX_CLASS_ESCAPES:
+                return (
+                    f"'\\{escaped}' in a character class {_REGEX_DIFFERS}; "
+                    "only \\ ^ - ] can be escaped there"
+                )
+            if not in_class and escaped not in _PORTABLE_REGEX_LITERAL_ESCAPES:
+                return (
+                    f"'\\{escaped}' {_REGEX_DIFFERS}; escape only "
+                    "\\ . ^ $ | ? * + ( ) [ ] { } and write a character class "
+                    "such as [0-9] for a set of characters"
+                )
+            repeatable = True
             i += 2
             continue
-        if ch == "[" and not in_class:
+        if in_class:
+            if ch == "]":
+                in_class = False
+                for low, high in _REGEX_CLASS_ITEM_RE.findall(pattern, class_start, i):
+                    if high and low[-1] > high[-1]:
+                        return (
+                            f"'{low}-{high}' in a character class is not supported, "
+                            "because the range runs backwards"
+                        )
+            i += 1
+            continue
+        has_operand = repeatable
+        repeatable = ch not in "^|("
+        if ch == "[":
             member = i + 1
             if member < len(pattern) and pattern[member] == "^":
                 member += 1
             if member < len(pattern) and pattern[member] == "]":
-                return True
+                return (
+                    f"'{pattern[i : member + 1]}' {_REGEX_DIFFERS}; "
+                    "write '\\]' for a ']' in a character class"
+                )
             in_class = True
-            i += 1
-            continue
-        if ch == "]" and in_class:
-            in_class = False
-            i += 1
-            continue
-        if ch == "]":
-            return True
-        if not in_class and ch == "$":
-            return True
-        if not in_class and ch == "^":
-            has_start_anchor = True
-        if not in_class and ch == "|":
-            if i == 0 or i + 1 == len(pattern):
-                return True
-            if pattern[i - 1] in "(|" or pattern[i + 1] in ")|":
-                return True
-            has_alternation = True
-        if not in_class and ch == "{":
-            end = _portable_regex_quantifier_end(pattern, i)
+            class_start = member
+        elif ch in "].$}":
+            return f"'{ch}' {_REGEX_DIFFERS}; write '\\{ch}' for the character itself"
+        elif ch == "|":
+            if (
+                i == 0
+                or i + 1 == len(pattern)
+                or pattern[i - 1] in "(|"
+                or pattern[i + 1] in ")|"
+            ):
+                return (
+                    "'|' directly after '(' or '|', directly before ')' or '|', or "
+                    "at an end of the pattern is not supported, because an "
+                    "alternative may not be empty"
+                )
+        elif ch in "*+?{":
+            end: int | None = i + (2 if pattern[i + 1 : i + 2] == "?" else 1)
+            if ch == "{":
+                end = _portable_regex_quantifier_end(pattern, i)
             if end is None:
-                return True
-            has_quantifier = True
+                return (
+                    "'{' must start a count such as {2}, {2,} or {2,5} of at most "
+                    f"{_MAX_REGEX_REPEAT}; write '\\{{' for the character itself"
+                )
+            if not has_operand:
+                return (
+                    f"'{pattern[i:end]}' has nothing before it to repeat; "
+                    f"write '\\{ch}' for the character itself"
+                )
+            # Python 3.11 reads a second quantifier as possessive (`a{2}+`);
+            # Python 3.10 and JavaScript refuse it.
+            if end < len(pattern) and pattern[end] in "*+?{":
+                return (
+                    f"'{pattern[i : end + 1]}' {_REGEX_DIFFERS}; "
+                    "a quantifier cannot follow another"
+                )
+            repeatable = False
             i = end
             continue
-        if not in_class and ch == "}":
-            return True
-        if ch == "." and not in_class:
-            return True
-        if ch == "(" and not in_class:
-            if i + 1 < len(pattern) and pattern[i + 1] in ("?", ")"):
-                return True
-        if not in_class and ch in ("*", "+", "?"):
-            has_quantifier = True
-            if i + 1 < len(pattern) and pattern[i + 1] == "+":
-                return True
+        elif ch == "(":
+            if pattern[i + 1 : i + 2] == "?":
+                return f"'(?' {_REGEX_DIFFERS}; only plain groups '(...)' are supported"
+            if pattern[i + 1 : i + 2] == ")":
+                return "'()' is not supported, because an empty group matches nothing"
+            open_groups += 1
+        elif ch == ")":
+            if not open_groups:
+                return "')' has no opening '('; write '\\)' for the character itself"
+            open_groups -= 1
         i += 1
-    return in_class or (has_alternation and (has_quantifier or has_start_anchor))
+    if in_class:
+        return "'[' has no closing ']'; write '\\[' for the character itself"
+    if open_groups:
+        return "'(' has no closing ')'; write '\\(' for the character itself"
+    return None
 
 
 def _count_variable_regex_quantifiers(pattern: str) -> int:
@@ -3395,7 +3489,7 @@ def _count_regex_alternation_sites(pattern: str) -> int:
     return len(sites)
 
 
-def _has_nested_quantifier(pattern: str) -> bool:
+def _nested_quantifier(pattern: str) -> str | None:
     n = len(pattern)
     i = 0
     while i < n:
@@ -3416,28 +3510,29 @@ def _has_nested_quantifier(pattern: str) -> bool:
                         depth -= 1
                     k -= 1
                 group_start = k + 2
+                group = pattern[group_start - 1 : i + 1]
                 m = group_start
                 while m < i:
                     if pattern[m] == "\\":
                         m += 2
                         continue
                     if pattern[m] in ("+", "*"):
-                        return True
+                        return group
                     if pattern[m] == "?" and m > group_start and pattern[m - 1] != "(":
-                        return True
+                        return group
                     if (
                         pattern[m] == "{"
                         and m + 1 < i
                         and _is_ascii_regex_digit(pattern[m + 1])
                     ):
-                        return True
+                        return group
                     m += 1
         i += 1
-    return False
+    return None
 
 
-def _has_overlapping_alternation(pattern: str) -> bool:
-    """Conservatively reject alternation anywhere inside a repeated group.
+def _repeated_alternation(pattern: str) -> str | None:
+    """Conservatively find alternation anywhere inside a repeated group.
 
     Source-level branch comparison is not sufficient because equivalent atoms can
     be spelled differently (for example ``a`` and ``[a]``). Repeated alternation
@@ -3494,7 +3589,7 @@ def _has_overlapping_alternation(pattern: str) -> bool:
             j += 1
 
         if depth != 0:
-            return False
+            return None
 
         quant_idx = j + 1
         while quant_idx < n and pattern[quant_idx] in (" ", "\t"):
@@ -3504,13 +3599,13 @@ def _has_overlapping_alternation(pattern: str) -> bool:
             and quant_idx < n
             and pattern[quant_idx] in ("+", "*", "?", "{")
         ):
-            return True
+            return pattern[group_start : j + 1]
 
         # Continue inside this group so a quantified nested group is checked even
         # when its parent group is not itself repeated.
         i = group_start + 1
 
-    return False
+    return None
 
 
 def _regex_char_class_end(pattern: str, start: int) -> int | None:
@@ -3603,8 +3698,9 @@ def _regex_quantified_atoms_overlap(
     return left[0] != "literal" or right[0] != "literal"
 
 
-def _has_sequential_quantified_atoms(pattern: str) -> bool:
+def _followed_regex_repeat(pattern: str) -> tuple[str, str] | None:
     previous_key: tuple[str, str] | None = None
+    previous_text = ""
     i = 0
     while i < len(pattern):
         ch = pattern[i]
@@ -3614,21 +3710,22 @@ def _has_sequential_quantified_atoms(pattern: str) -> bool:
             continue
         if ch == "\\":
             if i + 1 >= len(pattern):
-                return False
+                return None
             key = ("escape", pattern[i + 1])
             atom_end = i + 2
         elif ch == "[":
             class_end = _regex_char_class_end(pattern, i)
             if class_end is None:
-                return False
+                return None
             key = _regex_char_class_key(pattern, i, class_end)
             atom_end = class_end + 1
         elif ch == "(":
             group_end = _regex_group_end(pattern, i)
             if group_end is None:
-                return False
-            if _has_sequential_quantified_atoms(pattern[i + 1 : group_end]):
-                return True
+                return None
+            followed = _followed_regex_repeat(pattern[i + 1 : group_end])
+            if followed is not None:
+                return followed
             key = ("group", pattern[i + 1 : group_end])
             atom_end = group_end + 1
         elif ch in (")", "^", "$"):
@@ -3651,14 +3748,33 @@ def _has_sequential_quantified_atoms(pattern: str) -> bool:
             and can_consume
             and _regex_quantified_atoms_overlap(previous_key, key)
         ):
-            return True
+            return previous_text, pattern[i:quantifier_end]
         if previous_key is not None and required:
             previous_key = None
         if is_ambiguous and can_consume:
             previous_key = key
+            previous_text = pattern[i:quantifier_end]
         i = quantifier_end
 
-    return False
+    return None
+
+
+def _has_regex_alternation_with_quantifier(pattern: str) -> bool:
+    has_alternation = False
+    has_quantifier = False
+    i = 0
+    while i < len(pattern):
+        if pattern[i] == "\\":
+            i += 2
+            continue
+        if pattern[i] == "[":
+            i = _regex_char_class_end(pattern, i) or len(pattern)
+        elif pattern[i] == "|":
+            has_alternation = True
+        elif pattern[i] in "^*+?{":
+            has_quantifier = True
+        i += 1
+    return has_alternation and has_quantifier
 
 
 def _validate_regex_pattern(pattern: str, func_name: str) -> None:
@@ -3668,36 +3784,47 @@ def _validate_regex_pattern(pattern: str, func_name: str) -> None:
         raise RuntimeError(
             f"{func_name}: pattern too long (max {_MAX_REGEX_PATTERN_LEN} chars)"
         )
-    if _BACKREF_RE.search(pattern):
-        raise RuntimeError(f"{func_name}: backreferences are not supported for safety")
+    backreference = _BACKREF_RE.search(pattern)
+    if backreference:
+        raise RuntimeError(
+            f"{func_name}: the backreference '{backreference.group()}' {_REGEX_TOO_SLOW}"
+        )
     if _regex_group_depth_exceeds_limit(pattern):
         raise RuntimeError(
             f"{func_name}: group nesting too deep (max {_MAX_REGEX_GROUP_DEPTH})"
         )
-    if _has_nested_quantifier(pattern):
+    problem = _unsupported_regex_construct(pattern)
+    if problem is not None:
+        raise RuntimeError(f"{func_name}: {problem}")
+    repeated = _nested_quantifier(pattern)
+    if repeated is not None:
         raise RuntimeError(
-            f"{func_name}: nested quantifiers are not supported for safety"
+            f"{func_name}: repeating '{repeated}', which has a quantifier inside, "
+            f"{_REGEX_TOO_SLOW}"
         )
-    if _has_overlapping_alternation(pattern):
+    repeated = _repeated_alternation(pattern)
+    if repeated is not None:
         raise RuntimeError(
-            f"{func_name}: overlapping alternation branches are not supported for safety"
+            f"{func_name}: repeating '{repeated}', which has '|' inside, "
+            f"{_REGEX_TOO_SLOW}"
         )
-    if _has_sequential_quantified_atoms(pattern):
+    followed = _followed_regex_repeat(pattern)
+    if followed is not None:
         raise RuntimeError(
-            f"{func_name}: adjacent repeated atoms are not supported for safety"
+            f"{func_name}: '{followed[1]}' after '{followed[0]}' {_REGEX_TOO_SLOW}; "
+            "a repeated part must end the pattern or its group, unless it and the "
+            "next part are different plain characters, as in 'a*b'"
         )
     if _count_variable_regex_quantifiers(pattern) > 1:
         raise RuntimeError(
-            f"{func_name}: multiple variable quantifiers are not supported for safety"
+            f"{func_name}: more than one variable quantifier "
+            f"(*, +, ?, {{m,}} or {{m,n}}) {_REGEX_TOO_SLOW}"
         )
     if _count_regex_alternation_sites(pattern) > 1:
+        raise RuntimeError(f"{func_name}: '|' in more than one place {_REGEX_TOO_SLOW}")
+    if _has_regex_alternation_with_quantifier(pattern):
         raise RuntimeError(
-            f"{func_name}: multiple alternation sites are not supported for safety"
-        )
-    if _has_unsupported_regex_construct(pattern):
-        raise RuntimeError(
-            f"{func_name}: advanced or encoded regex constructs are not supported "
-            "for safety"
+            f"{func_name}: '|' together with '^' or a quantifier {_REGEX_TOO_SLOW}"
         )
 
 
@@ -5515,6 +5642,24 @@ def _geno_extern_load(name: str, binding: Any) -> Any:
     return target
 
 
+def _geno_host_cancelled(exc: Any) -> bool:
+    """Whether *exc* is an asyncio.CancelledError that the host raised.
+
+    It is no Exception. When the calling task is itself being cancelled, it is
+    the canceller's and must pass; Python 3.10 cannot tell the two apart.
+    """
+    import asyncio
+
+    if not isinstance(exc, asyncio.CancelledError):
+        return False
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:  # no loop runs: a synchronous extern
+        return True
+    cancelling = getattr(task, "cancelling", None)
+    return cancelling is not None and not cancelling()
+
+
 class _GenoExternBoundary:
     """Shared host-call error boundary for sync and async extern functions."""
 
@@ -5531,7 +5676,9 @@ class _GenoExternBoundary:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
-        if exc is None or not isinstance(exc, Exception):
+        if exc is None:
+            return False
+        if not isinstance(exc, Exception) and not _geno_host_cancelled(exc):
             return False
         if isinstance(exc, _GenoExternFailure):
             return False
@@ -6470,6 +6617,11 @@ def http_listen(port):
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
+    try:
+        trace: Any = (_GENO_TRACE, _geno_trace_anchor)
+    except NameError:  # a library without `main` carries no table
+        trace = (None, None)
+
     def _plain(handler: Any, status: int, body: str) -> None:
         encoded = body.encode("utf-8", errors="replace")
         handler.send_response(status)
@@ -6510,6 +6662,12 @@ def http_listen(port):
                 deadline = getattr(self, "_absolute_request_deadline", None)
                 if deadline is not None:
                     deadline.cancel()
+
+        def handle(self) -> None:
+            try:
+                super().handle()
+            except OSError:
+                pass  # The client went away, which is no failure of the server.
 
         def _handle(self):
             host_values = self.headers.get_all("Host", failobj=[]) or []
@@ -6564,17 +6722,23 @@ def http_listen(port):
                     # the connection or leak a traceback to the client; log it
                     # server-side and return a generic 500.
                     try:
-                        response = handler(request)
+                        try:
+                            response = handler(request)
+                        finally:
+                            _geno_flush_output()
                         status = response.status
                         response_headers = _validate_http_response_headers(
                             response.headers
                         )
                         response_body = response.body.encode("utf-8")
                         bodyless = _validate_http_response_status(status, response_body)
-                    except Exception:
-                        import traceback
-
-                        traceback.print_exc(file=sys.stderr)
+                    except Exception as exc:
+                        print(
+                            "Unhandled error in serve handler for "
+                            f"{self.command} {path}",
+                            file=sys.stderr,
+                        )
+                        _geno_report_uncaught(exc, trace[0], trace[1], sys.stderr)
                         _plain(self, 500, "Internal Server Error")
                         return
                     self.send_response(status)
@@ -6591,6 +6755,12 @@ def http_listen(port):
             _plain(self, 404, "Not Found")
 
         def do_GET(self):
+            if self.request_version == "HTTP/0.9":
+                # No version, so no headers to check either. Answer with a
+                # status line, as http.server does for a malformed request.
+                self.request_version = ""
+                _plain(self, 400, "Request line has no HTTP version")
+                return
             self._handle()
 
         def do_POST(self):
@@ -6622,11 +6792,16 @@ def http_listen(port):
         def log_message(self, format, *args):
             pass
 
+    if not 0 <= port <= 65535:
+        raise RuntimeError("http_listen: port must be between 0 and 65535")
     try:
         server = HTTPServer(("127.0.0.1", port), Handler)
     except OSError as exc:
         raise RuntimeError(f"http_listen: failed to bind port {port}: {exc}") from exc
-    print(f"Listening on http://127.0.0.1:{port}")
+    # Port 0 asks the system for a free one.
+    _geno_write_output(
+        f"Listening on http://127.0.0.1:{server.server_port}", flush=True
+    )
     server.serve_forever()
 
 
@@ -7511,6 +7686,7 @@ def _capture_process_output(
             stdin_file = cleanup.enter_context(_tempfile.TemporaryFile())
             stdin_file.write(input_text.encode("utf-8"))
             stdin_file.seek(0)
+        _geno_flush_output()
         if _time.monotonic() >= deadline:
             raise _subprocess.TimeoutExpired(argv, timeout)
         process = _subprocess.Popen(  # noqa: S603 - validated executable/argv
@@ -8170,6 +8346,48 @@ def _write_http_request(
     )
 
 
+class _HttpHeadLines:
+    """The stream of a response while ``http.client`` reads its head.
+
+    ``http.client`` drops every header after a line it cannot parse and takes a
+    bare CR for a line end, which can lose the length of the body.
+    """
+
+    def __init__(self, stream: Any) -> None:
+        self.stream = stream
+        self._line_number = 0
+
+    def close(self) -> None:
+        self.stream.close()
+
+    def readline(self, limit: int) -> bytes:
+        from http.client import HTTPException
+
+        line = cast(bytes, self.stream.readline(limit))
+        self._line_number += 1
+        if len(line) == limit or (not line and self._line_number == 1):
+            return line  # http.client refuses both.
+        if not line.endswith(b"\n"):
+            raise HTTPException("incomplete headers")
+        text = line[:-1].removesuffix(b"\r").decode("latin-1")
+        valid = bool(_HTTP_HEADER_VALUE_RE.fullmatch(text))
+        if self._line_number == 1:
+            # http.client checks the fields of the status line, and Node lets the
+            # reason phrase contain any character but a line end.
+            valid = "\r" not in text
+        elif not text:
+            self._line_number = 0  # Another head follows an interim response.
+        elif text[0] in " \t":
+            valid = valid and self._line_number > 2  # Folds the line before it.
+        else:
+            name, colon, _ = text.partition(":")
+            named = colon and _HTTP_HEADER_NAME_RE.fullmatch(name)
+            valid = valid and bool(named)
+        if not valid:
+            raise HTTPException("malformed header line")
+        return line
+
+
 class _HttpResponseReader:
     """A received response whose read failures the builtins return as ``Err``.
 
@@ -8257,6 +8475,39 @@ def _open_http_url(request, *, timeout: int, fn_name: str):
                     raise _socket.timeout("timed out")  # noqa: UP041
             raise RuntimeError(f"{fn_name}: too many interim responses")
 
+        def begin(self) -> None:
+            stream = self.fp
+            self.fp: Any = _HttpHeadLines(stream)
+            try:
+                super().begin()
+            finally:
+                if self.fp is not None:  # http.client closed it otherwise.
+                    self.fp = stream
+            # http.client keeps the line breaks and trailing blanks of a value,
+            # and reads past a Content-Length it cannot parse.
+            fields = [
+                (name, _re.sub(r"[ \t]*\r?\n[ \t]*", " ", value).strip(" \t"))
+                for name, value in self.headers.items()
+            ]
+            lengths = {v for name, v in fields if name.lower() == "content-length"}
+            if len(lengths) > 1 or not all(_re.fullmatch("[0-9]+", v) for v in lengths):
+                raise _http_client.HTTPException("bad Content-Length header")
+            for name, _ in fields:
+                del self.headers[name]
+            for name, value in fields:
+                self.headers.add_header(name, value)
+            # The last transfer coding frames the body. http.client compares the
+            # whole value of the first header, and also expects chunks after a
+            # status that never has a body.
+            codings = ",".join(
+                v for name, v in fields if v and name.lower() == "transfer-encoding"
+            )
+            last_coding = codings.rpartition(",")[2].strip(" \t").lower()
+            bodyless = self.status in (101, 204, 304)
+            self.chunked = last_coding == "chunked" and not bodyless
+            if self.chunked:
+                self.chunk_left = self.length = None
+
     class _ExactRequest:
         response_class: Any = _FinalResponse
 
@@ -8337,6 +8588,9 @@ def _open_http_url(request, *, timeout: int, fn_name: str):
                 r"[\x80-\xff]", lambda match: f"%{ord(match[0]):02X}", location
             )
             target_url = urljoin(request.full_url, location)
+            if _re.match(r"[^?#]*\?(#|$)", location):
+                # urljoin ignores an empty query, which replaces the old one.
+                target_url = _re.sub(r"(\?[^#]*)?(#.*)?$", r"?\2", target_url, count=1)
             _validate_http_scheme(target_url, fn_name)
             method = request.get_method()
             data = request.data
@@ -8381,6 +8635,7 @@ def _send_http_request(
 
     _validate_http_scheme(url, fn_name)
     req = _http_client_request(method, url, headers, data, fn_name)
+    _geno_flush_output()
     response: Any
     try:
         response = _open_http_url(req, timeout=30, fn_name=fn_name)
@@ -8652,6 +8907,7 @@ def stdin_read_all():
 
     if _sys.stdin is None:
         return Err("stdin is not available")
+    _geno_flush_output()
     try:
         buffered = getattr(_sys.stdin, "buffer", None)
         data = buffered.read() if buffered is not None else _sys.stdin.read()
@@ -8735,10 +8991,17 @@ def stdin_each_line(callback: Any) -> Any:
 
     if _sys.stdin is None:
         return Err("stdin is not available")
+
+    def answered(line: str) -> Any:
+        outcome = callback(line)
+        _geno_flush_output()
+        return outcome
+
+    _geno_flush_output()
     buffered = getattr(_sys.stdin, "buffer", None)
     if buffered is not None:
-        return _stream_limited_utf8_bytes_lines(buffered, callback, "stdin_each_line")
-    return _stream_limited_text_lines(_sys.stdin, callback, "stdin_each_line")
+        return _stream_limited_utf8_bytes_lines(buffered, answered, "stdin_each_line")
+    return _stream_limited_text_lines(_sys.stdin, answered, "stdin_each_line")
 
 
 # =============================================================================
@@ -8812,7 +9075,8 @@ def cli_args():
 # host lines back to Geno source (geno/runtime_report.py's TraceRecorder
 # documents the records), and `_geno_trace_anchor`, whose `def` line is the
 # table's host line 0. When a failure escapes `main`, the standalone guard
-# calls `_geno_report_uncaught`; the default `geno run` lane's trusted worker
+# calls `_geno_report_uncaught`, as `http_listen` does for a failed route
+# handler; the default `geno run` lane's trusted worker
 # imports `_geno_failure_report` from this module and never uses the copy in
 # the program's namespace. Mapping reads only host objects (the traceback,
 # its frames and code objects) and the table, which it treats as untrusted
@@ -8821,6 +9085,8 @@ def cli_args():
 # keep compiled output standalone; geno/tests/test_trace_table.py pins that
 # they agree.
 
+_GENO_TRACE: str
+_geno_trace_anchor: Any
 _GENO_STACK_HEAD = 10
 _GENO_STACK_TAIL = 10
 _GENO_STACK_HEADER = "Stack trace (most recent call last):"
@@ -8993,7 +9259,7 @@ def _geno_trace_position(
         position = _geno_trace_site(path, calls)
         if position is not None:
             return position
-    if direct or key == "__await__":
+    if direct or key in ("_first_await", "_later_await"):  # of _GenoAsync
         # An awaited `Async` made elsewhere: positioned at the `await`.
         awaits = [site for site in sites if site[0] == _GENO_TRACE_AWAIT_KEY]
         if len(awaits) == 1:
@@ -9128,11 +9394,14 @@ def _geno_uncaught_message(exc: Any) -> str:
 
 
 def _geno_report_uncaught(exc: Any, table: Any, anchor: Any, stream: Any) -> None:
-    """Print the Geno report of a failure that escaped ``main``.
+    """Print the Geno report of a failure that escaped ``main`` or a route handler.
 
     The frames come from the trace table; when the table or the mapping
     fails, the report is the message line alone, never a host traceback.
+    That needs ``GENO_TRACEBACK=host``, for debugging Geno itself.
     """
+    import os
+
     try:
         message = _geno_uncaught_message(exc)
     except Exception:
@@ -9143,6 +9412,11 @@ def _geno_report_uncaught(exc: Any, table: Any, anchor: Any, stream: Any) -> Non
         lines = []
     lines.append("Runtime Error: " + message)
     stream.write("\n".join(lines) + "\n")
+    if os.environ.get("GENO_TRACEBACK") == "host":
+        import traceback
+
+        print("Host traceback (GENO_TRACEBACK=host):", file=stream)
+        traceback.print_exception(exc, file=stream)
 
 
 # =============================================================================

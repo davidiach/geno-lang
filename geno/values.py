@@ -296,14 +296,13 @@ class AsyncValue:
         self.args = args
         # The first await runs the body; later awaits get the same outcome
         # instead of running it again (#136).
+        self.running = False
         self.done = False
         self.result: Any = None
         self.error: BaseException | None = None
 
     def __repr__(self) -> str:
-        if isinstance(self.closure, PromotedFunction):
-            return repr(self.args[0])
-        return f"<async {self.closure.name or 'anonymous'}>"
+        return "<async>"
 
 
 class ConstructorValue:

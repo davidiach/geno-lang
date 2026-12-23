@@ -19,7 +19,13 @@ from typing import Mapping, cast
 from .ast_nodes import ImportStatement, Program
 from .lexer import Lexer
 from .parser import Parser
-from .project_graph import ProjectGraph, ResolvedFile, dependency_private_graph_name
+from .project_graph import (
+    ProjectGraph,
+    ProjectGraphError,
+    ResolvedFile,
+    dependency_private_graph_name,
+    std_private_graph_name,
+)
 from .source_files import read_source
 from .workspace_boundary import project_ancestors
 
@@ -79,6 +85,10 @@ class ResolvedModuleSource:
     package_name: str | None = None
     graph_name: str | None = None
     parsed: Program | None = field(default=None, compare=False, repr=False, hash=False)
+    # The graph key each name that this module imports resolved to.
+    import_keys: dict[str, str] = field(
+        default_factory=dict, compare=False, repr=False, hash=False
+    )
 
     @property
     def graph_key(self) -> str:
@@ -104,26 +114,35 @@ def resolve_modules(
     from .dependency_graph import _rewrite_dependency_imports
 
     resolved_sources = resolve_module_sources(
-        source_path, program, source_overrides=source_overrides
+        source_path,
+        program,
+        source_overrides=source_overrides,
+        project=_manifest_project(source_path.parent),
     )
-    package_modules: dict[str, dict[str, str]] = {}
-    for resolved in resolved_sources.values():
-        if resolved.package_name is not None:
-            names = package_modules.setdefault(resolved.package_name, {})
-            names[resolved.module_name] = resolved.graph_key
-            names[resolved.path.stem] = resolved.graph_key
     sources = {}
     for name, resolved in resolved_sources.items():
         source = resolved.source
-        if resolved.package_name is not None:
+        if any(name != key for name, key in resolved.import_keys.items()):
             parsed = Parser(
                 Lexer(source, str(resolved.path)).tokenize(), source
             ).parse_program()
             _, _, source = _rewrite_dependency_imports(
-                parsed, source, package_modules[resolved.package_name]
+                parsed, source, resolved.import_keys
             )
         sources[name] = source
     return sources
+
+
+def _manifest_project(directory: Path) -> ProjectGraph | None:
+    """The project whose manifest covers *directory*, if it can be read.
+
+    What is wrong with it is reported for the import that needs it."""
+    if _find_project_root(directory) is None:
+        return None
+    try:
+        return ProjectGraph.discover(directory)
+    except (ProjectGraphError, OSError, ValueError):
+        return None
 
 
 def resolve_module_sources(
@@ -175,6 +194,7 @@ def _resolve_imports(
         resolving = set()
     # Keep the manifest's validated locations without parsing unrelated files.
     # Dependency-private names are visible only inside their own package.
+    application_dir = base_dir
     public_files: dict[str, ResolvedFile] = {}
     package_files: dict[str, dict[str, ResolvedFile]] = {}
     for resolved in project.files if project is not None else []:
@@ -184,6 +204,7 @@ def _resolve_imports(
             names = package_files.setdefault(resolved.package_name, {})
             names[resolved.module_name] = resolved
             names[resolved.path.stem] = resolved
+    import_aliases = project.import_aliases if project is not None else {}
     pending: list[tuple[Iterator[object], Path, str | None]] = [
         (iter(program.definitions), base_dir, None)
     ]
@@ -209,9 +230,16 @@ def _resolve_imports(
                 if active_key is not None
                 else _dependency_package_for_path(base_dir, owner_root)
             )
-            declared_file = package_files.get(importing_package or "", {}).get(
-                name
-            ) or public_files.get(name)
+            if name not in package_files.get(importing_package or "", {}):
+                name = import_aliases.get(name, name)
+            if importing_package is None:
+                declared_file = public_files.get(name)
+            else:
+                declared_file = package_files.get(importing_package, {}).get(name)
+                if declared_file is None and project is not None:
+                    declared_file = _public_file_for_package(
+                        public_files.get(name), importing_package, project, owner_root
+                    )
             file_path = (
                 declared_file.path if declared_file else base_dir / f"{name}.geno"
             )
@@ -277,7 +305,21 @@ def _resolve_imports(
                 and _is_inside_dependency_package(base_dir, package_owner, package_name)
             ):
                 graph_name = dependency_private_graph_name(package_name, name)
+            elif (
+                importing_package is not None
+                and resolved_file.parent == _STD_DIR.resolve()
+            ):
+                application_file = application_dir / f"{name}.geno"
+                if (
+                    name in public_files
+                    or _is_module_file(application_file)
+                    or application_file in (source_overrides or {})
+                ):
+                    # The application or a package holds the plain name.
+                    graph_name = std_private_graph_name(name)
             storage_key = graph_name or name
+            if active_key is not None:
+                modules[active_key].import_keys[defn.module_name] = storage_key
 
             # Check circular imports BEFORE the already-resolved check,
             # so that A->B->A is detected even though A is in modules.
@@ -324,6 +366,29 @@ def _resolve_imports(
 
 
 _STD_DIR = Path(__file__).parent / "std"
+
+
+def _public_file_for_package(
+    declared_file: ResolvedFile | None,
+    importing_package: str,
+    project: ProjectGraph,
+    owner_root: Path | None,
+) -> ResolvedFile | None:
+    """The project's *declared_file*, if a file of *importing_package* can import it.
+
+    Another package's entry module comes before the standard library when the
+    package's manifest declares that package, and after it otherwise. An
+    application's module never satisfies a package's import."""
+    if declared_file is None:
+        return None
+    if declared_file.package_name is None:
+        # The project can be the package itself, opened on its own.
+        owner = _dependency_package_for_path(declared_file.path, owner_root)
+        return declared_file if owner == importing_package else None
+    declared = project.package_dependencies.get(importing_package, [])
+    if declared_file.package_name in declared:
+        return declared_file
+    return declared_file if _find_in_std(declared_file.module_name) is None else None
 
 
 def _is_module_file(path: Path) -> bool:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ._util import (
     _format_source_snippet,
@@ -13,6 +14,9 @@ from ._util import (
     report_unreadable_source,
     write_text_output,
 )
+
+if TYPE_CHECKING:
+    from ..dependency_graph import DependencyGraph
 
 
 def build_app(
@@ -93,7 +97,7 @@ def build_app(
                 source_map=source_map,
             )
             if output is None:
-                output = (pg.entrypoint or pg.files[0].module_name) + ".html"
+                output = (dg.entry_module or pg.files[0].module_name) + ".html"
 
             write_text_output(output, html, create_parents=True)
             print(f"Built to {output}")
@@ -187,7 +191,7 @@ def build_app(
     except OSError as e:
         report_unreadable_source(e)
     except JSCompileError as e:
-        print(f"Build Error: {e}", file=sys.stderr)
+        _print_error("Build Error", e)
         sys.exit(1)
     except ValueError as e:
         # Malformed geno.toml (TOMLDecodeError subclasses ValueError) or an
@@ -214,9 +218,36 @@ def build_app(
         sys.exit(1)
 
 
+def _require_imported_modules(graph: DependencyGraph, manifest_path: Path) -> None:
+    """Raise the type checker's error for an import of a module not in *graph*.
+
+    *manifest_path* is the manifest of the application, whatever its name."""
+    from ..ast_nodes import ImportStatement
+    from ..project_graph import explain_unknown_module, module_display_name
+    from ..types import GenoTypeError
+
+    for name in graph.sorted_modules:
+        manifest = None if graph.file_map[name].is_dependency else manifest_path
+        for defn in graph.parsed[name].definitions:
+            if (
+                isinstance(defn, ImportStatement)
+                and defn.module_name not in graph.file_map
+            ):
+                module = module_display_name(defn.module_name)
+                message = f"Unknown module: '{module}'"
+                raise GenoTypeError(
+                    explain_unknown_module(
+                        message, defn.location.filename, manifest_path=manifest
+                    ),
+                    defn.location,
+                )
+
+
 def bundle_project(config_path: str, output: str | None = None):
     """Bundle a Geno project into a JSON artifact using geno.toml."""
     import json as json_mod
+
+    from ..types import GenoTypeError
 
     if output:
         refuse_to_overwrite_source(output, config_path)
@@ -233,12 +264,13 @@ def bundle_project(config_path: str, output: str | None = None):
 
         with _package_locks_for(config_file):
             project = ProjectGraph.discover(config_file, manifest_path=config_file)
-            entrypoint = project.entrypoint or "Main"
             graph = DependencyGraph.resolve(project)
+            entrypoint = graph.entry_module or "Main"
             if entrypoint not in graph.file_map:
                 raise ValueError(
                     f"Entrypoint module '{entrypoint}' not found in project files"
                 )
+            _require_imported_modules(graph, config_file)
             modules = {
                 name: graph.normalized_sources[name] for name in graph.sorted_modules
             }
@@ -256,6 +288,9 @@ def bundle_project(config_path: str, output: str | None = None):
         else:
             print(json_str)
 
+    except GenoTypeError as e:
+        _print_error("Type Error", e)
+        sys.exit(1)
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)

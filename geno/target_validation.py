@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Callable, Mapping
 
 if TYPE_CHECKING:
     from .ast_nodes import Program
+    from .base_compiler import BackendCompileError
     from .dependency_graph import DependencyGraph
     from .target_profile import TargetProfile
 
@@ -19,10 +20,11 @@ DEFAULT_RUN_TARGET = "python-cli"
 class TargetValidationError(Exception):
     """Raised when checked source cannot be lowered for an execution target."""
 
-    def __init__(self, target: str, message: str):
+    def __init__(self, target: str, error: BackendCompileError):
         self.target = target
-        self.backend_message = message
-        self.message = f"Target '{target}': {message}"
+        self.backend_error = error
+        self.message = f"Target '{target}': {error.message}"
+        self.location = error.location
         super().__init__(self.message)
 
 
@@ -30,7 +32,7 @@ def _validate(action: Callable[[], object], profile: TargetProfile) -> None:
     """Run one compiler action and normalize backend-specific failures."""
     # The selected backend is already loaded by the caller. Importing the
     # other compiler just for its exception adds startup work to every check.
-    error_type: type[Exception]
+    error_type: type[BackendCompileError]
     if profile.backend_kind == "python":
         from .compiler import CompileError
 
@@ -43,7 +45,7 @@ def _validate(action: Callable[[], object], profile: TargetProfile) -> None:
     try:
         action()
     except error_type as exc:
-        raise TargetValidationError(profile.target, str(exc)) from None
+        raise TargetValidationError(profile.target, exc) from None
 
 
 def validate_program_for_target(
@@ -178,10 +180,9 @@ def validate_default_run_lowering(dependency_graph: DependencyGraph) -> None:
     """
     from .target_profile import TargetProfile
 
-    entrypoint = dependency_graph.project.entrypoint or (
-        dependency_graph.sorted_modules[-1] if dependency_graph.sorted_modules else None
-    )
-    if entrypoint is None or not _has_entrypoint(dependency_graph.parsed[entrypoint]):
+    if not dependency_graph.sorted_modules or not _has_entrypoint(
+        dependency_graph.parsed[dependency_graph.start_module]
+    ):
         return
     validate_project_for_target(
         dependency_graph, TargetProfile.load(DEFAULT_RUN_TARGET)

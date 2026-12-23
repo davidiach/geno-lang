@@ -224,6 +224,13 @@ import geno
 result = geno.run(source, config=geno.RunConfig(capabilities={"clock"}))
 ```
 
+Granting `env` lets the program read every variable of the host process, secrets
+included, unless `env_allowed_names` or `env_allowed_prefixes` says which ones:
+
+```python
+config = geno.RunConfig(capabilities={"env"}, env_allowed_names={"LOG_LEVEL"})
+```
+
 **Important**: Host callbacks require explicit capability opt-in. Providing `host_callbacks`
 without a corresponding `capabilities` set will **not** install the callbacks:
 
@@ -361,7 +368,7 @@ The `import` statement resolves modules from an in-memory dictionary, never from
 
 ```python
 modules = {
-    "Utils": "func double(x: Int) -> Int\n    return x * 2\nend func\n",
+    "Utils": "func double(x: Int) -> Int\n    example 2 -> 4\n    return x * 2\nend func\n",
 }
 config = geno.RunConfig(modules=modules)
 result = geno.run(

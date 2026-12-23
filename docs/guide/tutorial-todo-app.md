@@ -182,9 +182,9 @@ end func complete_and_report
 
 ## Testing with Example Clauses
 
-Every function above already has `example` clauses. Geno verifies these at
-runtime -- they act as built-in tests. When you run or type-check a file, the
-runtime confirms each example returns the expected value.
+Every function above already has `example` clauses. They act as built-in tests:
+`geno run` and `geno test` confirm that each example returns the expected
+value, while `geno check` only checks its types.
 
 Example clauses follow a simple format:
 
@@ -246,7 +246,7 @@ end func main
 ```bash
 geno check Main.geno
 # Type check passed: Main.geno
-#   2 modules
+#   12 definitions, 2 modules
 ```
 
 The checker follows the `import Todo` statement and validates `Todo.geno` as

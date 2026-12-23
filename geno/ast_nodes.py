@@ -268,10 +268,17 @@ class Identifier(Expression):
     # overloaded free call: the top-level function or builtin of this name,
     # whatever local binding the name has here (spec 7.5.1).
     _global_callee: bool = field(default=False, init=False, repr=False, compare=False)
+    # Set with ``_global_callee`` where the callee is the builtin and the
+    # program has a function, constant or trait method of the same name.
+    _builtin_callee: bool = field(default=False, init=False, repr=False, compare=False)
     # Set by the typechecker on a callee that names a trait method: the trait
     # whose implementation the call runs. Two traits of a module may declare
     # methods of one name.
     _trait: str | None = field(default=None, init=False, repr=False, compare=False)
+    # With ``_trait``: the type parameter the receiver has, if it has one.
+    _trait_parameter: str | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
     # How the result of a trait method called through a bound is widened: the
     # impl it runs can return an ``Int`` for the trait's ``Float`` (#137).
     _trait_result_promotion: Any = field(
@@ -496,6 +503,19 @@ class PipelineStage:
     function: Expression
     arguments: list[Expression]  # May contain PlaceholderExpr
     location: SourceLocation
+    # Parameter names for ``x |> f(_, factor: 7)`` (None per positional
+    # argument); None when every argument is positional.
+    argument_names: list[str | None] | None = None
+    # Where each entry of ``argument_names`` is written.
+    _argument_name_locations: tuple[SourceLocation | None, ...] = field(
+        default=(), init=False, repr=False, compare=False
+    )
+    # The stage as the call it means, when its function and arguments alone do
+    # not say it: with named arguments, or for a builtin whose calls the
+    # checker checks by their own rules, as `range(n)`.
+    _call: FunctionCall | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
     # How the piped value is widened for each parameter that takes it, by the
     # parameter's index, as ``Expression._float_promotion`` is for an argument.
     _piped_promotions: dict[int, Any] = field(
@@ -507,10 +527,38 @@ class PipelineStage:
     _piped_type: Any = field(default=None, init=False, repr=False, compare=False)
     _resolved_type: Any = field(default=None, init=False, repr=False, compare=False)
 
+    def __post_init__(self) -> None:
+        if self.argument_names is not None:
+            self._call = self.as_call()
+
+    def as_call(self) -> FunctionCall:
+        """The call the stage means: `x |> f(_, a)` is `f(x, a)`.
+
+        A PlaceholderExpr stands for the piped value, which is the first
+        argument when the stage writes none.
+        """
+        names = self.argument_names or [None] * len(self.arguments)
+        arguments = [CallArg(*written) for written in zip(self.arguments, names)]
+        for argument, location in zip(arguments, self._argument_name_locations):
+            argument._name_location = location
+        if not any(isinstance(value, PlaceholderExpr) for value in self.arguments):
+            arguments.insert(0, CallArg(PlaceholderExpr(location=self.location)))
+        return FunctionCall(
+            location=self.location, function=self.function, arguments=arguments
+        )
+
 
 @dataclass
 class PlaceholderExpr(Expression):
     """Placeholder _ in pipeline stages."""
+
+    # Set by the typechecker in a stage's ``_call``: the type of the piped
+    # value, and the expression it is written as. Only the first stage has
+    # one; a later stage takes what the stage before it returns.
+    _piped_type: Any = field(default=None, init=False, repr=False, compare=False)
+    _piped_value: Expression | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_placeholder(self)
@@ -1152,6 +1200,11 @@ class ImportStatement(Definition):
     items: list[ImportItem] | None = None  # import Foo (a, b as c)
     exported: bool = False  # export import Foo ...
     _alias_location: SourceLocation | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    # The module as the source names it, where ``module_name`` is the name that
+    # the project gives it (``dependency_graph._rewrite_dependency_imports``).
+    _source_name: str | None = field(
         default=None, init=False, repr=False, compare=False
     )
 

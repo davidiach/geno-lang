@@ -19,7 +19,7 @@ bundler, no CDN links. Works offline after the initial build.
 # Type check
 geno check --target browser examples/apps/geno-dash
 
-# Run self-tests (32 example clauses on pure functions)
+# Run self-tests (the example clauses on pure functions)
 geno test examples/apps/geno-dash
 
 # Build to HTML

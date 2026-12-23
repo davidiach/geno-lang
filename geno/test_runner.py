@@ -749,6 +749,17 @@ def discover_files(target: Path) -> List[Path]:
     return sorted(path for path in target.rglob("*.geno") if not path.is_dir())
 
 
+def discover_own_files(target: Path) -> List[Path]:
+    """The files of ``discover_files`` a tool may rewrite: no installed packages.
+
+    A path inside ``geno_modules`` that the user names is used as it is."""
+    return [
+        path
+        for path in discover_files(target)
+        if "geno_modules" not in path.relative_to(target).parts
+    ]
+
+
 def _suite_property_config(
     properties: PropertyConfig | None, filter_pattern: str | None
 ) -> PropertyConfig | None:
@@ -951,7 +962,9 @@ def run_project_test_suite(
     except TypeError as e:
         return _project_error_result("\n".join(format_labeled_error("Type Error", e)))
     except TargetValidationError as e:
-        return _project_error_result(f"Compile Error: {e.backend_message}")
+        return _project_error_result(
+            "\n".join(format_labeled_error("Compile Error", e.backend_error))
+        )
 
     parsed_modules = {name: dg.parsed[name] for name in dg.sorted_modules}
     all_programs = []
@@ -1207,7 +1220,7 @@ def _test_file(
     except TargetValidationError as e:
         return FileTestResult(
             path=str(filepath),
-            error=f"Compile Error: {e.backend_message}",
+            error="\n".join(format_labeled_error("Compile Error", e.backend_error)),
             elapsed_ms=(time.monotonic() - file_start) * 1000,
         )
     except Exception as e:

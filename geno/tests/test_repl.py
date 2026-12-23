@@ -60,6 +60,7 @@ class TestReplInit:
 
     def test_banner_contains_version(self):
         assert "GENO" in BANNER
+        assert len({len(line) for line in BANNER.strip().splitlines()}) == 1
 
     def test_help_text_lists_commands(self):
         for cmd in (":help", ":load", ":type", ":ast", ":clear", ":quit"):
@@ -1099,6 +1100,33 @@ class TestReplImports:
         loaded, value = repl_session(make_repl(), f":load {path}\narea(Circle(1))")
         assert loaded.endswith("Loaded 3 definitions.\n=> 8.0")
         assert value == "=> 3"
+
+    @pytest.mark.parametrize(
+        ("file", "value"),
+        [("Main.geno", "4.0"), ("geno_modules/MyLib/MyLib.geno", "2.0")],
+    )
+    def test_load_resolves_imports_as_run_does(self, tmp_path, file, value):
+        sources = {
+            "geno.toml": 'name = "app"\nversion = "0.1.0"\n\n[dependencies.MyLib]\n'
+            'git = "https://example.test/mylib.git"\n',
+            # The package was imported as Mylib until Geno 0.7.
+            "Main.geno": "import Mylib\n\nfunc main() -> Float\n"
+            "    return Mylib.root(16.0)\nend func\n",
+            # A package imports the standard library, not the application's Math.
+            "Math.geno": "export func cube(x: Int) -> Int\n    example 2 -> 8\n"
+            "    return x * x * x\nend func\n",
+            "geno_modules/MyLib/MyLib.geno": "import Math\n\n"
+            "export func root(x: Float) -> Float\n    example 9.0 -> 3.0\n"
+            "    return Math.sqrt(x)\nend func\n\n"
+            "func main() -> Float\n    return root(4.0)\nend func\n",
+        }
+        for name, source in sources.items():
+            path = tmp_path / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(source, encoding="utf-8")
+
+        [loaded] = repl_session(make_repl(), f":load {tmp_path / file}")
+        assert loaded.endswith(f" definitions.\n=> {value}")
 
     def test_failed_imports_are_reported(self, tmp_path, monkeypatch):
         (tmp_path / "Bad.geno").write_text(

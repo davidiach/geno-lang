@@ -16,13 +16,13 @@ def migrate_files(path: str, check: bool = False, diff: bool = False) -> None:
     Exits 1 when a file could not be read or migrated, and with ``--check``
     when any file would change or needs a manual rewrite.
     """
-    from ..test_runner import discover_files
+    from ..test_runner import discover_own_files
 
     target = Path(path)
     if not target.exists():
         print(f"Error: '{path}' not found", file=sys.stderr)
         sys.exit(1)
-    files = [target] if target.is_file() else discover_files(target)
+    files = [target] if target.is_file() else discover_own_files(target)
     if not files:
         print(f"No .geno files found in '{path}'", file=sys.stderr)
         sys.exit(1)

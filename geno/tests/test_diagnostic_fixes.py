@@ -5,12 +5,15 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from types import SimpleNamespace
 
 import pytest
 
 import geno
+from geno.cli import _util
 from geno.diagnostics import Fix, TextEdit, apply_fix, apply_fixes
+from geno.tokens import SourceLocation
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -213,7 +216,8 @@ def test_geno_check_fix_applies_every_fix(tmp_path: Path) -> None:
 
     before = geno_check()
     assert before.returncode == 1
-    assert "fix: Use 'var' (`geno check --fix` applies it)" in before.stderr
+    advice = f"fix: Use 'var' (`geno check --fix {path.as_posix()}` applies it)"
+    assert advice in before.stderr
 
     fixed = geno_check("--fix")
     assert fixed.returncode == 0, fixed.stderr
@@ -940,3 +944,79 @@ def test_a_misspelled_panics_example_gets_a_parse_fix(
     result = geno.fix(source)
     assert result.check.ok, [d.message for d in result.check.diagnostics]
     assert fixed_line in result.source.split("\n")
+
+
+def test_cli_check_fix_of_a_directory_fixes_the_projects_own_files(tmp_path):
+    call = "    return total(1, x, 3)\n"
+    total = (
+        "export func total(a: Int, b: Int, c: Int) -> Int\n"
+        "    example 1, 2, 3 -> 6\n    return a + b + c\nend func\n"
+    )
+    (tmp_path / "geno.toml").write_text(
+        'entrypoint = "Main"\nfiles = ["Main", "sub/Lib"]\n'
+        '[dependencies.dep]\ngit = "https://example.test/x"\n'
+    )
+    main = tmp_path / "Main.geno"
+    lib = tmp_path / "sub" / "Lib.geno"
+    installed = tmp_path / "geno_modules" / "dep" / "Dep.geno"
+    for path in (lib, installed):
+        path.parent.mkdir(parents=True)
+    main.write_text(
+        "import Lib\nimport Dep\nfunc main() -> Unit\n"
+        "    print(total(1, 2, 3))\n    print(lib(2) + dep(2))\nend func\n"
+    )
+    function = "export func {0}(x: Int) -> Int\n    example 2 -> 6\n{1}end func\n"
+    lib.write_text(total + function.format("lib", call))
+    installed.write_text(function.format("dep", "    return x\n"))
+
+    def geno_check(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-m", "geno", "check", *args],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+            cwd=tmp_path,
+            env={**os.environ, "PYTHONPATH": str(_REPO_ROOT)},
+        )
+
+    # A file is the only one edited, and the advice names the one with the error.
+    result = geno_check("--fix", "Main.geno")
+    assert result.returncode == 1
+    advice = "fix: Name the arguments (`geno check --fix sub/Lib.geno` applies it)"
+    assert "Applied 0 fixes to Main.geno" in result.stdout
+    assert advice in result.stderr
+    assert call in lib.read_text()
+
+    result = geno_check("--fix", ".")
+    assert result.returncode == 0, result.stderr
+    assert "Applied 2 fixes to ." in result.stdout
+    assert "print(total(a: 1, b: 2, c: 3))" in main.read_text()
+    assert "return total(a: 1, b: x, c: 3)" in lib.read_text()
+
+    # An installed package is left alone, and nobody is told to edit it.
+    broken = function.format("dep", "    return [x].lenght()\n")
+    installed.write_text(broken)
+    result = geno_check("--fix", ".")
+    assert result.returncode == 1
+    assert "Applied 0 fixes to ." in result.stdout
+    assert result.stderr.endswith("fix: Change 'lenght' to 'length'\n")
+    assert installed.read_text() == broken
+
+
+def test_the_advice_names_a_windows_file_so_that_cmd_reads_it(monkeypatch):
+    class WindowsPath(PureWindowsPath):
+        @classmethod
+        def cwd(cls) -> WindowsPath:
+            return cls("C:/app")
+
+        def is_file(self) -> bool:
+            return True
+
+    monkeypatch.setattr(_util, "Path", WindowsPath)
+    error = SimpleNamespace(
+        fixes=[SimpleNamespace(title="Use 'var'")],
+        location=SourceLocation(1, 1, "C:\\app\\sub\\Lib.geno"),
+    )
+    note = _util._fix_note(error, indent="  ")
+    assert note == "\n  fix: Use 'var' (`geno check --fix sub/Lib.geno` applies it)"

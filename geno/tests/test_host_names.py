@@ -279,6 +279,30 @@ end func
     )
 
 
+@pytest.mark.parametrize("prefix", ["", "async "], ids=["sync", "async"])
+def test_a_standalone_program_may_use_the_names_of_host_modules(
+    tmp_path: Path, prefix: str
+) -> None:
+    """The `__main__` guard needs these modules, and must not replace them."""
+    names = ["asyncio", "os", "signal", "sys", "threading", "warnings"]
+    functions = "".join(
+        f"func {name}() -> Int\n    example () -> 1\n    return 1\nend func\n\n"
+        for name in names
+    )
+    total = " + ".join(f"{name}()" for name in names)
+    source = f"{functions}{prefix}func main() -> Unit\n    print({total})\nend func\n"
+    program = tmp_path / "app.py"
+    program.write_text(compile_to_python(source), encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, str(program), "--cap", "print"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert (result.stdout, result.stderr) == ("6\n", "")
+
+
 def test_a_trait_method_may_use_a_host_name() -> None:
     _assert_parity(
         """trait Sized
@@ -329,6 +353,32 @@ def test_host_names_across_modules() -> None:
         py_out=_compiled_python_project_output(source, modules),
         js_out=(_compiled_js_project_output(source, modules) if HAS_NODE else expected),
     )
+
+
+def test_an_import_named_like_another_ones_host_name() -> None:
+    """Bound only if the module spells it; spelling both is rejected."""
+    modules = {
+        "Lib": "export type Fault = Error(n: Int)\n"
+        'export @untested("t")\n'
+        "func fault(n: Int) -> Fault\n"
+        "    return Error(n)\n"
+        "end func\n",
+        "Other": "export type Slip = Error_g(n: Int)\n",
+    }
+    source = (
+        "import Lib\n"
+        "import Other\n"
+        "func main() -> Unit\n"
+        "    match fault(3) with\n"
+        "        | Error(n) -> print({})\n"
+        "    end match\n"
+        "end func\n"
+    )
+    assert _compiled_python_project_output(source.format("n"), modules) == "3\n"
+    if HAS_NODE:
+        assert _compiled_js_project_output(source.format("n"), modules) == "3\n"
+        with pytest.raises(JSCompileError, match="'Error' and 'Error_g' would both"):
+            _compiled_js_project_output(source.format("Error_g(n)"), modules)
 
 
 @pytest.mark.parametrize(

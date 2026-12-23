@@ -43,7 +43,10 @@ func handle_echo(req: HttpRequest) -> HttpResponse
     if not Validate.is_non_empty(body) then
         return Responses.bad_request("request body must not be empty")
     end if
-    return Responses.ok_response(body)
+    match json_parse(body) with
+        | Ok(_) -> return Responses.ok_response(body)
+        | Err(_) -> return Responses.bad_request("request body must be valid JSON")
+    end match
 end func
 
 // Handle OPTIONS for any preflight request (CORS).

@@ -30,6 +30,8 @@ from geno.manifest import (
     Manifest,
     can_map_to_pascal,
     kebab_to_pascal,
+    old_package_import_name,
+    package_import_name,
     parse_manifest,
     pascal_to_kebab,
     save_manifest,
@@ -3201,6 +3203,10 @@ class TestKebabToPascal:
         # Single word starting with uppercase: not kebab, returns as-is
         assert kebab_to_pascal("Utils") == "Utils"
 
+    def test_inner_capitals_are_kept(self):
+        assert kebab_to_pascal("MyLib") == "MyLib"
+        assert kebab_to_pascal("HTTP-utils") == "HTTPUtils"
+
     def test_underscore_returns_unchanged(self):
         assert kebab_to_pascal("bad_name") == "bad_name"
 
@@ -3237,6 +3243,22 @@ class TestCanMapToPascal:
 
     def test_already_pascal(self):
         assert can_map_to_pascal("HttpUtils") is True
+
+
+@pytest.mark.parametrize(
+    ("package", "import_name", "old_name"),
+    [
+        ("my-lib", "MyLib", "MyLib"),
+        ("MyLib", "MyLib", "Mylib"),
+        ("HTTP-utils", "HTTPUtils", "HttpUtils"),
+        ("Utils", "Utils", "Lib"),
+        ("my_lib", "Lib", "Lib"),
+        ("utf8", "Lib", "Lib"),
+    ],
+)
+def test_package_import_names(package, import_name, old_name):
+    assert package_import_name(package, "Lib") == import_name
+    assert old_package_import_name(package, "Lib") == old_name
 
 
 class TestModuleResolverKebabLookup:

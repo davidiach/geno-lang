@@ -685,6 +685,56 @@ class TestSecurityAndResources:
         for path in (local, outside):
             assert path.read_text(encoding="utf-8") == UNFORMATTED_SOURCE
 
+    @pytest.mark.parametrize("newline", ["\n", "\r\n"])
+    @pytest.mark.parametrize("ending", ["", "\n"])
+    def test_format_diff_applies(
+        self, tmp_path: Path, newline: str, ending: str
+    ) -> None:
+        text = UNFORMATTED_SOURCE.rstrip("\n") + f" // page\x0cbreak{ending}"
+        original = text.replace("\n", newline).encode()
+        path = tmp_path / "Messy.geno"
+        server = GenoMcpServer(McpServerConfig(root=tmp_path))
+
+        def applied(patch: str) -> bytes:
+            path.write_bytes(original)
+            subprocess.run(
+                [
+                    *["git", "-c", "core.autocrlf=false"],
+                    *["apply", "-p0", "--whitespace=nowarn", "-"],
+                ],
+                input=patch.encode(),
+                check=True,
+                cwd=tmp_path,
+                timeout=30,
+            )
+            return path.read_bytes()
+
+        path.write_bytes(original)
+        preview = _call_tool(server, "geno_fmt", {"path": "Messy.geno"})
+        wrote = _call_tool(server, "geno_fmt", {"path": "Messy.geno", "write": True})
+        written = path.read_bytes()
+        assert written != original
+        for result in (preview, wrote):
+            [entry] = result["structuredContent"]["files"]
+            assert applied(entry["diff"]) == written
+
+        inline = _call_tool(server, "geno_fmt", {"source": original.decode()})
+        patch = inline["structuredContent"]["diff"].replace("Main.geno", "Messy.geno")
+        formatted = inline["structuredContent"]["formatted"]
+        assert applied(patch) == formatted.encode()
+
+    def test_directory_format_leaves_installed_packages(self, tmp_path: Path) -> None:
+        own = tmp_path / "Own.geno"
+        installed = tmp_path / "geno_modules" / "kit" / "Kit.geno"
+        installed.parent.mkdir(parents=True)
+        for path in (own, installed):
+            path.write_text(UNFORMATTED_SOURCE, encoding="utf-8")
+        server = GenoMcpServer(McpServerConfig(root=tmp_path))
+        result = _call_tool(server, "geno_fmt", {"path": ".", "write": True})
+        files = result["structuredContent"]["files"]
+        assert [entry["path"] for entry in files] == ["Own.geno"]
+        assert installed.read_text(encoding="utf-8") == UNFORMATTED_SOURCE
+
     def test_doc_ignores_manifest_above_workspace(self, tmp_path: Path) -> None:
         (tmp_path / "geno.toml").write_text(
             '[project]\nname = "outer"\nversion = "0.1.0"\nentrypoint = "Outside"\n',

@@ -108,6 +108,7 @@ from .float_promotion import float_shape
 from .format_spec import INT_TOO_LARGE_FOR_FLOAT, format_value, runtime_kind
 from .harness import example_call_args, example_numbers_match
 from .panic_outcome import evaluate_panics_call
+from .project_graph import module_display_name
 from .runtime_report import (
     ARGUMENT_DISPLAY_LIMIT,
     EXAMPLE_ORIGIN,
@@ -311,6 +312,11 @@ _EXPECTED_BUILTIN_ERRORS = (
 # about 6 KiB of C stack in ``sorted``, which Python's recursion limits do not
 # account for: unbounded nesting would overflow the stack and kill the process.
 _MAX_NESTED_COMPARATOR_SORTS = 500
+
+
+# The name a pipeline stage's call finds the piped value under: no program can
+# read a name spelled so.
+_PIPED_VALUE = "_"
 
 
 class _ModuleNamespace:
@@ -694,6 +700,7 @@ class Interpreter:
         # isolated `geno run` lane charges it to `main` (one budget per run).
         self.example_output_length = 0
         self._deadline: float | None = None
+        self._event_loop: _ExternEventLoop | None = None
         self._interrupted = False
 
         # Reverse index: constructor name -> parent type name (O(1) lookup)
@@ -1836,6 +1843,7 @@ class Interpreter:
                 None,
             )
 
+            self._note_builtins()
             if modules is not None:
                 self._module_parent_env = self._prelude_environment()
                 resolved: set[str] = set()
@@ -1939,7 +1947,7 @@ class Interpreter:
             return
         if name not in modules:
             raise RuntimeError(
-                f"Unknown module: '{name}'",
+                f"Unknown module: '{module_display_name(name)}'",
                 import_stmt.location,
             )
 
@@ -1960,7 +1968,8 @@ class Interpreter:
             if isinstance(defn, ImportStatement):
                 if defn.module_name == name:
                     raise RuntimeError(
-                        f"Circular import detected: module '{name}' imports itself",
+                        "Circular import detected: module "
+                        f"'{module_display_name(name)}' imports itself",
                         defn.location,
                     )
                 self._resolve_module_import(
@@ -2035,7 +2044,7 @@ class Interpreter:
                     name=defn.name,
                     specs=defn.specs,
                     is_async=defn.is_async,
-                    display_name=f"{name}.{defn.name}",
+                    display_name=f"{module_display_name(name)}.{defn.name}",
                     tail_snapshots=tail_plan is not None and tail_plan.snapshots,
                 )
                 module_env.bind(defn.name, closure)
@@ -2140,36 +2149,63 @@ class Interpreter:
                 self._function_closures[func_name] = closure
                 import_env.bind(func_name, closure)
 
-    def _prelude_environment(self) -> Environment:
-        """An environment of builtins only, the parent of every module's scope."""
+    def _note_builtins(self) -> None:
         for name, value in self.global_env.bindings.items():
             if isinstance(value, BuiltinFunction):
                 self._prelude_bindings[name] = value
+
+    def _prelude_environment(self) -> Environment:
+        """An environment of builtins only, the parent of every module's scope."""
+        self._note_builtins()
         return Environment(bindings=dict(self._prelude_bindings))
 
     @contextmanager
     def _execution_deadline(self, timeout: float | None) -> Generator[None, None, None]:
-        """Apply a cooperative execution deadline for the current call chain."""
+        """Apply a cooperative execution deadline for the current call chain.
+
+        The chain's async extern calls also share one event loop."""
         previous_deadline = self._deadline
 
-        if timeout is None:
+        with self._extern_event_loop():
+            if timeout is None:
+                try:
+                    yield
+                finally:
+                    self._deadline = previous_deadline
+                return
+
+            deadline = time.perf_counter() + timeout
+            if previous_deadline is not None:
+                deadline = min(deadline, previous_deadline)
+
+            self._deadline = deadline
+            self._check_timeout()
             try:
                 yield
+                self._check_timeout()
             finally:
                 self._deadline = previous_deadline
+
+    @contextmanager
+    def _extern_event_loop(self) -> Generator["_ExternEventLoop", None, None]:
+        """The event loop of the outermost block, which closes it.
+
+        Compiled Python runs a whole ``main`` in one loop, so a host task or a
+        connection that one await leaves open is there for the next."""
+        if self._event_loop is not None:
+            yield self._event_loop
             return
-
-        deadline = time.perf_counter() + timeout
-        if previous_deadline is not None:
-            deadline = min(deadline, previous_deadline)
-
-        self._deadline = deadline
-        self._check_timeout()
+        self._event_loop = _ExternEventLoop()
         try:
-            yield
-            self._check_timeout()
+            yield self._event_loop
         finally:
-            self._deadline = previous_deadline
+            event_loop, self._event_loop = self._event_loop, None
+            event_loop.close()
+
+    @property
+    def is_running(self) -> bool:
+        """True while a program, or a call of one of its functions, runs."""
+        return self._event_loop is not None
 
     @contextmanager
     def step_allowance(self, steps: int) -> Generator[None, None, None]:
@@ -2675,6 +2711,8 @@ class Interpreter:
                 if expr._trait_result_promotion is not None:
                     value = replace(value, result_shape=expr._trait_result_promotion)
                 return value
+        elif expr._builtin_callee:
+            return self._prelude_bindings[expr.name]
         elif expr._global_callee:
             env = self._module_scope(env)
         value = env.lookup(expr.name)
@@ -3919,6 +3957,9 @@ class Interpreter:
                 if value.error is not None:
                     raise value.error
                 return value.result
+            if value.running:
+                raise RuntimeError("An Async value cannot await itself", location)
+            value.running = True
             finished = False
             try:
                 value.result = self._run_async_value(value, location)
@@ -3988,6 +4029,12 @@ class Interpreter:
         current_type = expr.initial._resolved_type
 
         for stage in expr.stages:
+            if stage._call is not None:
+                stage_env = env.child()
+                stage_env.bind(_PIPED_VALUE, current)
+                current = self._eval_function_call(stage._call, stage_env)
+                current_type = stage._call._resolved_type
+                continue
             func = self.eval_expr(stage.function, env)
 
             # Without a placeholder the piped value is the first argument,
@@ -4022,6 +4069,10 @@ class Interpreter:
             )
 
         return current
+
+    def _eval_placeholder(self, expr: PlaceholderExpr, env: Environment) -> Any:
+        """The value piped into the stage whose call *expr* stands in."""
+        return env.lookup(_PIPED_VALUE)
 
     def _eval_lambda(self, expr: LambdaExpr, env: Environment) -> Closure:
         """Evaluate a lambda expression."""
@@ -4380,17 +4431,17 @@ class Interpreter:
         )
         try:
             if defn.is_async:
-                value = _run_coro_sync(
-                    _runtime._geno_extern_invoke_async(
-                        defn.name,
-                        binding,
-                        arguments,
-                        shapes.params,
-                        shapes.result,
-                        ops,
-                        shapes.types,
-                    )
+                call = _runtime._geno_extern_invoke_async(
+                    defn.name,
+                    binding,
+                    arguments,
+                    shapes.params,
+                    shapes.result,
+                    ops,
+                    shapes.types,
                 )
+                with self._extern_event_loop() as event_loop:
+                    value = event_loop.run(call)
             else:
                 value = _runtime._geno_extern_invoke(
                     defn.name,
@@ -4930,6 +4981,7 @@ _EXPR_DISPATCH: dict[type, Any] = {
     IndexAccess: Interpreter._eval_index_access,
     FieldAccess: Interpreter._eval_field_access,
     Pipeline: Interpreter._eval_pipeline,
+    PlaceholderExpr: Interpreter._eval_placeholder,
     LambdaExpr: Interpreter._eval_lambda,
     ConstructorCall: Interpreter._eval_constructor_call,
     TupleExpr: Interpreter._eval_tuple,
@@ -4971,19 +5023,63 @@ class _ExternCall(Statement):
         raise NotImplementedError
 
 
-def _run_coro_sync(coro: Any) -> Any:
-    """Drive an async extern coroutine to completion from the interpreter."""
-    import asyncio
-    import builtins
+class _ExternEventLoop:
+    """An event loop that opens with the first async extern call.
 
-    try:
-        asyncio.get_running_loop()
-    except builtins.RuntimeError:
-        return asyncio.run(coro)
-    import concurrent.futures
+    It runs on a thread of its own when the caller's thread already has a
+    running loop, as in an async application that embeds Geno.
+    """
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result()
+    def __init__(self) -> None:
+        self._loop: Any = None
+        self._thread: Any = None
+
+    def run(self, coro: Any) -> Any:
+        """Drive *coro* to completion."""
+        import asyncio
+        import builtins
+
+        if self._loop is None:
+            self._loop = asyncio.new_event_loop()
+            try:
+                asyncio.get_running_loop()
+            except builtins.RuntimeError:
+                pass
+            else:
+                import concurrent.futures
+
+                self._thread = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        return self._call(self._loop.run_until_complete, coro)
+
+    def _call(self, function: Any, *args: Any) -> Any:
+        if self._thread is None:
+            return function(*args)
+        return self._thread.submit(function, *args).result()
+
+    def close(self) -> None:
+        """Cancel the tasks that are left, as ``asyncio.run`` does, and close."""
+        if self._loop is None:
+            return
+        try:
+            self._call(self._shut_down)
+        finally:
+            if self._thread is not None:
+                self._thread.shutdown()
+
+    def _shut_down(self) -> None:
+        import asyncio
+
+        loop = self._loop
+        try:
+            tasks = asyncio.all_tasks(loop)
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                loop.run_until_complete(asyncio.gather(*tasks, return_exceptions=True))
+            loop.run_until_complete(loop.shutdown_asyncgens())
+            loop.run_until_complete(loop.shutdown_default_executor())
+        finally:
+            loop.close()
 
 
 def _function_body(defn: FunctionDef) -> list[Statement]:

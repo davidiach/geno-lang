@@ -299,6 +299,7 @@ assert condition                    // fails with "assertion failed"
 assert value == expected            // fails with "expected X, got Y"
 ```
 
-- Only valid inside `test` blocks
+- Only valid inside `test` blocks, also in their loops, branches and block
+  lambdas
 - `assert` with `==` provides a diff-style error message
 - `assert` without `==` requires a `Bool` expression

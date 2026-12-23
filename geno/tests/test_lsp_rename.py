@@ -165,6 +165,17 @@ func main() -> Unit
     print(f"inc {text} {«inc»(1)}")
 end func
 """,
+    "parameter named in a pipeline stage": """
+func scaled(x: Int, «factor»: Int) -> Int
+    example (2, 3) -> 6
+    return x * «factor»
+end func
+
+func f(factor: Int) -> Int
+    example 2 -> 12
+    return factor |> scaled(«factor»: 3) |> scaled(x: _, «factor»: factor)
+end func
+""",
     "constructor in example": """
 type Shape = «Circle»(radius: Int) | Square(side: Int)
 
@@ -275,6 +286,32 @@ func f(s: S) -> Int
         | A(v) -> v
         | _ -> 0
     end match
+end func
+""",
+    "function beside the builtin of its name": """
+type W = W(n: Int)
+
+@untested("t")
+func «length»(w: W) -> Int
+    return w.n
+end func
+
+func main() -> Unit
+    print(«length»(W(1)) + (W(1) |> «length») + W(1).«length»())
+    print(length("a") + ("a" |> length) + "a".length())
+end func
+""",
+    "parameter named like a builtin's": """
+type W = W(n: Int)
+
+@untested("t")
+func contains(w: W, «element»: Int) -> Bool
+    return w.n == «element»
+end func
+
+func main() -> Unit
+    print(contains(W(1), «element»: 1))
+    print(contains([1], element: 1))
 end func
 """,
     "constant": """
@@ -643,6 +680,39 @@ def test_an_importer_that_cannot_be_edited_stops_the_rename(tmp_path, other, mes
     project = _Project(tmp_path, {"Main": main, "Util": util})
     with pytest.raises(JsonRpcException, match=message):
         project.rename("Util", util.index("area"), "size")
+
+
+def test_an_application_with_a_package_can_be_renamed_in(tmp_path):
+    # The package imports a private module, and the standard library's Math.
+    kit = "import Deep\nimport Math\n\nexport func root(x: Float) -> Float\n"
+    package = tmp_path / "geno_modules" / "vec-kit"
+    package.mkdir(parents=True)
+    twice = (
+        "export func twice(x: Int) -> Int\n    example 1 -> 2\n"
+        "    return x * 2\nend func\n"
+    )
+    _write(
+        package,
+        {
+            "VecKit": kit + "    example 4.0 -> 2.0\n"
+            "    return Math.sqrt(x)\nend func\n",
+            "Deep": twice,
+        },
+        manifest=False,
+    )
+    (tmp_path / "geno.toml").write_text(
+        '[dependencies.vec-kit]\ngit = "https://example.test/vec-kit.git"\n'
+    )
+    main = (
+        "import VecKit\nimport Math\n\nfunc main() -> Unit\n"
+        "    print(Math.twice(2))\n    print(root(9.0))\nend func\n"
+    )
+    project = _Project(tmp_path, {"Main": main, "Math": twice})
+    renamed = project.rename("Math", twice.index("twice"), "double")
+    assert renamed == {
+        "Main": main.replace("twice", "double"),
+        "Math": twice.replace("twice", "double"),
+    }
 
 
 def test_an_import_alias_is_renamed_apart_from_what_it_names(tmp_path):

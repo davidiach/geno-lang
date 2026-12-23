@@ -136,6 +136,62 @@ def test_api_target_check_reuses_backend_validation(source, target, message):
     assert any(message in diag.message for diag in result.diagnostics)
 
 
+@pytest.mark.parametrize(
+    ("source", "target"),
+    [(PYTHON_RESERVED_FIELD, "python-cli"), (JS_RESERVED_FIELD, "node-cli")],
+)
+def test_api_target_check_locates_a_field_the_backend_refuses(source, target):
+    [diagnostic] = check(source, target=target).diagnostics
+
+    assert (diagnostic.location.line, diagnostic.location.column) == (2, 16)
+
+
+@pytest.mark.parametrize(
+    ("command", "label"),
+    [
+        (["check"], "Compile Error"),
+        (["check", "--target", "python-cli"], "Target Error (target: python-cli)"),
+        (["run"], "Compile Error"),
+        (["compile"], "Compile Error"),
+        (["test"], "Compile Error"),
+        (["test", "--backend", "python"], "Compile Error"),
+    ],
+)
+def test_a_refused_field_of_an_imported_type_is_located(tmp_path, command, label):
+    main = _write_project(
+        tmp_path, "import Mail\nfunc main() -> Int\n  return 0\nend func\n"
+    )
+    (tmp_path / "geno.toml").write_text(
+        'entrypoint = "Main"\nfiles = ["Main", "Mail"]\n'
+    )
+    mail = tmp_path / "Mail.geno"
+    mail.write_text("export type Msg = Msg(\n    body: String,\n    from: String\n)\n")
+
+    result = _run_cli(command[0], str(main), *command[1:])
+
+    assert result.returncode != 0
+    assert (
+        f"{label}: {mail}:3:5: Record field 'from' of type 'Msg' cannot be "
+        "represented safely by the Python backend. Rename it; "
+        "@json(name: \"from\") before the new name keeps 'from' in JSON"
+    ) in result.stdout + result.stderr
+
+
+def test_a_refused_field_with_a_json_name_is_only_renamed():
+    source = """
+type Box = Box(@json(name: "constructor") prototype: Int)
+func main() -> Int
+  return 0
+end func
+"""
+    [diagnostic] = check(source, target="browser").diagnostics
+
+    assert diagnostic.message == (
+        "Target 'browser': Record field 'prototype' of type 'Box' is "
+        "prototype-sensitive in JavaScript record output. Rename it"
+    )
+
+
 def test_targetless_api_check_remains_permissive_for_backend_constraints():
     assert check(UNSAFE_JS_INT).ok
     assert check(JS_RESERVED_FIELD).ok

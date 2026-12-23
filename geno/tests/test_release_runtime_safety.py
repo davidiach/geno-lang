@@ -28,7 +28,7 @@ def _nested_json(depth: int) -> str:
 def test_overlapping_noncapturing_regex_is_rejected(validator) -> None:
     with pytest.raises(
         (GenoRuntimeError, RuntimeError),
-        match=r"overlapping alternation|advanced or encoded",
+        match=r"'\(\?' is not supported",
     ):
         validator("(?:a|a)*b", "regex_match")
 
@@ -41,7 +41,7 @@ def test_overlapping_noncapturing_regex_is_rejected(validator) -> None:
 def test_non_ascii_regex_quantifier_digits_are_rejected(validator, pattern) -> None:
     with pytest.raises(
         (GenoRuntimeError, RuntimeError),
-        match="advanced or encoded",
+        match="must start a count such as",
     ):
         validator(pattern, "regex_match")
 
@@ -195,7 +195,7 @@ def test_equivalent_repeated_regex_alternatives_are_rejected(
 ) -> None:
     with pytest.raises(
         (GenoRuntimeError, RuntimeError),
-        match=r"overlapping alternation|advanced or encoded",
+        match=r"which has '\|' inside|'\(\?' is not|'\\x' is not supported",
     ):
         validator(pattern, "regex_match")
 
@@ -237,5 +237,7 @@ end func
     [_validate_regex_pattern, compiled_runtime._validate_regex_pattern],
 )
 def test_nested_optional_regex_quantifier_is_rejected(validator) -> None:
-    with pytest.raises((GenoRuntimeError, RuntimeError), match="nested quantifiers"):
+    with pytest.raises(
+        (GenoRuntimeError, RuntimeError), match="which has a quantifier inside"
+    ):
         validator("(a?){25}a{25}", "regex_match")

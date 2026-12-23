@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -10,18 +11,28 @@ import pytest
 
 from geno.api import RunConfig, check_path, run_path
 from geno.cli.watch import _resolve_watch_files
+from geno.compiler import Compiler
+from geno.js_compiler import JSCompiler
+from geno.lexer import Lexer
 from geno.lsp_server import _load_project_module_index, create_server
-from geno.project_graph import ProjectGraphError
+from geno.parser import Parser
+from geno.project_graph import ProjectGraphError, explain_unknown_module
 from geno.project_resolution import (
     ProjectResolutionError,
     resolve_file_context,
     resolve_project_context,
 )
 from geno.test_runner import run_project_test_suite
+from geno.tests._script_runner import (
+    GENERATED_PROGRAM_TIMEOUT,
+    run_node_code,
+    run_python_code,
+)
 from geno.tests.project_resolution_fixture_helpers import (
     write_dependency_collision_fixture,
     write_dependency_private_collision_fixture,
 )
+from geno.typechecker import TypeChecker
 
 try:
     from lsprotocol import types
@@ -1815,3 +1826,916 @@ class TestProjectResolutionConsistency:
             "String" in diag.message and "Int" in diag.message
             for diag in latest[std_math_file.as_uri()]
         )
+
+
+APP_MATH = (
+    "export func sqrt(x: Float) -> Float\n"
+    "    example 16.0 -> 8.0\n"
+    "    return x / 2.0\n"
+    "end func\n"
+)
+
+
+def _write_package_project(
+    root: Path, packages: dict[str, dict[str, str]], **modules: str
+) -> Path:
+    """Write an application with installed packages; return its Main.geno."""
+    manifest = 'entrypoint = "Main"\n'
+    for package, files in packages.items():
+        manifest += f'[dependencies.{package}]\ngit = "https://example.test/x"\n'
+        directory = root / "geno_modules" / package
+        directory.mkdir(parents=True)
+        for name, source in files.items():
+            (directory / name).write_text(source, encoding="utf-8")
+    (root / "geno.toml").write_text(manifest, encoding="utf-8")
+    for name, source in modules.items():
+        (root / f"{name}.geno").write_text(source, encoding="utf-8")
+    return root / "Main.geno"
+
+
+def _vec_kit(imported: str, call: str, result: str) -> str:
+    return (
+        f"import {imported}\n"
+        "export func norm(x: Float, y: Float) -> Float\n"
+        f"    example 3.0, 4.0 -> {result}\n"
+        f"    return {imported}.{call}\n"
+        "end func\n"
+    )
+
+
+def _printed_on_every_lane(root: Path, capsys, *, repl: bool = True) -> set[str]:
+    """Everything the program prints, over the ways to run a project.
+
+    *repl* includes the import lookup of the REPL, which runs the source of
+    the entry module as it is."""
+    from geno.api import run
+    from geno.cli.build import bundle_project
+    from geno.module_resolver import resolve_modules
+
+    main = root / "Main.geno"
+    config = RunConfig(capabilities={"print"})
+    printed: set[str] = set()
+
+    def note(result) -> None:
+        assert result.ok, result.diagnostics
+        printed.add(result.output.strip())
+
+    for path in (root, main):
+        checked = check_path(str(path))
+        assert checked.ok, checked.diagnostics
+        note(run_path(str(path), config))
+        for flags in ([], ["--unsafe"]):
+            completed = _run_cli("run", *flags, str(path))
+            assert completed.returncode == 0, completed.stderr
+            printed.add(completed.stdout.strip())
+        graph = resolve_project_context(path).dependency_graph
+        TypeChecker().check_project_graph(graph)
+        for completed in (
+            run_python_code(
+                Compiler().compile_project(graph),
+                python_executable=sys.executable,
+                args=["--cap", "print"],
+            ),
+            run_node_code(JSCompiler().compile_project(graph), args=["--cap", "print"]),
+        ):
+            assert completed.returncode == 0, completed.stderr
+            printed.add(completed.stdout.strip())
+
+    source = main.read_text(encoding="utf-8")
+    if repl:
+        program = Parser(Lexer(source, str(main)).tokenize(), source).parse_program()
+        modules = resolve_modules(main, program)
+        note(run(source, config=RunConfig(modules=modules, capabilities={"print"})))
+    bundle_project(str(root / "geno.toml"))
+    bundle = json.loads(capsys.readouterr().out)
+    entry = bundle["modules"].pop(bundle["entrypoint"])
+    config = RunConfig(modules=bundle["modules"], capabilities={"print"})
+    note(run(entry, config=config))
+
+    result = run_project_test_suite(root)
+    assert result.success, result
+    return printed
+
+
+class TestPackageImportScope:
+    """A package's imports never reach the application's modules."""
+
+    @pytest.mark.parametrize("app_imports_it", [False, True])
+    def test_application_module_does_not_replace_a_standard_module(
+        self, tmp_path, capsys, app_imports_it
+    ):
+        own = ("import Math\n", "    print(Math.sqrt(16.0))\n")
+        _write_package_project(
+            tmp_path,
+            {
+                "vec-kit": {
+                    "VecKit.geno": _vec_kit("Math", "sqrt(x * x + y * y)", "5.0")
+                }
+            },
+            Main="import VecKit\n"
+            + (own[0] if app_imports_it else "")
+            + "func main() -> Unit\n    print(norm(3.0, 4.0))\n"
+            + (own[1] if app_imports_it else "")
+            + "end func\n",
+            Math=APP_MATH,
+        )
+
+        expected = "5.0\n8.0" if app_imports_it else "5.0"
+        assert _printed_on_every_lane(tmp_path, capsys) == {expected}
+
+    @pytest.mark.parametrize("declared", [False, True])
+    def test_only_a_declared_package_replaces_a_standard_module(
+        self, tmp_path, capsys, declared
+    ):
+        manifest = 'entrypoint = "VecKit"\n'
+        if declared:
+            manifest += '[dependencies.math]\ngit = "https://example.test/x"\n'
+        norm = _vec_kit("Math", "sqrt(x * x + y * y)", "12.5" if declared else "5.0")
+        _write_package_project(
+            tmp_path,
+            {
+                "vec-kit": {"geno.toml": manifest, "VecKit.geno": norm},
+                "math": {"Math.geno": APP_MATH},
+            },
+            Main="import VecKit\nimport Math\n"
+            "func main() -> Unit\n"
+            "    print(norm(3.0, 4.0))\n    print(Math.sqrt(16.0))\nend func\n",
+        )
+
+        expected = "12.5\n8.0" if declared else "5.0\n8.0"
+        assert _printed_on_every_lane(tmp_path, capsys) == {expected}
+
+    def test_undeclared_package_is_still_found(self, tmp_path, capsys):
+        settings = APP_MATH.replace("sqrt", "half")
+        _write_package_project(
+            tmp_path,
+            {
+                "vec-kit": {"VecKit.geno": _vec_kit("Settings", "half(x + y)", "3.5")},
+                "settings": {"Settings.geno": settings},
+            },
+            Main="import VecKit\n"
+            "func main() -> Unit\n    print(norm(3.0, 4.0))\nend func\n",
+        )
+
+        assert _printed_on_every_lane(tmp_path, capsys) == {"3.5"}
+
+    def test_module_only_the_application_has_is_unknown_to_a_package(self, tmp_path):
+        main = _write_package_project(
+            tmp_path,
+            {"vec-kit": {"VecKit.geno": _vec_kit("Settings", "half(x + y)", "3.5")}},
+            Main="import VecKit\nimport Settings\n"
+            "func main() -> Unit\n    print(half(3.0))\nend func\n",
+            Settings=APP_MATH.replace("sqrt", "half"),
+        )
+
+        by_directory = _run_cli("check", str(tmp_path))
+        assert by_directory.returncode == 1
+        assert "VecKit.geno:1:1: Unknown module: 'Settings'" in by_directory.stderr
+        by_file = _run_cli("check", str(main))
+        assert by_file.returncode == 1
+        assert "Module 'Settings' not found" in by_file.stderr
+
+    def test_overlay_module_does_not_replace_a_standard_module(self, tmp_path):
+        """A module passed to the API belongs to the application."""
+        main = _write_package_project(
+            tmp_path,
+            {
+                "vec-kit": {
+                    "VecKit.geno": _vec_kit("Math", "sqrt(x * x + y * y)", "5.0")
+                }
+            },
+            Main="import VecKit\nimport Math\n"
+            "func main() -> Float\n    return norm(3.0, 4.0) + Math.sqrt(16.0)\n"
+            "end func\n",
+        )
+        overlaid = _vec_kit("Math", "sqrt(x * x + y * y) + 1.0", "6.0")
+
+        for path in (tmp_path, main):
+            for modules, value in (
+                ({}, 9.0),
+                ({"Math": APP_MATH}, 13.0),
+                ({"Math": APP_MATH, "VecKit": overlaid}, 14.0),
+            ):
+                result = run_path(str(path), RunConfig(modules=modules))
+                assert result.ok, result.diagnostics
+                assert result.value == value
+
+    def test_language_server_index_follows_the_package_scope(self, tmp_path):
+        main = _write_package_project(
+            tmp_path,
+            {
+                "vec-kit": {
+                    "VecKit.geno": _vec_kit("Math", "sqrt(x * x + y * y)", "5.0")
+                }
+            },
+            Main="import VecKit\n"
+            "func main() -> Unit\n    print(norm(3.0, 4.0))\nend func\n",
+            Math=APP_MATH,
+        )
+
+        application, _ = _load_project_module_index(main)
+        package, _ = _load_project_module_index(
+            tmp_path / "geno_modules" / "vec-kit" / "VecKit.geno"
+        )
+
+        assert Path(application["Math"][0]) == (tmp_path / "Math.geno").resolve()
+        assert Path(package["Math"][0]).parent.name == "std"
+
+
+class TestPackageNamedInPascalCase:
+    """`MyLib` is imported as MyLib, or by the name Geno 0.7 gave it, Mylib."""
+
+    LIB = (
+        "export type Box = Box(size: Int)\n"
+        "export func box(x: Int) -> Box\n"
+        "    example 1 -> Box(1)\n    return Box(x)\nend func\n"
+    )
+
+    @pytest.mark.parametrize("entry", ["MyLib", "Mylib", "Lib"])
+    @pytest.mark.parametrize("name", ["MyLib", "Mylib"])
+    def test_both_names_import_the_same_module(self, tmp_path, capsys, name, entry):
+        _write_package_project(
+            tmp_path,
+            {
+                "MyLib": {
+                    "geno.toml": f'entrypoint = "{entry}"\n',
+                    f"{entry}.geno": self.LIB,
+                }
+            },
+            Main=f"import {name}\nimport Other\n"
+            "func main() -> Unit\n"
+            f"    print(same(box(1), {name}.box(1)))\nend func\n",
+            Other="import Mylib (Box as Old)\nimport MyLib (Box as New)\n"
+            "export func same(a: Old, b: New) -> Bool\n"
+            "    example Old(1), New(2) -> false\n    return a == b\nend func\n",
+        )
+
+        printed = _printed_on_every_lane(tmp_path, capsys, repl=name == "MyLib")
+        assert printed == {"true"}
+
+    def test_module_of_the_application_keeps_its_name(self, tmp_path, capsys):
+        _write_package_project(
+            tmp_path,
+            {"MyLib": {"MyLib.geno": self.LIB}},
+            Main="import MyLib\nimport Mylib\n"
+            "func main() -> Unit\n"
+            "    print(MyLib.sqrt(16.0))\n    print(Mylib.box(1))\nend func\n",
+            MyLib=APP_MATH,
+        )
+
+        printed = _printed_on_every_lane(tmp_path, capsys, repl=False)
+        assert printed == {"8.0\nBox(size: 1)"}
+
+    @pytest.mark.parametrize("packages", [("MyLib", "my-lib"), ("my-lib", "MyLib")])
+    def test_other_package_keeps_its_name_in_any_order(
+        self, tmp_path, capsys, packages
+    ):
+        source = (
+            'export func origin() -> String\n    example -> "{0}"\n'
+            '    return "{0}"\nend func\n'
+        )
+        _write_package_project(
+            tmp_path,
+            {name: {"MyLib.geno": source.format(name)} for name in packages},
+            Main="import MyLib\nimport Mylib\n"
+            "func main() -> Unit\n"
+            "    print(MyLib.origin())\n    print(Mylib.origin())\nend func\n",
+        )
+
+        assert _printed_on_every_lane(tmp_path, capsys) == {"my-lib\nMyLib"}
+
+    @pytest.mark.parametrize("name", ["MyLib", "Mylib"])
+    def test_package_and_overlay_use_either_name(self, tmp_path, name):
+        size = (
+            f"import {name}\nexport func {{0}}(x: Int) -> Int\n"
+            f"    return {name}.box(x).size\nend func\n"
+        )
+        main = _write_package_project(
+            tmp_path,
+            {
+                "MyLib": {"MyLib.geno": self.LIB},
+                "vec-kit": {"VecKit.geno": size.format("kit")},
+            },
+            Main="import VecKit\nimport Other\n"
+            "func main() -> Int\n    return kit(1) + other(1)\nend func\n",
+            Other=size.format("other"),
+        )
+        doubled = self.LIB.replace("Box(1)", "Box(2)").replace("Box(x)", "Box(x * 2)")
+        other = size.format("other").replace(".size", ".size + 1")
+
+        for path in (tmp_path, main):
+            for modules, value in (
+                ({}, 2),
+                ({name: doubled}, 4),
+                ({name: doubled, "Other": other}, 5),
+            ):
+                config = RunConfig(modules=modules, example_policy="off")
+                result = run_path(str(path), config)
+                assert result.ok, result.diagnostics
+                assert result.value == value
+
+
+class TestPrivateModuleNames:
+    """A package's private module is shown under the name its source imports."""
+
+    NEED = (
+        "export func need(x: Int) -> Int\n"
+        "    requires x < 5\n"
+        "    example 1 -> 1\n"
+        "    return x\n"
+        "end func\n"
+    )
+
+    def _write(self, root: Path, entry: str, **files: str) -> Path:
+        package = {f"{name}.geno": source for name, source in files.items()}
+        return _write_package_project(
+            root,
+            {"err-kit": {"ErrKit.geno": entry, "Deep.geno": self.NEED, **package}},
+            Main="import ErrKit\n"
+            "func main() -> Unit\n    print(ErrKit.pre(9))\nend func\n",
+        )
+
+    def test_runtime_reports_name_the_module(self, tmp_path, capsys):
+        from geno.api import run
+        from geno.cli.build import bundle_project
+
+        self._write(
+            tmp_path,
+            "import Deep\n"
+            "export func pre(x: Int) -> Int\n"
+            "    example 1 -> 1\n    return Deep.need(x)\nend func\n",
+        )
+        message = "Precondition failed: Deep.need(x: 9) requires x < 5"
+
+        result = run_path(str(tmp_path), RunConfig(capabilities={"print"}))
+        diagnostic = result.diagnostics[0]
+        assert diagnostic.message == message
+        assert [frame.function for frame in diagnostic.stack.frames] == [
+            "main",
+            "ErrKit.pre",
+            "Deep.need",
+        ]
+        assert diagnostic.contract.function == "Deep.need"
+
+        # A bundle holds the sources alone, so a report can only name modules.
+        bundle_project(str(tmp_path / "geno.toml"))
+        modules = json.loads(capsys.readouterr().out)["modules"]
+        config = RunConfig(capabilities={"print"}, modules=modules)
+        diagnostic = run(modules.pop("Main"), config=config).diagnostics[0]
+        assert diagnostic.message == message
+        assert diagnostic.location.filename == "<module:err-kit/Deep>"
+
+        graph = resolve_project_context(tmp_path).dependency_graph
+        TypeChecker().check_project_graph(graph)
+        outputs = [
+            _run_cli("run", *flags, str(tmp_path)).stderr
+            for flags in ([], ["--unsafe"])
+        ]
+        outputs.append(
+            run_python_code(
+                Compiler().compile_project(graph),
+                python_executable=sys.executable,
+                args=["--cap", "print"],
+            ).stderr
+        )
+        outputs.append(
+            run_node_code(
+                JSCompiler().compile_project(graph), args=["--cap", "print"]
+            ).stderr
+        )
+        for output in outputs:
+            assert message in output
+            assert "in Deep.need" in output
+            assert "GenoDep" not in output
+
+    @pytest.mark.parametrize(
+        ("entry", "message"),
+        [
+            ("import Deep (nope)\n", "Module 'Deep' does not export 'nope'"),
+            (
+                "import Deep\nimport Other\n",
+                "'need' is ambiguous: it is exported by both Deep and Other. "
+                "Qualify it as Deep.need or Other.need",
+            ),
+            ("import Loop\n", "Circular import detected: Loop -> Round -> Loop"),
+        ],
+    )
+    def test_static_errors_name_the_module(self, tmp_path, entry, message):
+        self._write(
+            tmp_path,
+            f"{entry}export func pre(x: Int) -> Int\n"
+            "    example 1 -> 1\n    return need(x)\nend func\n",
+            Other=self.NEED,
+            Loop="import Round\n" if "Loop" in entry else "",
+            Round="import Loop\n" if "Loop" in entry else "",
+        )
+
+        completed = _run_cli("check", str(tmp_path))
+        assert completed.returncode == 1
+        assert message in completed.stderr
+        assert "GenoDep" not in completed.stderr
+
+    def test_a_name_that_only_looks_generated_is_shown_as_written(self, tmp_path):
+        main = tmp_path / "Main.geno"
+        main.write_text("import GenoDepFFFFFFFFF__41\n", encoding="utf-8")
+
+        completed = _run_cli("check", str(tmp_path))
+        assert completed.returncode == 1
+        assert "Unknown module: 'GenoDepFFFFFFFFF__41'" in completed.stderr
+
+    def test_typescript_declarations_name_the_module(self, tmp_path):
+        """Two foreign types of one name are told apart by their module."""
+        token = (
+            "export type Token = Token(id: {0})\n"
+            "export func make(x: {0}) -> Token\n"
+            "    example {1} -> Token({1})\n    return Token(x)\nend func\n"
+        )
+        entry = (
+            "export import Deep (Token)\nimport Deep\n"
+            "export func {0}(x: {1}) -> Token\n"
+            "    example {2} -> Token({2})\n    return Deep.make(x)\nend func\n"
+        )
+        _write_package_project(
+            tmp_path,
+            {
+                "one": {
+                    "One.geno": entry.format("one", "Int", "1"),
+                    "Deep.geno": token.format("Int", "1"),
+                },
+                "two": {
+                    "Two.geno": entry.format("two", "String", '"a"'),
+                    "Deep.geno": token.format("String", '"a"'),
+                },
+            },
+            Main="import One\nimport Two (Token as Other, two)\n"
+            "export func first(x: Int) -> Token\n"
+            "    example 1 -> one(1)\n    return one(x)\nend func\n"
+            "export func second(x: String) -> Other\n"
+            '    example "a" -> two("a")\n    return two(x)\nend func\n'
+            "func main() -> Unit\n    print(first(1))\nend func\n",
+        )
+
+        output = tmp_path / "out.mjs"
+        completed = _run_cli(
+            "compile", str(tmp_path), "--target", "js", "--esm", "-o", str(output)
+        )
+        assert completed.returncode == 0, completed.stderr
+        declarations = output.with_suffix(".d.mts").read_text(encoding="utf-8")
+        assert "second(x: string): Deep_Token;" in declarations
+        assert "GenoDep" not in declarations
+
+
+def _outputs_of_every_run(root: Path) -> set[str]:
+    """What the project in the directory *root* prints, over the ways to run it."""
+    graph = resolve_project_context(root).dependency_graph
+    TypeChecker().check_project_graph(graph)
+    return {
+        run_path(str(root), RunConfig(capabilities={"print"})).output,
+        *(_run_cli("run", *flags, str(root)).stdout for flags in ([], ["--unsafe"])),
+        run_python_code(
+            Compiler().compile_project(graph),
+            python_executable=sys.executable,
+            args=["--cap", "print"],
+        ).stdout,
+        run_node_code(
+            JSCompiler().compile_project(graph), args=["--cap", "print"]
+        ).stdout,
+    }
+
+
+@pytest.mark.parametrize(
+    ("mains", "entry"),
+    [
+        ((), "Main"),
+        (("App",), "App"),
+        (("App", "Main", "Zed"), "Main"),
+        (("App", "Zed"), None),
+    ],
+)
+def test_every_command_agrees_on_the_entry_module(tmp_path, capsys, mains, entry):
+    """Without `entrypoint`: the only module with `main`, else Main."""
+    from geno.cli.build import bundle_project
+
+    helper = (
+        "export func {0}_helper(x: Int) -> Int\n"
+        "    example 1 -> 1\n    return x\nend func\n"
+    )
+    main = 'func main() -> Unit\n    print("{0}")\nend func\n'
+    (tmp_path / "geno.toml").write_text('name = "x"\n', encoding="utf-8")
+    for name in ("App", "ZTest", *mains, *(["Main"] if entry == "Main" else [])):
+        source = main if name in mains or name == "Main" else helper
+        (tmp_path / f"{name}.geno").write_text(
+            source.format(name if source is main else name.lower()), encoding="utf-8"
+        )
+
+    outputs = _outputs_of_every_run(tmp_path)
+    if entry is not None:
+        assert outputs == {f"{entry}\n"}
+        bundle_project(str(tmp_path / "geno.toml"))
+        assert json.loads(capsys.readouterr().out)["entrypoint"] == entry
+    else:
+        # Nothing selects one: the last module runs, and a bundle needs one.
+        assert len(outputs) == 1
+        with pytest.raises(SystemExit):
+            bundle_project(str(tmp_path / "geno.toml"))
+        assert "Entrypoint module 'Main' not found" in capsys.readouterr().err
+
+
+def test_a_main_module_without_main_is_not_chosen_before_modules_with_one(tmp_path):
+    """Running it would print nothing: the last module runs, as in 0.7.0."""
+    (tmp_path / "Main.geno").write_text(APP_MATH, encoding="utf-8")
+    for name in ("App", "Zed"):
+        (tmp_path / f"{name}.geno").write_text(
+            f'func main() -> Unit\n    print("{name}")\nend func\n', encoding="utf-8"
+        )
+    for flags in ([], ["--unsafe"]):
+        assert _run_cli("run", *flags, str(tmp_path)).stdout == "Zed\n"
+
+
+@pytest.mark.parametrize("helper", ["Rates", "Main"])
+def test_an_imported_main_with_parameters_is_an_ordinary_function(tmp_path, helper):
+    """The importer passes it arguments, so no command starts the program there."""
+    (tmp_path / "geno.toml").write_text('name = "x"\n', encoding="utf-8")
+    (tmp_path / f"{helper}.geno").write_text(
+        "export func main(x: Int) -> Int\n    example 2 -> 4\n"
+        "    return x * x\nend func\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "Util.geno").write_text(
+        f"import {helper}\nexport func dbl(x: Int) -> Int\n    example 1 -> 2\n"
+        f"    return {helper}.main(x) + 1\nend func\n",
+        encoding="utf-8",
+    )
+    for command in (["check"], ["test"], ["run"], ["run", "--unsafe"], ["compile"]):
+        result = _run_cli(*command, str(tmp_path))
+        assert (result.returncode, result.stderr) == (0, ""), command
+
+    app = "\nfunc main() -> Unit\n    print(dbl(3))\nend func\n"
+    with (tmp_path / "Util.geno").open("a", encoding="utf-8") as util:
+        util.write(app)
+    for flags in ([], ["--unsafe"]):
+        assert _run_cli("run", *flags, str(tmp_path)).stdout == "10\n"
+
+
+@pytest.mark.parametrize(
+    "main",
+    [
+        "type State = State(x: Int)\n"
+        "func init() -> State\n    return State(x: 0)\nend func\n"
+        "func update(s: State) -> State\n    return State(x: s.x + 1)\nend func\n"
+        "func render(s: State) -> Unit\n"
+        '    draw_text(text: "hi", x: s.x, y: 1, size: 9, color: "red")\nend func\n',
+        "export func view(x: Int) -> Int\n    example 1 -> 1\n    return x\nend func\n",
+    ],
+    ids=["the app of spec 9.12", "a library"],
+)
+def test_a_browser_project_without_entrypoint_needs_no_lifecycle(tmp_path, main):
+    (tmp_path / "geno.toml").write_text('target = "browser"\n', encoding="utf-8")
+    (tmp_path / "Main.geno").write_text(main, encoding="utf-8")
+    page = str(tmp_path / "page.html")
+    for command in (["check"], ["test"], ["run"], ["build", "-o", page]):
+        result = _run_cli(*command, str(tmp_path))
+        assert (result.returncode, result.stderr) == (0, ""), command
+    assert check_path(str(tmp_path)).diagnostics == []
+    assert run_path(str(tmp_path)).diagnostics == []
+
+    (tmp_path / "geno.toml").write_text(
+        'target = "browser"\nentrypoint = "Main"\n', encoding="utf-8"
+    )
+    assert "Browser" in _run_cli("check", str(tmp_path)).stderr
+
+
+APP_LIFECYCLE = (
+    "export type State = State(x: Int)\n"
+    "export func init() -> State\n    return State(x: 0)\nend func\n"
+    "export func update(s: State, dt: Float) -> State\n    return s\nend func\n"
+    "export func render(s: State) -> Unit\n"
+    '    draw_text(text: "hi", x: s.x, y: 1, size: 9, color: "red")\nend func\n'
+)
+
+
+@pytest.mark.parametrize("app", ["Main", "App"])
+@pytest.mark.parametrize(
+    ("importer", "source"),
+    [
+        ("app", "export func main() -> Unit\n    print(0)\nend func\n"),
+        (
+            "test",
+            'import {app}\ntest "init"\n    assert {app}.init().x == 0\nend test\n',
+        ),
+    ],
+    ids=["an imported helper with main", "a test module"],
+)
+def test_build_starts_the_app_of_a_project_without_entrypoint(
+    tmp_path, app, importer, source
+):
+    lifecycle = "import Other\n" + APP_LIFECYCLE if importer == "app" else APP_LIFECYCLE
+    (tmp_path / f"{app}.geno").write_text(lifecycle, encoding="utf-8")
+    (tmp_path / "Other.geno").write_text(source.format(app=app), encoding="utf-8")
+    page = tmp_path / "page.html"
+    built = _run_cli("build", str(tmp_path), "-o", str(page))
+    assert built.returncode == 0, built.stderr
+    assert "// App mode: game loop" in page.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        'export func main() -> Unit\n    print("demo")\nend func\n',
+        "export func init() -> Int\n    example () -> 0\n    return 0\nend func\n"
+        "export func update(x: Int) -> Int\n    example 0 -> 1\n"
+        "    return x + 1\nend func\n"
+        'export func render(x: Int) -> String\n    example 1 -> "1"\n'
+        '    return f"{x}"\nend func\n',
+    ],
+    ids=["main", "init, update and render"],
+)
+@pytest.mark.parametrize("export", ["export ", ""], ids=["export", "no export"])
+def test_a_library_is_not_replaced_by_the_part_that_could_run(tmp_path, part, export):
+    """A host imports the compiled library, and `geno run` starts nothing."""
+    (tmp_path / "Part.geno").write_text(part, encoding="utf-8")
+    whole = "import Part\n" + APP_MATH.replace("sqrt", "half")
+    (tmp_path / "Whole.geno").write_text(
+        whole.replace("export ", export), encoding="utf-8"
+    )
+    for flags in ([], ["--unsafe"]):
+        assert _run_cli("run", *flags, str(tmp_path)).stdout == ""
+    for flags in (["-o", "lib.py"], ["--target", "js", "--esm", "-o", "lib.mjs"]):
+        *options, output = flags
+        compiled = _run_cli("compile", str(tmp_path), *options, str(tmp_path / output))
+        assert compiled.returncode == 0, compiled.stderr
+    python_host = "import lib; print(lib.half(3.0))"
+    node_host = "import('./lib.mjs').then((lib) => console.log(lib.half(3.0)))"
+    for command in ([sys.executable, "-c", python_host], ["node", "-e", node_host]):
+        host = subprocess.run(
+            command, cwd=tmp_path, capture_output=True, text=True, timeout=15
+        )
+        assert host.stdout == "1.5\n", host.stderr
+
+
+COUNTER = (
+    "export func init() -> Int\n    example () -> 0\n    return 0\nend func\n"
+    "export func update(x: Int) -> Int\n    example 0 -> 1\n    return x + 1\nend func\n"
+    "export func render(x: Int) -> Unit\n    print(x)\nend func\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("apps", "output"), [((), ""), (("App", "Bee"), "Bee\n")], ids=["library", "apps"]
+)
+def test_a_package_is_never_the_program(tmp_path, apps, output):
+    """Without `entrypoint` the last module of the project itself runs."""
+    program = 'func main() -> Unit\n    print("{0}")\nend func\n'
+    _write_package_project(
+        tmp_path,
+        {"zoo": {"Zoo.geno": program.format("Zoo")}},
+        Area=APP_MATH,
+        **{name: program.format(name) for name in apps},
+    )
+    manifest = tmp_path / "geno.toml"
+    manifest.write_text(
+        manifest.read_text(encoding="utf-8").replace('entrypoint = "Main"\n', ""),
+        encoding="utf-8",
+    )
+    assert _outputs_of_every_run(tmp_path) == {output}
+
+
+@pytest.mark.parametrize("target", ["python-cli", "node-cli"])
+class TestAnAppLifecycleWithoutTheBrowser:
+    """`init`, `update` and `render` start nothing in a project for other targets."""
+
+    @pytest.fixture(autouse=True)
+    def counter(self, tmp_path, target):
+        (tmp_path / "geno.toml").write_text(f'target = "{target}"\n', encoding="utf-8")
+        (tmp_path / "Counter.geno").write_text(COUNTER, encoding="utf-8")
+
+    def test_a_library_keeps_its_entry_module(self, tmp_path):
+        (tmp_path / "Half.geno").write_text(
+            APP_MATH.replace("sqrt", "half"), encoding="utf-8"
+        )
+        output = str(tmp_path / "lib.mjs")
+        compiled = _run_cli(
+            "compile", str(tmp_path), "--target", "js", "--esm", "-o", output
+        )
+        assert compiled.returncode == 0, compiled.stderr
+        host = subprocess.run(
+            ["node", "-e", "import('./lib.mjs').then((m) => console.log(m.half(3.0)))"],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=GENERATED_PROGRAM_TIMEOUT,
+        )
+        assert host.stdout == "1.5\n", host.stderr
+
+    def test_the_module_with_main_runs(self, tmp_path):
+        (tmp_path / "App.geno").write_text(
+            "import Counter\nfunc main() -> Unit\n"
+            "    Counter.render(Counter.update(1))\nend func\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "CounterTest.geno").write_text(
+            'import Counter\ntest "init"\n    assert Counter.init() == 0\nend test\n',
+            encoding="utf-8",
+        )
+        for flags in ([], ["--unsafe"]):
+            assert _run_cli("run", *flags, str(tmp_path)).stdout == "2\n"
+
+
+class TestAnImportOfTheEntryModule:
+    """A project may hold modules that import the one it runs, such as tests."""
+
+    @pytest.fixture(
+        params=[None, 'name = "x"\n', 'entrypoint = "App"\n'],
+        ids=["no manifest", "no entrypoint", "entrypoint"],
+    )
+    def project(self, request, tmp_path):
+        if request.param is not None:
+            (tmp_path / "geno.toml").write_text(request.param, encoding="utf-8")
+        (tmp_path / "App.geno").write_text(
+            "export type Size = Size(side: Int)\n"
+            "export func area(s: Size) -> Int\n    example Size(2) -> 4\n"
+            "    return s.side * s.side\nend func\n"
+            "func main() -> Unit\n    print(area(Size(3)))\nend func\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "AppTest.geno").write_text(
+            'import App\n\nlet label: String = "test"\n\n'
+            "func main_area(x: Int) -> Int\n    example 1 -> 1\n"
+            "    return App.area(Size(x))\nend func\n\n"
+            'test "area"\n    print(label)\n    assert main_area(5) == 25\nend test\n',
+            encoding="utf-8",
+        )
+        return tmp_path
+
+    def test_it_is_checked_and_does_not_run(self, project):
+        from geno.mcp_server import GenoMcpServer, McpServerConfig
+
+        assert _run_cli("check", str(project)).returncode == 0
+        assert check_path(str(project)).diagnostics == []
+        server = GenoMcpServer(McpServerConfig(root=project))
+        assert server._tool_check({"path": "."})["diagnostics"] == []
+
+        config = RunConfig(capabilities={"print"})
+        assert run_path(str(project), config).output == "9\n"
+        ran = _run_cli("run", "--json", "--cap", "print", str(project))
+        assert json.loads(ran.stdout)["output"] == "9\n"
+        for flags in ([], ["--unsafe"]):
+            assert _run_cli("run", *flags, str(project)).stdout == "9\n"
+
+    def test_its_errors_are_reported(self, project):
+        tests = project / "AppTest.geno"
+        tests.write_text(
+            tests.read_text(encoding="utf-8").replace("Size(x)", '"x"'),
+            encoding="utf-8",
+        )
+        [checked] = check_path(str(project)).diagnostics
+        [ran] = run_path(str(project)).diagnostics
+        assert checked.location == ran.location
+        assert (checked.location.filename, checked.location.line) == (str(tests), 7)
+        assert checked.message in _run_cli("check", str(project)).stderr
+
+    @pytest.mark.skipif(not HAS_PYGLS, reason="pygls not installed")
+    def test_the_editor_checks_it(self, project, monkeypatch):
+        server = create_server()
+        server.lsp._workspace = Workspace(
+            None, sync_kind=types.TextDocumentSyncKind.Full
+        )
+        published: dict[str, list[types.Diagnostic]] = {}
+        monkeypatch.setattr(
+            server,
+            "publish_diagnostics",
+            lambda uri, diagnostics: published.update({uri: list(diagnostics)}),
+        )
+        did_open = server.lsp._get_handler(types.TEXT_DOCUMENT_DID_OPEN)
+        opened = [project / "App.geno", project / "AppTest.geno"]
+        for path in opened:
+            did_open(
+                types.DidOpenTextDocumentParams(
+                    text_document=types.TextDocumentItem(
+                        uri=path.as_uri(),
+                        language_id="geno",
+                        version=1,
+                        text=path.read_text(encoding="utf-8"),
+                    )
+                )
+            )
+        assert {path.as_uri(): [] for path in opened}.items() <= published.items()
+
+
+def test_a_project_check_chooses_the_entry_module_once(tmp_path, monkeypatch):
+    from geno import dependency_graph
+
+    for name in ("Area", "Bell", "Cell", "Dome"):
+        (tmp_path / f"{name}.geno").write_text(
+            APP_MATH.replace("sqrt", name.lower()), encoding="utf-8"
+        )
+    graph = resolve_project_context(tmp_path).dependency_graph
+    scanned: list[Path] = []
+    is_application_file = dependency_graph._is_application_file
+
+    def recorded(resolved_file):
+        scanned.append(resolved_file.path)
+        return is_application_file(resolved_file)
+
+    monkeypatch.setattr(dependency_graph, "_is_application_file", recorded)
+    TypeChecker().check_project_graph(graph)
+    assert len(scanned) <= len(graph.file_map)
+
+
+@pytest.mark.parametrize(
+    ("manifest", "file_name", "reason"),
+    [
+        ('files = ["Main"]', "Lib.geno", "`files` in geno.toml does not list Lib.geno"),
+        (None, "lib.geno", "The file lib.geno must be named Lib.geno"),
+    ],
+)
+def test_unknown_module_of_a_project_says_why(tmp_path, manifest, file_name, reason):
+    """`geno run Main.geno` finds these files, so the bare name says too little."""
+    if manifest is not None:
+        (tmp_path / "geno.toml").write_text(
+            f'entrypoint = "Main"\n{manifest}\n', encoding="utf-8"
+        )
+    main = tmp_path / "Main.geno"
+    main.write_text(
+        "import Lib\nfunc main() -> Unit\n    print(half(3.0))\nend func\n",
+        encoding="utf-8",
+    )
+    (tmp_path / file_name).write_text(
+        APP_MATH.replace("sqrt", "half"), encoding="utf-8"
+    )
+    error = f"{main}:1:1: Unknown module: 'Lib'. {reason}\n"
+
+    for command in (["check"], ["run"], ["run", "--unsafe"], ["compile"]):
+        completed = _run_cli(*command, str(tmp_path))
+        assert completed.returncode == 1
+        assert error in completed.stderr
+    assert _run_cli("run", str(main)).stdout == "1.5\n"
+    if manifest is not None:
+        bundled = _run_cli("bundle", "--config", str(tmp_path / "geno.toml"))
+        assert error in bundled.stderr
+        assert check_path(str(tmp_path)).diagnostics[0].message in error
+        assert run_path(str(tmp_path)).diagnostics[0].message in error
+
+
+@pytest.mark.parametrize(
+    ("manifest", "lists_others"),
+    [
+        (None, False),
+        ('entrypoint = "Main"\n', False),
+        ('files = ["Main", "Lib"]\n', False),
+        ('files = ["Main"]\n', True),
+    ],
+)
+def test_the_files_advice_needs_a_list_that_lacks_the_module(
+    tmp_path, manifest, lists_others
+):
+    if manifest is not None:
+        (tmp_path / "geno.toml").write_text(manifest, encoding="utf-8")
+    for name in ("Main", "Lib"):
+        (tmp_path / f"{name}.geno").write_text("", encoding="utf-8")
+    message = "Unknown module: 'Lib'"
+    explained = explain_unknown_module(message, str(tmp_path / "Main.geno"))
+    advice = ". `files` in geno.toml does not list Lib.geno" if lists_others else ""
+    assert explained == message + advice
+
+
+@pytest.mark.parametrize("unused", [None, 'name = "x"\n', "name =\n"])
+def test_bundle_blames_the_files_list_of_the_manifest_it_uses(tmp_path, unused):
+    if unused is not None:
+        (tmp_path / "geno.toml").write_text(unused, encoding="utf-8")
+    (tmp_path / "prod.toml").write_text(
+        'name = "x"\nfiles = ["Main"]\n', encoding="utf-8"
+    )
+    (tmp_path / "Main.geno").write_text("import Lib\n", encoding="utf-8")
+    (tmp_path / "Lib.geno").write_text("", encoding="utf-8")
+    bundled = _run_cli("bundle", "--config", str(tmp_path / "prod.toml"))
+    advice = "Unknown module: 'Lib'. `files` in prod.toml does not list Lib.geno"
+    assert advice in bundled.stderr
+
+
+def test_unknown_module_without_a_file_has_no_reason(tmp_path):
+    main = tmp_path / "Main.geno"
+    main.write_text("import Lib\nfunc main() -> Unit\n    print(1)\nend func\n")
+
+    completed = _run_cli("check", str(tmp_path))
+    assert "Unknown module: 'Lib'\n" in completed.stderr
+
+
+@pytest.mark.parametrize("command", [["check"], ["run"], ["run", "--unsafe"]])
+@pytest.mark.parametrize(
+    ("entry", "other"), [("App", None), ("Main", None), ("Zed", "App")]
+)
+def test_the_entry_module_without_entrypoint_has_its_main_checked(
+    tmp_path, entry, other, command
+):
+    """Of App and Zed, the last one runs."""
+    (tmp_path / "geno.toml").write_text('name = "x"\n', encoding="utf-8")
+    source = "func main(x: Int) -> Int\n    example 1 -> 1\n    return x\nend func\n"
+    (tmp_path / f"{entry}.geno").write_text(source, encoding="utf-8")
+    if other is not None:
+        (tmp_path / f"{other}.geno").write_text(
+            "func main() -> Unit\n    print(1)\nend func\n", encoding="utf-8"
+        )
+    result = _run_cli(*command, str(tmp_path))
+    assert result.returncode == 1
+    assert "The entrypoint `main` must take no parameters" in result.stderr
