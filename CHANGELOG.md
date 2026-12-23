@@ -402,6 +402,51 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   type takes the known type whichever comes first.
   `[same, fn(x: Float) -> x / 2]` needed an annotation, and one used at once
   accepted an argument of any type.
+- An installed package now always gets the modules it imports from itself, its
+  own dependencies or the standard library. A module of the application with
+  the same name, such as `Math.geno`, could replace that import and change the
+  package's results. A package that needs a module only the application has is
+  now an error.
+- A project without `entrypoint` in `geno.toml` has the signature of its `main`
+  checked. `geno check` accepted a `main` with parameters, and `geno run` then
+  ended with Python's `TypeError`.
+- A pipeline stage accepts what the call it stands for accepts:
+  `[1.5] |> sum()`, `m |> length`, `result |> unwrap_or(0)`, `"abc" |> reverse`
+  and `5 |> range` were type errors although `sum([1.5])` and the rest are
+  valid. `x |> json_decode` in a lambda takes its type from the context, as the
+  call does. As in a call, a stage now rejects a `Set` element or `MutableMap`
+  key that cannot be hashed.
+- The effects of a function that one pipeline stage returns and the next one
+  calls are charged to the function around the pipeline, which could hide `io`
+  from its declared effects.
+- A `match` on a list is exhaustive when its element patterns cover every case,
+  as in `| [] -> ...` and `| [(key, value), ...rest] -> ...`. The checker asked
+  for a default arm unless each element was a plain name or `_`.
+- A generic function can call the methods of its bound before any type
+  implements the trait: `func total[T: Priced](x: T)` in a library without an
+  `impl` was rejected with "Undefined function: price_of".
+- `http_route` accepts a handler with any effects. A handler that printed, read
+  a file or kept state was rejected with "expected ... with http, got ... with
+  http, io", although the server ran it. A function other than `main` that
+  registers a handler declares the handler's effects, as with `fs_each_line`.
+- An error in the value of `let (a, b) = ...` or in a pattern is reported once.
+  Each later use of the names was "Undefined variable" as well, and
+  `geno check --fix` could rename a correct variable to another one.
+- An undefined function or unknown method is reported once. Its result also
+  caused errors about a type `Any`, which Geno does not have, such as "If
+  condition must be Bool, got Any".
+- Type errors, hovers and signatures show `_` for a type that nothing has
+  decided yet, as in "got Either[_, Int]". Many showed an internal name such as
+  `__fresh_L_3`.
+- A mismatch between two types of one name says which module each comes from:
+  "expected Item of module 'Eu', got Item of module 'Us'". It said "expected
+  Item, got Item".
+- Implementing a trait that uses `Self` for a generic type gives one error,
+  which shows the generic function to write instead. Two errors contradicted
+  each other: one asked for a type argument, the other refused it.
+- The error for a name that two imports give advises only what works. For
+  `import A (f)` and `import B (f)` it said to write `A.f`, which that import
+  does not make available; it now shows `import B (f as other_name)`.
 
 #### Syntax, fixes and formatter
 
@@ -515,6 +560,37 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   `a--b` mean what they did.
 - `geno check --fix` corrects a misspelled type in `impl Trait for Type` where
   it is written. It used to overwrite the `self` of the first method.
+- A function type with effects can stand anywhere in a parameter list, field
+  list, tuple type or type argument:
+  `Handler(run: (Int) -> Unit with io, name: String)`. The comma after
+  `with io` was read as part of the effects, so the next field was a parse
+  error. `with io, clock` still names two effects.
+- A pipeline stage takes named arguments, as a call does:
+  `3 |> scaled(factor: 7)` and `3 |> scaled(factor: 7, x: _)`. They were a
+  parse error.
+- `assert` works inside a loop, `if` or `match` of a `test` block, on every
+  backend. It was refused there with "'assert' is only allowed in a test
+  block".
+- `geno fmt` keeps the indentation of an `if` expression inside parentheses or
+  brackets, and of the lines after it. It moved `end if` to the first column
+  and the rest of the block out of place.
+- `geno fmt` indents a line that starts with an operator as a continuation of
+  the line before it. `return a` followed by `- b` was printed as if `-b` were
+  a statement of its own.
+- A constructor used as a function value, as in `xs.map(Some)`, is explained,
+  with the lambda to write instead. The error was "Unknown constructor: Some.
+  Did you mean 'None'?", and `geno check --fix` could replace the correct name.
+- `geno check --fix` no longer rewrites `ages |> get("ann")` on a Map to
+  `ages |> unwrap("ann")`. The message names the method and the function the
+  value has, `ages.get(...)` and `map_get`.
+- The error for a type parameter named like a type suggests a name that is
+  free. For a type `T` it suggested `T`.
+- An f-string with a doubled brace, Python's escape, is told how Geno writes a
+  literal one: as the interpolated string `{"{"}`.
+- The error for a record field that a backend cannot represent, such as `from`
+  in Python or `constructor` in JavaScript, names the file, line, type and
+  field, and says to rename the field and keep its JSON name with
+  `@json(name: ...)`. It gave only the field's name.
 
 #### Compilers and runtimes
 
@@ -714,6 +790,55 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   UTF-8.
 - JavaScript: converting `nan` or an infinity to an `Int` gives the same reason
   as the other backends, and `bytes_from_hex` counts an emoji as one character.
+- An `await` in the function of a pipeline stage, as in `x |> (await f())`,
+  works in `geno run` and in compiled programs. It passed the check and then
+  failed with a `SyntaxError`.
+- Python code can import a compiled project and call the functions and
+  constructors of its entry module, as it can with a single-file build.
+  `kit.root(4.0)` was an `AttributeError` when `kit.py` came from a program
+  with imports.
+- Stack traces, contract messages, diagnostics and `.d.ts` files show a
+  package's private module under its own name (`Deep.need`) instead of an
+  internal one such as `GenoDep65_72_72_2D_6B_69_74__44_65_65_70.need`.
+- A regular expression that Geno refuses gets the same error on every backend.
+  It names the construct and the reason, such as
+  `'-' after '[0-9]+' is not supported, because matching could take too long`,
+  or the malformed part and how to write the character itself. The message was
+  "adjacent repeated atoms are not supported for safety" or the text of the
+  Python or JavaScript engine. The accepted patterns are listed in the
+  specification and in the
+  [capability reference](docs/reference/capabilities.md).
+- Compiled JavaScript no longer refuses `\\k<x>` in a regular expression, which
+  the other backends accept.
+- A compiled program ends quietly when the reader of its output leaves
+  (`python3 app.py | head`, `node app.js | head`), and reports output it cannot
+  write, for example to a full disk, with one line and status 1. Python printed
+  a traceback; Node ran on and ended with status 0.
+- A compiled Python program writes its output before it sleeps, sends an HTTP
+  request, runs a process or reads stdin, and the `Listening on` line of
+  `http_listen` appears at once in a log file or pipe. All of it could stay in
+  a buffer until the program ended, or be lost when it was stopped.
+- A compiled Python program no longer prints Python's
+  `coroutine ... was never awaited` warning for an `Async` value the program
+  does not await, which is legal in Geno.
+- An `Async` value that awaits itself is a runtime error,
+  `An Async value cannot await itself`. The interpreter ran it until the
+  recursion limit and compiled Python hung. On Node, a program whose `main` can
+  no longer finish says so and exits 1; it ended with status 0.
+- `async extern` functions of one interpreter run share one event loop, as in
+  compiled Python: a host task or connection opened in one `await` is still
+  there in the next. A host function that raises `asyncio.CancelledError` gives
+  `Err` or a panic instead of a Python traceback.
+- The HTTP client treats headers alike on every backend. Compiled Node sends
+  two `Cookie` or `Host` pairs as given (it joined the first and refused the
+  second) and keeps the `?` of an empty query. The interpreter and compiled
+  Python return `Err` for a response whose `Content-Length` is not a number or
+  is given twice with different values, trim blanks around header values,
+  accept a `204` or `304` with `Transfer-Encoding: chunked`, and follow a
+  redirect to `?`.
+- An HTTP request that times out on Node returns `Err("timed out")`, as on the
+  other backends. The text named Geno's internal child process,
+  `spawnSync .../node ETIMEDOUT`.
 
 #### Examples, tests and documentation
 
@@ -749,6 +874,13 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   in common pitfalls, and the LLM prompts no longer show code or options that
   Geno rejects. Spec v0.7 gives the real parameter names of `substring`,
   `replace` and `regex_replace`.
+- The mock server example `geno-snap` answers a body that is not JSON with 400.
+- Documentation: commands, sample outputs, limits and the `RunConfig` table in
+  the guides and references match what the tools do. The capability guide says
+  that `http_listen` serves one connection at a time and that an idle client
+  can hold up the others for 30 seconds.
+- The `api` template of `geno init` says what it is: request handling that
+  prints one response. Its README promised a server.
 
 #### Command line, projects and packages
 
@@ -823,6 +955,39 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 - Ending `geno test --backend python` or `--backend js` with SIGKILL left the
   compiled program running, without limit for one that loops. It now ends with
   the command on Linux and macOS.
+- Ctrl+C ends `geno run`, `geno test`, `geno watch`, `geno dev`, `geno serve`
+  and compiled Python programs without a Python traceback and with the status a
+  shell shows as 130. It printed up to 86 lines of Geno's own source,
+  `geno watch`, `geno dev` and `geno serve` ended with status 0, and a compiled
+  program with an `async` main ignored it.
+- In a project without `entrypoint` in `geno.toml`, `run`, `compile`, `build`,
+  `bundle` and the target checks choose the same entry module: the only one
+  with a `main`, or else `Main`. An unrelated file could make `geno run .`
+  print nothing and exit 0.
+- `geno bundle` reports an import of a module that does not exist and exits 1.
+  It wrote a bundle without the module and exited 0.
+- `geno check --fix` works on a project directory: it applies the fixes to the
+  project's own files, never to installed packages. It reported
+  `Applied 0 fixes` and advised running the same command again. The advice now
+  names the file to fix.
+- `geno fmt`, `geno migrate` and the MCP format tool leave installed packages
+  in `geno_modules` alone when given a directory.
+- The error for an import that a project does not have says why when the file
+  exists: `files` in `geno.toml` does not list it, or its name must be
+  `Lib.geno` instead of `lib.geno`.
+- A package named in PascalCase is imported under its own name: `import MyLib`.
+  It had to be `import Mylib`, which still works.
+- A `geno` command whose output cannot be written, for example to a full disk,
+  says `Error: cannot write output: No space left on device` and exits 1. It
+  printed a Python traceback and could exit 120.
+- `geno constrain`, `POST /constrain` and `geno_constrain` allow every token
+  that can follow a prefix. After `func main() -> ` and `func f(x: ` they
+  allowed only another `->` or `:`, and a type name such as `Some` or `Int` was
+  not allowed anywhere in a function body.
+- `geno constrain`, `POST /constrain` and `geno_constrain` accept a prefix that
+  stops inside a string, number, operator or comment, as streamed text often
+  does. They called `print("hel` invalid and gave no guidance. The new field
+  `allowed_next.unfinished_token` is true for such a prefix.
 
 #### Editors, REPL and MCP server
 
@@ -941,6 +1106,11 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 - REPL: importing a module again after redefining one of its types, or after
   the module changed one, works like a fresh import. It failed with
   "Constructor 'Red' is already defined by type 'Color'" or kept the old type.
+- The editor can rename in a project that has a package with a private module.
+  Every rename was refused there with "would lose its definition".
+- The MCP format tool returns a patch that applies when the file has no final
+  newline.
+- The version line of the REPL banner fits its box.
 
 #### Sandbox and servers
 
@@ -1036,6 +1206,28 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 - The Docker build context held the test suite and any caches or stray files
   under `geno/`, which `.dockerignore` was meant to keep out. It now holds only
   the files the image is built from.
+- A failing `http_route` handler is logged as a Geno error report with its
+  location in the program. The log held up to 81 lines of Python traceback; set
+  `GENO_TRACEBACK=host` to get that as well. The client still sees only
+  `500 Internal Server Error`.
+- `http_listen` and `geno dev` answer a request line without an HTTP version
+  (`GET /`) with 400, and a client that closes its connection early no longer
+  makes `http_listen`, `geno dev` or `geno serve` print a Python traceback.
+- `http_listen(0)` prints the free port it got; it printed port 0. A port
+  outside 0 to 65535 gives a clear error in place of Python's own text.
+- `geno serve` answers `HEAD` wherever it answers `GET`, and ignores a query
+  string: `HEAD /readyz` gave a 501 page and `/readyz?x=1` a 404, which could
+  fail a load balancer's probe of a healthy server.
+- In the embedding API, a host callback for `fs_each_line`, `fs_each_chunk`,
+  `stdin_each_line` or `http_route` can call the Geno function it is given. It
+  failed with `'Closure' object is not callable`.
+- In the embedding API, a host callback that returns the wrong kind of value
+  gives an error that names it: "The host callback for 'env_get' must return
+  ConstructorValue Some or None, not a Python str". The program used to fail
+  later, in a `match` or a builtin. A tuple for a `List`, as from `cli_args`,
+  is the list of its items. The
+  [embedding reference](docs/reference/embedding-api.md) says what each
+  callback returns.
 
 #### Benchmark reports
 

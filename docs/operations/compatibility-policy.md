@@ -482,10 +482,37 @@ an edit:
 | a module name as a value: `print(Math)`, `let m = Math` | name a function of the module: `Math.sqrt` |
 | an imported generic function called with a type that lacks the trait its bound names | implement the trait, with the method types of the function's module |
 | a returned generic function called at once with a type outside its bound: `big()([1], [2])` with `T: Ord` | an argument whose type meets the bound |
+| an installed package that imports a module only the application has | a module of the package itself or of one of its dependencies |
+| a function that hides the effects of a function it gets from a pipeline stage and calls in the next one | declare the effects |
+| a pipeline stage that puts a list in a `Set` or uses one as a `MutableMap` key, in compiled JavaScript only | a tuple or another hashable value |
+| `main` with parameters in a project without `entrypoint`, which could only be compiled | another name for the function |
 
 An empty `GENO_PROCESS_EXECUTABLES` now allows no program. 0.7.0 treated it as
 unset, which the documentation did not say. Unset the variable to run without an
 allowlist.
+
+A project without `entrypoint` in `geno.toml` runs its only module with a
+`main`, or else `Main`. 0.7.0 ran the module that came last in dependency order.
+Set `entrypoint` to choose another one.
+
+Scripts and hosts may notice these results:
+
+- `geno serve`, `geno watch`, `geno dev` and `geno test --watch` end with the
+  status of an interrupt (130 in a shell) on Ctrl+C, not 0. SIGTERM still ends
+  `geno serve` with 0. Code that calls `geno.server.serve_forever` sees
+  `KeyboardInterrupt` after the server has stopped;
+- `geno bundle` exits 1 for an import of a module that does not exist;
+- a compiled Node program that cannot write its output, or whose `main` can no
+  longer finish, ends with status 1, not 0;
+- `geno check --fix` on a directory edits the project's files, and `geno fmt`
+  and `geno migrate` on a directory skip `geno_modules`;
+- an HTTP response with an invalid or contradictory `Content-Length` is `Err`
+  in the interpreter and in compiled Python; and
+- in the embedding API, a host callback must return the kind of value that the
+  [embedding reference](../reference/embedding-api.md) lists, and the function
+  that `fs_each_line`, `fs_each_chunk`, `stdin_each_line` and `http_route` pass
+  to a host callback is a Python callable. Its Geno value is in its `value`
+  attribute.
 
 These are defect fixes: the specification does not change its rules, so they
 have no proposal. They still ship in a minor release, and the release owner
