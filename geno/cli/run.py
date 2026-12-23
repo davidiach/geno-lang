@@ -786,7 +786,7 @@ def _format_process_frontend_error(
         # Backend rejections (reserved runtime names, unsupported constructs)
         # carry the only actionable text, so surface the same message the
         # `geno compile` path prints instead of the opaque frontend fallback.
-        return f"Compile Error: {error}"
+        return _format_error("Compile Error", error)
     if isinstance(error, SecurityViolation):
         return f"Security Error: {error}"
     if isinstance(error, RecursionError):

@@ -1055,7 +1055,7 @@ def run_compiled_project(
     try:
         build = _build(dep_graph, backend)
     except (CompileError, JSCompileError) as exc:
-        return error_result(f"Compile Error: {exc}")
+        return error_result("\n".join(format_labeled_error("Compile Error", exc)))
 
     entry = context.entrypoint
     modules = [entry] if entry_only else list(dep_graph.sorted_modules)

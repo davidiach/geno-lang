@@ -951,7 +951,9 @@ def run_project_test_suite(
     except TypeError as e:
         return _project_error_result("\n".join(format_labeled_error("Type Error", e)))
     except TargetValidationError as e:
-        return _project_error_result(f"Compile Error: {e.backend_message}")
+        return _project_error_result(
+            "\n".join(format_labeled_error("Compile Error", e.backend_error))
+        )
 
     parsed_modules = {name: dg.parsed[name] for name in dg.sorted_modules}
     all_programs = []
@@ -1207,7 +1209,7 @@ def _test_file(
     except TargetValidationError as e:
         return FileTestResult(
             path=str(filepath),
-            error=f"Compile Error: {e.backend_message}",
+            error="\n".join(format_labeled_error("Compile Error", e.backend_error)),
             elapsed_ms=(time.monotonic() - file_start) * 1000,
         )
     except Exception as e:

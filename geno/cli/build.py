@@ -187,7 +187,7 @@ def build_app(
     except OSError as e:
         report_unreadable_source(e)
     except JSCompileError as e:
-        print(f"Build Error: {e}", file=sys.stderr)
+        _print_error("Build Error", e)
         sys.exit(1)
     except ValueError as e:
         # Malformed geno.toml (TOMLDecodeError subclasses ValueError) or an

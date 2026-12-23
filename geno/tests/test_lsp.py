@@ -4881,7 +4881,12 @@ class TestDocumentSyncDiagnostics:
         latest = {uri: diags for uri, diags in published}
         messages = [diag.message for diag in latest[main_file.as_uri()]]
         assert any("safe integer range" in message for message in messages)
-        assert any("cannot be represented safely" in message for message in messages)
+        [field] = [
+            diag
+            for diag in latest[main_file.as_uri()]
+            if "cannot be represented safely" in diag.message
+        ]
+        assert (field.range.start.line, field.range.start.character) == (1, 15)
 
     def test_did_open_reports_multiple_project_type_errors(
         self, tmp_path, monkeypatch

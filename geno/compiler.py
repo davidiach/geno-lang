@@ -121,8 +121,10 @@ if TYPE_CHECKING:
 from .ast_nodes import EnsuresClause, RequiresClause
 from .base_compiler import (
     TEST_REGISTRY_NAME,
+    BackendCompileError,
     BaseCompiler,
     top_level_runtime_shadows,
+    unrepresentable_field,
 )
 from .builtin_registry import (
     all_builtin_names,
@@ -521,7 +523,7 @@ _FAST_PATH_TRACE_KEYS = {
 }
 
 
-class CompileError(Exception):
+class CompileError(BackendCompileError):
     """Raised when compilation detects an unsafe or invalid program."""
 
 
@@ -1489,12 +1491,15 @@ class Compiler(BaseCompiler, ASTVisitor):
         self, type_name: str, type_params: list[str], variant: TypeVariant
     ) -> None:
         """Compile a type variant to a Python dataclass with __slots__."""
-        for field_name, _field_type in variant.fields:
+        for index, (field_name, _field_type) in enumerate(variant.fields):
             # Python renames an attribute `__x` to `_Class__x`.
             if field_name in _PYTHON_KEYWORDS or field_name.startswith("__"):
-                raise CompileError(
-                    f"Record field '{field_name}' cannot be represented safely "
-                    "by the Python backend"
+                raise unrepresentable_field(
+                    CompileError,
+                    type_name,
+                    variant,
+                    index,
+                    "cannot be represented safely by the Python backend",
                 )
 
         # repr=False so Constructor.__repr__ (matching interpreter format) is used

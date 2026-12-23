@@ -125,8 +125,10 @@ from .ast_nodes import (
 from .base_compiler import (
     _HOST_ENTRY_NAMES,
     TEST_REGISTRY_NAME,
+    BackendCompileError,
     BaseCompiler,
     top_level_runtime_shadows,
+    unrepresentable_field,
 )
 from .builtin_registry import (
     all_builtin_names,
@@ -676,23 +678,24 @@ def _js_renamed_names() -> frozenset[str]:
     return _js_host_names() | {name for name in renamed if not name.startswith("_")}
 
 
-class JSCompileError(Exception):
+class JSCompileError(BackendCompileError):
     """Raised when JS compilation detects an unsafe or invalid program."""
 
 
-def _validate_js_record_field_name(
-    field_name: str, *, context: str, variant_name: str | None = None
-) -> None:
-    """Reject field names that are not inert JS data properties."""
+def _js_record_field_problem(field_name: str) -> str | None:
+    """Why *field_name* is not an inert JS data property, if it is not."""
     if field_name not in _JS_RECORD_FORBIDDEN_FIELD_NAMES:
-        return
-
-    where = f" in variant '{variant_name}'" if variant_name is not None else context
+        return None
     if field_name == "_tag":
-        reason = "conflicts with the JS runtime discriminator"
-    else:
-        reason = "is prototype-sensitive in JavaScript record output"
-    raise JSCompileError(f"Field name '{field_name}' {where} {reason}")
+        return "conflicts with the JS runtime discriminator"
+    return "is prototype-sensitive in JavaScript record output"
+
+
+def _validate_js_record_field_name(field_name: str, *, context: str) -> None:
+    """Reject field names that are not inert JS data properties."""
+    problem = _js_record_field_problem(field_name)
+    if problem is not None:
+        raise JSCompileError(f"Field name '{field_name}' {context} {problem}")
 
 
 # =========================================================================
@@ -1869,7 +1872,7 @@ class JSCompiler(BaseCompiler):
             variant.name: self._fresh_temp() for variant in defn.variants
         }
         for variant in defn.variants:
-            self._compile_variant(variant, formatter_names[variant.name])
+            self._compile_variant(defn.name, variant, formatter_names[variant.name])
         scope = defn._json_constructor_scope or f".{defn.name}"
         if self._registers_json_constructors:
             for variant in defn.variants:
@@ -1899,18 +1902,17 @@ class JSCompiler(BaseCompiler):
             )
         self._writeln()
 
-    def _compile_variant(self, variant: TypeVariant, formatter_name: str) -> None:
-        for field_name, _ in variant.fields:
+    def _compile_variant(
+        self, type_name: str, variant: TypeVariant, formatter_name: str
+    ) -> None:
+        for index, (field_name, _) in enumerate(variant.fields):
+            problem = _js_record_field_problem(field_name)
             if field_name in _JS_RESERVED or field_name == "_withGenoFormatter":
-                raise JSCompileError(
-                    f"Record field '{field_name}' cannot be represented safely "
-                    "by the JavaScript backend"
+                problem = "cannot be represented safely by the JavaScript backend"
+            if problem is not None:
+                raise unrepresentable_field(
+                    JSCompileError, type_name, variant, index, problem
                 )
-            _validate_js_record_field_name(
-                field_name,
-                context="variant field",
-                variant_name=variant.name,
-            )
         function_name = self._mangle_name(variant.name)
         if variant.fields:
             params = ", ".join(name for name, _ in variant.fields)

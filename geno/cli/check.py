@@ -76,7 +76,7 @@ def check_file(filename: str, target: str | None = None):
                         if target_name is None
                         else f"Target Error (target: {target_name})"
                     )
-                    _print_error(label, error.backend_message)
+                    _print_error(label, error.backend_error)
                 elif target_name is None:
                     _print_error("Type Error", error)
                 else:

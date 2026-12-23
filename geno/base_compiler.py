@@ -142,6 +142,33 @@ _HOST_ENTRY_NAMES = frozenset({"main", "init", "update", "render"})
 TEST_REGISTRY_NAME = "_geno_tests"
 
 
+class BackendCompileError(Exception):
+    """A program one compiler backend cannot represent."""
+
+    def __init__(self, message: str, location: SourceLocation | None = None) -> None:
+        self.message = message
+        self.location = location
+        super().__init__(message if location is None else f"{location}: {message}")
+
+
+def unrepresentable_field(
+    error_type: type[BackendCompileError],
+    type_name: str,
+    variant: TypeVariant,
+    index: int,
+    problem: str,
+) -> BackendCompileError:
+    """The error for a record field a backend refuses, which says how to rename it."""
+    name = variant.fields[index][0]
+    message = f"Record field '{name}' of type '{type_name}' {problem}. Rename it"
+    if name not in variant.field_json_names:
+        message += (
+            f"; @json(name: \"{name}\") before the new name keeps '{name}' in JSON"
+        )
+    locations = variant._field_locations
+    return error_type(message, locations[index] if locations else variant.location)
+
+
 @dataclass(frozen=True)
 class CompiledTestCase:
     """One example or test block a test-harness build registered.
