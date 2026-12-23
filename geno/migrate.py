@@ -24,11 +24,14 @@ Rules (proposals 0009 and 0010):
 
 from __future__ import annotations
 
+import copy
 import re
 from dataclasses import dataclass, field
 from typing import Callable
 
 from .lexer import _IDENTIFIER_RE, _NUMBER_RE, Lexer, LexerError
+from .parser import ParseError, Parser
+from .parser_expressions import _format_spec_start
 from .tokens import Token, TokenType
 
 
@@ -88,6 +91,33 @@ class _Source:
         self._line_starts = [0]
         for match in re.finditer("\n", source):
             self._line_starts.append(match.end())
+
+    def interpolations(self, fstring: Token) -> list[_Source]:
+        """The code of each interpolation in *fstring*, as tokens located in
+        this source text."""
+        text, locations, spans = fstring.value
+        parts = []
+        for location, (first, last) in zip(locations, spans):
+            code = text[first:last]
+            lexer = Lexer(code[: _format_spec_start(code)])
+            lexer.line, lexer.column = location.line, location.column
+            part = copy.copy(self)
+            try:
+                part.tokens = lexer.tokenize()
+            except LexerError as exc:
+                raise MigrationError(str(exc)) from exc
+            parts.append(part)
+        return parts
+
+    def expression_end(self, first: int) -> int | None:
+        """The last token of the expression that starts at token ``first``, or
+        ``None`` when it does not parse."""
+        parser = Parser(self.tokens[first:])
+        try:
+            parser._parse_expression()
+        except (ParseError, RecursionError):
+            return None
+        return first + parser.pos - 1
 
     def start(self, token: Token) -> int:
         location = token.location
@@ -246,6 +276,24 @@ def _migrate_once(source: str) -> MigrationResult:
         and tokens[i + 2].value != "as"
         for i in range(len(tokens) - 2)
     )
+    _migrate_tokens(src, defined, imports_string, 0, edits, change, manual)
+
+    result.source, applied = _apply(source, [group for group, _note in changes])
+    result.changes = [note for (_group, note), ok in zip(changes, applied) if ok]
+    return result
+
+
+def _migrate_tokens(
+    src: _Source,
+    defined: set[str],
+    imports_string: bool,
+    try_depth: int,
+    edits: list[tuple[int, int, str]],
+    change: Callable[[Token, str], None],
+    manual: Callable[[Token, str], None],
+) -> None:
+    """Collect every rewrite of *src*'s tokens, f-string interpolations included."""
+    tokens = src.tokens
 
     def is_call(index: int) -> bool:
         """Whether the identifier at *index* is a plain call `name(...)`."""
@@ -301,9 +349,14 @@ def _migrate_once(source: str) -> MigrationResult:
         edits.append((position, position, suffix))
         return True
 
-    try_depth = 0
     for index, token in enumerate(tokens):
         kind = token.type
+        if kind is TokenType.FSTRING:
+            for part in src.interpolations(token):
+                _migrate_tokens(
+                    part, defined, imports_string, try_depth, edits, change, manual
+                )
+            continue
         if kind is TokenType.TRY:
             if index > 0 and tokens[index - 1].type is TokenType.END:
                 continue  # `end try`
@@ -409,10 +462,6 @@ def _migrate_once(source: str) -> MigrationResult:
             edits.append((src.start(token), src.end(tokens[close]), replacement))
             change(token, f"{name}(...) -> {replacement}")
 
-    result.source, applied = _apply(source, [group for group, _note in changes])
-    result.changes = [note for (_group, note), ok in zip(changes, applied) if ok]
-    return result
-
 
 def _migrate_throw(
     src: _Source,
@@ -443,23 +492,6 @@ def _migrate_throw(
         change(token, "removed the throw effect")
         return
 
-    # The thrown expression runs to the end of its line, or further while a
-    # bracket is open.
-    last = index
-    depth = 0
-    for cursor in range(index + 1, len(tokens)):
-        candidate = tokens[cursor]
-        if candidate.type is TokenType.EOF:
-            break
-        if depth == 0 and candidate.location.line != tokens[last].location.line:
-            break
-        if candidate.type in _OPENERS:
-            depth += 1
-        elif candidate.type in _CLOSERS:
-            depth -= 1
-        last = cursor
-    if last == index:
-        return
     first = tokens[index + 1]
     if try_depth > 0 or first.type not in (TokenType.STRING, TokenType.FSTRING):
         manual(
@@ -467,6 +499,10 @@ def _migrate_throw(
             "throw: return Err(...) from a function that returns Result, "
             'or call panic("...") if this is a bug',
         )
+        return
+    last = src.expression_end(index + 1)
+    if last is None:
+        manual(token, "throw: rewrite this message as the argument of panic(...)")
         return
     edits.append((src.start(token), src.start(first), "panic("))
     position = src.end(tokens[last])

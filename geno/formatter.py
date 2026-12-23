@@ -8,7 +8,7 @@ so comments and blank lines are preserved.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass
 from itertools import pairwise
 
 from .lexer import Lexer, LexerError, string_literal_end
@@ -70,33 +70,57 @@ def _without_hash_lines(text: str) -> str:
     )
 
 
-def _ast_key(node: object) -> object:
-    """Structural key of an AST that ignores source locations."""
-    if isinstance(node, list | tuple):
-        return tuple(_ast_key(item) for item in node)
-    if isinstance(node, dict):
-        return tuple((key, _ast_key(value)) for key, value in node.items())
-    if is_dataclass(node) and not isinstance(node, type):
-        return (
-            type(node).__name__,
-            tuple(
-                (item.name, _ast_key(getattr(node, item.name)))
-                for item in fields(node)
-                if item.compare and item.name != "location"
-            ),
-        )
-    if isinstance(node, SourceLocation):
-        return None
-    return node
+def _ast_key(node: object) -> list[object]:
+    """Structural key of an AST that ignores source locations.
+
+    The key is the preorder walk, each inner node with its child count, so a
+    long operator chain nests neither this function nor the comparison.
+    """
+    key: list[object] = []
+    pending = [node]
+    while pending:
+        item = pending.pop()
+        children: list[object]
+        if isinstance(item, SourceLocation):
+            key.append(None)
+            continue
+        if isinstance(item, list | tuple):
+            children = list(item)
+            key.append(("list", len(children)))
+        elif isinstance(item, dict):
+            children = list(item.values())
+            key.append(("dict", list(item)))
+        elif is_dataclass(item) and not isinstance(item, type):
+            children = [
+                getattr(item, spec.name)
+                for spec in fields(item)
+                if spec.compare and spec.name != "location"
+            ]
+            key.append((type(item).__name__, len(children)))
+        else:
+            key.append(item)
+            continue
+        pending.extend(reversed(children))
+    return key
+
+
+def _may_wrap_fstring(source: str) -> bool:
+    """Whether some f-string's interpolation may continue on the next line."""
+    return 'f"' in source and any(
+        'f"' in line and line.count("{") != line.count("}")
+        for line in source.split("\n")
+    )
 
 
 def _format_source_text(source: str, *, normalize_spacing: bool = True) -> str:
     """Format ``source`` without the parse-preservation guard."""
-    if '"""' not in source:
+    if '"""' not in source and not _may_wrap_fstring(source):
         return _format_lines(source, normalize_spacing=normalize_spacing)
     try:
         tokens = Lexer(source).tokenize()
     except LexerError:
+        if '"""' not in source:
+            return _format_lines(source, normalize_spacing=normalize_spacing)
         # An incomplete literal has no safe closing span. Keep editor buffers
         # unchanged until the lexer can identify their contents unambiguously.
         return source
@@ -111,14 +135,22 @@ def _format_source_text(source: str, *, normalize_spacing: bool = True) -> str:
     parts: list[str] = []
     cursor = 0
     for token in tokens:
-        if token.type != TokenType.STRING:
+        if token.type not in (TokenType.STRING, TokenType.FSTRING):
             continue
         start = line_offsets[token.location.line - 1] + token.location.column - 1
-        if not source.startswith('"""', start):
+        if token.type is TokenType.FSTRING:
+            # An interpolation may span lines; the text after its ``f`` is
+            # kept as a whole.
+            end = string_literal_end(source, start)
+            if "\n" not in source[start:end]:
+                continue
+        elif source.startswith('"""', start):
+            # Triple strings contain raw text: the token value has exactly the
+            # source length between the opening and closing three-quote
+            # delimiters.
+            end = start + len(token.value) + 6
+        else:
             continue
-        # Triple strings contain raw text: the token value has exactly the
-        # source length between the opening and closing three-quote delimiters.
-        end = start + len(token.value) + 6
         placeholder = f'"{prefix}{len(literals)}__"'
         parts.extend((source[cursor:start], placeholder))
         literals.append((placeholder, source[start:end]))
@@ -136,7 +168,7 @@ def _format_source_text(source: str, *, normalize_spacing: bool = True) -> str:
 
 
 _TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|\|>|->|\S")
-_STRIP_SCAN_RE = re.compile(r'"|//|/\*')
+_SCAN_RE = re.compile(r'"|//|/\*')
 _OPEN_BRACKETS = {"(": ")", "[": "]", "{": "}"}
 _CLOSE_BRACKETS = {")", "]", "}"}
 # Keywords that always open a block closed by ``end <kw>``.
@@ -147,6 +179,10 @@ _CONTINUES_LINE = {"=", "+", "-", "*", "/", "%", "<", ">", "&", "^", "|>", "->"}
 _CONTINUES_LINE_WORDS = {"and", "or", "not"}
 # A frame for the body of a match arm written below its ``| pattern ->``.
 _ARM = "arm"
+# A frame for a type definition's lines below ``type``; no ``end`` closes it.
+_TYPE = "type"
+# Frames that end with the block around them.
+_IMPLIED_CLOSE = _CLOSE_BRACKETS | {_ARM, _TYPE}
 
 
 @dataclass(slots=True)
@@ -156,6 +192,29 @@ class _Frame:
     kind: str
     inner: int
     is_lambda_params: bool = False
+
+
+@dataclass(slots=True)
+class _Blocks:
+    """The open frames, and what the last token read was."""
+
+    stack: list[_Frame] = field(default_factory=list)
+    previous: str = ""
+    # The last token closed a lambda's parameters: ``do`` or ``->`` follows,
+    # on this line or a later one.
+    after_lambda_params: bool = False
+
+
+@dataclass(slots=True)
+class _ScannedLine:
+    """One line's code, told apart from its strings and comments."""
+
+    # The stripped line without a trailing comment. Each string is reduced to
+    # its quotes and each block comment to spaces, so columns are kept.
+    code: str
+    starts_in_comment: bool = False
+    has_block_comment: bool = False
+    ends_in_comment: bool = False
 
 
 def _format_lines(source: str, *, normalize_spacing: bool = True) -> str:
@@ -168,72 +227,49 @@ def _format_lines(source: str, *, normalize_spacing: bool = True) -> str:
     lambdas and multi-line call arguments keep their structure (#131, #145).
     """
     lines = source.split("\n")
-    codes = _line_codes(lines)
+    scanned = _scan_lines(lines)
     token_findall = _TOKEN_RE.findall
-    line_tokens = [token_findall(code) if code else [] for code in codes]
-    else_if_lines = _else_if_continuation_lines(lines, codes, line_tokens)
+    line_tokens = [token_findall(scan.code) if scan.code else [] for scan in scanned]
+    next_tokens = _next_first_tokens(line_tokens)
+    else_if_lines = _else_if_continuation_lines(lines, scanned, line_tokens)
     result: list[str] = []
-    stack: list[_Frame] = []
-    in_block_comment = False
-    block_comment_depth = 0
-    in_type_def = False
+    blocks = _Blocks()
+    stack = blocks.stack
+    comment_shift: int | None = None
     continues = False
 
     for index, line in enumerate(lines):
         stripped = line.strip()
+        scan = scanned[index]
+        tokens = line_tokens[index]
 
-        # Handle block comments
-        if in_block_comment:
-            result.append(_indent(block_comment_depth) + stripped if stripped else "")
-            if "*/" in stripped:
-                in_block_comment = False
-            continue
-
-        depth = stack[-1].inner if stack else 0
-
-        if _starts_block_comment(stripped):
-            block_comment_depth = (
-                depth + 1
-                if in_type_def and _next_significant_token(lines, index + 1) == "|"
-                else depth
-            )
-            result.append(_indent(block_comment_depth) + stripped)
-            in_block_comment = True
-            continue
-
-        # Blank lines (preserve in_type_def across blank lines so | variants
-        # after a blank line are still indented correctly). A run of blank
-        # lines, or one at the start of the file, keeps at most one.
+        # A run of blank lines, or one at the start of the file, keeps at most
+        # one. A comment keeps its own.
         if not stripped:
-            if result and result[-1]:
+            if scan.starts_in_comment or (result and result[-1]):
                 result.append("")
             continue
+        if scan.starts_in_comment and not tokens:
+            result.append(_shift_line(line, comment_shift))
+            continue
 
-        tokens = line_tokens[index]
         first_token = tokens[0] if tokens else ""
         if first_token == "export" and len(tokens) > 1:  # noqa: S105
             first_token = tokens[1]
-        if first_token == "|" and stack and stack[-1].kind == _ARM:  # noqa: S105
-            # The next arm ends the body of the one above.
-            stack.pop()
-            depth = stack[-1].inner if stack else 0
-        elif (
-            not tokens
-            and stack
-            and stack[-1].kind == _ARM
-            and _next_significant_token(lines, index + 1) == "|"
+        # A comment is laid out with the code below it.
+        leads = first_token or next_tokens[index]
+        if (
+            stack
+            and stack[-1].kind == _TYPE
+            and _ends_type_definition(leads, blocks.previous)
         ):
-            # A comment introducing the next arm sits level with it.
-            depth = stack[-1].inner - 1
-
-        # End a multi-line type def when we hit a non-| line
-        comment_continues_type_def = (
-            in_type_def
-            and _is_comment_line(stripped)
-            and _next_significant_token(lines, index + 1) == "|"
-        )
-        if in_type_def and first_token != "|" and not comment_continues_type_def:  # noqa: S105
-            in_type_def = False
+            stack.pop()
+        depth = stack[-1].inner if stack else 0
+        if leads == "|" and stack and stack[-1].kind == _ARM:
+            # The next arm ends the body of the one above.
+            depth -= 1
+            if tokens:
+                stack.pop()
 
         line_depth = depth
         if index in else_if_lines:
@@ -246,51 +282,47 @@ def _format_lines(source: str, *, normalize_spacing: bool = True) -> str:
             line_depth = _closing_depth(stack, first_token)
         elif first_token == "else":  # noqa: S105
             line_depth = max(0, depth - 1)
-        elif first_token == "|>" or (  # noqa: S105
-            first_token == "." and not stripped.startswith("...")  # noqa: S105
-        ):
+        elif first_token in ("|>", ".") and tokens[1:2] != ["."]:
             # Pipelines and method chains continue the line above.
-            line_depth = depth + 1
-        elif comment_continues_type_def or (first_token == "|" and in_type_def):  # noqa: S105
-            # Type variant continuation lines indent under the type keyword
             line_depth = depth + 1
         elif continues and tokens and first_token != "|":  # noqa: S105
             line_depth = depth + 1
 
-        if normalize_spacing and tokens:
-            if _normalize_spacing is _DEFAULT_NORMALIZE_SPACING:
-                stripped = _normalize_spacing(stripped, code_end=len(codes[index]))
-            else:
-                stripped = _normalize_spacing(stripped)
-        result.append(_indent(line_depth) + stripped)
+        if scan.starts_in_comment:
+            result.append(_shift_line(line, comment_shift))
+        else:
+            if normalize_spacing and tokens:
+                if _normalize_spacing is _DEFAULT_NORMALIZE_SPACING:
+                    stripped = _normalize_spacing(stripped, scan=scan)
+                else:
+                    stripped = _normalize_spacing(stripped)
+            result.append(_indent(line_depth) + stripped)
+            if index + 1 < len(lines) and scanned[index + 1].starts_in_comment:
+                comment_shift = _comment_shift(lines, scanned, index, line_depth)
 
-        if first_token == "type" and "=" in tokens:  # noqa: S105
-            # Type definitions use leading ``|`` variant lines, not ``end``.
-            in_type_def = True
         frames_before = len(stack)
         _apply_line_tokens(
-            stack, tokens, line_depth + 1, skip_first_if=index in else_if_lines
+            blocks, tokens, line_depth + 1, skip_first_if=index in else_if_lines
         )
         if not tokens:
             continue
-        # A bracket this line left open already indents what follows.
-        opened_frame = len(stack) > frames_before
-        opens_arm = (
-            first_token == "|"  # noqa: S105
-            and tokens[-1] == "->"
-            and bool(stack)
-            and stack[-1].kind == "match"
+        # A bracket this line left open already indents what follows, as does
+        # the ``=`` of a type definition.
+        opened_frame = len(stack) > frames_before or (
+            bool(stack) and stack[-1].kind == _TYPE and stack[-1].inner > line_depth
         )
+        # An arm's pattern may span lines, so this need not be its ``|`` line.
+        opens_arm = tokens[-1] == "->" and bool(stack) and stack[-1].kind == "match"
         if opens_arm:
-            stack.append(_Frame(_ARM, line_depth + 1))
-        # The code is matched with string contents blanked, so a line that
-        # ends in a string (``example "a" -> "b"``) must not look like ``->``.
-        code_tail = line.strip()[: len(codes[index])].rstrip()[-1:]
+            stack.append(_Frame(_ARM, stack[-1].inner + 1))
         continues = (
             not opens_arm
             and not opened_frame
-            and code_tail != '"'
-            and (tokens[-1] in _CONTINUES_LINE or tokens[-1] in _CONTINUES_LINE_WORDS)
+            and (
+                tokens[-1] in _CONTINUES_LINE
+                or tokens[-1] in _CONTINUES_LINE_WORDS
+                or blocks.after_lambda_params
+            )
         )
 
     # Ensure file ends with a single newline
@@ -346,7 +378,7 @@ class _Piece:
     tight: bool = False  # the ``:`` of a slice, written without spaces: ``xs[1:3]``
 
 
-def _normalize_spacing(stripped: str, *, code_end: int | None = None) -> str:
+def _normalize_spacing(stripped: str, *, scan: _ScannedLine | None = None) -> str:
     """Put canonical spaces between the tokens of one stripped source line.
 
     One space around binary operators and ``->``, after ``,`` and ``:``, none
@@ -355,12 +387,12 @@ def _normalize_spacing(stripped: str, *, code_end: int | None = None) -> str:
     strings and comments are copied exactly; a line the lexer cannot read on
     its own is left as it is.
     """
-    if stripped.startswith("#") or "/*" in stripped:
+    if scan is None:
+        scan = _scan_line(stripped)
+    if stripped.startswith("#") or scan.has_block_comment:
         return stripped
-    if code_end is None:
-        code_end = len(_strip_strings_and_line_comments(stripped))
-    code = stripped[:code_end].rstrip()
-    comment = stripped[code_end:]
+    code = stripped[: len(scan.code)]
+    comment = stripped[len(code) :]
     try:
         tokens = [
             token
@@ -429,8 +461,7 @@ def _normalize_spacing(stripped: str, *, code_end: int | None = None) -> str:
         parts.append(piece.text)
     line = "".join(parts)
     if comment:
-        gap = stripped[len(code) : code_end] or " "
-        line += gap + comment
+        line += comment if comment[0].isspace() else " " + comment
     return line
 
 
@@ -457,30 +488,109 @@ def _space_between(
     return " "
 
 
-def _line_codes(lines: list[str]) -> list[str]:
-    """Return each line's code, blank for lines inside a block comment."""
-    codes: list[str] = []
-    in_block_comment = False
+def _scan_line(stripped: str, in_comment: bool = False) -> _ScannedLine:
+    """Scan one stripped line, which may start inside a block comment."""
+    scan = _ScannedLine(stripped, in_comment, in_comment)
+    if not in_comment and '"' not in stripped and "/" not in stripped:
+        return scan
+    parts: list[str] = []
+    position = 0
+    comment_body = 0
+    while True:
+        if in_comment:
+            scan.has_block_comment = True
+            close = stripped.find("*/", comment_body)
+            if close == -1:
+                break
+            parts.append(" " * (close + 2 - position))
+            position = close + 2
+            in_comment = False
+        match = _SCAN_RE.search(stripped, position)
+        start = match.start() if match else len(stripped)
+        parts.append(stripped[position:start])
+        position = start
+        if match is None or match.group() == "//":
+            break
+        if match.group() == "/*":
+            in_comment = True
+            comment_body = start + 2
+            continue
+        position = string_literal_end(stripped, start)
+        parts.append('"'.ljust(position - start - 1) + '"')
+    scan.code = "".join(parts).rstrip()
+    scan.ends_in_comment = in_comment
+    return scan
+
+
+def _scan_lines(lines: list[str]) -> list[_ScannedLine]:
+    """Scan every line, carrying block comments from one to the next."""
+    scanned: list[_ScannedLine] = []
+    in_comment = False
     for line in lines:
         stripped = line.strip()
-        if in_block_comment:
-            in_block_comment = "*/" not in stripped
-            codes.append("")
+        if not in_comment and stripped.startswith("#"):
+            # Corpus headers such as ``# EXPECT: E502`` are prose, not code.
+            scanned.append(_ScannedLine(""))
             continue
-        if _starts_block_comment(stripped):
-            in_block_comment = True
-            codes.append("")
-            continue
-        codes.append(_line_code(stripped))
-    return codes
+        scan = _scan_line(stripped, in_comment)
+        scanned.append(scan)
+        in_comment = scan.ends_in_comment
+    return scanned
 
 
-def _line_code(stripped: str) -> str:
-    """Return a line's code with strings and comments blanked out."""
-    if stripped.startswith("#"):
-        # Corpus headers such as ``# EXPECT: E502`` are prose, not code.
-        return ""
-    return _strip_strings_and_line_comments(stripped)
+def _next_first_tokens(line_tokens: list[list[str]]) -> list[str]:
+    """For each line, the first token of code on the lines below it."""
+    following = ""
+    result = [""] * len(line_tokens)
+    for index in range(len(line_tokens) - 1, -1, -1):
+        result[index] = following
+        if line_tokens[index]:
+            following = line_tokens[index][0]
+    return result
+
+
+def _ends_type_definition(token: str, previous: str) -> bool:
+    """Whether a line starting with ``token`` ends the type definition above.
+
+    The lines of a type start with ``|``, ``=``, a bracket or a type name. An
+    annotation belongs to a variant only when ``previous``, the last token
+    above, introduces one.
+    """
+    if token == "@":  # noqa: S105
+        return previous not in ("=", "|")
+    return not token or token[0].islower()
+
+
+def _comment_shift(
+    lines: list[str], scanned: list[_ScannedLine], opening: int, depth: int
+) -> int | None:
+    """Columns to move the later lines of the comment line ``opening`` leaves
+    open, so that they follow that line; ``None`` when it does not move.
+
+    They move as one block, and stop at column 0, so text laid out with spaces
+    keeps its shape.
+    """
+    line = lines[opening]
+    if line[: len(line) - len(line.lstrip())] == _indent(depth):
+        return None
+    shift = 4 * depth - _leading_width(line)
+    for index in range(opening + 1, len(lines)):
+        if not scanned[index].starts_in_comment:
+            break
+        if lines[index].strip():
+            shift = max(shift, -_leading_width(lines[index]))
+    return shift
+
+
+def _leading_width(line: str) -> int:
+    return len(line[: len(line) - len(line.lstrip())].expandtabs(4))
+
+
+def _shift_line(line: str, shift: int | None) -> str:
+    """A comment line moved by ``shift`` columns."""
+    if shift is None:
+        return line.rstrip()
+    return " " * (_leading_width(line) + shift) + line.strip()
 
 
 def _end_kind(tokens: list[str], index: int) -> str:
@@ -497,23 +607,24 @@ def _closing_depth(stack: list[_Frame], kind: str) -> int:
 
 
 def _apply_line_tokens(
-    stack: list[_Frame], tokens: list[str], inner: int, *, skip_first_if: bool
+    blocks: _Blocks, tokens: list[str], inner: int, *, skip_first_if: bool
 ) -> None:
     """Push and pop the frames one line's tokens open and close."""
+    stack = blocks.stack
     lead = tokens[1:2] if tokens[:1] == ["export"] else tokens[:1]
     starts_with_impl = lead == ["impl"]
-    previous = ""
-    last_closed_lambda_params = False
     index = 0
     while index < len(tokens):
         token = tokens[index]
+        previous = blocks.previous
+        after_lambda_params = blocks.after_lambda_params
+        blocks.previous = token
+        blocks.after_lambda_params = False
         top = stack[-1] if stack else None
         in_bracket = top is not None and top.kind in _CLOSE_BRACKETS
         if token == "end":  # noqa: S105
-            kind = _end_kind(tokens, index)
-            _pop_block(stack, kind)
+            _pop_block(stack, _end_kind(tokens, index))
             index += 2
-            previous = kind
             continue
         if token in _OPEN_BRACKETS:
             stack.append(
@@ -524,9 +635,8 @@ def _apply_line_tokens(
                 )
             )
         elif token in _CLOSE_BRACKETS:
-            last_closed_lambda_params = False
             if top is not None and top.kind == token:
-                last_closed_lambda_params = top.is_lambda_params
+                blocks.after_lambda_params = top.is_lambda_params
                 stack.pop()
         elif token in _ALWAYS_OPENS:
             stack.append(_Frame(token, inner))
@@ -534,8 +644,18 @@ def _apply_line_tokens(
             # Trait bodies hold signatures only; they never get ``end func``.
             if top is None or top.kind != "trait":
                 stack.append(_Frame(token, inner))
+        elif token == "type":  # noqa: S105
+            # Variants sit level with ``type`` until its ``=`` is seen.
+            if not in_bracket:
+                stack.append(_Frame(_TYPE, inner - 1))
+        elif token == "=":  # noqa: S105
+            # ``type T =`` indents its variants; an ``=`` that starts its own
+            # line stays level with them.
+            if top is not None and top.kind == _TYPE and index > 0:
+                top.inner = inner
         elif token == "if":  # noqa: S105
-            chained = previous == "else" or (index == 0 and skip_first_if)
+            # An ``if`` on the line after ``else`` is chained only at its column.
+            chained = skip_first_if if index == 0 else previous == "else"
             # A comprehension's ``if`` filter has no ``end if``.
             if not chained and not in_bracket:
                 stack.append(_Frame(token, inner))
@@ -544,9 +664,8 @@ def _apply_line_tokens(
             if not in_bracket and not starts_with_impl:
                 stack.append(_Frame(token, inner))
         elif token == "do":  # noqa: S105
-            if previous == ")" and last_closed_lambda_params:
+            if after_lambda_params:
                 stack.append(_Frame("fn", inner))
-        previous = token
         index += 1
 
 
@@ -556,16 +675,16 @@ def _pop_block(stack: list[_Frame], kind: str) -> None:
         if stack[position].kind == kind:
             del stack[position:]
             return
-        if stack[position].kind not in _CLOSE_BRACKETS and stack[position].kind != _ARM:
+        if stack[position].kind not in _IMPLIED_CLOSE:
             break
-    if stack:
+    # A misspelled ``end`` still closes a block, but a lambda the tracker did
+    # not see open must not close the function around it.
+    if stack and kind != "fn":
         stack.pop()
 
 
 def _else_if_continuation_lines(
-    lines: list[str],
-    codes: list[str],
-    line_tokens: list[list[str]] | None = None,
+    lines: list[str], scanned: list[_ScannedLine], line_tokens: list[list[str]]
 ) -> set[int]:
     """Lines whose leading ``if`` continues the chain of the ``else`` above.
 
@@ -573,22 +692,18 @@ def _else_if_continuation_lines(
     or left of the ``else`` column, so the formatter must keep both level.
     """
     chained: set[int] = set()
-    all_tokens = (
-        line_tokens
-        if line_tokens is not None
-        else [_TOKEN_RE.findall(code) if code else [] for code in codes]
-    )
-    for index, tokens in enumerate(all_tokens):
+    for index, tokens in enumerate(line_tokens):
         if not tokens or tokens[-1] != "else":
             continue
-        else_column = _token_column(lines[index], codes[index], len(tokens) - 1)
-        for next_index in range(index + 1, len(all_tokens)):
-            next_tokens = all_tokens[next_index]
+        else_column = _token_column(lines[index], scanned[index].code, len(tokens) - 1)
+        for next_index in range(index + 1, len(line_tokens)):
+            next_tokens = line_tokens[next_index]
             if not next_tokens:
                 continue
             if next_tokens[0] == "if":
-                next_line = lines[next_index]
-                if_column = len(next_line) - len(next_line.lstrip())
+                if_column = _token_column(
+                    lines[next_index], scanned[next_index].code, 0
+                )
                 if if_column <= else_column:
                     chained.add(next_index)
             break
@@ -607,83 +722,9 @@ def _indent(depth: int) -> str:
     return "    " * depth
 
 
-def _starts_block_comment(stripped: str) -> bool:
-    """Check if line starts a block comment, ignoring /* inside string literals."""
-    if "/*" not in stripped or "*/" in stripped:
-        return False
-    i = 0
-    while i < len(stripped) - 1:
-        if stripped[i] == '"':
-            i = string_literal_end(stripped, i)
-            continue
-        if stripped.startswith("/*", i):
-            return True
-        i += 1
-    return False
-
-
 def _strip_strings_and_line_comments(line: str) -> str:
-    """Remove string literal contents and line comments from one source line."""
-    if '"' not in line and "/" not in line:
-        return line
-    match = _STRIP_SCAN_RE.search(line)
-    if match is None:
-        return line
-    chars: list[str] = []
-    i = 0
-    length = len(line)
-    search = _STRIP_SCAN_RE.search
-    while i < length:
-        if match is None:
-            chars.append(line[i:])
-            break
-        pos = match.start()
-        if pos > i:
-            chars.append(line[i:pos])
-        if match.group(0) == '"':
-            end = string_literal_end(line, pos)
-            chars.append(" " * (end - pos))
-            i = end
-            match = search(line, i)
-        else:
-            break
-    return "".join(chars)
-
-
-def _first_token(line: str) -> str:
-    """Extract the first whitespace-delimited token from a line, ignoring comments."""
-    if line.startswith("//"):
-        return ""
-    for i, ch in enumerate(line):
-        if ch in (" ", "\t", "(", ":", "["):
-            return line[:i]
-    return line
-
-
-def _is_comment_line(stripped: str) -> bool:
-    """Return True for lines that contain only a Geno comment."""
-    return stripped.startswith("//") or stripped.startswith("/*")
-
-
-def _next_significant_token(lines: list[str], start: int) -> str:
-    """Return the first token after comments and blank lines."""
-    in_block_comment = False
-    for index in range(start, len(lines)):
-        stripped = lines[index].strip()
-        if not stripped:
-            continue
-        if in_block_comment:
-            if "*/" in stripped:
-                in_block_comment = False
-            continue
-        if stripped.startswith("//"):
-            continue
-        if stripped.startswith("/*"):
-            if "*/" not in stripped:
-                in_block_comment = True
-            continue
-        return _first_token(stripped)
-    return ""
+    """One source line's code, as long as the line up to a trailing comment."""
+    return _scan_line(line).code
 
 
 _DEFAULT_NORMALIZE_SPACING = _normalize_spacing

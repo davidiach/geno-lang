@@ -26,17 +26,15 @@ from .module_resolver import (
 )
 from .project_graph import (
     ProjectGraph,
+    ProjectResolutionError,
     ResolvedFile,
     dependency_private_graph_name,
 )
+from .source_files import read_source
 
 if TYPE_CHECKING:
     from .ast_nodes import Program
     from .module_resolver import ResolvedModuleSource
-
-
-class ProjectResolutionError(Exception):
-    """Raised when a path cannot be resolved to an executable Geno project."""
 
 
 @dataclass(frozen=True)
@@ -806,7 +804,7 @@ def _normalize_source_overrides(
 def _read_source(path: Path, source_overrides: Mapping[Path, str]) -> str:
     """Return source for *path*, preferring in-memory overrides."""
     override = source_overrides.get(path.resolve())
-    return override if override is not None else path.read_text(encoding="utf-8")
+    return override if override is not None else read_source(path)
 
 
 def _with_baseline_dependency_modules(

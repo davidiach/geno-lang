@@ -30,6 +30,7 @@ from .lexer import Lexer
 from .module_resolver import _STD_DIR
 from .parser import Parser
 from .project_graph import ProjectGraph, ResolvedFile
+from .source_files import read_source
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
@@ -455,7 +456,7 @@ class DependencyGraph:
             resolved_path = resolved_file.path.resolve()
             override_source = overrides.get(resolved_path)
             if override_source is None:
-                source_text = resolved_path.read_text(encoding="utf-8")
+                source_text = read_source(resolved_path)
                 # A save can land between import discovery and graph expansion.
                 # Reuse the AST only when it describes the source we just read.
                 previous = _preparsed.get(resolved_path) if _preparsed else None
@@ -593,14 +594,15 @@ def _resolve_std_imports(
     while pending:
         name = heapq.heappop(pending)
         std_path = _STD_DIR / f"{name}.geno"
-        if not std_path.is_file():
+        # Unlike Path.is_file, this is False for a name the file system rejects.
+        if not os.path.isfile(std_path):
             continue
         resolved = ResolvedFile(module_name=name, path=std_path)
         graph.file_map[name] = resolved
 
         override_source = overrides.get(std_path.resolve())
         if override_source is None:
-            source_text = std_path.read_text(encoding="utf-8")
+            source_text = read_source(std_path)
             program, mod_imports = parse_cache.load_or_parse(std_path, source_text)
         else:
             source_text = override_source

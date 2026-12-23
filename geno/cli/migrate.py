@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 from ..migrate import MigrationError, migrate_source
+from ..source_files import rewrite_source
 
 
 def migrate_files(path: str, check: bool = False, diff: bool = False) -> None:
@@ -59,7 +60,7 @@ def migrate_files(path: str, check: bool = False, diff: bool = False) -> None:
             print(f"Would migrate: {filepath} ({len(result.changes)} changes)")
         else:
             try:
-                filepath.write_text(result.source, encoding="utf-8")
+                rewrite_source(filepath, result.source)
             except OSError as exc:
                 print(f"Error: cannot write {filepath}: {exc}", file=sys.stderr)
                 had_error = True

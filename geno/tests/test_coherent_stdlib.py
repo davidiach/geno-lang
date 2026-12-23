@@ -168,6 +168,17 @@ def test_sort_without_a_comparator_uses_the_natural_order() -> None:
     )
 
 
+def test_sort_takes_named_arguments_with_or_without_the_comparator() -> None:
+    _assert_parity(
+        _main(
+            "    print(sort(list: [2, 1]))\n"
+            "    print(sort(list: [1, 2], comparator: fn(a: Int, b: Int) -> b - a))\n"
+            "    print(sort(comparator: fn(a: Int, b: Int) -> b - a, list: [1, 2]))\n"
+        ),
+        "[1, 2]\n[2, 1]\n[2, 1]\n",
+    )
+
+
 def test_sort_without_a_comparator_needs_a_list() -> None:
     errors = _errors(_main("    print(sort(3))\n"))
     assert errors[0].message == "Argument 1 type mismatch: expected List[T], got Int"
@@ -392,6 +403,16 @@ def test_migrate_command(tmp_path: Path) -> None:
             "print(is_positive(value: square(value: 2)))",
             "print((((2 * 2)) > 0))",
         ),
+        # An interpolation is code, at any depth and before a format spec.
+        ('print(f"a {square(3)} b")', 'print(f"a {(3 * 3)} b")'),
+        (
+            'print(f"\\t{string_index_of("ab", "b"):>4}|{square(2)}")',
+            'print(f"\\t{string_index_of("ab", "b").unwrap_or(-1):>4}|{(2 * 2)}")',
+        ),
+        (
+            'print(repeat_string(f"{f"{repeat_string("a", square(2))}"}", 2))',
+            'print(string_repeat(f"{f"{string_repeat("a", (2 * 2))}"}", 2))',
+        ),
     ],
 )
 def test_migrate_rewrites_calls_whole(legacy: str, migrated: str) -> None:
@@ -411,6 +432,69 @@ def test_migrate_keeps_an_interpolated_panic_message() -> None:
     assert migrate_source(source).source == (
         'func f(name: String) -> Unit\n    panic(f"bad {name}")\nend func\n'
     )
+
+
+@pytest.mark.parametrize(
+    ("legacy", "migrated"),
+    [
+        (
+            'if x < 0 then throw "neg" end if',
+            'if x < 0 then panic("neg") end if',
+        ),
+        (
+            'if x < 0 then throw "neg" else print(x) end if',
+            'if x < 0 then panic("neg") else print(x) end if',
+        ),
+        (
+            'match x with | 0 -> throw f"none {x}" | _ -> print(x) end match',
+            'match x with | 0 -> panic(f"none {x}") | _ -> print(x) end match',
+        ),
+        (
+            'print(map([x], fn(y: Int) -> throw "bad"))',
+            'print(map([x], fn(y: Int) -> panic("bad")))',
+        ),
+        # The message goes on after, or before, an operator at a line's end.
+        (
+            'throw "negative: " + // why\n        to_string(x)',
+            'panic("negative: " + // why\n        to_string(x))',
+        ),
+        (
+            'throw "negative: "\n        + to_string(x)',
+            'panic("negative: "\n        + to_string(x))',
+        ),
+        (
+            'throw "positions: " + join([\n        "a"\n    ], ",")\n    print(x)',
+            'panic("positions: " + join([\n        "a"\n    ], ","))\n    print(x)',
+        ),
+    ],
+)
+def test_migrate_wraps_exactly_the_thrown_message(legacy: str, migrated: str) -> None:
+    def program(body: str) -> str:
+        return f"func f(x: Int) -> Unit\n    {body}\nend func\n"
+
+    result = migrate_source(program(legacy))
+    assert result.source == program(migrated)
+    assert result.manual == []
+    parse(result.source)
+
+
+def test_migrate_reports_a_message_it_cannot_read() -> None:
+    source = 'func f() -> Unit\n    throw "a" + * 2\nend func\n'
+    result = migrate_source(source)
+    assert result.source == source
+    assert [note.line for note in result.manual] == [2]
+
+
+def test_migrate_reports_a_removed_builtin_inside_an_interpolation() -> None:
+    source = (
+        "func main() -> Unit\n"
+        '    print("a")\n'
+        '    print(f"{map([1], square)} {square(1 + 2)}")\n'
+        "end func\n"
+    )
+    result = migrate_source(source)
+    assert result.source == source
+    assert [note.line for note in result.manual] == [3, 3]
 
 
 def test_migrate_reports_a_call_it_cannot_bind() -> None:

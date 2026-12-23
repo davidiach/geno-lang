@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import re
 import time
 import warnings
@@ -587,7 +588,7 @@ def _with_stdlib_modules(
             source = merged[name]
         else:
             path = _STDLIB_DIR / f"{name}.geno"
-            if not path.is_file():
+            if not os.path.isfile(path):
                 continue
             source = path.read_text(encoding="utf-8")
             merged[name] = source
