@@ -1,5 +1,11 @@
 """Tests for http_post and http_request builtins."""
 
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
@@ -976,3 +982,231 @@ class TestCompiledHttpListenHardening:
                 rt.http_listen(port)
         finally:
             occupied.close()
+
+
+# Raw responses of ``_raw_http_server`` by path; every other path echoes the
+# request line, its headers in name order and its body.
+_RAW_RESPONSES = {
+    b"/ssh": b"SSH-2.0-x\r\n",
+    b"/chunk": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab",
+    b"/short": b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npart",
+    b"/long": b"HTTP/1.1 200 OK\r\nX: " + b"a" * 70_000 + b"\r\n\r\n",
+    b"/close": b"HTTP/1.1 200 OK\r\n\r\nuntil close",
+    b"/bom": b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n\xef\xbb\xbfhi",
+    b"/upgrade": b"HTTP/1.1 101 X\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n",
+    b"/to-file": b"HTTP/1.1 302 Found\r\nLocation: file:///etc/passwd\r\n"
+    b"Content-Length: 4\r\n\r\nbody",
+    b"/no-location": b"HTTP/1.1 302 Found\r\nContent-Length: 4\r\n\r\nbody",
+    b"/to-utf8": b"HTTP/1.1 302 Found\r\nLocation: /echo/\xc3\xa9\r\n\r\n",
+    b"/303": b"HTTP/1.1 303 See Other\r\nLocation: /echo\r\n\r\n",
+    b"/307": b"HTTP/1.1 307 Moved\r\nLocation: /echo\r\n\r\n",
+}
+
+
+@contextmanager
+def _raw_http_server():
+    def respond(data: bytes) -> bytes:
+        head, _, body = data.partition(b"\r\n\r\n")
+        request_line, *lines = head.split(b"\r\n")
+        raw = _RAW_RESPONSES.get(request_line.split(b" ")[1])
+        if raw is not None:
+            return raw
+        shown = [
+            line
+            for line in lines
+            if line.lower().startswith((b"content-", b"host: x", b"x-"))
+        ]
+        shown.sort(key=lambda line: line.split(b":")[0].lower())
+        echo = b" | ".join([request_line[:-9], *shown, body])
+        return b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(echo), echo)
+
+    def serve(connection: socket.socket) -> None:
+        with connection:
+            data = b""
+            while b"\r\n\r\n" not in data:
+                chunk = connection.recv(65536)
+                if not chunk:
+                    return
+                data += chunk
+            length = re.search(rb"(?i)\r\ncontent-length: (\d+)", data)
+            expected = data.index(b"\r\n\r\n") + 4 + int(length[1] if length else 0)
+            while len(data) < expected:
+                data += connection.recv(65536)
+            connection.sendall(respond(data))
+
+    def accept() -> None:
+        while True:
+            try:
+                connection, _ = server.accept()
+            except OSError:
+                return
+            Thread(target=serve, args=(connection,), daemon=True).start()
+
+    server = socket.create_server(("127.0.0.1", 0))
+    Thread(target=accept, daemon=True).start()
+    try:
+        yield server.getsockname()[1]
+    finally:
+        server.close()
+
+
+def _http_request_call(method: str, path: str, headers: str = "[]", body: str = ""):
+    return (
+        f'http_request(method: "{method}", url: "{{base}}{path}", '
+        f'headers: {headers}, body: "{body}")'
+    )
+
+
+_TWICE = '[("X-A", "1"), ("Content-Type", "t"), ("X-A", "2")]'
+
+# (call, the line every backend prints); an "ERR" line's text is the Python
+# lanes'. {base} is the server, {port} its port and {wrapped} its port + 65536.
+_HTTP_CLIENT_CASES = [
+    # Malformed and incomplete responses.
+    ('http_fetch("{base}/ssh")', "ERR http_fetch: invalid HTTP response: SSH-2.0-x"),
+    ('http_fetch("{base}/chunk")', "ERR http_fetch: incomplete response body"),
+    ('http_fetch("{base}/short")', "ERR http_fetch: incomplete response body"),
+    (
+        'http_fetch("{base}/long")',
+        "ERR http_fetch: invalid HTTP response: "
+        "got more than 65536 bytes when reading header line",
+    ),
+    ('http_post("{base}/short", "b")', "ERR http_post: incomplete response body"),
+    (
+        _http_request_call("GET", "/short"),
+        "ERR http_request: incomplete response body",
+    ),
+    ('http_fetch("{base}/close")', "OK until close"),
+    ('http_fetch("{base}/bom")', "OK \ufeffhi"),
+    (_http_request_call("GET", "/upgrade"), "OK 101 "),
+    # Redirects.
+    (
+        'http_fetch("{base}/to-file")',
+        "ERR http_fetch: scheme 'file' is not allowed, only http and https",
+    ),
+    ('http_fetch("{base}/no-location")', "OK body"),
+    ('http_fetch("{base}/to-utf8")', "OK GET /echo/%C3%A9 | "),
+    (
+        _http_request_call("POST", "/303", _TWICE, "b"),
+        "OK 200 GET /echo | X-A: 1 | X-A: 2 | ",
+    ),
+    (
+        _http_request_call("POST", "/307", _TWICE, "b"),
+        "OK 200 POST /echo | Content-Length: 1 | Content-Type: t | X-A: 1 | X-A: 2 | b",
+    ),
+    # URLs.
+    ('http_fetch("{base}/a b?q=é")', "OK GET /a%20b?q=%C3%A9 | "),
+    ('http_fetch("{base}/a\\rb#c")', "OK GET /ab | "),
+    ('http_fetch("{base}/a/../b/./%2e%2E/c/..")', "OK GET / | "),
+    ('http_fetch("{base}?q=%41")', "OK GET /?q=%41 | "),
+    (
+        'http_fetch("http://127.0.0.1:{wrapped}/")',
+        "ERR http_fetch: invalid port in URL",
+    ),
+    (
+        'http_fetch("http://user:pw@127.0.0.1:{port}/")',
+        "ERR http_fetch: URL must not include credentials, use an Authorization header",
+    ),
+    (
+        'http_fetch("http://%31%32%37.0.0.1:{port}/")',
+        "ERR http_fetch: invalid host in URL",
+    ),
+    ('http_fetch("http:/127.0.0.1/")', "ERR http_fetch: URL must include a hostname"),
+    # Methods and headers.
+    (
+        _http_request_call("POST", "/e", '[("X-A", "1"), ("X-A", "2")]', "b"),
+        "OK 200 POST /e | Content-Length: 1 | X-A: 1 | X-A: 2 | b",
+    ),
+    (
+        _http_request_call("patch", "/e", '[("Host", "x.test")]', "é"),
+        "OK 200 PATCH /e | Content-Length: 2 | Host: x.test | é",
+    ),
+    (_http_request_call("", "/e"), "ERR http_request: invalid HTTP method ''"),
+    (_http_request_call("G T", "/e"), "ERR http_request: invalid HTTP method 'G T'"),
+    (
+        _http_request_call("CONNECT", "/e"),
+        "ERR http_request: HTTP method 'CONNECT' is not supported",
+    ),
+    (
+        _http_request_call("GET", "/e", '[("X A", "1")]'),
+        "ERR http_request: invalid header name 'X A'",
+    ),
+    (
+        _http_request_call("GET", "/e", '[("X-A", "1\\nY: 2")]'),
+        "ERR http_request: invalid value for header 'X-A'",
+    ),
+]
+
+
+def _run_http_client_lane(lane: str, directory) -> list[str]:
+    geno = [sys.executable, "-m", "geno"]
+    env = {**os.environ, "GENO_HTTP_ALLOW_PRIVATE": "1", "PYTHONIOENCODING": "utf-8"}
+
+    def execute(command: list[str]) -> str:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            encoding="utf-8",
+            cwd=directory,
+            env=env,
+            timeout=120,
+        )
+        assert result.returncode == 0, result.stderr
+        return result.stdout
+
+    caps = ["--cap", "http,print"]
+    if lane in {"isolated", "unsafe"}:
+        flags = ["--unsafe"] if lane == "unsafe" else []
+        output = execute([*geno, "run", *flags, "--timeout", "100", *caps, "c.geno"])
+    else:
+        target, compiled, runner = {
+            "python": ("python", "c.py", sys.executable),
+            "node": ("js", "c.js", "node"),
+        }[lane]
+        execute([*geno, "compile", "--target", target, "-o", compiled, "c.geno"])
+        output = execute([runner, compiled, *caps])
+    return output.splitlines()
+
+
+@pytest.mark.parametrize(
+    "lane",
+    [
+        "isolated",
+        "unsafe",
+        "python",
+        pytest.param(
+            "node",
+            marks=pytest.mark.skipif(
+                shutil.which("node") is None, reason="Node.js not available"
+            ),
+        ),
+    ],
+)
+def test_http_client_results_agree_on_every_backend(tmp_path, lane):
+    with _raw_http_server() as port:
+        lines = []
+        for call, _ in _HTTP_CLIENT_CASES:
+            call = (
+                call.replace("{base}", f"http://127.0.0.1:{port}")
+                .replace("{port}", str(port))
+                .replace("{wrapped}", str(port + 65536))
+            )
+            shown = "body"
+            if call.startswith("http_request"):
+                shown = 'to_string(body.status) + " " + body.body'
+            lines.append(
+                f"    match {call} with\n"
+                f'        | Ok(body) -> print("OK " + {shown})\n'
+                '        | Err(error) -> print("ERR " + error)\n'
+                "    end match\n"
+            )
+        source = f"func main() -> Unit\n{''.join(lines)}end func\n"
+        (tmp_path / "c.geno").write_text(source, encoding="utf-8")
+        actual = _run_http_client_lane(lane, tmp_path)
+
+    expected = [line for _, line in _HTTP_CLIENT_CASES]
+    if lane == "node":
+        # Node words transport and URL failures itself.
+        actual = ["ERR" if line.startswith("ERR ") else line for line in actual]
+        expected = ["ERR" if line.startswith("ERR ") else line for line in expected]
+    assert actual == expected

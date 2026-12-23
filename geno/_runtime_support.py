@@ -6046,6 +6046,7 @@ def http_respond(status, headers, body):
 
 
 _HTTP_HEADER_NAME_RE = _re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+_HTTP_HEADER_VALUE_RE = _re.compile(r"[\t\x20-\x7e\x80-\xff]*")
 
 
 _HTTP_LISTEN_REQUEST_DEADLINE_SECONDS = 30.0
@@ -6896,23 +6897,70 @@ def _stream_limited_bytes_chunks(
     return Ok(None)
 
 
-def _validate_http_target(url: str, fn_name: str) -> None:
-    from urllib.parse import urlparse as _urlparse
+def _normalized_http_url(url: str, fn_name: str) -> str:
+    """Check *url* and return it as it is requested: as Node's URL parser writes it.
 
-    parsed = _urlparse(url)
-    scheme = parsed.scheme.lower()
+    Surrounding blanks, line breaks and the fragment are dropped, dot segments
+    are resolved, and characters a request line cannot carry are
+    percent-encoded. ``%`` escapes stay as they are.
+    """
+    from urllib.parse import quote, urlsplit
+
+    text = _re.sub(r"[\t\r\n]", "", url.strip(bytes(range(33)).decode()))
+    text = text.split("#", 1)[0]
+    scheme_match = _re.match(r"([A-Za-z][A-Za-z0-9+.-]*):", text)
+    scheme = scheme_match.group(1).lower() if scheme_match else ""
     if scheme not in ("http", "https"):
         raise RuntimeError(
             f"{fn_name}: scheme '{scheme}' is not allowed, only http and https"
         )
+    target = _re.fullmatch(
+        r"[/\\]{2}([^/\\?]+)([^?]*)(.*)", text[len(scheme) + 1 :], _re.DOTALL
+    )
+    if target is None:
+        raise RuntimeError(f"{fn_name}: URL must include a hostname")
+    authority, path, query = target.groups()
+    if "@" in authority:
+        raise RuntimeError(
+            f"{fn_name}: URL must not include credentials, use an Authorization header"
+        )
+    # urllib decodes escapes in a host, which would undo the checks below; only
+    # an IPv6 zone may have one.
+    if _re.search(r"[\x00-\x20\x7f]|^(?!\[).*%", authority):
+        raise RuntimeError(f"{fn_name}: invalid host in URL")
+    parsed = urlsplit(f"{scheme}://{authority}")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise RuntimeError(f"{fn_name}: invalid port in URL") from exc
     if not parsed.hostname:
         raise RuntimeError(f"{fn_name}: URL must include a hostname")
+
+    segments: list[str] = []
+    dots = ""
+    for segment in path.replace("\\", "/").split("/")[1:]:
+        dots = segment.lower().replace("%2e", ".")
+        if dots == "..":
+            del segments[-1:]
+        elif dots != ".":
+            segments.append(segment)
+    if dots in {".", ".."}:
+        segments.append("")
+    safe = "!$%&()*+,/:;=@[]^|"
+    path = "/" + quote("/".join(segments), safe=safe + "'")
+    return f"{scheme}://{authority}{path}{quote(query, safe=safe + '?`{}' + chr(92))}"
+
+
+def _validate_http_target(url: str, fn_name: str) -> None:
+    from urllib.parse import urlsplit
+
+    parsed = urlsplit(_normalized_http_url(url, fn_name))
     if _geno_env_truthy("GENO_HTTP_ALLOW_PRIVATE"):
         return
 
     _resolve_validated_http_addresses(
-        parsed.hostname,
-        parsed.port or (443 if scheme == "https" else 80),
+        parsed.hostname or "",
+        parsed.port or (443 if parsed.scheme == "https" else 80),
         fn_name,
     )
 
@@ -7750,6 +7798,111 @@ def _validate_http_scheme(url: str, fn_name: str) -> None:
     _validate_http_target(url, fn_name)
 
 
+def _checked_http_request_parts(
+    method: str, headers: Any, fn_name: str
+) -> list[tuple[str, str]]:
+    """The header pairs, unless one or the method would malform the request."""
+    if not _HTTP_HEADER_NAME_RE.fullmatch(method):
+        raise ValueError(f"{fn_name}: invalid HTTP method '{method}'")
+    if method == "CONNECT":
+        raise ValueError(f"{fn_name}: HTTP method 'CONNECT' is not supported")
+    pairs = []
+    for name, value in headers:
+        if not _HTTP_HEADER_NAME_RE.fullmatch(name):
+            raise ValueError(f"{fn_name}: invalid header name '{name}'")
+        if not _HTTP_HEADER_VALUE_RE.fullmatch(value):
+            raise ValueError(f"{fn_name}: invalid value for header '{name}'")
+        pairs.append((name, value))
+    return pairs
+
+
+def _write_http_request(
+    connection: Any,
+    method: str,
+    target: str,
+    headers: list[tuple[str, str]],
+    data: "bytes | None",
+) -> None:
+    """Write one request with exactly the caller's header pairs, in order.
+
+    urllib keeps one value per name and adds a form ``Content-Type``.
+    """
+    import sys
+
+    given = {name.lower(): value.lower() for name, value in headers}
+    connection.putrequest(
+        method,
+        target,
+        skip_host="host" in given,
+        skip_accept_encoding="accept-encoding" in given,
+    )
+    for name, value in headers:
+        connection.putheader(name, value)
+    if data is not None and not {"content-length", "transfer-encoding"} & set(given):
+        connection.putheader("Content-Length", str(len(data)))
+    if "user-agent" not in given:
+        version = f"{sys.version_info[0]}.{sys.version_info[1]}"
+        connection.putheader("User-Agent", f"Python-urllib/{version}")
+    if "connection" not in given:
+        connection.putheader("Connection", "close")
+    connection.endheaders(
+        data, encode_chunked="chunked" in given.get("transfer-encoding", "")
+    )
+
+
+class _HttpResponseReader:
+    """A received response whose read failures the builtins return as ``Err``.
+
+    ``http.client`` raises its own exception type for a malformed body and
+    reports a body shorter than its Content-Length as a normal end.
+    """
+
+    def __init__(self, response: Any, fn_name: str) -> None:
+        self._response = response
+        self._fn_name = fn_name
+        self.status = response.status
+
+    def getheaders(self) -> Any:
+        return self._response.getheaders()
+
+    def read(self, size: int = -1) -> bytes:
+        from http.client import HTTPException
+
+        try:
+            chunk = cast(bytes, self._response.read(size))
+        except HTTPException as exc:
+            raise RuntimeError(f"{self._fn_name}: incomplete response body") from exc
+        if not chunk and size and getattr(self._response, "length", None):
+            raise RuntimeError(f"{self._fn_name}: incomplete response body")
+        return chunk
+
+    def __enter__(self) -> "_HttpResponseReader":
+        self._response.__enter__()
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self._response.__exit__(*exc_info)
+
+
+def _http_client_request(
+    method: str,
+    url: str,
+    headers: Any,
+    data: "bytes | None",
+    fn_name: str,
+    redirect_count: int = 0,
+) -> Any:
+    """A urllib request carrying the header pairs ``_write_http_request`` sends."""
+    from urllib.request import Request
+
+    header_pairs = _checked_http_request_parts(method, headers, fn_name)
+    target = _normalized_http_url(url, fn_name)
+    req: Any = Request(target, data=data, method=method)  # noqa: S310
+    req._geno_headers = header_pairs
+    req._geno_redirect_count = redirect_count
+    return req
+
+
 def _open_http_url(request, *, timeout: int, fn_name: str):
     import http.client as _http_client
     import ssl as _ssl
@@ -7759,11 +7912,20 @@ def _open_http_url(request, *, timeout: int, fn_name: str):
         HTTPRedirectHandler,
         HTTPSHandler,
         ProxyHandler,
-        Request,
         build_opener,
     )
 
-    class _ValidatedHTTPConnection(_http_client.HTTPConnection):
+    class _ExactRequest:
+        def __init__(self, *args: Any, header_pairs: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._header_pairs = header_pairs
+
+        def request(
+            self, method: str, url: str, body: Any = None, *_args: Any, **_kwargs: Any
+        ) -> None:
+            _write_http_request(self, method, url, self._header_pairs, body)
+
+    class _ValidatedHTTPConnection(_ExactRequest, _http_client.HTTPConnection):
         def connect(self) -> None:
             self.sock = _create_validated_http_connection(
                 self.host,
@@ -7773,7 +7935,7 @@ def _open_http_url(request, *, timeout: int, fn_name: str):
                 fn_name,
             )
 
-    class _ValidatedHTTPSConnection(_http_client.HTTPSConnection):
+    class _ValidatedHTTPSConnection(_ExactRequest, _http_client.HTTPSConnection):
         def connect(self) -> None:
             self.sock = _create_validated_http_connection(
                 self.host,
@@ -7789,81 +7951,74 @@ def _open_http_url(request, *, timeout: int, fn_name: str):
             )
 
     class _ValidatedHTTPHandler(HTTPHandler):
-        def http_open(self, req: Any) -> Any:
-            return self.do_open(_ValidatedHTTPConnection, req)
+        def http_request(self, request: Any) -> Any:
+            return request  # urllib's own step only adds headers
+
+        def http_open(self, request: Any) -> Any:
+            return self.do_open(
+                cast(Any, _ValidatedHTTPConnection),
+                request,
+                header_pairs=request._geno_headers,
+            )
 
     class _ValidatedHTTPSHandler(HTTPSHandler):
-        def https_open(self, req: Any) -> Any:
-            return self.do_open(_ValidatedHTTPSConnection, req)
+        def https_request(self, request: Any) -> Any:
+            return request
+
+        def https_open(self, request: Any) -> Any:
+            return self.do_open(
+                cast(Any, _ValidatedHTTPSConnection),
+                request,
+                header_pairs=request._geno_headers,
+            )
 
     class _HttpOnlyRedirectHandler(HTTPRedirectHandler):
-        max_repeats = 11
-        max_redirections = 11
-
-        def http_error_308(
+        def http_error_302(
             self,
-            req: Any,
+            request: Any,
             fp: Any,
             code: int,
             msg: str,
             headers: Any,
         ) -> Any:
-            # Python 3.10 does not register 308 as a redirect status.
-            return self.http_error_302(req, fp, code, msg, headers)
-
-        def redirect_request(
-            self,
-            req: Any,
-            fp: Any,
-            code: int,
-            msg: str,
-            headers: Any,
-            newurl: str,
-        ) -> Any:
-            redirect_count = getattr(req, "_geno_redirect_count", 0)
-            if redirect_count >= 10:
+            location = headers.get("Location")
+            if not location:
+                return None
+            fp.close()
+            redirect_count = request._geno_redirect_count + 1
+            if redirect_count > 10:
                 raise RuntimeError(f"{fn_name}: too many redirects")
-            target_url = urljoin(req.full_url, newurl)
-            _validate_http_scheme(target_url, fn_name)
-            source_method = req.get_method().upper()
-            redirected_method = source_method
-            if (code == 303 and source_method != "HEAD") or (
-                code in {301, 302} and source_method == "POST"
-            ):
-                redirected_method = "GET"
-
-            redirected_data = getattr(req, "data", None)
-            if redirected_method != source_method or (
-                redirected_method in {"GET", "HEAD"}
-                and redirected_data
-                in {
-                    "",
-                    b"",
-                }
-            ):
-                redirected_data = None
-
-            redirected_headers: dict[str, str] = {}
-            if _http_origin(req.full_url) == _http_origin(target_url):
-                redirected_headers = dict(req.headers)
-                if redirected_method != source_method:
-                    redirected_headers = {
-                        key: value
-                        for key, value in redirected_headers.items()
-                        if key.lower()
-                        not in {"content-length", "content-type", "transfer-encoding"}
-                    }
-
-            redirected = Request(  # noqa: S310
-                target_url,
-                data=redirected_data,
-                headers=redirected_headers,
-                origin_req_host=req.origin_req_host,
-                unverifiable=True,
-                method=redirected_method,
+            # http.client decodes header bytes as Latin-1.
+            location = _re.sub(
+                r"[\x80-\xff]", lambda match: f"%{ord(match[0]):02X}", location
             )
-            cast(Any, redirected)._geno_redirect_count = redirect_count + 1
-            return redirected
+            target_url = urljoin(request.full_url, location)
+            _validate_http_scheme(target_url, fn_name)
+            method = request.get_method()
+            data = request.data
+            header_pairs = request._geno_headers
+            if _http_origin(request.full_url) != _http_origin(target_url):
+                header_pairs = []
+            if (code == 303 and method not in {"GET", "HEAD"}) or (
+                code in {301, 302} and method == "POST"
+            ):
+                method, data = "GET", None
+                header_pairs = [
+                    (name, value)
+                    for name, value in header_pairs
+                    if name.lower()
+                    not in {"content-length", "content-type", "transfer-encoding"}
+                ]
+            return self.parent.open(
+                _http_client_request(
+                    method, target_url, header_pairs, data, fn_name, redirect_count
+                ),
+                timeout=request.timeout,
+            )
+
+        # Python 3.10 does not register 308 as a redirect status.
+        http_error_301 = http_error_303 = cast(Any, http_error_302)
+        http_error_307 = http_error_308 = cast(Any, http_error_302)
 
     return build_opener(
         ProxyHandler({}),
@@ -7871,6 +8026,26 @@ def _open_http_url(request, *, timeout: int, fn_name: str):
         _ValidatedHTTPSHandler,
         _HttpOnlyRedirectHandler,
     ).open(request, timeout=timeout)
+
+
+def _send_http_request(
+    method: str, url: str, headers: Any, data: "bytes | None", fn_name: str
+) -> Any:
+    """Send one request; return its response, whatever its status."""
+    from http.client import HTTPException
+    from urllib.error import HTTPError
+
+    _validate_http_scheme(url, fn_name)
+    req = _http_client_request(method, url, headers, data, fn_name)
+    response: Any
+    try:
+        response = _open_http_url(req, timeout=30, fn_name=fn_name)
+    except HTTPError as http_error:
+        response = http_error
+    except HTTPException as exc:
+        reason = str(exc).strip()
+        raise RuntimeError(f"{fn_name}: invalid HTTP response: {reason}") from exc
+    return _HttpResponseReader(response, fn_name)
 
 
 def _http_body(method: str, url: str, body: Any, fn_name: str) -> Any:
@@ -7893,19 +8068,9 @@ def _http_body(method: str, url: str, body: Any, fn_name: str) -> Any:
             return Err(str(e))
         _check_string_result_size(fn_name, len(result))
         return Ok(result)
-    from urllib.error import HTTPError
-    from urllib.request import Request
-
+    headers = [] if body is None else [("Content-Type", "application/json")]
     try:
-        _validate_http_scheme(url, fn_name)
-        req = Request(url, data=body, method=method)  # noqa: S310
-        if body is not None:
-            req.add_header("Content-Type", "application/json")
-        try:
-            response_handle = _open_http_url(req, timeout=30, fn_name=fn_name)
-        except HTTPError as http_error:
-            response_handle = http_error
-        with response_handle as resp:
+        with _send_http_request(method, url, headers, body, fn_name) as resp:
             result = _read_limited_utf8_stream(
                 resp, fn_name, limit_error_type=_GenoOutputLimitError
             )
@@ -7938,19 +8103,8 @@ def http_fetch_bytes(url: str) -> Any:
         except (OSError, ValueError, TypeError, RuntimeError) as e:
             return Err(str(e))
         return Ok(result)
-    from urllib.error import HTTPError
-    from urllib.request import Request
-
     try:
-        _validate_http_scheme(url, "http_fetch_bytes")
-        req = Request(url, data=None, method="GET")  # noqa: S310
-        try:
-            response_handle = _open_http_url(
-                req, timeout=30, fn_name="http_fetch_bytes"
-            )
-        except HTTPError as http_error:
-            response_handle = http_error
-        with response_handle as resp:
+        with _send_http_request("GET", url, [], None, "http_fetch_bytes") as resp:
             result = _read_limited_bytes_stream(
                 resp, "http_fetch_bytes", limit_error_type=_GenoOutputLimitError
             )
@@ -7985,11 +8139,7 @@ def http_request(method: str, url: str, headers, body):
         except (OSError, ValueError, TypeError, RuntimeError) as e:
             return Err(str(e))
         return _check_collection_size(Ok(response))
-    from urllib.error import HTTPError, URLError
-    from urllib.request import Request
-
     try:
-        _validate_http_scheme(url, "http_request")
         normalized_method = method.upper()
         data = (
             None
@@ -7998,14 +8148,9 @@ def http_request(method: str, url: str, headers, body):
             if body is not None
             else None
         )
-        req = Request(url, data=data, method=normalized_method)  # noqa: S310
-        for key, value in headers:
-            req.add_header(key, value)
-        try:
-            response_handle = _open_http_url(req, timeout=30, fn_name="http_request")
-        except HTTPError as http_error:
-            response_handle = http_error
-        with response_handle as resp:
+        with _send_http_request(
+            normalized_method, url, headers, data, "http_request"
+        ) as resp:
             resp_headers = [(k, v) for k, v in resp.getheaders()]
             body_text = _read_limited_utf8_stream(
                 resp, "http_request", limit_error_type=_GenoOutputLimitError
@@ -8013,8 +8158,6 @@ def http_request(method: str, url: str, headers, body):
             response = HttpResponse(resp.status, body_text, resp_headers)
     except _GenoOutputLimitError:
         raise
-    except URLError as e:
-        return Err(str(e))
     except (OSError, ValueError, TypeError, RuntimeError) as e:
         return Err(str(e))
     return _check_collection_size(Ok(response))
