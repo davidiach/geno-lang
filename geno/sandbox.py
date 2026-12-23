@@ -2075,7 +2075,7 @@ class ProcessSandbox:
                     timeout - (time.monotonic() - started_at),
                 )
                 watchdog = threading.Timer(
-                    remaining_timeout,
+                    min(remaining_timeout, threading.TIMEOUT_MAX),
                     self._terminate_worker_on_timeout,
                     args=(
                         process,

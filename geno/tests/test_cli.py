@@ -2899,6 +2899,24 @@ def _exit_status(argv):
         return error.code
 
 
+def test_build_reports_a_type_error_as_compile_does(tmp_path):
+    (tmp_path / "Main.geno").write_text(
+        'func main() -> Unit\n    let x: Int = "a"\n    print(x)\nend func\n'
+    )
+    compiled, built = (
+        subprocess.run(
+            [sys.executable, "-m", "geno", command, "Main.geno"],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        for command in ("compile", "build")
+    )
+    assert (built.returncode, built.stderr) == (1, compiled.stderr)
+    assert built.stderr.count("Type Error:") == 1
+
+
 class TestOutputPaths:
     """What ``-o`` may name, and where the files go."""
 
