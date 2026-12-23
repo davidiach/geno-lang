@@ -13,7 +13,7 @@ from geno.api import RunConfig, run
 from geno.compiler import compile_and_exec
 from geno.diagnostics import ErrorCode
 from geno.js_compiler import compile_to_js
-from geno.lexer import Lexer
+from geno.lexer import Lexer, LexerError
 from geno.parser import Parser
 from geno.target_profile import TargetProfile
 from geno.tests._script_runner import run_node_code
@@ -1479,6 +1479,22 @@ class TestFStrings:
         """
         with pytest.raises(Exception):
             run_geno(source)
+
+    @pytest.mark.parametrize("text", ["{{{n}}}", "{{n}}", "set {{"])
+    def test_a_doubled_brace_in_an_fstring_says_how_to_write_one(self, text):
+        source = f"""
+        func main() -> String
+          let n = 5
+          return f"{text}"
+        end func main
+        """
+        with pytest.raises(LexerError) as error:
+            Lexer(source).tokenize()
+        assert error.value.message == (
+            "An f-string has no '{{' escape: write a literal brace as {\"{\"}"
+        )
+        written = source.replace(text, '{"{"}{n}}')
+        assert run_geno(written) == "{5}"
 
     def test_fstring_compiled_python(self):
         source = """

@@ -687,6 +687,12 @@ class Lexer:
                 chars.append(self._advance())
                 continue
             if char == "{" and in_expr:
+                if len(chars) == expr_start:
+                    raise LexerError(
+                        "An f-string has no '{{' escape: write a literal brace "
+                        'as {"{"}',
+                        self._current_location(),
+                    )
                 raise LexerError(
                     "Nested braces are not allowed in f-string expressions",
                     self._current_location(),
