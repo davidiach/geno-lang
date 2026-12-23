@@ -4037,7 +4037,9 @@ class Compiler(BaseCompiler, ASTVisitor):
 
     def _compile_pipeline(self, expr: Pipeline) -> str:
         """Compile a pipeline expression."""
-        if _awaits_directly(argument for s in expr.stages for argument in s.arguments):
+        if _awaits_directly(
+            part for s in expr.stages for part in (s.function, *s.arguments)
+        ):
             # _bind_match_value puts what is piped into such a stage in a
             # position where Python rejects assignment expressions.
             self._in_comprehension_iterable += 1
@@ -4081,7 +4083,7 @@ class Compiler(BaseCompiler, ASTVisitor):
                 current_temp,
                 current,
                 self._promote_trait_result(f"{func}({arg_str})", stage.function),
-                _awaits_directly(stage.arguments),
+                _awaits_directly([stage.function, *stage.arguments]),
             )
 
             current_expr = None

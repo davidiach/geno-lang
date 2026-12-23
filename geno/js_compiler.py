@@ -4489,7 +4489,7 @@ class JSCompiler(BaseCompiler):
                 current_temp,
                 current,
                 f"{func}({arg_str})",
-                _awaits_directly(stage.arguments),
+                _awaits_directly([stage.function, *stage.arguments]),
             )
 
             current_expr = None

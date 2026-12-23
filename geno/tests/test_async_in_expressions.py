@@ -224,6 +224,34 @@ end func
         "[6]\n[7]\n",
         id="stage_in_a_comprehension_iterable",
     ),
+    pytest.param(
+        """async func adder(n: Int) -> (Int) -> Int
+    print(f"adder {n}")
+    return fn(x: Int) -> x + n
+end func
+async func lists() -> (Int) -> List[Int]
+    return fn(x: Int) -> [x, x + 1]
+end func
+async func both() -> List[(Int, Int) -> Int]
+    return [fn(x: Int, y: Int) -> x * y, fn(x: Int, y: Int) -> x - y]
+end func
+@untested("prints")
+func first() -> Int
+    print("first")
+    return 1
+end func
+async func run() -> Int
+    let a = first() |> (await adder(2)) |> ((await both())[1])(10, _)
+    return a |> (await adder(5))
+end func
+func main() -> Unit
+    print(await run())
+    print([x for x in 3 |> ((await both())[0])(_, 2) |> (await lists())])
+end func
+""",
+        "first\nadder 2\nadder 5\n12\n[6, 7]\n",
+        id="stage_function",
+    ),
 ]
 
 
