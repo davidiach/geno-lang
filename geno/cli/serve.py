@@ -247,6 +247,15 @@ def _serve_dev_sse(handler: Any, server: _BoundedDevHTTPServer) -> None:
         server.unregister_sse(client_event)
 
 
+def hosted_main() -> None:
+    """Entry point of the ``geno-serve`` command."""
+    try:
+        from ..server import main
+    except ValueError as exc:  # The module validates the GENO_* settings.
+        raise SystemExit(f"Error: {exc}") from exc
+    main()
+
+
 def serve_runtime(
     host: str = "127.0.0.1",
     port: int = 8000,
@@ -257,7 +266,16 @@ def serve_runtime(
 ):
     """Run the hosted HTTP runtime."""
     from ..capabilities import hosted_ffi_refusal
-    from ..server import _configure_logging, _enforce_secure_bind, serve_forever
+
+    try:
+        from ..server import (
+            _configure_logging,
+            _enforce_secure_bind,
+            serve_forever,
+            startup_errors_exit,
+        )
+    except ValueError as exc:  # The module validates the GENO_* settings.
+        raise SystemExit(f"Error: {exc}") from exc
 
     refusal = hosted_ffi_refusal(capabilities)
     if refusal is not None:
@@ -267,15 +285,16 @@ def serve_runtime(
     api_key = os.getenv("GENO_API_KEY") or None
     _enforce_secure_bind(host, api_key, allow_insecure=allow_insecure)
 
-    serve_forever(
-        host=host,
-        port=port,
-        service=service or "geno-api",
-        revision=revision,
-        allowed_capabilities=capabilities,
-        api_key=api_key,
-        allow_insecure=allow_insecure,
-    )
+    with startup_errors_exit(host, port):
+        serve_forever(
+            host=host,
+            port=port,
+            service=service or "geno-api",
+            revision=revision,
+            allowed_capabilities=capabilities,
+            api_key=api_key,
+            allow_insecure=allow_insecure,
+        )
 
 
 def _build_dev_server_html(
@@ -294,9 +313,9 @@ def _build_dev_server_html(
     try:
         resolved = resolve_project_context(path)
         dg = resolved.dependency_graph
+        checker = TypeChecker(target_profile=TargetProfile.load("browser"))
+        checker.check_project_graph(dg)
         if len(dg.sorted_modules) > 1:
-            checker = TypeChecker(target_profile=TargetProfile.load("browser"))
-            checker.check_project_graph(dg)
             result = compile_project_to_html(
                 dg,
                 width=width,
@@ -307,6 +326,7 @@ def _build_dev_server_html(
             result = compile_to_html(
                 resolved.source,
                 resolved.filename,
+                typecheck=False,  # checked above, under the project's settings
                 width=width,
                 height=height,
                 title=title,
@@ -339,6 +359,9 @@ def dev_server(
     from .watch import _snapshot_watch_mtimes
 
     file_path = Path(path)
+    if not file_path.exists():
+        print(f"Error: File not found: {path}", file=sys.stderr)
+        sys.exit(1)
 
     # SSE script injected into HTML for live-reload
     _SSE_SCRIPT = """
@@ -455,7 +478,7 @@ def dev_server(
 
     try:
         server = _BoundedDevHTTPServer(("127.0.0.1", port), DevHandler)
-    except OSError as e:
+    except (OSError, OverflowError) as e:
         print(f"Error: cannot bind to port {port}: {e}", file=sys.stderr)
         sys.exit(1)
     watcher_thread = threading.Thread(target=_watcher, daemon=True)

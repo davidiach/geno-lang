@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Union
 
@@ -13,8 +14,10 @@ if TYPE_CHECKING:
 
 def _resolve_watch_files(path: Union[str, Path]) -> list[Path]:
     """Resolve the concrete file set that watch-based tooling should observe."""
+    from ..dependency_graph import DependencyGraphError
     from ..lexer import LexerError
     from ..parser_base import ParseError, ParseErrors
+    from ..project_graph import ProjectGraphError
     from ..project_resolution import ProjectResolutionError, resolve_project_context
 
     target = Path(path)
@@ -42,13 +45,17 @@ def _resolve_watch_files(path: Union[str, Path]) -> list[Path]:
             if dep_manifest.exists():
                 _add(dep_manifest)
     except (
-        FileNotFoundError,
+        OSError,
         ProjectResolutionError,
+        ProjectGraphError,
+        DependencyGraphError,
         ParseError,
         ParseErrors,
         LexerError,
+        RecursionError,
+        ValueError,  # invalid TOML or UTF-8
     ):
-        # A malformed watched file (syntax or lex error, or an unresolvable import)
+        # A malformed watched file or manifest, or an unresolvable import,
         # must not kill the watcher: the whole point of `geno watch` / `geno dev` is
         # to keep running so the user can fix the error and have it re-run on save.
         # Fall back to filesystem-based discovery of the watch set.
@@ -97,6 +104,11 @@ def watch_run(
     checks when *properties* is given (as ``geno test --watch --properties``
     does). Otherwise, re-runs ``geno run`` on the target file/project.
     """
+    target = Path(path)
+    if not target.exists():
+        print(f"Error: File not found: {path}", file=sys.stderr)
+        sys.exit(1)
+
     if test_mode:
         from .test import _run_tests_watch
 
@@ -112,7 +124,6 @@ def watch_run(
 
     from .run import run_file
 
-    target = Path(path)
     mode_label = "unsafe interpreter" if unsafe else "process sandbox"
 
     def _run_once():
