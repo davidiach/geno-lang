@@ -557,7 +557,7 @@ end func
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX pipes")
 @pytest.mark.parametrize("prefix", ["", "async "], ids=["sync", "async"])
-@pytest.mark.parametrize("backend", ["python"])
+@pytest.mark.parametrize("backend", ["python", "js"])
 def test_a_compiled_program_ends_quietly_when_its_reader_leaves(
     tmp_path: Path, backend: str, prefix: str
 ) -> None:
@@ -604,7 +604,7 @@ def _run_on_a_full_device(command: list[str]) -> subprocess.CompletedProcess[str
     ],
     ids=["print", "result", "status"],
 )
-@pytest.mark.parametrize("backend", ["python"])
+@pytest.mark.parametrize("backend", ["python", "js"])
 def test_a_compiled_program_reports_output_it_cannot_write(
     tmp_path: Path, backend: str, source: str, buffered: bool
 ) -> None:

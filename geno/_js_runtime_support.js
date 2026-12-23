@@ -2526,6 +2526,7 @@ function _genoReportUncaught(error, table, anchor) {
 // raised later by asynchronous work still need them, and the entry path
 // owns the process.
 function _genoInstallReporter(table, anchor) {
+    _genoOwnsProcess = true;
     Error.stackTraceLimit = Infinity;
     for (const _grStream of [process.stdout, process.stderr]) {
         const _grHandle = _grStream === undefined || _grStream === null ? undefined : _grStream._handle;
@@ -2593,11 +2594,29 @@ function map_get(m, key) {
 // IO
 // =============================================================================
 
+// Whether this is a Node entry build, run as the process: its entry path sets it.
+let _genoOwnsProcess = false;
+
+// Print a line of the program's output. `console.log` ignores a failed write,
+// so a program that owns the process looks for one and ends: quietly when the
+// reader of stdout went away (`node app.js | head`), as compiled Python and
+// other Unix tools do.
+function _genoWriteOutput(text) {
+    console.log(text);
+    const error = _genoOwnsProcess ? process.stdout.errored : null;
+    if (error) {
+        if (error.code !== "EPIPE") {
+            process.stderr.write(`Error: cannot write output: ${error.message}\n`);
+        }
+        process.exit(1);
+    }
+}
+
 function print_(value) {
     _requireCap("print", "print");
     const text = typeof value === 'string' ? value : _formatValue(value);
     _requireUtf8Text("print", text);
-    console.log(text);
+    _genoWriteOutput(text);
 }
 
 // =============================================================================

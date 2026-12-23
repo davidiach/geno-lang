@@ -1072,7 +1072,7 @@ class JSCompiler(BaseCompiler):
         )
         self._writeln(f"if ({name} !== null && {name} !== undefined) {{")
         self._indent()
-        self._writeln(f"console.log({rendered_main});")
+        self._writeln(f"_genoWriteOutput({rendered_main});")
         self._dedent()
         self._writeln("}")
 

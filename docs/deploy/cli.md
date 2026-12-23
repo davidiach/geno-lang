@@ -61,6 +61,12 @@ a process, reads stdin or starts to serve with `http_listen`, and when the
 program ends. A signal such as SIGTERM can lose what was printed since then:
 run `python3 -u app.py` to write every `print` at once.
 
+When the reader of the output leaves (`geno run --unsafe app.geno | head`),
+the program ends quietly with status 1. Output that cannot be written for
+another reason, such as a full disk, ends it with one line on stderr,
+`Error: cannot write output: <reason>`, and status 1. Both hold for the `geno`
+commands and for standalone Python and Node artifacts.
+
 ## Interrupting a program
 
 Ctrl+C ends a program without a report: `geno run`, `geno test`, `geno watch`,
