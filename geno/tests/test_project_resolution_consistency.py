@@ -2307,3 +2307,46 @@ def test_every_command_agrees_on_the_entry_module(tmp_path, capsys, mains, entry
         with pytest.raises(SystemExit):
             bundle_project(str(tmp_path / "geno.toml"))
         assert "Entrypoint module 'Main' not found" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("manifest", "file_name", "reason"),
+    [
+        ('files = ["Main"]', "Lib.geno", "`files` in geno.toml does not list Lib.geno"),
+        (None, "lib.geno", "The file lib.geno must be named Lib.geno"),
+    ],
+)
+def test_unknown_module_of_a_project_says_why(tmp_path, manifest, file_name, reason):
+    """`geno run Main.geno` finds these files, so the bare name says too little."""
+    if manifest is not None:
+        (tmp_path / "geno.toml").write_text(
+            f'entrypoint = "Main"\n{manifest}\n', encoding="utf-8"
+        )
+    main = tmp_path / "Main.geno"
+    main.write_text(
+        "import Lib\nfunc main() -> Unit\n    print(half(3.0))\nend func\n",
+        encoding="utf-8",
+    )
+    (tmp_path / file_name).write_text(
+        APP_MATH.replace("sqrt", "half"), encoding="utf-8"
+    )
+    error = f"{main}:1:1: Unknown module: 'Lib'. {reason}\n"
+
+    for command in (["check"], ["run"], ["run", "--unsafe"], ["compile"]):
+        completed = _run_cli(*command, str(tmp_path))
+        assert completed.returncode == 1
+        assert error in completed.stderr
+    assert _run_cli("run", str(main)).stdout == "1.5\n"
+    if manifest is not None:
+        bundled = _run_cli("bundle", "--config", str(tmp_path / "geno.toml"))
+        assert error in bundled.stderr
+        assert check_path(str(tmp_path)).diagnostics[0].message in error
+        assert run_path(str(tmp_path)).diagnostics[0].message in error
+
+
+def test_unknown_module_without_a_file_has_no_reason(tmp_path):
+    main = tmp_path / "Main.geno"
+    main.write_text("import Lib\nfunc main() -> Unit\n    print(1)\nend func\n")
+
+    completed = _run_cli("check", str(tmp_path))
+    assert "Unknown module: 'Lib'\n" in completed.stderr

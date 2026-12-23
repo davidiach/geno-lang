@@ -131,7 +131,11 @@ from .mutation_ownership import (
     mutated_stage_argument,
 )
 from .parser_patterns import pattern_bound_names
-from .project_graph import describe_module, module_display_name
+from .project_graph import (
+    describe_module,
+    explain_unknown_module,
+    module_display_name,
+)
 from .stdlib_scope import binds_unqualified
 from .tokens import SourceLocation
 from .typechecker_calls import resolve_call_parameter_info
@@ -2426,13 +2430,19 @@ class TypeChecker(ExhaustivenessMixin):
                 mod_checker.binding_types = []
             if self.binding_types is not None or retain_module_checkers:
                 self.module_checkers[mod_name] = mod_checker
-            mod_checker.check_program(
-                program,
-                # Even empty: the first module's own imports must still resolve.
-                modules=module_summaries,
-                is_entrypoint=mod_name == dep_graph.project.entrypoint,
-                module_name=mod_name,
-            )
+            try:
+                mod_checker.check_program(
+                    program,
+                    # Even empty: the first module's own imports must still resolve.
+                    modules=module_summaries,
+                    is_entrypoint=mod_name == dep_graph.project.entrypoint,
+                    module_name=mod_name,
+                )
+            except TypeError as error:
+                message = explain_unknown_module(error.message, error.location.filename)
+                if message == error.message:
+                    raise
+                raise TypeError(message, error.location) from None
             checked[mod_name] = program
             module_summaries[mod_name] = mod_checker._build_module_import_summary(
                 program, mod_name

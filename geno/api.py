@@ -45,7 +45,12 @@ from .execution_limits import (
 from .lexer import LexerError
 from .manifest import module_example_policy
 from .parser_base import ParseError, ParseErrors
-from .project_graph import ProjectGraphError, module_display_name, module_source_label
+from .project_graph import (
+    ProjectGraphError,
+    explain_unknown_module,
+    module_display_name,
+    module_source_label,
+)
 from .project_resolution import (
     ProjectResolutionError,
     describe_project_resolution_error,
@@ -824,6 +829,10 @@ def _remap_module_diagnostic_locations(
     remapped: list[Diagnostic] = []
     for diagnostic in diagnostics:
         location = remap(diagnostic.location)
+        if location is not None:
+            message = explain_unknown_module(diagnostic.message, location.filename)
+            if message != diagnostic.message:
+                diagnostic = replace(diagnostic, message=message)
         stack = diagnostic.stack
         if stack is not None:
             from .runtime_report import display_location, display_stack

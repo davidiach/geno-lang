@@ -190,6 +190,9 @@ Returning the integer 42 instead would exit 42 without displaying it. See
 [Entrypoint results and imports](../reference/runtime-semantics.md#entrypoint-results-and-imports).
 
 Import resolution looks for `ModuleName.geno` in the same directory as the importing file.
+A command given the project's directory, such as `geno run .`, takes only the
+modules that `files` in `geno.toml` lists, or every `.geno` file next to
+`geno.toml` when it has no `files`.
 
 ## Capabilities
 

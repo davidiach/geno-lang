@@ -145,6 +145,28 @@ def describe_module(graph_key: str) -> str:
     return f"module '{module}'" + (f" of package '{package}'" if package else "")
 
 
+def explain_unknown_module(message: str, importer: str) -> str:
+    """Add to an "Unknown module" *message* why a project lacks the module.
+
+    A program run by its file finds a module next to it, in any letter case. A
+    project has the files its manifest lists, or else all of its directory,
+    under their exact names. *importer* is the file with the import."""
+    unknown = re.fullmatch(r"Unknown module: '(\w+)'", message)
+    if unknown is None or not Path(importer).is_file():
+        return message
+    wanted = f"{unknown[1]}.geno"
+    siblings = [
+        path.name
+        for path in _source_files_in(Path(importer).parent)
+        if path.name.lower() == wanted.lower()
+    ]
+    if wanted in siblings:
+        return f"{message}. `files` in geno.toml does not list {wanted}"
+    if siblings:
+        return f"{message}. The file {siblings[0]} must be named {wanted}"
+    return message
+
+
 @dataclass
 class ProjectGraph:
     """Result of project file discovery."""

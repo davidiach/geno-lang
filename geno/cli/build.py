@@ -221,7 +221,7 @@ def build_app(
 def _require_imported_modules(graph: DependencyGraph) -> None:
     """Raise the type checker's error for an import of a module not in *graph*."""
     from ..ast_nodes import ImportStatement
-    from ..project_graph import module_display_name
+    from ..project_graph import explain_unknown_module, module_display_name
     from ..types import GenoTypeError
 
     for name in graph.sorted_modules:
@@ -230,8 +230,10 @@ def _require_imported_modules(graph: DependencyGraph) -> None:
                 isinstance(defn, ImportStatement)
                 and defn.module_name not in graph.file_map
             ):
+                module = module_display_name(defn.module_name)
+                message = f"Unknown module: '{module}'"
                 raise GenoTypeError(
-                    f"Unknown module: '{module_display_name(defn.module_name)}'",
+                    explain_unknown_module(message, defn.location.filename),
                     defn.location,
                 )
 
