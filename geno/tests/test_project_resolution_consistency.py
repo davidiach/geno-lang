@@ -2623,6 +2623,20 @@ def test_the_files_advice_needs_a_list_that_lacks_the_module(
     assert explained == message + advice
 
 
+@pytest.mark.parametrize("unused", [None, 'name = "x"\n', "name =\n"])
+def test_bundle_blames_the_files_list_of_the_manifest_it_uses(tmp_path, unused):
+    if unused is not None:
+        (tmp_path / "geno.toml").write_text(unused, encoding="utf-8")
+    (tmp_path / "prod.toml").write_text(
+        'name = "x"\nfiles = ["Main"]\n', encoding="utf-8"
+    )
+    (tmp_path / "Main.geno").write_text("import Lib\n", encoding="utf-8")
+    (tmp_path / "Lib.geno").write_text("", encoding="utf-8")
+    bundled = _run_cli("bundle", "--config", str(tmp_path / "prod.toml"))
+    advice = "Unknown module: 'Lib'. `files` in prod.toml does not list Lib.geno"
+    assert advice in bundled.stderr
+
+
 def test_unknown_module_without_a_file_has_no_reason(tmp_path):
     main = tmp_path / "Main.geno"
     main.write_text("import Lib\nfunc main() -> Unit\n    print(1)\nend func\n")

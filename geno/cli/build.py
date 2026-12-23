@@ -218,13 +218,16 @@ def build_app(
         sys.exit(1)
 
 
-def _require_imported_modules(graph: DependencyGraph) -> None:
-    """Raise the type checker's error for an import of a module not in *graph*."""
+def _require_imported_modules(graph: DependencyGraph, manifest_path: Path) -> None:
+    """Raise the type checker's error for an import of a module not in *graph*.
+
+    *manifest_path* is the manifest of the application, whatever its name."""
     from ..ast_nodes import ImportStatement
     from ..project_graph import explain_unknown_module, module_display_name
     from ..types import GenoTypeError
 
     for name in graph.sorted_modules:
+        manifest = None if graph.file_map[name].is_dependency else manifest_path
         for defn in graph.parsed[name].definitions:
             if (
                 isinstance(defn, ImportStatement)
@@ -233,7 +236,9 @@ def _require_imported_modules(graph: DependencyGraph) -> None:
                 module = module_display_name(defn.module_name)
                 message = f"Unknown module: '{module}'"
                 raise GenoTypeError(
-                    explain_unknown_module(message, defn.location.filename),
+                    explain_unknown_module(
+                        message, defn.location.filename, manifest_path=manifest
+                    ),
                     defn.location,
                 )
 
@@ -265,7 +270,7 @@ def bundle_project(config_path: str, output: str | None = None):
                 raise ValueError(
                     f"Entrypoint module '{entrypoint}' not found in project files"
                 )
-            _require_imported_modules(graph)
+            _require_imported_modules(graph, config_file)
             modules = {
                 name: graph.normalized_sources[name] for name in graph.sorted_modules
             }

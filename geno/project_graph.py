@@ -145,23 +145,26 @@ def describe_module(graph_key: str) -> str:
     return f"module '{module}'" + (f" of package '{package}'" if package else "")
 
 
-def _listed_files(source_file: Path) -> list[Path]:
-    """The ``files`` of the geno.toml of *source_file*'s project, if it has any."""
+def _has_list_without(manifest_path: Path, module_file: Path) -> bool:
+    """Whether *manifest_path* has a ``files`` list that lacks *module_file*."""
     from .manifest import parse_manifest
 
-    root = _find_project_root(source_file)
-    if root is None:
-        return []
-    files = parse_manifest(root / "geno.toml").files
-    return [_file_entry_to_path(root, name).resolve() for name in files]
+    files = parse_manifest(manifest_path).files
+    listed = {
+        _file_entry_to_path(manifest_path.parent, name).resolve() for name in files
+    }
+    return bool(listed) and module_file.resolve() not in listed
 
 
-def explain_unknown_module(message: str, importer: str) -> str:
+def explain_unknown_module(
+    message: str, importer: str, *, manifest_path: Path | None = None
+) -> str:
     """Add to an "Unknown module" *message* why a project lacks the module.
 
     A program run by its file finds a module next to it, in any letter case. A
     project has the files its manifest lists, or else all of its directory,
-    under their exact names. *importer* is the file with the import."""
+    under their exact names. *importer* is the file with the import, and
+    *manifest_path* the manifest of its project if that is not its geno.toml."""
     unknown = re.fullmatch(r"Unknown module: '(\w+)'", message)
     if unknown is None or not Path(importer).is_file():
         return message
@@ -172,9 +175,13 @@ def explain_unknown_module(message: str, importer: str) -> str:
         if path.name.lower() == wanted.lower()
     ]
     if wanted in siblings:
-        listed = _listed_files(Path(importer))
-        if listed and Path(importer).with_name(wanted).resolve() not in listed:
-            return f"{message}. `files` in geno.toml does not list {wanted}"
+        if manifest_path is None:
+            root = _find_project_root(Path(importer))
+            manifest_path = root / "geno.toml" if root is not None else None
+        if manifest_path is not None and _has_list_without(
+            manifest_path, Path(importer).with_name(wanted)
+        ):
+            return f"{message}. `files` in {manifest_path.name} does not list {wanted}"
         return message
     if siblings:
         return f"{message}. The file {siblings[0]} must be named {wanted}"
