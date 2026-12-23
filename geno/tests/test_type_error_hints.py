@@ -7,6 +7,8 @@ where the rewrite is certain it carries a fix.
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 import geno
@@ -384,3 +386,66 @@ def test_a_wrong_pattern_still_declares_its_names(
     (error,) = geno.check(source).diagnostics
     assert message in error.message
     assert not error.fixes
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "if nope(1) then print(1) end if",
+        "while nope(1) do print(1) end while",
+        "print(nope(1) and true)",
+        "print(false or nope(1))",
+        "print(not nope(1))",
+        "print(-nope(1))",
+        "print(~nope(1))",
+        "print(1 & nope(1))",
+        "print(nope(1).foo.bar)",
+        "print([n for n in nope(1)])",
+        "print([n for n in xs if nope(n)])",
+        "print([p.x for p in nope(1)])",
+        "match 1 with\n    | n when nope(n) -> print(n)\n    | _ -> print(0)\n    end match",
+        "print(match 1 with | n when nope(n) -> n | _ -> 0 end match)",
+        "print(xs[nope(1)])",
+        "arr[nope(1)] = 1",
+        "nope[0] = 1",
+        "print(nope(1) with (x: 2))",
+        "print(range(nope(1)))",
+        "print(Some(nope(1)).unwrap().foo)",
+        "print(array_new(2, nope(1))[0].foo)",
+        "print(map(nope(1), fn(n) -> n.foo))",
+        "print(map(xs, fn(n) -> nope(n)))",
+    ],
+)
+def test_an_undefined_name_is_the_only_error(statement: str) -> None:
+    source = (
+        "func main() -> Unit\n    let xs = [1, 2]\n    var arr = array_new(1, 0)\n"
+        f"    print(xs)\n    {statement}\nend func\n"
+    )
+    (error,) = geno.check(source).diagnostics
+    assert re.match(r"Undefined (function|variable): nope", error.message)
+
+
+def test_conditions_of_a_contract_report_an_undefined_function_once() -> None:
+    source = (
+        "func f(x: Int) -> Int\n    requires nope1(x)\n    ensures nope2(result)\n"
+        "    example 1 -> 1\n    return x\nend func\n"
+        'test "t"\n    assert nope3(f(1))\nend test\n'
+    )
+    assert [error.message for error in geno.check(source).diagnostics] == [
+        "Undefined function: nope1",
+        "Undefined function: nope2",
+        "Undefined function: nope3",
+    ]
+
+
+def test_unknown_methods_cause_no_errors_about_their_results() -> None:
+    source = (
+        "type Row = Row(n: Int)\nfunc main() -> Unit\n    let xs = [Row(3), Row(1)]\n"
+        '    if xs.is_sorted() then print("sorted") end if\n'
+        "    let ns = xs.select(fn(r) -> r.n)\n"
+        "    print([n for n in xs.numbers()])\nend func\n"
+    )
+    assert [error.message for error in geno.check(source).diagnostics] == [
+        f"Type List[Row] has no method '{name}'"
+        for name in ("is_sorted", "select", "numbers")
+    ]
