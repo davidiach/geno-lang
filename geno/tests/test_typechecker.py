@@ -1337,6 +1337,34 @@ class TestTypecheckerUserTypes:
         error = expect_type_error(source)
         assert "Type 'Self' is only valid in trait method signatures" in str(error)
 
+    @pytest.mark.parametrize(
+        "field, accepted",
+        [
+            ("Map[Grows[Int], Int]", False),
+            ("Set[Grows[Int]]", False),
+            ("Map[Swaps[Int, List[Int]], Int]", False),
+            ("Map[Nests[List[Int]], Int]", False),
+            ("Map[Wraps[Int], Int]", True),
+            ("Map[Swaps[Int, String], Int]", True),
+            ("Map[Nests[Int], Int]", True),
+            ("Map[Tagged[List[Int]], Int]", True),
+        ],
+    )
+    def test_hash_key_that_recurs_at_other_arguments(self, field, accepted):
+        """``Grows[Int]`` holds a ``Grows[List[Int]]``, so a list."""
+        source = f"""
+        type Grows[A] = G0 | G(x: A, rest: Grows[List[A]])
+        type Wraps[A] = W0 | W(x: A, rest: Wraps[Option[A]])
+        type Swaps[A, B] = S0 | S(x: A, rest: Swaps[B, A])
+        type Nests[A] = N0 | N(x: A, rest: Nests[Nests[A]])
+        type Tagged[A] = T0 | T(n: Int, rest: Tagged[List[A]])
+        type Holder = Holder(value: {field})
+        """
+        if accepted:
+            check_program(source)
+        else:
+            assert "must be hashable" in expect_type_error(source).message
+
     def test_with_rejects_a_field_named_twice(self):
         error = expect_type_error("""
         type P = P(x: Int, n: Int)

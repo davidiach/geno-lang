@@ -30,6 +30,7 @@ from ._backend_fastpath import (
 from ._definition_index import collect_definitions
 from ._js_generics import (
     SpecializationPlan,
+    outgrows_instances,
     plan_specializations,
     substitute_type_params,
 )
@@ -3288,6 +3289,10 @@ class JSCompiler(BaseCompiler):
 
         variant_active_user_types = active_user_types
         if isinstance(resolved_type, UserType):
+            if outgrows_instances(resolved_type, active_user_types):
+                return self._compile_runtime_formatted_value(
+                    value_ref, mode=mode, top_level=top_level, seen_ref=seen_ref
+                )
             shared_fmt = self._shared_formatters
             if mode == "stringify" and shared_fmt is not None:
                 shared_key = (self._current_module, resolved_type)
@@ -4840,6 +4845,8 @@ class JSCompiler(BaseCompiler):
             return '["tuple", [' + elements + "]]"
         shared = self._shared_fstring_shapes if definitions is None else None
         if isinstance(resolved_type, UserType):
+            if outgrows_instances(resolved_type, active_user_types):
+                return "null"
             if definitions is not None:
                 if resolved_type in definitions:
                     return definitions[resolved_type][0]

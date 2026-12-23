@@ -496,6 +496,23 @@ def test_polymorphic_recursion_keeps_float_formatting() -> None:
     )
 
 
+def test_type_that_recurs_at_growing_arguments_is_displayed_everywhere() -> None:
+    _assert_parity(
+        "type N[A] = Nil | Cons(x: A, rest: N[List[A]])\n"
+        "type Perfect[A] = Zero(x: A) | Succ(p: Perfect[(A, A)])\n"
+        "func main() -> Unit\n"
+        "    let n: N[Float] = Cons(1.0, Cons([2.0], Nil))\n"
+        "    print(n)\n"
+        '    print(f"{n == n} {n}")\n'
+        "    let p: Perfect[Float] = Succ(Succ(Zero(((1.0, 2.0), (3.0, 4.0)))))\n"
+        "    print(p)\n"
+        "end func\n",
+        "Cons(x: 1.0, rest: Cons(x: [2.0], rest: Nil))\n"
+        "true Cons(x: 1.0, rest: Cons(x: [2.0], rest: Nil))\n"
+        "Succ(p: Succ(p: Zero(x: ((1.0, 2.0), (3.0, 4.0)))))\n",
+    )
+
+
 APPLY = """func id[T](x: T) -> T
     example 1 -> 1
     return x

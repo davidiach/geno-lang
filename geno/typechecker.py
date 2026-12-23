@@ -1976,10 +1976,19 @@ class TypeChecker(ExhaustivenessMixin):
                 )
 
     def _is_hashable_type(
-        self, type_: Type, seen_user_types: frozenset[str] = frozenset()
+        self,
+        type_: Type,
+        hashable_params: Mapping[str, bool] | None = None,
+        seen: frozenset[tuple[str, tuple[bool, ...]]] = frozenset(),
     ) -> bool:
-        """Return whether values of *type_* can be used as stable hash keys."""
-        if isinstance(type_, (AnyType, NeverType, TypeVar)):
+        """Return whether values of *type_* can be used as stable hash keys.
+
+        ``hashable_params`` says it of the type parameters in scope, while the
+        fields of a type definition are read.
+        """
+        if isinstance(type_, TypeVar):
+            return hashable_params is None or hashable_params.get(type_.name, True)
+        if isinstance(type_, (AnyType, NeverType)):
             return True
         if isinstance(type_, TypeParam):
             # Without a bound a caller may instantiate it with a list.
@@ -1988,36 +1997,34 @@ class TypeChecker(ExhaustivenessMixin):
             type_, (IntType, FloatType, BoolType, StringType, BytesType, UnitType)
         ):
             return True
+
+        def hashable(part: Type) -> bool:
+            return self._is_hashable_type(part, hashable_params, seen)
+
         if isinstance(type_, TupleType):
-            return all(
-                self._is_hashable_type(elem_type, seen_user_types)
-                for elem_type in type_.element_types
-            )
+            return all(map(hashable, type_.element_types))
         if isinstance(type_, OptionType):
-            return self._is_hashable_type(type_.value_type, seen_user_types)
+            return hashable(type_.value_type)
         if isinstance(type_, ResultType):
-            return self._is_hashable_type(
-                type_.ok_type, seen_user_types
-            ) and self._is_hashable_type(type_.err_type, seen_user_types)
+            return hashable(type_.ok_type) and hashable(type_.err_type)
         if isinstance(type_, UserType):
             type_info = self._user_type_info(type_)
             if type_info is None:
                 return True
-            key = type_.definition_scope or type_.name
-            if key in seen_user_types:
+            # All that matters of an argument is whether it is hashable. Knowing
+            # a visited type by that also ends the search where it recurs at
+            # ever larger arguments, as in an ``N[A]`` holding an ``N[List[A]]``.
+            args = tuple(map(hashable, type_.type_args))
+            key = (type_.definition_scope or type_.name, args)
+            if key in seen:
                 return True
-            substitutions = {
-                param: arg for param, arg in zip(type_info.type_params, type_.type_args)
-            }
-            next_seen = seen_user_types | {key}
-            for fields in type_info.variants.values():
-                for _field_name, field_type in fields:
-                    resolved_field_type = self._apply_substitutions(
-                        field_type, substitutions
-                    )
-                    if not self._is_hashable_type(resolved_field_type, next_seen):
-                        return False
-            return True
+            params = dict(zip(type_info.type_params, args))
+            next_seen = seen | {key}
+            return all(
+                self._is_hashable_type(field_type, params, next_seen)
+                for fields in type_info.variants.values()
+                for _field_name, field_type in fields
+            )
         return False
 
     def _validate_hashable_key_type(
