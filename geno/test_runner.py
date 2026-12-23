@@ -286,7 +286,7 @@ def _run_examples(
                     )
                     continue
                 with interp._execution_deadline(interp.sandbox_config.timeout):
-                    input_val = interp.eval_expr(example.input_expr, interp.global_env)
+                    input_val = interp.eval_example_input(example, interp.global_env)
                     expected = interp.eval_expr(example.output_expr, interp.global_env)
 
                     call_args = example_call_args(
@@ -378,7 +378,7 @@ def _panics_example_reason(
 
     timeout = interp.sandbox_config.timeout
     with interp._execution_deadline(timeout):
-        input_val = interp.eval_expr(example.input_expr, interp.global_env)
+        input_val = interp.eval_example_input(example, interp.global_env)
     call_args = example_call_args(
         input_val,
         param_count=len(harness.param_names),

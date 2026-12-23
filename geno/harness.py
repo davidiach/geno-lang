@@ -567,8 +567,8 @@ def run_harness_from_source(source: str, check_examples: bool = True) -> Harness
 
     runner = HarnessRunner(
         get_func,
-        eval_example_input=lambda example: interp.eval_expr(
-            example.input_expr, interp.global_env
+        eval_example_input=lambda example: interp.eval_example_input(
+            example, interp.global_env
         ),
         eval_example_output=eval_output,
         format_value=interp._format_value,
@@ -615,7 +615,7 @@ def run_harness_from_compiled(source: str) -> HarnessResult:
 
     def eval_compiled_input(example: ExampleClause) -> Any:
         return _coerce_value_for_compiled_harness(
-            evaluator.eval_expr(example.input_expr, evaluator.global_env),
+            evaluator.eval_example_input(example, evaluator.global_env),
             globals_dict,
         )
 

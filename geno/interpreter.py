@@ -13,7 +13,7 @@ import threading
 import time
 from collections.abc import Callable, Collection, Generator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from types import MappingProxyType
 from typing import Any, TypeVar, cast
@@ -144,6 +144,7 @@ from .values import (
     Environment,
     GenoRuntimeError,
     MutableMapValue,
+    PromotedFunction,
     PropagateException,
     ReturnException,
     RuntimeError,
@@ -418,29 +419,42 @@ def _promote_int_to_expected_float(
     return _promote_to_float_shape(value, shape)
 
 
-def _promote_to_float_shape(value: Any, shape: Any) -> Any:
+def _promote_stored(value: Any, source: Expression) -> Any:
+    """Widen *value*, which *source* gave, for the type it is stored as."""
+    return _promote_int_to_expected_float(value, source._expected_runtime_type, source)
+
+
+def _promote_to_float_shape(
+    value: Any, shape: Any, enclosing: tuple[Any, ...] = ()
+) -> Any:
+    """Promote along *shape*; see ``geno.float_promotion``.
+
+    *enclosing* holds the shapes of the user types around it, outermost first.
+    """
     if shape is None:
         return value
     if shape == "F":
         return float(value) if type(value) is int else value
     kind = shape[0]
+    if kind == "L" and isinstance(value, ArrayValue):
+        value = value._elements  # an array only gets here to be iterated over
     if kind == "L" and isinstance(value, list):
-        return [_promote_to_float_shape(item, shape[1]) for item in value]
+        return [_promote_to_float_shape(item, shape[1], enclosing) for item in value]
     if kind == "T" and isinstance(value, tuple):
         return tuple(
-            _promote_to_float_shape(item, item_shape)
+            _promote_to_float_shape(item, item_shape, enclosing)
             for item, item_shape in zip(value, shape[1])
         )
     if kind == "M" and isinstance(value, dict):
         return {
-            _promote_to_float_shape(key, shape[1]): _promote_to_float_shape(
-                item, shape[2]
+            _promote_to_float_shape(key, shape[1], enclosing): _promote_to_float_shape(
+                item, shape[2], enclosing
             )
             for key, item in value.items()
         }
     if isinstance(value, ConstructorValue):
         if kind == "O" and value.constructor == "Some":
-            inner = _promote_to_float_shape(value.fields["value"], shape[1])
+            inner = _promote_to_float_shape(value.fields["value"], shape[1], enclosing)
             return ConstructorValue("Some", {"value": inner})
         if kind == "R" and value.constructor in ("Ok", "Err"):
             field, part = (
@@ -448,14 +462,47 @@ def _promote_to_float_shape(value: Any, shape: Any) -> Any:
                 if value.constructor == "Ok"
                 else ("error", shape[2])
             )
-            inner = _promote_to_float_shape(value.fields[field], part)
+            inner = _promote_to_float_shape(value.fields[field], part, enclosing)
             return ConstructorValue(value.constructor, {field: inner})
+        if kind == "@":
+            outer = enclosing[: shape[1]]
+            return _promote_fields(value, enclosing[shape[1]], outer)
+        if kind == "U":
+            return _promote_fields(value, shape, enclosing)
+    if kind == "C":
+        return PromotedFunction(value, shape[1], shape[2], enclosing)
+    if kind == "A":
+        return AsyncValue(PromotedFunction(None, (), shape[1], enclosing), [value])
     return value
 
 
-def _promote_list_element(value: Any, expected_type: Any) -> Any:
-    """Copy nested Float lists when their existing Int values need widening."""
-    return _promote_int_to_expected_float(value, expected_type)
+def _promote_fields(
+    value: ConstructorValue, shape: Any, enclosing: tuple[Any, ...]
+) -> ConstructorValue:
+    """Copy a value of a user type with its fields promoted along *shape*.
+
+    A field of the same type is followed without recursion: a linked list
+    can be longer than the recursion limit.
+    """
+    parts = shape[1]
+    if value.constructor not in parts:
+        return value
+    itself = ("@", len(enclosing))
+    enclosing = (*enclosing, shape)
+    copy = ConstructorValue(value.constructor, dict(value.fields))
+    pending = [copy]
+    while pending:
+        item = pending.pop()
+        fields = dict(item.fields)
+        for name, part in parts[item.constructor]:
+            field = fields[name]
+            if part != itself:
+                fields[name] = _promote_to_float_shape(field, part, enclosing)
+            elif field.constructor in parts:
+                fields[name] = ConstructorValue(field.constructor, dict(field.fields))
+                pending.append(fields[name])
+        object.__setattr__(item, "_fields", MappingProxyType(fields))
+    return copy
 
 
 _REJECTION_CONSTRUCTORS = ("Err", "None")
@@ -2137,6 +2184,10 @@ class Interpreter:
         self.output_buffer.clear()
         self._output_length = 0
 
+    def eval_example_input(self, example: ExampleClause, env: Environment) -> Any:
+        """Evaluate an example's inputs, widened as a call's arguments are."""
+        return self._eval_stored(example.input_expr, env)
+
     def _verify_examples(self) -> None:
         """Verify all example clauses in function definitions."""
         for name, func_def in self.functions.items():
@@ -2150,7 +2201,7 @@ class Interpreter:
                     example_env = (
                         func.env if isinstance(func, Closure) else self.global_env
                     )
-                    input_val = self.eval_expr(example.input_expr, example_env)
+                    input_val = self.eval_example_input(example, example_env)
                     call_args = example_call_args(
                         input_val,
                         param_count=len(func_def.params),
@@ -2528,25 +2579,13 @@ class Interpreter:
         self._check_collection_limits([list_result], expr.location)
         # Widen evaluated Int expressions as well as literals. Check the
         # original values first so conversion cannot bypass integer limits.
-        return [
-            _promote_list_element(
-                value, getattr(element, "_expected_runtime_type", None)
-            )
-            for value, element in zip(list_result, expr.elements)
-        ]
+        return list(map(_promote_stored, list_result, expr.elements))
 
     def _eval_map_literal(self, expr: MapLiteral, env: Environment) -> dict:
         result: dict[Any, Any] = {}
         for entry in expr.entries:
-            key = _promote_int_to_expected_float(
-                self.eval_expr(entry.key, env),
-                getattr(entry.key, "_expected_runtime_type", None),
-                entry.key,
-            )
-            value = _promote_list_element(
-                self.eval_expr(entry.value, env),
-                getattr(entry.value, "_expected_runtime_type", None),
-            )
+            key = self._eval_stored(entry.key, env)
+            value = self._eval_stored(entry.value, env)
             if key not in result:
                 self._check_collection_size("Map", len(result) + 1, expr.location)
             result[key] = value
@@ -2560,6 +2599,8 @@ class Interpreter:
         if expr._trait is not None:
             value = self._module_scope(env).lookup(f"{expr._trait}.{expr.name}")
             if value is not _UNBOUND:
+                if expr._trait_result_promotion is not None:
+                    value = replace(value, result_shape=expr._trait_result_promotion)
                 return value
         elif expr._global_callee:
             env = self._module_scope(env)
@@ -2878,6 +2919,10 @@ class Interpreter:
             (arg.name, self._eval_argument(arg.value, env)) for arg in call_args
         ]
         return self._reorder_evaluated_args(evaluated, param_names, location)
+
+    def _eval_stored(self, expr: Expression, env: Environment) -> Any:
+        """Evaluate a value for a field or an item, widened for its type."""
+        return _promote_stored(self.eval_expr(expr, env), expr)
 
     def _eval_argument(self, expr: Expression, env: Environment) -> Any:
         """Snapshot a value argument and widen Ints bound to Float slots (#137)."""
@@ -3325,7 +3370,16 @@ class Interpreter:
                     f"No trait implementation of '{func.name}' for type '{type_name}'",
                     location,
                 )
-            return self._call_function(impl, args, location, known)
+            result = self._call_function(impl, args, location, known)
+            return _promote_to_float_shape(result, func.result_shape)
+
+        elif isinstance(func, PromotedFunction):
+            args = [
+                _promote_to_float_shape(arg, shape, func.enclosing)
+                for arg, shape in zip(args, func.parameters)
+            ]
+            result = self._call_function(func.function, args, location, known)
+            return _promote_to_float_shape(result, func.result, func.enclosing)
 
         else:
             raise RuntimeError(
@@ -3683,7 +3737,9 @@ class Interpreter:
         elif value.constructor == "Ok":
             return value.fields["value"]
         elif value.constructor == "Err":
-            raise PropagateException(value)
+            raise PropagateException(
+                _promote_to_float_shape(value, expr._propagated_promotion)
+            )
         else:
             raise RuntimeError(
                 f"'?' requires Option or Result value, got {value.constructor}(...)",
@@ -3702,7 +3758,7 @@ class Interpreter:
 
         new_fields = dict(target.fields)
         for field_name, value_expr in expr.updates:
-            new_fields[field_name] = self.eval_expr(value_expr, env)
+            new_fields[field_name] = self._eval_stored(value_expr, env)
 
         return ConstructorValue(target.constructor, new_fields)
 
@@ -3710,7 +3766,7 @@ class Interpreter:
         self, expr: ListComprehension, env: Environment
     ) -> Any:
         """Evaluate a list comprehension."""
-        iterable = self.eval_expr(expr.iterable, env)
+        iterable = self._eval_stored(expr.iterable, env)
         if not isinstance(iterable, list):
             raise RuntimeError(
                 f"List comprehension requires a list, got {type(iterable).__name__}",
@@ -3728,7 +3784,7 @@ class Interpreter:
                 self._check_collection_size("List", len(result) + 1, expr.location)
             item = self.eval_expr(expr.element_expr, comp_env)
             self._check_collection_limits([item], expr.element_expr.location)
-            result.append(item)
+            result.append(_promote_stored(item, expr.element_expr))
         return result
 
     def _eval_await(self, expr: AwaitExpr, env: Environment) -> Any:
@@ -3776,6 +3832,9 @@ class Interpreter:
         way (proposal 0018).
         """
         func = value.closure
+        if isinstance(func, PromotedFunction):
+            result = self._execute_async_value(value.args[0], location)
+            return _promote_to_float_shape(result, func.result, func.enclosing)
         if self.call_depth >= self.max_recursion_depth:
             # See _call_function for why this is a RecursionLimitError.
             raise self._recursion_limit_error(location)
@@ -3824,14 +3883,21 @@ class Interpreter:
             has_placeholder = any(
                 isinstance(arg, PlaceholderExpr) for arg in stage.arguments
             )
+            promotions = stage._piped_promotions
             args = (
                 []
                 if has_placeholder
-                else [_snapshot_call_argument(current, current_type)]
+                else [
+                    _snapshot_call_argument(
+                        _promote_to_float_shape(current, promotions.get(0)),
+                        current_type,
+                    )
+                ]
             )
             for arg_expr in stage.arguments:
                 if isinstance(arg_expr, PlaceholderExpr):
-                    args.append(_snapshot_call_argument(current, current_type))
+                    piped = _promote_to_float_shape(current, promotions.get(len(args)))
+                    args.append(_snapshot_call_argument(piped, current_type))
                 else:
                     args.append(self._eval_argument(arg_expr, env))
 
@@ -3923,7 +3989,7 @@ class Interpreter:
                         except ValueError as exc:
                             raise RuntimeError(str(exc), expr.location) from None
                     # Evaluate supplied arguments in source order, then place by field.
-                    values = [self.eval_expr(arg, env) for arg in expr.arguments]
+                    values = [self._eval_stored(arg, env) for arg in expr.arguments]
                     scope = (
                         expr._constructor_scope
                         or type_def._json_constructor_scope
@@ -3949,7 +4015,7 @@ class Interpreter:
         self._check_collection_size("Tuple", len(expr.elements), expr.location)
         result = tuple(self.eval_expr(e, env) for e in expr.elements)
         self._check_collection_limits([result], expr.location)
-        return result
+        return tuple(map(_promote_stored, result, expr.elements))
 
     def _eval_match_expr(self, expr: MatchExpr, env: Environment) -> Any:
         """Evaluate a match expression."""

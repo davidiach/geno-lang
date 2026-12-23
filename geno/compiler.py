@@ -146,7 +146,7 @@ from .runtime_report import TRACE_AWAIT_KEY, TRACE_CALL_KEY, TRACE_TABLE_PLACEHO
 from .runtime_report import TraceRecorder as _TraceRecorder
 from .tail_calls import TailCallPlan, plan_tail_calls
 from .tokens import SourceLocation
-from .types import AsyncType, FloatType, ListType, TupleType
+from .types import AsyncType, FloatType, TupleType
 
 
 @dataclass
@@ -2045,7 +2045,8 @@ class Compiler(BaseCompiler, ASTVisitor):
         """
         if self._example_spreads(defn, example):
             # The tuple the expression yields is the argument list.
-            arguments_thunk = f"lambda: tuple({self._compile_expr(example.input_expr)})"
+            inputs = self._compile_stored_value(example.input_expr)
+            arguments_thunk = f"lambda: tuple({inputs})"
         else:
             arguments = self._example_arguments(defn, example)
             parts = []
@@ -2985,13 +2986,7 @@ class Compiler(BaseCompiler, ASTVisitor):
 
         if expr_type is ListLiteral:
             list_expr = cast(ListLiteral, expr)
-            elements = ", ".join(
-                self._promote_list_element(
-                    self._compile_expr(element),
-                    getattr(element, "_expected_runtime_type", None),
-                )
-                for element in list_expr.elements
-            )
+            elements = ", ".join(map(self._compile_stored_value, list_expr.elements))
             return f"_check_collection_size([{elements}])"
 
         if expr_type is BinaryOp:
@@ -3008,7 +3003,11 @@ class Compiler(BaseCompiler, ASTVisitor):
 
         if expr_type is FunctionCall:
             return self._run_async_once(
-                expr, self._compile_function_call(cast(FunctionCall, expr))
+                expr,
+                self._promote_trait_result(
+                    self._compile_function_call(cast(FunctionCall, expr)),
+                    cast(FunctionCall, expr).function,
+                ),
             )
 
         if expr_type is IndexAccess:
@@ -3038,7 +3037,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             tuple_expr = cast(TupleExpr, expr)
             if not tuple_expr.elements:
                 return "None"
-            elements = ", ".join(self._compile_expr(e) for e in tuple_expr.elements)
+            elements = ", ".join(map(self._compile_stored_value, tuple_expr.elements))
             if len(tuple_expr.elements) == 1:
                 return f"_check_collection_size(({elements},))"
             return f"_check_collection_size(({elements}))"
@@ -3052,23 +3051,13 @@ class Compiler(BaseCompiler, ASTVisitor):
             return f'_typed_hole("{escaped_name}")'
 
         if expr_type is PropagateExpr:
-            propagate_expr = cast(PropagateExpr, expr)
-            operand = self._compile_expr(propagate_expr.operand)
-            return f"_propagate({operand})"
+            return self._compile_propagate(cast(PropagateExpr, expr))
 
         if expr_type is WithExpr:
             return cast(str, self._compile_with_expr(cast(WithExpr, expr)))
 
         if expr_type is ListComprehension:
-            list_comp = cast(ListComprehension, expr)
-            var = self._mangle_name(list_comp.variable)
-            iterable = self._compile_comprehension_iterable(list_comp.iterable)
-            with self._comprehension_scope(list_comp.variable):
-                elem = self._compile_expr(list_comp.element_expr)
-                if list_comp.condition is not None:
-                    cond = self._compile_expr(list_comp.condition)
-                    return f"_check_collection_size([{elem} for {var} in {iterable} if {cond}])"
-                return f"_check_collection_size([{elem} for {var} in {iterable}])"
+            return self._compile_list_comprehension(cast(ListComprehension, expr))
 
         if expr_type is AwaitExpr:
             await_expr = cast(AwaitExpr, expr)
@@ -3175,13 +3164,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             return self._compile_map_literal(expr)
 
         if isinstance(expr, ListLiteral):
-            elements = ", ".join(
-                self._promote_list_element(
-                    self._compile_expr(element),
-                    getattr(element, "_expected_runtime_type", None),
-                )
-                for element in expr.elements
-            )
+            elements = ", ".join(map(self._compile_stored_value, expr.elements))
             return f"_check_collection_size([{elements}])"
 
         if isinstance(expr, BinaryOp):
@@ -3191,7 +3174,10 @@ class Compiler(BaseCompiler, ASTVisitor):
             return self._compile_unary_op(expr)
 
         if isinstance(expr, FunctionCall):
-            return self._run_async_once(expr, self._compile_function_call(expr))
+            call = self._compile_function_call(expr)
+            return self._run_async_once(
+                expr, self._promote_trait_result(call, expr.function)
+            )
 
         if isinstance(expr, IndexAccess):
             target = self._compile_expr(expr.target)
@@ -3214,7 +3200,7 @@ class Compiler(BaseCompiler, ASTVisitor):
         if isinstance(expr, TupleExpr):
             if not expr.elements:
                 return "None"
-            elements = ", ".join(self._compile_expr(e) for e in expr.elements)
+            elements = ", ".join(map(self._compile_stored_value, expr.elements))
             if len(expr.elements) == 1:
                 return f"_check_collection_size(({elements},))"
             return f"_check_collection_size(({elements}))"
@@ -3227,20 +3213,13 @@ class Compiler(BaseCompiler, ASTVisitor):
             return f'_typed_hole("{escaped_name}")'
 
         if isinstance(expr, PropagateExpr):
-            operand = self._compile_expr(expr.operand)
-            return f"_propagate({operand})"
+            return self._compile_propagate(expr)
 
         if isinstance(expr, WithExpr):
             return cast(str, self._compile_with_expr(expr))
 
         if isinstance(expr, ListComprehension):
-            elem = self._compile_expr(expr.element_expr)
-            var = self._mangle_name(expr.variable)
-            iterable = self._compile_comprehension_iterable(expr.iterable)
-            if expr.condition is not None:
-                cond = self._compile_expr(expr.condition)
-                return f"_check_collection_size([{elem} for {var} in {iterable} if {cond}])"
-            return f"_check_collection_size([{elem} for {var} in {iterable}])"
+            return self._compile_list_comprehension(expr)
 
         if isinstance(expr, AwaitExpr):
             inner = self._compile_await_operand(expr.expr)
@@ -3248,10 +3227,33 @@ class Compiler(BaseCompiler, ASTVisitor):
 
         raise CompileError(f"Unsupported expression node: {type(expr).__name__}")
 
+    def _compile_propagate(self, expr: PropagateExpr) -> str:
+        operand = self._promote_to_float_shape(
+            self._compile_expr(expr.operand), expr._propagated_promotion
+        )
+        return f"_propagate({operand})"
+
+    def _compile_list_comprehension(self, expr: ListComprehension) -> str:
+        var = self._mangle_name(expr.variable)
+        iterable = self._compile_comprehension_iterable(expr.iterable)
+        if not isinstance(expr.iterable, ListLiteral):
+            # A literal promotes its own elements.
+            iterable = self._promote_expr_to_expected_float(
+                iterable, expr.iterable._expected_runtime_type, expr.iterable
+            )
+        with self._comprehension_scope(expr.variable):
+            elem = self._compile_stored_value(expr.element_expr)
+            condition = (
+                f" if {self._compile_expr(expr.condition)}"
+                if expr.condition is not None
+                else ""
+            )
+        return f"_check_collection_size([{elem} for {var} in {iterable}{condition}])"
+
     def _compile_map_literal(self, expr: MapLiteral) -> str:
         pairs = ", ".join(
-            f"({self._promote_list_element(self._compile_expr(entry.key), getattr(entry.key, '_expected_runtime_type', None))}, "
-            f"{self._promote_list_element(self._compile_expr(entry.value), getattr(entry.value, '_expected_runtime_type', None))})"
+            f"({self._compile_stored_value(entry.key)}, "
+            f"{self._compile_stored_value(entry.value)})"
             for entry in expr.entries
         )
         return f"_map_literal([{pairs}])"
@@ -3286,6 +3288,12 @@ class Compiler(BaseCompiler, ASTVisitor):
             shape = float_shape(expected_type)
         return self._promote_to_float_shape(value, shape)
 
+    def _promote_trait_result(self, call: str, callee: Expression) -> str:
+        """Widen the result of a trait method called through a bound (#137)."""
+        if not isinstance(callee, Identifier):
+            return call
+        return self._promote_to_float_shape(call, callee._trait_result_promotion)
+
     @staticmethod
     def _promote_to_float_shape(value: str, shape: object) -> str:
         if shape is None:
@@ -3306,14 +3314,16 @@ class Compiler(BaseCompiler, ASTVisitor):
             super()._compile_call_argument(value), shape
         )
 
-    def _promote_list_element(self, value: str, expected_type: object) -> str:
-        if isinstance(expected_type, ListType):
-            item: str = self._fresh_temp()
-            promoted = self._promote_list_element(item, expected_type.element_type)
-            if promoted != item:
-                return f"[{promoted} for {item} in {value}]"
-            return value
-        return self._promote_expr_to_expected_float(value, expected_type)
+    def _compile_stored_value(self, item: Expression) -> str:
+        """Compile the value of a field or an item, widened for its type (#137)."""
+        value = self._compile_expr(item)
+        if item._float_promotion is None or isinstance(
+            item, (ListLiteral, MapLiteral, TupleExpr)
+        ):
+            return value  # typed Float already, or widens its own parts
+        return self._promote_expr_to_expected_float(
+            value, item._expected_runtime_type, item
+        )
 
     @staticmethod
     def _is_indexable_type(expr: Expression) -> bool:
@@ -3976,21 +3986,23 @@ class Compiler(BaseCompiler, ASTVisitor):
         for stage in expr.stages:
             current_temp = self._fresh_temp()
             func = self._compile_expr(stage.function)
-            argument = self._snapshot_call_value(current_temp, current_expr)
+            piped = self._snapshot_call_value(current_temp, current_expr)
+            promotions = stage._piped_promotions
 
             # Build arguments, handling placeholders
-            args = []
+            args: list[str] = []
             placeholder_found = False
 
             for arg_expr in stage.arguments:
                 if isinstance(arg_expr, PlaceholderExpr):
-                    args.append(argument)
+                    promotion = promotions.get(len(args))
+                    args.append(self._promote_to_float_shape(piped, promotion))
                     placeholder_found = True
                 else:
                     args.append(self._compile_call_argument(arg_expr))
 
             if not placeholder_found:
-                args = [argument] + args
+                args.insert(0, self._promote_to_float_shape(piped, promotions.get(0)))
 
             arg_str = ", ".join(args)
             self._trace_candidate(
@@ -4000,7 +4012,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             current = self._bind_match_value(
                 current_temp,
                 current,
-                f"{func}({arg_str})",
+                self._promote_trait_result(f"{func}({arg_str})", stage.function),
                 _awaits_directly(stage.arguments),
             )
 
@@ -4072,6 +4084,7 @@ class Compiler(BaseCompiler, ASTVisitor):
                     body = self._promote_expr_to_expected_float(
                         self._compile_expr(expr.body),
                         getattr(expr.body, "_expected_runtime_type", None),
+                        expr.body,
                     )
                     self._writeln(f"return {body}")
                 elif not expr.block_body:
@@ -4103,6 +4116,7 @@ class Compiler(BaseCompiler, ASTVisitor):
                     body = self._promote_expr_to_expected_float(
                         self._compile_expr(expr.body),
                         getattr(expr.body, "_expected_runtime_type", None),
+                        expr.body,
                     )
                 statements = self.output.getvalue()
             finally:
@@ -4136,7 +4150,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             if not names:
                 return call
             return f"(lambda {', '.join(names)}: {call})({', '.join(values)})"
-        args = ", ".join(self._compile_expr(arg) for arg in expr.arguments)
+        args = ", ".join(map(self._compile_stored_value, expr.arguments))
         return f"{self._mangle_name(expr.constructor)}({args})"
 
     def _compile_fstring_expr(self, expr: FStringExpr) -> str:

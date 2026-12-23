@@ -15,7 +15,7 @@ import re as _re
 import time as _runtime_time
 from dataclasses import dataclass
 from dataclasses import fields as _dataclasses_fields
-from dataclasses import replace as _dataclasses_replace  # noqa: F401
+from dataclasses import replace as _dataclasses_replace
 from functools import cmp_to_key
 from typing import Any, Callable, Generic, TypeVar, cast
 from typing import Optional as Optional
@@ -69,35 +69,91 @@ def _promote_int_to_float(value: Any) -> Any:
     return value
 
 
-def _promote_float_shape(value: Any, shape: Any) -> Any:
+def _promote_float_shape(value: Any, shape: Any, enclosing: Any = ()) -> Any:
     """Promote the Ints at the Float positions ``shape`` names (#137).
 
-    ``shape`` comes from ``geno.float_promotion.float_shape``.
+    ``shape`` comes from ``geno.float_promotion``; ``enclosing`` holds the
+    shapes of the user types around it, outermost first.
     """
     if shape is None:
         return value
     if shape == "F":
         return _promote_int_to_float(value)
     kind = shape[0]
-    if kind == "L" and isinstance(value, list):
-        return [_promote_float_shape(item, shape[1]) for item in value]
+    if kind == "L" and isinstance(value, (list, _GenoArray)):
+        # An array only gets here to be iterated over.
+        return [_promote_float_shape(item, shape[1], enclosing) for item in value]
     if kind == "T" and isinstance(value, tuple):
         return tuple(
-            _promote_float_shape(item, item_shape)
-            for item, item_shape in zip(value, shape[1])
+            _promote_float_shape(item, item_shape, enclosing)
+            for item, item_shape in _builtin_zip(value, shape[1])
         )
     if kind == "M" and isinstance(value, dict):
         return {
-            _promote_float_shape(key, shape[1]): _promote_float_shape(item, shape[2])
+            _promote_float_shape(key, shape[1], enclosing): _promote_float_shape(
+                item, shape[2], enclosing
+            )
             for key, item in value.items()
         }
     if kind == "O" and isinstance(value, Some):
-        return Some(_promote_float_shape(value.value, shape[1]))
+        return Some(_promote_float_shape(value.value, shape[1], enclosing))
     if kind == "R" and isinstance(value, Ok):
-        return Ok(_promote_float_shape(value.value, shape[1]))
+        return Ok(_promote_float_shape(value.value, shape[1], enclosing))
     if kind == "R" and isinstance(value, Err):
-        return Err(_promote_float_shape(value.error, shape[2]))
+        return Err(_promote_float_shape(value.error, shape[2], enclosing))
+    if kind == "A":
+        return _GenoAsync(_promote_awaited(value, shape[1], enclosing))
+    if kind == "C":
+        return _promote_function(value, shape, enclosing)
+    if kind == "@":
+        return _promote_fields(value, enclosing[shape[1]], enclosing[: shape[1]])
+    if kind == "U":
+        return _promote_fields(value, shape, enclosing)
     return value
+
+
+async def _promote_awaited(value: Any, shape: Any, enclosing: Any) -> Any:
+    return _promote_float_shape(await value, shape, enclosing)
+
+
+def _promote_function(function: Any, shape: Any, enclosing: Any) -> Any:
+    """*function* with its arguments and result promoted along ``shape``."""
+    _kind, parameters, result = shape
+
+    def promoted(*args: Any) -> Any:
+        values = (
+            _promote_float_shape(arg, parameter, enclosing)
+            for arg, parameter in _builtin_zip(args, parameters)
+        )
+        return _promote_float_shape(function(*values), result, enclosing)
+
+    return promoted
+
+
+def _promote_fields(value: Any, shape: Any, enclosing: Any) -> Any:
+    """Copy a value of a user type with its fields promoted along ``shape``.
+
+    A field of the same type is followed without recursion: a linked list
+    can be longer than the recursion limit.
+    """
+    parts = shape[1]
+    if type(value).__name__ not in parts:
+        return value
+    itself = ("@", len(enclosing))
+    enclosing = (*enclosing, shape)
+    copy = _dataclasses_replace(value)
+    pending = [copy]
+    while pending:
+        item = pending.pop()
+        for name, part in parts[type(item).__name__]:
+            field = _object_getattribute(item, name)
+            if part != itself:
+                field = _promote_float_shape(field, part, enclosing)
+            elif type(field).__name__ in parts:
+                field = _dataclasses_replace(field)
+                pending += [field]
+            _object_setattr(item, name, field)
+    return copy
 
 
 def _object_getattribute(obj: Any, name: str) -> Any:
@@ -1143,9 +1199,9 @@ def round_(x: float) -> int:
     return _require_safe_js_int(rounded, "round result")
 
 
-def _widen_mixed(result: Any, a: Any, b: Any) -> Any:
+def _widen_mixed(result: Any, *operands: Any) -> Any:
     """An Int result from mixed Int/Float operands is a Float (#137)."""
-    if type(result) is int and (isinstance(a, float) or isinstance(b, float)):
+    if type(result) is int and any(isinstance(each, float) for each in operands):
         return float(result)
     return result
 
@@ -6700,7 +6756,8 @@ def list_filter(xs, predicate):
 
 def clamp(value, min_val, max_val):
     """Clamp a numeric value to a range."""
-    return _builtin_max(min_val, _builtin_min(max_val, value))
+    result = _builtin_max(min_val, _builtin_min(max_val, value))
+    return _widen_mixed(result, value, min_val, max_val)
 
 
 # =============================================================================

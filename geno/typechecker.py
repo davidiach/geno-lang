@@ -13,7 +13,7 @@ import functools
 import heapq
 import re
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import (
@@ -113,7 +113,7 @@ from .diagnostics import ErrorCode, Fix, TextEdit, insert_fix, replace_fix
 from .entrypoint import find_entrypoint_main
 from .exhaustiveness import ExhaustivenessMixin
 from .extern import ExternCodec, ExternShapeBuilder, ExternTypeError
-from .float_promotion import float_shape, promotion_shape
+from .float_promotion import Variants, float_shape, promotion_shape
 from .format_spec import FormatSpecError, parse_format_spec, value_kind
 from .json_shape import JsonTypeError, build_codec, validate_type_json_mapping
 from .manifest import VALID_EXAMPLE_POLICIES, module_example_policy
@@ -1405,7 +1405,7 @@ class TypeChecker(ExhaustivenessMixin):
         self._in_async_function: bool = False
         self._in_main_function: bool = False
         self._lambda_return_types: list[Type] | None = None
-        self._lambda_propagation_types: list[Type] | None = None
+        self._lambda_propagations: list[tuple[PropagateExpr, Type]] | None = None
         self._lambda_capture_env: TypeEnv | None = None
         # Proposal 0019. The names the unit whose effects are being inferred
         # owns, and per unit node (function or lambda) the owned names its
@@ -4983,10 +4983,56 @@ class TypeChecker(ExhaustivenessMixin):
             )
             if method_type is None:
                 continue
-            callee._trait = trait_name
-            if not callee._global_callee:
-                self._record_captured_binding(callee.name, env)
+            self._bind_trait_callee(callee, trait_name, method_type, receiver_type, env)
             return method_type, param_names, ordered_args
+        return None
+
+    def _bind_trait_callee(
+        self,
+        callee: Identifier,
+        trait_name: str,
+        method_type: FuncType,
+        receiver_type: Type,
+        env: TypeEnv,
+    ) -> None:
+        """Record the trait whose method *callee* calls on *receiver_type*."""
+        callee._trait = trait_name
+        if isinstance(receiver_type, TypeParam):
+            # Any impl may run, and one may return Int for the trait's Float.
+            callee._trait_result_promotion = float_shape(method_type.return_type)
+        if not callee._global_callee:
+            self._record_captured_binding(callee.name, env)
+
+    def _resolve_trait_stage(
+        self, stage: PipelineStage, piped_type: Type, env: TypeEnv
+    ) -> FuncType | None:
+        """The type of the trait method a pipeline stage calls, if it does.
+
+        As in a call, the first argument is the receiver: the piped value,
+        unless the stage writes another argument first.
+        """
+        callee = stage.function
+        if (
+            not isinstance(callee, Identifier)
+            or callee.name not in self.trait_methods
+            or env.binding_scope(callee.name) is not self.global_env
+        ):
+            return None
+        receiver_type = piped_type
+        if any(isinstance(arg, PlaceholderExpr) for arg in stage.arguments):
+            first = stage.arguments[0]
+            if not isinstance(first, PlaceholderExpr):
+                receiver_type = self._check_expression(first, env)
+        for trait_name, _trait_def in self.trait_methods[callee.name]:
+            method_type = self._trait_method_type(
+                trait_name, callee.name, receiver_type
+            )
+            if method_type is not None:
+                self._bind_trait_callee(
+                    callee, trait_name, method_type, receiver_type, env
+                )
+                callee._resolved_type = method_type
+                return method_type
         return None
 
     def _trait_method_type(
@@ -5164,7 +5210,9 @@ class TypeChecker(ExhaustivenessMixin):
             piped: Expression | None = expr.initial
             for stage in expr.stages:
                 effects |= self._infer_expr_effects(stage.function, env)
-                callee_type = self._check_expression(stage.function, env)
+                callee_type = stage._trait_method_type or self._check_expression(
+                    stage.function, env
+                )
                 if isinstance(callee_type, FuncType):
                     stage_effects = self._charged_call_effects(
                         stage, mutated_stage_argument(stage, piped), callee_type.effects
@@ -5414,6 +5462,14 @@ class TypeChecker(ExhaustivenessMixin):
                             f"a tuple, got {input_type}",
                             ex.input_expr.location,
                         )
+
+            if total_count and not isinstance(input_type, UnitType):
+                # An example's inputs are widened as a call's arguments are.
+                wanted_input = param_types[0]
+                if total_count > 1 and isinstance(input_type, TupleType):
+                    arity = len(input_type.element_types)
+                    wanted_input = TupleType(tuple(param_types[:arity]))
+                self._record_expected_runtime_type(ex.input_expr, wanted_input)
 
             # Check output expression type. A panics example states no value:
             # only its inputs are checked, and a type parameter they leave
@@ -6376,9 +6432,7 @@ class TypeChecker(ExhaustivenessMixin):
                 stmt.location,
             )
 
-        if isinstance(iterable_type, ListType) and float_shape(declared_type):
-            # `for x: Float in [1, 2]` iterates Floats (#137).
-            self._record_expected_runtime_type(stmt.iterable, ListType(declared_type))
+        self._record_iterated_type(stmt.iterable, iterable_type, declared_type)
 
         body_env = env.child()
         body_env.bind(stmt.variable, declared_type)
@@ -6388,6 +6442,23 @@ class TypeChecker(ExhaustivenessMixin):
         for s in stmt.body:
             self._check_statement(s, body_env)
         self._loop_depth -= 1
+
+    def _record_iterated_type(
+        self, iterable: Expression, iterable_type: Type, declared_type: Type
+    ) -> None:
+        """`for x: Float in [1, 2]` iterates over Floats (#137)."""
+        if not isinstance(iterable_type, (ListType, ArrayType)):
+            return
+        shape = self._promotion_shape(
+            ListType(declared_type), ListType(iterable_type.element_type)
+        )
+        if shape is None:
+            return
+        if isinstance(iterable_type, ListType):
+            self._record_expected_runtime_type(iterable, ListType(declared_type))
+        else:
+            # The array stays an array of Int; the loop walks a widened copy.
+            iterable._float_promotion = shape
 
     def _check_match_statement(self, stmt: MatchStatement, env: TypeEnv) -> None:
         """Type check a match statement."""
@@ -6630,6 +6701,24 @@ class TypeChecker(ExhaustivenessMixin):
                     ErrorCode.TYPE_JSON_FORM,
                 )
 
+    def _promotion_shape(self, expected: Type, actual: Type | None) -> Any:
+        """Where a value of type *actual* holds Ints *expected* has as Floats."""
+        return promotion_shape(expected, actual, self._variant_field_types)
+
+    def _variant_field_types(self, type_: UserType) -> Variants:
+        """The constructors of *type_* with the types its fields have in it."""
+        info = self._user_type_info(type_)
+        if info is None:
+            return {}
+        arguments = dict(zip(info.type_params, type_.type_args))
+        return {
+            constructor: [
+                (name, self._apply_substitutions(field_type, arguments))
+                for name, field_type in fields
+            ]
+            for constructor, fields in info.variants.items()
+        }
+
     def _record_expected_runtime_type(self, expr: Expression, expected: Type) -> None:
         """Attach concrete contextual types used by backend lowering."""
         expr._expected_runtime_type = expected
@@ -6642,16 +6731,28 @@ class TypeChecker(ExhaustivenessMixin):
             self._record_generic_value_instance(expr, expected)
         if isinstance(expr, FunctionCall):
             self._settle_generic_call(expr, expected)
-        if not isinstance(
+        if (isinstance(expr, ListComprehension) and isinstance(expected, ListType)) or (
+            isinstance(expr, (ConstructorCall, TypeIdentifier))
+            and isinstance(expected, UserType)
+        ):
+            expr._float_promotion = None  # its parts are widened, below
+        elif not isinstance(
             expr,
             (IntegerLiteral, ListLiteral, MapLiteral, TupleExpr, ListComprehension),
         ):
             # Where an existing Int value lands in a Float slot, record how
             # deep the backends must widen it (#137).  Literals widen their
             # own elements.
-            expr._float_promotion = promotion_shape(
-                expected, getattr(expr, "_resolved_type", None)
-            )
+            actual = getattr(expr, "_resolved_type", None)
+            if (
+                isinstance(expr, LambdaExpr)
+                and not expr._propagates
+                and isinstance(expected, FuncType)
+                and isinstance(actual, FuncType)
+            ):
+                # What a lambda returns is widened where it returns, below.
+                actual = replace(actual, return_type=expected.return_type)
+            expr._float_promotion = self._promotion_shape(expected, actual)
 
         if isinstance(expr, ListLiteral) and isinstance(expected, ListType):
             for element in expr.elements:
@@ -8921,12 +9022,12 @@ class TypeChecker(ExhaustivenessMixin):
         """Type check the ? propagation operator."""
         operand_type = self._check_expression(expr.operand, env)
 
-        if self._lambda_propagation_types is not None and isinstance(
+        if self._lambda_propagations is not None and isinstance(
             operand_type, (OptionType, ResultType)
         ):
             # A lambda's return type is inferred after its body. Keep its own
             # propagation obligations instead of consulting an outer function.
-            self._lambda_propagation_types.append(operand_type)
+            self._lambda_propagations.append((expr, operand_type))
             return (
                 operand_type.value_type
                 if isinstance(operand_type, OptionType)
@@ -8977,6 +9078,7 @@ class TypeChecker(ExhaustivenessMixin):
                     "error first: value.map_err(fn(e) -> ...)?",
                     expr.location,
                 )
+            self._record_propagated_type(expr, operand_type, self.current_return_type)
             return operand_type.ok_type
 
         else:
@@ -8985,6 +9087,14 @@ class TypeChecker(ExhaustivenessMixin):
                 expr.location,
             )
             return AnyType()
+
+    def _record_propagated_type(
+        self, expr: PropagateExpr, propagated: Type, return_type: Type
+    ) -> None:
+        """Widen the `Err` that `?` returns to the function's error type (#137)."""
+        if isinstance(propagated, ResultType) and isinstance(return_type, ResultType):
+            shape = self._promotion_shape(return_type.err_type, propagated.err_type)
+            expr._propagated_promotion = None if shape is None else ("R", None, shape)
 
     def _check_with_expr(self, expr: WithExpr, env: TypeEnv) -> Type:
         """Type check a with expression: expr with (field: val, ...)"""
@@ -9083,6 +9193,7 @@ class TypeChecker(ExhaustivenessMixin):
                 f"Loop variable type mismatch: declared {var_type}, iterable has {elem_type}",
                 expr.iterable.location,
             )
+        self._record_iterated_type(expr.iterable, iterable_type, var_type)
         comp_env.bind(expr.variable, var_type)
         self._record_binding(expr.variable, var_type, expr.location, comp_env)
 
@@ -9129,7 +9240,12 @@ class TypeChecker(ExhaustivenessMixin):
 
         for stage in expr.stages:
             self._stage_checked = stage.function
-            func_type = self._check_expression(stage.function, env)
+            stage._trait_method_type = self._resolve_trait_stage(
+                stage, current_type, env
+            )
+            func_type = stage._trait_method_type or self._check_expression(
+                stage.function, env
+            )
             if (
                 isinstance(stage.function, Identifier)
                 and stage.function._resolved_builtin_name in MUTATED_ARGUMENTS
@@ -9175,9 +9291,26 @@ class TypeChecker(ExhaustivenessMixin):
             else:
                 expected_arg_count = len(stage.arguments) + 1
 
-            if expected_arg_count != len(func_type.param_types):
+            max_args = len(func_type.param_types)
+            min_args = max_args
+            if stage._trait_method_type is None:
+                min_args -= resolve_call_parameter_info(
+                    stage.function,
+                    self.func_param_names,
+                    self._module_param_names,
+                    self.func_default_counts,
+                    self._module_default_counts,
+                    lexical_env=env,
+                    global_env=self.global_env,
+                ).default_count
+            if not min_args <= expected_arg_count <= max_args:
+                wanted = (
+                    f"{max_args}"
+                    if min_args == max_args
+                    else f"{min_args} to {max_args}"
+                )
                 self._error(
-                    f"Pipeline stage expects {len(func_type.param_types)} arguments, got {expected_arg_count}",
+                    f"Pipeline stage expects {wanted} arguments, got {expected_arg_count}",
                     stage.location,
                     ErrorCode.TYPE_WRONG_ARITY,
                 )
@@ -9292,6 +9425,13 @@ class TypeChecker(ExhaustivenessMixin):
                 )
             self._record_builtin_callee_type(stage.function, func_type, subs)
             self._settle_call_argument_types(stage.arguments, subs)
+            stage._piped_promotions = {
+                index: self._promotion_shape(
+                    self._apply_substitutions(func_type.param_types[index], subs),
+                    current_type,
+                )
+                for index in placeholder_positions or {0}
+            }
 
             current_type = (
                 self._apply_substitutions(func_type.return_type, subs)
@@ -9314,7 +9454,7 @@ class TypeChecker(ExhaustivenessMixin):
         old_context = (
             self.current_return_type,
             self._lambda_return_types,
-            self._lambda_propagation_types,
+            self._lambda_propagations,
             self._lambda_capture_env,
             self._loop_depth,
             self._in_async_function,
@@ -9323,7 +9463,7 @@ class TypeChecker(ExhaustivenessMixin):
         )
         self.current_return_type = return_type
         self._lambda_return_types = None
-        self._lambda_propagation_types = None
+        self._lambda_propagations = None
         self._lambda_capture_env = None
         self._loop_depth = 0
         self._in_async_function = is_async
@@ -9335,7 +9475,7 @@ class TypeChecker(ExhaustivenessMixin):
             (
                 self.current_return_type,
                 self._lambda_return_types,
-                self._lambda_propagation_types,
+                self._lambda_propagations,
                 self._lambda_capture_env,
                 self._loop_depth,
                 self._in_async_function,
@@ -9346,12 +9486,12 @@ class TypeChecker(ExhaustivenessMixin):
     def _check_lambda(self, expr: LambdaExpr, env: TypeEnv) -> Type:
         """Infer a lambda's own return/propagation contract in a fresh context."""
         with self._function_context(UnitType()):
-            self._lambda_propagation_types = []
+            self._lambda_propagations = []
             self._lambda_capture_env = env
             function_type = self._check_lambda_body(expr, env)
             return_type = function_type.return_type
             substitutions: dict[str, Type] = {}
-            for propagated in self._lambda_propagation_types:
+            for _expr, propagated in self._lambda_propagations:
                 if isinstance(propagated, OptionType):
                     if not isinstance(return_type, OptionType):
                         self._error(
@@ -9374,10 +9514,12 @@ class TypeChecker(ExhaustivenessMixin):
                             f"{return_type} but '?' propagates {propagated.err_type}",
                             expr.location,
                         )
+            return_type = self._apply_substitutions(return_type, substitutions)
+            for propagate_expr, propagated in self._lambda_propagations:
+                self._record_propagated_type(propagate_expr, propagated, return_type)
+            expr._propagates = bool(self._lambda_propagations)
             return FuncType(
-                function_type.param_types,
-                self._apply_substitutions(return_type, substitutions),
-                function_type.effects,
+                function_type.param_types, return_type, function_type.effects
             )
 
     def _check_lambda_body(self, expr: LambdaExpr, env: TypeEnv) -> FuncType:

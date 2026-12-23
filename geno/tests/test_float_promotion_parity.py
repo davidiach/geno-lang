@@ -190,3 +190,379 @@ def test_float_argument_is_not_rewrapped() -> None:
     )
     assert "total(fs)" in code
     assert "total(_promote_float_shape(ns, ('L', 'F')))" in code
+
+
+SLOTS = [
+    pytest.param(
+        """func main() -> Unit
+    let xs = [1, 3]
+    print([x / 2 for x: Float in [1, 3]])
+    print([x for x: Float in xs])
+    let ys: List[List[Float]] = [[x / 2] for x: Float in xs if x > 0]
+    print(ys)
+end func
+""",
+        "[0.5, 1.5]\n[1.0, 3.0]\n[[0.5], [1.5]]\n",
+        id="comprehension_variable",
+    ),
+    pytest.param(
+        """func main() -> Unit
+    for y: Float in array_from_list([1, 3]) do
+        print(y / 2)
+    end for
+    var a = array_from_list([1, 3])
+    for y: Float in a do
+        let z = y * 2
+        a[1] = 100
+        print(z)
+    end for
+end func
+""",
+        "0.5\n1.5\n2.0\n6.0\n",
+        id="loop_over_an_array",
+    ),
+    pytest.param(
+        """func ident(x: Int) -> Int
+    example 1 -> 1
+    return x
+end func
+@untested("t")
+func ap(f: (Int) -> Float) -> Float
+    return f(3) / 2
+end func
+type H = H(f: (Int) -> Float)
+@untested("t")
+func pick() -> (Int) -> Float
+    return ident
+end func
+func main() -> Unit
+    print(ap(ident))
+    let fs: List[(Int) -> Float] = [ident, ident]
+    print([f(i + 1) for (i, f) in fs.enumerate()])
+    let h = H(ident)
+    let g = h.f
+    print(g(5) / 2)
+    let p = pick()
+    print(p(3) / 2)
+end func
+""",
+        "1.5\n[1.0, 2.0]\n2.5\n1.5\n",
+        id="function_result",
+    ),
+    pytest.param(
+        """type W[T] = W(xs: List[T])
+@untested("t")
+func f(w: W[Float]) -> Float
+    return w.xs[0] / 2
+end func
+func main() -> Unit
+    let w = W([3])
+    print(f(w))
+    let v: W[Float] = w
+    print(v)
+    let vs: List[W[Float]] = [w]
+    print(vs)
+end func
+""",
+        "1.5\nW(xs: [3.0])\n[W(xs: [3.0])]\n",
+        id="user_type",
+    ),
+    pytest.param(
+        """type L[T] = Cons(head: Option[T], tail: L[T]) | Nil
+type Tree[T] = Node(v: Option[T], kids: List[Tree[T]])
+type P[A, B] = P(a: A, b: Option[B])
+type B[T] = B(p: P[Int, T])
+@untested("t")
+func build(n: Int, l: L[Int]) -> L[Int]
+    if n == 0 then
+        return l
+    end if
+    return build(n - 1, Cons(Some(1), l))
+end func
+@untested("t")
+func total(l: L[Float], acc: Float) -> Float
+    return match l with
+        | Cons(Some(h), t) -> total(t, acc + h / 2)
+        | _ -> acc
+    end match
+end func
+func main() -> Unit
+    let a = Cons(Some(3), Cons(Some(1), Nil))
+    print(total(a, 0.0))
+    print(total(build(2000, Nil), 0.0))
+    let t = Node(Some(1), [Node(Some(2), [])])
+    let u: Tree[Float] = t
+    print(u)
+    let b = B(P(1, Some(2)))
+    let c: B[Float] = b
+    print(c)
+end func
+""",
+        "2.0\n1000.0\nNode(v: Some(value: 1.0), kids: [Node(v: Some(value: 2.0), kids: [])])\nB(p: P(a: 1, b: Some(value: 2.0)))\n",
+        id="recursive_user_types",
+    ),
+    pytest.param(
+        """async func a() -> Int
+    return 3
+end func
+@untested("t")
+func wrap(x: Async[Float]) -> Async[Float]
+    return x
+end func
+async func twice(f: (Int) -> Async[Float]) -> Float
+    return await f(1)
+end func
+async func inc(x: Int) -> Int
+    return x + 1
+end func
+func main() -> Unit
+    let y: Async[Float] = a()
+    let z = await y
+    print(z / 2)
+    let z2 = await y
+    print(z2 / 2)
+    print((await wrap(a())) / 2)
+    print(await twice(inc))
+end func
+""",
+        "1.5\n1.5\n1.5\n2.0\n",
+        id="async_result",
+    ),
+    pytest.param(
+        """@untested("t")
+func mk(x: Int) -> Result[Int, Int]
+    return Err(x)
+end func
+@untested("t")
+func f(x: Int) -> Result[Int, Float]
+    let v = mk(x)?
+    return Ok(v)
+end func
+@untested("t")
+func show(r: Result[Int, Float]) -> Unit
+    match r with
+        | Ok(_) -> print("ok")
+        | Err(e) -> print(e)
+    end match
+end func
+func main() -> Unit
+    show(f(3))
+    let g: (Int) -> Result[Int, Float] = fn(x: Int) -> Ok(mk(x)? + 1)
+    show(g(3))
+    let h = fn(x: Int) do
+        let v = mk(x)?
+        if v > 100 then
+            return Err(0.5)
+        end if
+        return Ok(v)
+    end fn
+    show(h(3))
+end func
+""",
+        "3.0\n3.0\n3.0\n",
+        id="propagated_error",
+    ),
+    pytest.param(
+        """trait Tr
+    func sc(self) -> Float
+end trait
+type S = S(n: Int)
+type F = F(n: Float)
+impl Tr for S
+    func sc(self: S) -> Int
+        example S(1) -> 1
+        return self.n
+    end func
+end impl
+impl Tr for F
+    func sc(self: F) -> Float
+        example F(1.0) -> 1.0
+        return self.n
+    end func
+end impl
+@untested("t")
+func half[T: Tr](t: T) -> Float
+    return t.sc() / 2
+end func
+@untested("t")
+func show[T: Tr](t: T) -> String
+    return to_string(t.sc())
+end func
+@untested("t")
+func piped[T: Tr](t: T) -> Float
+    let r = t |> sc(_)
+    return r / 2
+end func
+func main() -> Unit
+    print(half(S(3)))
+    print(show(S(3)))
+    print(S(3).sc())
+    print(piped(S(3)))
+    print(half(F(1.0)))
+end func
+""",
+        "1.5\n3.0\n3\n1.5\n0.5\n",
+        id="impl_result_through_a_bound",
+    ),
+    pytest.param(
+        """@untested("t")
+func show(x: Float) -> String
+    return to_string(x)
+end func
+@untested("t")
+func ident(x: Int) -> Int
+    return x
+end func
+@untested("t")
+func half(x: Float) -> Float
+    return x / 2
+end func
+@untested("t")
+func add(n: Int, x: Float) -> Float
+    return x + n
+end func
+func main() -> Unit
+    print([1, 2].map(show))
+    print(5 |> show(_))
+    print(5 |> ident(_) |> show())
+    let f: (Int) -> String = show
+    print([1].map(f))
+    print([3] |> fold(_, 0.0, fn(acc: Float, x: Int) -> acc + half(x)))
+    print(2 |> add(3, _))
+end func
+""",
+        '["1.0", "2.0"]\n5.0\n5.0\n["1.0"]\n1.5\n5.0\n',
+        id="callback_and_pipeline",
+    ),
+    pytest.param(
+        """type W[T] = W(x: List[T])
+func main() -> Unit
+    let f: (Int) -> List[Float] = fn(x: Int) -> [x]
+    print(f(1))
+    let g: (Int) -> W[Float] = fn(x: Int) -> W([x])
+    print(g(3).x[0] / 2)
+    print([1].map(fn(x: Float) -> to_string(x)))
+    let w = W([3])
+    let k: (Int) -> W[Float] = fn(_n: Int) -> w
+    print(k(3).x[0] / 2)
+end func
+""",
+        '[1.0]\n1.5\n["1.0"]\n1.5\n',
+        id="lambda_result",
+    ),
+    pytest.param(
+        """type W[T] = W(x: List[T])
+type R = R(w: W[Float], o: Option[W[Float]])
+@untested("t")
+func mkr(w: W[Int]) -> R
+    return R(w: w, o: Some(w))
+end func
+@untested("t")
+func ret(w: W[Int]) -> Option[W[Float]]
+    return Some(w)
+end func
+func main() -> Unit
+    let w = W([3])
+    let r = mkr(w)
+    print(r.w.x[0] / 2)
+    print(r.o.unwrap_or(W([0.0])).x[0] / 2)
+    print(ret(w).unwrap_or(W([0.0])).x[0] / 2)
+    let one = W([1])
+    let m: Map[String, W[Float]] = {"a": one}
+    print(m)
+    let t: (W[Float], Int) = (one, 2)
+    print(t)
+    let r2 = r with (w: w)
+    print(r2.w.x[0] / 2)
+end func
+""",
+        '1.5\n1.5\n1.5\n{"a": W(x: [1.0])}\n(W(x: [1.0]), 2)\n1.5\n',
+        id="user_type_in_fields_and_literals",
+    ),
+    pytest.param(
+        """type R = R(w: Float, n: Int)
+@untested("t")
+func f(p: (Float, Int)) -> Unit
+    print(p)
+end func
+func main() -> Unit
+    let one = 1
+    let three = 3
+    let r = R(2.0, 2) with (w: one)
+    print(r)
+    print((r with (w: three)).w / 2)
+    let t: (Float, Int) = (one, 2)
+    print(t)
+    f((one, 2))
+    let u = (one, 2)
+    f(u)
+end func
+""",
+        "R(w: 1.0, n: 2)\n1.5\n(1.0, 2)\n(1.0, 2)\n(1.0, 2)\n",
+        id="with_update_and_tuple",
+    ),
+    pytest.param(
+        """@untested("t")
+func f(xs: List[Float]) -> Unit
+    print(xs)
+end func
+type G = G(xs: List[Float], o: Option[Float])
+func main() -> Unit
+    let ns = [1, 2]
+    f([n for n in ns])
+    let g = G([n for n in ns if n < 2], Some(ns[0]))
+    print(g.xs)
+    print(g.o.unwrap_or(0.5))
+end func
+""",
+        "[1.0, 2.0]\n[1.0]\n1.0\n",
+        id="comprehension_argument_and_constructor",
+    ),
+    pytest.param(
+        """func main() -> Unit
+    print(clamp(value: 1, min: 0.5, max: 3))
+    print(clamp(value: 3, min: 0.5, max: 9) / 2)
+    print(clamp(value: 2, min: 1, max: 3))
+    print(clamp(value: 0.5, min: 1, max: 3))
+    print(clamp(value: 7, min: 1.5, max: 3))
+end func
+""",
+        "1.0\n1.5\n2\n1.0\n3.0\n",
+        id="clamp",
+    ),
+]
+
+
+@pytest.mark.parametrize(("source", "expected"), SLOTS)
+def test_int_is_widened_wherever_the_type_says_float(
+    source: str, expected: str
+) -> None:
+    """A division shows the value: an unwidened Int divides as an Int."""
+    outputs = {
+        "interpreter": _interpreter_output(source),
+        "python": _compiled_python_output(source),
+    }
+    if HAS_NODE:
+        outputs["javascript"] = _compiled_js_output(source)
+    assert outputs == dict.fromkeys(outputs, expected)
+
+
+def test_promotion_shape_of_recursive_user_type() -> None:
+    from geno.types import UserType
+
+    def tree(argument):
+        return UserType("Tree", (argument,))
+
+    def variants(type_):
+        (argument,) = type_.type_args
+        return {
+            "Node": [("v", OptionType(argument)), ("kids", ListType(type_))],
+            "Leaf": [],
+        }
+
+    fields = (("v", ("O", "F")), ("kids", ("L", ("@", 0))))
+    assert promotion_shape(tree(FloatType()), tree(IntType()), variants) == (
+        "U",
+        {"Node": fields},
+    )
+    assert promotion_shape(tree(IntType()), tree(IntType()), variants) is None

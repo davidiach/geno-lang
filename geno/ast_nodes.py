@@ -272,6 +272,11 @@ class Identifier(Expression):
     # whose implementation the call runs. Two traits of a module may declare
     # methods of one name.
     _trait: str | None = field(default=None, init=False, repr=False, compare=False)
+    # How the result of a trait method called through a bound is widened: the
+    # impl it runs can return an ``Int`` for the trait's ``Float`` (#137).
+    _trait_result_promotion: Any = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_identifier(self)
@@ -487,6 +492,13 @@ class PipelineStage:
     function: Expression
     arguments: list[Expression]  # May contain PlaceholderExpr
     location: SourceLocation
+    # How the piped value is widened for each parameter that takes it, by the
+    # parameter's index, as ``Expression._float_promotion`` is for an argument.
+    _piped_promotions: dict[int, Any] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    # The type of the trait method the stage calls, for its receiver's type.
+    _trait_method_type: Any = field(default=None, init=False, repr=False, compare=False)
 
 
 @dataclass
@@ -518,6 +530,8 @@ class LambdaExpr(Expression):
     _expected_return_type: Any = field(
         default=None, init=False, repr=False, compare=False
     )
+    # Set by the typechecker when a `?` in the body can return from the lambda.
+    _propagates: bool = field(default=False, init=False, repr=False, compare=False)
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_lambda(self)
@@ -603,6 +617,10 @@ class PropagateExpr(Expression):
     """
 
     operand: Expression
+    # How an ``Err`` this returns early is widened for the return type.
+    _propagated_promotion: Any = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_propagate_expr(self)
