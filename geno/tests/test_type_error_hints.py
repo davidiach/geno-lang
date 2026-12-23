@@ -417,6 +417,9 @@ def test_a_wrong_pattern_still_declares_its_names(
         "print(array_new(2, nope(1))[0].foo)",
         "print(map(nope(1), fn(n) -> n.foo))",
         "print(map(xs, fn(n) -> nope(n)))",
+        "print(json_encode(nope(1)))",
+        "print([nope(1)] |> json_encode)",
+        "print(json_encode_pretty((1, nope(1)), 2))",
     ],
 )
 def test_an_undefined_name_is_the_only_error(statement: str) -> None:

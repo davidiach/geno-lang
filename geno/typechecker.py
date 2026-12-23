@@ -7131,6 +7131,8 @@ class TypeChecker(ExhaustivenessMixin):
                 target = getattr(value, "_resolved_type", None)
                 if not isinstance(target, Type):
                     continue
+                if self.errors and self._contains_any(target):
+                    continue  # an error in the value is already reported
             try:
                 call._json_codec = build_codec(
                     target, codec_defs, encoding=name != "json_decode"
