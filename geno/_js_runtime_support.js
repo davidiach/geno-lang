@@ -4232,6 +4232,14 @@ function _nodeHttpBridgeMain() {
                 req.destroy(new Error(fnName + ": request timed out"));
             });
             req.on("error", reject);
+            let interim = 0;
+            req.on("information", () => {
+                interim += 1;
+                if (interim > 100) {
+                    reject(new Error(fnName + ": too many interim responses"));
+                    req.destroy();
+                }
+            });
             req.on("upgrade", (response, socket) => {
                 socket.destroy();
                 resolve(response);

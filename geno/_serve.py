@@ -948,6 +948,7 @@ def _open_validated_http_request(
     """
     import http.client
     import ssl
+    import time
     from urllib.parse import urljoin
     from urllib.request import (
         HTTPHandler,
@@ -963,7 +964,28 @@ def _open_validated_http_request(
             return min(current, bound)
         return bound
 
+    class _FinalResponse(http.client.HTTPResponse):
+        """Skips interim (1xx) responses; ``http.client`` skips only 100."""
+
+        def __init__(self, sock: Any, *args: Any, **kwargs: Any) -> None:
+            super().__init__(sock, *args, **kwargs)
+            self._interim_seconds = sock.gettimeout()
+
+        def _read_status(self) -> Any:
+            started = time.monotonic()
+            for _ in range(101):
+                status_line = cast(Any, super())._read_status()
+                if status_line[1] == 101 or status_line[1] >= 200:
+                    return status_line
+                http.client.parse_headers(self.fp)
+                # The socket timeout restarts with every read.
+                if time.monotonic() - started > self._interim_seconds:
+                    raise TimeoutError("timed out")
+            raise RuntimeError(f"{fn_name}: too many interim responses")
+
     class _ExactRequest:
+        response_class: Any = _FinalResponse
+
         def __init__(self, *args: Any, header_pairs: Any, **kwargs: Any) -> None:
             super().__init__(*args, **kwargs)
             self._header_pairs = header_pairs

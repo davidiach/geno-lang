@@ -7,7 +7,7 @@ import socket
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
 from typing import Any, cast
@@ -985,9 +985,20 @@ class TestCompiledHttpListenHardening:
             occupied.close()
 
 
+_EARLY_HINTS = b"HTTP/1.1 103 Early Hints\r\nLocation: /ssh\r\n\r\n"
+_FINAL = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfinal"
+
 # Raw responses of ``_raw_http_server`` by path; every other path echoes the
 # request line, its headers in name order and its body.
 _RAW_RESPONSES = {
+    b"/103": _EARLY_HINTS + _FINAL,
+    b"/1xx": b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 102 Processing\r\n\r\n" + _FINAL,
+    b"/103-to-103": _EARLY_HINTS
+    + b"HTTP/1.1 302 Found\r\nLocation: /103\r\nContent-Length: 0\r\n\r\n",
+    b"/103-only": _EARLY_HINTS,
+    b"/100-interim": _EARLY_HINTS * 100 + _FINAL,
+    b"/101-interim": _EARLY_HINTS * 101 + _FINAL,
+    b"/101-continue": b"HTTP/1.1 100 Continue\r\n\r\n" * 101 + _FINAL,
     b"/ssh": b"SSH-2.0-x\r\n",
     b"/chunk": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab",
     b"/short": b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npart",
@@ -1080,6 +1091,20 @@ _HTTP_CLIENT_CASES = [
     ('http_fetch("{base}/close")', "OK until close"),
     ('http_fetch("{base}/bom")', "OK \ufeffhi"),
     (_http_request_call("GET", "/upgrade"), "OK 101 "),
+    # Interim responses.
+    ('http_fetch("{base}/103")', "OK final"),
+    ('http_post("{base}/103", "b")', "OK final"),
+    (_http_request_call("GET", "/103"), "OK 200 final"),
+    (_http_request_call("GET", "/1xx"), "OK 200 final"),
+    (_http_request_call("GET", "/103-to-103"), "OK 200 final"),
+    (
+        _http_request_call("GET", "/103-only"),
+        "ERR http_request: invalid HTTP response: "
+        "Remote end closed connection without response",
+    ),
+    (_http_request_call("GET", "/100-interim"), "OK 200 final"),
+    ('http_fetch("{base}/101-interim")', "ERR http_fetch: too many interim responses"),
+    ('http_fetch("{base}/101-continue")', "ERR http_fetch: too many interim responses"),
     # Redirects.
     (
         'http_fetch("{base}/to-file")',
@@ -1226,6 +1251,34 @@ def test_http_client_results_agree_on_every_backend(tmp_path, lane):
         actual = ["ERR" if line.startswith("ERR ") else line for line in actual]
         expected = ["ERR" if line.startswith("ERR ") else line for line in expected]
     assert actual == expected
+
+
+@pytest.mark.parametrize("lane", ["interpreter", "compiled"])
+def test_interim_responses_do_not_extend_the_timeout(monkeypatch, lane):
+    from geno import _runtime_support, _serve
+
+    monkeypatch.setenv("GENO_HTTP_ALLOW_PRIVATE", "1")
+
+    def drip() -> None:
+        connection, _ = server.accept()
+        with connection, suppress(OSError):
+            connection.recv(65536)
+            while True:
+                connection.sendall(_EARLY_HINTS)
+                time.sleep(0.05)
+
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        Thread(target=drip, daemon=True).start()
+        request = _serve._http_client_request(
+            "GET", f"http://127.0.0.1:{server.getsockname()[1]}/", [], None, "f"
+        )
+        with pytest.raises(TimeoutError, match="timed out"):
+            if lane == "interpreter":
+                _serve._open_validated_http_request(
+                    request, "f", allow_private_networks=True, timeout=lambda: 0.3
+                )
+            else:
+                _runtime_support._open_http_url(request, timeout=0.3, fn_name="f")
 
 
 _SERVE_PROGRAM = """
