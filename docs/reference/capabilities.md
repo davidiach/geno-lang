@@ -261,7 +261,11 @@ below, but those checks do not sandbox the artifact. See
 - `http` requests allow only `http` and `https` and reject loopback,
   link-local, private, multicast, reserved, and unspecified targets by
   default. Redirect targets are checked with the same policy. Set
-  `GENO_HTTP_ALLOW_PRIVATE=1` only for trusted local development.
+  `GENO_HTTP_ALLOW_PRIVATE=1` only for trusted local development. Node's own
+  parser is stricter than the Python lanes about some odd responses: it also
+  returns `Err` for a repeated `Content-Length` with one value, for
+  `Content-Length` together with `Transfer-Encoding`, and for a header value
+  folded over several lines, which the Python lanes join into one line.
 - `process` callbacks require absolute executable paths by default and run
   with a minimal environment unless `env` is also granted. Set
   `GENO_PROCESS_EXECUTABLES` to an `os.pathsep`-separated executable allowlist

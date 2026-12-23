@@ -1014,6 +1014,19 @@ _RAW_RESPONSES = {
     b"/to-utf8": b"HTTP/1.1 302 Found\r\nLocation: /echo/\xc3\xa9\r\n\r\n",
     b"/303": b"HTTP/1.1 303 See Other\r\nLocation: /echo\r\n\r\n",
     b"/307": b"HTTP/1.1 307 Moved\r\nLocation: /echo\r\n\r\n",
+    b"/to-blank": b"HTTP/1.1 302 Found\r\nLocation: /echo \t\r\n\r\n",
+    b"/length-negative": b"HTTP/1.1 200 OK\r\nContent-Length: -5\r\n\r\nabc",
+    b"/length-text": b"HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\nabc",
+    b"/length-underscore": b"HTTP/1.1 200 OK\r\nContent-Length: 0_3\r\n\r\nabc",
+    b"/length-twice": b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 3"
+    b"\r\n\r\nabc",
+    b"/length-blank": b"HTTP/1.1 200 OK\r\nContent-Length: 3 \r\n\r\nabc",
+    b"/chunked-blank": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked \r\n"
+    b"\r\n3\r\nabc\r\n0\r\n\r\n",
+    b"/blank-value": b"HTTP/1.1 200 OK\r\nX-A: a b \t\r\nX-B:\r\n"
+    b"Content-Length: 0\r\n\r\n",
+    b"/folded-value": b"HTTP/1.1 200 OK\r\nX-A: a \r\n  b\r\n\tc\r\n"
+    b"Content-Length: 0\r\n\r\n",
 }
 
 
@@ -1028,7 +1041,7 @@ def _raw_http_server():
         shown = [
             line
             for line in lines
-            if line.lower().startswith((b"content-", b"host: x", b"x-"))
+            if line.lower().startswith((b"content-", b"cookie", b"host: x", b"x-"))
         ]
         shown.sort(key=lambda line: line.split(b":")[0].lower())
         echo = b" | ".join([request_line[:-9], *shown, body])
@@ -1071,6 +1084,7 @@ def _http_request_call(method: str, path: str, headers: str = "[]", body: str = 
     )
 
 
+_BAD_LENGTH = "ERR http_fetch: invalid HTTP response: bad Content-Length header"
 _TWICE = '[("X-A", "1"), ("Content-Type", "t"), ("X-A", "2")]'
 
 # (call, the line every backend prints); an "ERR" line's text is the Python
@@ -1090,6 +1104,12 @@ _HTTP_CLIENT_CASES = [
         _http_request_call("GET", "/short"),
         "ERR http_request: incomplete response body",
     ),
+    ('http_fetch("{base}/length-negative")', _BAD_LENGTH),
+    ('http_fetch("{base}/length-text")', _BAD_LENGTH),
+    ('http_fetch("{base}/length-underscore")', _BAD_LENGTH),
+    ('http_fetch("{base}/length-twice")', _BAD_LENGTH),
+    ('http_fetch("{base}/length-blank")', "OK abc"),
+    ('http_fetch("{base}/chunked-blank")', "OK abc"),
     ('http_fetch("{base}/close")', "OK until close"),
     ('http_fetch("{base}/bom")', "OK \ufeffhi"),
     (_http_request_call("GET", "/upgrade"), "OK 101 "),
@@ -1114,6 +1134,7 @@ _HTTP_CLIENT_CASES = [
     ),
     ('http_fetch("{base}/no-location")', "OK body"),
     ('http_fetch("{base}/to-utf8")', "OK GET /echo/%C3%A9 | "),
+    ('http_fetch("{base}/to-blank")', "OK GET /echo | "),
     (
         _http_request_call("POST", "/303", _TWICE, "b"),
         "OK 200 GET /echo | X-A: 1 | X-A: 2 | ",
@@ -1127,6 +1148,8 @@ _HTTP_CLIENT_CASES = [
     ('http_fetch("{base}/a\\rb#c")', "OK GET /ab | "),
     ('http_fetch("{base}/a/../b/./%2e%2E/c/..")', "OK GET / | "),
     ('http_fetch("{base}?q=%41")', "OK GET /?q=%41 | "),
+    ('http_fetch("{base}/a?#b")', "OK GET /a? | "),
+    ('http_fetch("{base}/a#b?")', "OK GET /a | "),
     (
         'http_fetch("http://127.0.0.1:{wrapped}/")',
         "ERR http_fetch: invalid port in URL",
@@ -1148,6 +1171,14 @@ _HTTP_CLIENT_CASES = [
     (
         _http_request_call("patch", "/e", '[("Host", "x.test")]', "é"),
         "OK 200 PATCH /e | Content-Length: 2 | Host: x.test | é",
+    ),
+    (
+        _http_request_call("GET", "/e", '[("Cookie", "a=b"), ("Cookie", "c=d")]'),
+        "OK 200 GET /e | Cookie: a=b | Cookie: c=d | ",
+    ),
+    (
+        _http_request_call("GET", "/e", '[("Host", "x.a"), ("host", "x.b")]'),
+        "OK 200 GET /e | Host: x.a | host: x.b | ",
     ),
     # Header values are Latin-1, whatever the body: these two characters are
     # the UTF-8 bytes of the echoed "é".
@@ -1211,20 +1242,15 @@ def _run_http_client_lane(lane: str, directory) -> list[str]:
     return output.splitlines()
 
 
-@pytest.mark.parametrize(
-    "lane",
-    [
-        "isolated",
-        "unsafe",
-        "python",
-        pytest.param(
-            "node",
-            marks=pytest.mark.skipif(
-                shutil.which("node") is None, reason="Node.js not available"
-            ),
-        ),
-    ],
+_NODE_LANE = pytest.param(
+    "node",
+    marks=pytest.mark.skipif(
+        shutil.which("node") is None, reason="Node.js not available"
+    ),
 )
+
+
+@pytest.mark.parametrize("lane", ["isolated", "unsafe", "python", _NODE_LANE])
 def test_http_client_results_agree_on_every_backend(tmp_path, lane):
     with _raw_http_server() as port:
         lines = []
@@ -1253,6 +1279,27 @@ def test_http_client_results_agree_on_every_backend(tmp_path, lane):
         actual = ["ERR" if line.startswith("ERR ") else line for line in actual]
         expected = ["ERR" if line.startswith("ERR ") else line for line in expected]
     assert actual == expected
+
+
+@pytest.mark.parametrize("lane", ["isolated", "unsafe", "python", _NODE_LANE])
+def test_response_header_values_have_no_surrounding_blanks(tmp_path, lane):
+    with _raw_http_server() as port:
+        calls = "".join(
+            f"""    match {_http_request_call("GET", path)} with
+        | Ok(response) -> print(response.headers)
+        | Err(error) -> print("ERR")
+    end match
+""".replace("{base}", f"http://127.0.0.1:{port}")
+            for path in ("/blank-value", "/folded-value")
+        )
+        source = f"func main() -> Unit\n{calls}end func\n"
+        (tmp_path / "c.geno").write_text(source, encoding="utf-8")
+        blank, folded = _run_http_client_lane(lane, tmp_path)
+    assert blank == '[("X-A", "a b"), ("X-B", ""), ("Content-Length", "0")]'
+    # Node's parser refuses a folded value.
+    assert folded == (
+        "ERR" if lane == "node" else '[("X-A", "a b c"), ("Content-Length", "0")]'
+    )
 
 
 @pytest.mark.parametrize("lane", ["interpreter", "compiled"])

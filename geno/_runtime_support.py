@@ -8401,6 +8401,25 @@ def _open_http_url(request, *, timeout: int, fn_name: str):
                     raise _socket.timeout("timed out")  # noqa: UP041
             raise RuntimeError(f"{fn_name}: too many interim responses")
 
+        def begin(self) -> None:
+            super().begin()
+            # http.client keeps the line breaks and trailing blanks of a value,
+            # and reads past a Content-Length it cannot parse.
+            fields = [
+                (name, _re.sub(r"[ \t]*\r?\n[ \t]*", " ", value).strip(" \t"))
+                for name, value in self.headers.items()
+            ]
+            lengths = {v for name, v in fields if name.lower() == "content-length"}
+            if len(lengths) > 1 or not all(_re.fullmatch("[0-9]+", v) for v in lengths):
+                raise _http_client.HTTPException("bad Content-Length header")
+            for name, _ in fields:
+                del self.headers[name]
+            for name, value in fields:
+                self.headers.add_header(name, value)
+            if self.headers.get("transfer-encoding", "").lower() == "chunked":
+                # Not recognized by http.client when a blank follows it.
+                self.chunked, self.chunk_left = True, None
+
     class _ExactRequest:
         response_class: Any = _FinalResponse
 

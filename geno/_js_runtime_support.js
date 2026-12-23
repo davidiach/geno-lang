@@ -4196,21 +4196,19 @@ function _nodeHttpBridgeMain() {
         return {parsed, hostname, addresses};
     }
 
-    function requestHeaders(entries) {
-        const grouped = new Map();
-        for (const entry of entries || []) {
-            if (!Array.isArray(entry) || entry.length < 2) continue;
-            const name = String(entry[0]);
-            const value = String(entry[1]);
-            const normalized = name.toLowerCase();
-            if (!grouped.has(normalized)) {
-                grouped.set(normalized, {name, values: []});
-            }
-            grouped.get(normalized).values.push(value);
-        }
-        const headers = Object.create(null);
-        for (const {name, values} of grouped.values()) {
-            headers[name] = values.length === 1 ? values[0] : values;
+    // The header lines of a request, as Node's flat [name, value, ...] list. It
+    // sends them as they are, where an object would join two Cookie values and
+    // refuse a second Host; in return it adds neither Host nor Content-Length.
+    function requestHeaders(entries, host, body) {
+        const names = entries.map(([name]) => name.toLowerCase());
+        const headers = names.includes("host") ? [] : ["Host", host];
+        headers.push(...entries.flat());
+        if (
+            body !== null
+            && !names.includes("content-length")
+            && !names.includes("transfer-encoding")
+        ) {
+            headers.push("Content-Length", String(Buffer.byteLength(body)));
         }
         return headers;
     }
@@ -4229,23 +4227,15 @@ function _nodeHttpBridgeMain() {
         const validated = await validatedAddresses(target, fnName);
         const {parsed, hostname, addresses} = validated;
         const transport = parsed.protocol === "https:" ? https : http;
-        const outgoingHeaders = requestHeaders(headers);
-        const headerNames = Object.keys(outgoingHeaders).map(name => name.toLowerCase());
-        if (
-            body !== null
-            && body !== undefined
-            && !headerNames.includes("content-length")
-            && !headerNames.includes("transfer-encoding")
-        ) {
-            outgoingHeaders["Content-Length"] = Buffer.byteLength(String(body));
-        }
+        // `search` is empty for a URL that ends in "?", which is still sent.
+        const query = parsed.search || (/^[^#]*\?(#|$)/.test(parsed.href) ? "?" : "");
         const options = {
             protocol: parsed.protocol,
             hostname,
             port: parsed.port || undefined,
-            path: parsed.pathname + parsed.search,
+            path: parsed.pathname + query,
             method,
-            headers: outgoingHeaders,
+            headers: requestHeaders(headers, parsed.host, body),
             lookup: pinnedLookup(addresses),
             agent: false,
         };
