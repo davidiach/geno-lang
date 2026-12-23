@@ -30,6 +30,8 @@ from .capabilities import (
 )
 from .cli._util import (
     _check_python_version,
+    end_without_stdout,
+    is_lost_output,
 )
 from .cli._util import (
     _emit_unsupported_python_error as _emit_unsupported_python_error,
@@ -922,21 +924,20 @@ def main(argv: list[str] | None = None) -> int | None:
     """
     parser = build_parser()
     argv = sys.argv[1:] if argv is None else argv
-    args, extra = parser.parse_known_args(argv)
-    if args.command == "run":
-        extra = _program_args(argv, args.file, extra)
     try:
         try:
+            args, extra = parser.parse_known_args(argv)
+            if args.command == "run":
+                extra = _program_args(argv, args.file, extra)
             status = dispatch_args(parser, args, extra)
         finally:
             # Flush inside the guard, on sys.exit() too: buffered output whose
             # reader left would otherwise fail again at interpreter exit.
             _flush_stdout()
-    except BrokenPipeError:
-        # The reader of stdout went away (`geno run app | head`). Nothing more
-        # can reach it, so end without a traceback, as other Unix tools do.
-        _discard_stdout()
-        return 1
+    except OSError as exc:
+        if not is_lost_output(exc):
+            raise
+        return end_without_stdout(exc)
     except KeyboardInterrupt:
         # The commands have stopped their workers and servers on the way here.
         return end_by_interrupt()
@@ -962,21 +963,6 @@ def _flush_stdout() -> None:
     if stream is None or getattr(stream, "closed", False):
         return
     stream.flush()
-
-
-def _discard_stdout() -> None:
-    """Point stdout at the null device so Python's exit-time flush cannot fail."""
-    try:
-        devnull = os.open(os.devnull, os.O_WRONLY)
-    except OSError:
-        return
-    try:
-        os.dup2(devnull, sys.stdout.fileno())
-    except (AttributeError, OSError, ValueError):
-        # stdout is closed, replaced or not backed by a file descriptor.
-        pass
-    finally:
-        os.close(devnull)
 
 
 if __name__ == "__main__":

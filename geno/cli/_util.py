@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import sys
 from pathlib import Path
@@ -154,6 +155,43 @@ def write_text_output(
     except OSError as exc:
         print(f"Error: cannot write output file {path}: {exc}", file=sys.stderr)
         sys.exit(1)
+
+
+def _discard_stdout() -> None:
+    """Point stdout at the null device so Python's exit-time flush cannot fail."""
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+    except OSError:
+        return
+    try:
+        os.dup2(devnull, sys.stdout.fileno())
+    except (AttributeError, OSError, ValueError):
+        # stdout is closed, replaced or not backed by a file descriptor.
+        pass
+    finally:
+        os.close(devnull)
+
+
+def is_lost_output(error: OSError) -> bool:
+    """True for a reader that went away, a full device or an exceeded quota."""
+    return isinstance(error, BrokenPipeError) or error.errno in (
+        errno.ENOSPC,
+        errno.EDQUOT,
+        errno.EFBIG,
+    )
+
+
+def end_without_stdout(error: OSError) -> int:
+    """Say why stdout takes no more output, and return the exit status.
+
+    When its reader went away (`geno run app | head`) there is nothing to say:
+    the command ends quietly, as other Unix tools do.
+    """
+    _discard_stdout()
+    if not isinstance(error, BrokenPipeError):
+        reason = error.strerror or error
+        print(f"Error: cannot write output: {reason}", file=sys.stderr)
+    return 1
 
 
 HOST_TRACEBACK_ENV = "GENO_TRACEBACK"

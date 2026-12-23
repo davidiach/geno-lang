@@ -1449,6 +1449,45 @@ class TestClosedStdoutPipe:
         assert proc.returncode == 1
 
 
+@pytest.mark.skipif(not os.path.exists("/dev/full"), reason="needs /dev/full")
+class TestFullStdoutDevice:
+    """Output that cannot be written ends the CLI with one line and status 1."""
+
+    _SOURCE = 'func main() -> Unit\n    print("hello")\nend func\n'
+
+    @pytest.mark.parametrize("buffered", [True, False], ids=["buffered", "unbuffered"])
+    @pytest.mark.parametrize(
+        "command",
+        [
+            ["run"],
+            ["run", "--unsafe"],
+            ["run", "--json", "--cap", "print"],
+            ["check"],
+            ["test"],
+        ],
+        ids=lambda command: "-".join(command[:2]).replace("---", "-"),
+    )
+    def test_a_full_device_is_reported_once(self, tmp_path, command, buffered):
+        app = tmp_path / "app.geno"
+        app.write_text(self._SOURCE)
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"}
+        if not buffered:
+            env["PYTHONUNBUFFERED"] = "1"
+        with open("/dev/full", "wb") as full:
+            result = subprocess.run(
+                [sys.executable, "-m", "geno", *command, str(app)],
+                stdout=full,
+                stderr=subprocess.PIPE,
+                env=env,
+                timeout=GENERATED_PROGRAM_TIMEOUT,
+                check=False,
+            )
+        assert result.stderr == (
+            b"Error: cannot write output: No space left on device\n"
+        )
+        assert result.returncode == 1
+
+
 class TestGenoCheck:
     """Test the 'geno check' command."""
 

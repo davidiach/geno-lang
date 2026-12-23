@@ -56,6 +56,7 @@ from ._util import (
     _format_source_snippet,
     _print_error,
     _print_runtime_error,
+    end_without_stdout,
     format_unreadable_source,
     host_traceback_requested,
     report_deep_nesting_error,
@@ -87,10 +88,11 @@ def _write_program_output(text: str) -> None:
     try:
         sys.stdout.write(text)
         sys.stdout.flush()
-    except BrokenPipeError:
-        # The reader left (`geno run app | head`), which is not an error of the
-        # program's: end the command as `main` in __main__.py does.
-        sys.exit(1)
+    except OSError as exc:
+        # The reader left (`geno run app | head`) or the device is full, which
+        # is not an error of the program's: end the command as `main` in
+        # __main__.py does.
+        sys.exit(end_without_stdout(exc))
 
 
 def _select_run_mode(*, unsafe: bool, json_output: bool) -> RunMode:
