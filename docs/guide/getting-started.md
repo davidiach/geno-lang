@@ -56,7 +56,9 @@ and repeat the last three commands. See [Common Pitfalls](../reference/common-pi
 for the named-argument and example rules.
 
 `geno run` invokes `main` in the entry module. The manifest's `entrypoint`
-selects a module. Selecting another function such as `cli_main` is tracked in
+selects a module. Without it, the entry module is the only module of the
+project that defines `main`, or `Main` when several do. Every command uses the
+same rule. Selecting another function such as `cli_main` is tracked in
 [#80](https://github.com/davidiach/geno-lang/issues/80). A returned `String` is
 displayed and exits 0. A returned `Int` sets the exit status modulo 256.
 

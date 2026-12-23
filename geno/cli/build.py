@@ -93,7 +93,7 @@ def build_app(
                 source_map=source_map,
             )
             if output is None:
-                output = (pg.entrypoint or pg.files[0].module_name) + ".html"
+                output = (dg.entry_module or pg.files[0].module_name) + ".html"
 
             write_text_output(output, html, create_parents=True)
             print(f"Built to {output}")
@@ -233,8 +233,8 @@ def bundle_project(config_path: str, output: str | None = None):
 
         with _package_locks_for(config_file):
             project = ProjectGraph.discover(config_file, manifest_path=config_file)
-            entrypoint = project.entrypoint or "Main"
             graph = DependencyGraph.resolve(project)
+            entrypoint = graph.entry_module or "Main"
             if entrypoint not in graph.file_map:
                 raise ValueError(
                     f"Entrypoint module '{entrypoint}' not found in project files"

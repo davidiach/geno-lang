@@ -26,6 +26,7 @@ from . import ast_nodes as _ast_nodes
 from . import tokens as _tokens
 from . import types as _types
 from .ast_nodes import ImportStatement, Program
+from .entrypoint import find_entrypoint_main
 from .lexer import Lexer
 from .module_resolver import _STD_DIR
 from .parser import Parser
@@ -428,6 +429,29 @@ class DependencyGraph:
     # Topologically sorted module names (dependencies first)
     sorted_modules: List[str] = field(default_factory=list)
 
+    @property
+    def entry_module(self) -> str | None:
+        """The module whose ``main`` every command runs, bundles or compiles.
+
+        The manifest's ``entrypoint``; else the only module of the project
+        itself that defines ``main``; else ``Main``. None when the project has
+        none of them."""
+        if self.project.entrypoint:
+            return self.project.entrypoint
+        own_modules = [
+            name
+            for name, resolved_file in self.file_map.items()
+            if _is_application_file(resolved_file)
+        ]
+        with_main = [
+            name
+            for name in own_modules
+            if find_entrypoint_main(self.parsed[name]) is not None
+        ]
+        if len(with_main) == 1:
+            return with_main[0]
+        return "Main" if "Main" in own_modules else None
+
     @classmethod
     def resolve(
         cls,
@@ -504,6 +528,14 @@ class DependencyGraph:
         return graph
 
 
+def _is_application_file(resolved_file: ResolvedFile) -> bool:
+    """Whether the file belongs to neither a package nor the standard library."""
+    return (
+        not resolved_file.is_dependency
+        and resolved_file.path.parent.resolve() != STDLIB_DIR
+    )
+
+
 def _dependency_package_module_maps(
     project: ProjectGraph, in_memory_modules: Iterable[str] = ()
 ) -> Dict[str, Dict[str, str]]:
@@ -525,8 +557,7 @@ def _dependency_package_module_maps(
         (
             resolved_file.module_name
             for resolved_file in project.files
-            if not resolved_file.is_dependency
-            and resolved_file.path.parent.resolve() != STDLIB_DIR
+            if _is_application_file(resolved_file)
         ),
     )
     entries = [

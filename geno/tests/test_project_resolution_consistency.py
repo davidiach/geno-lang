@@ -2174,3 +2174,57 @@ class TestPrivateModuleNames:
         declarations = output.with_suffix(".d.mts").read_text(encoding="utf-8")
         assert "second(x: string): Deep_Token;" in declarations
         assert "GenoDep" not in declarations
+
+
+@pytest.mark.parametrize(
+    ("mains", "entry"),
+    [
+        ((), "Main"),
+        (("App",), "App"),
+        (("App", "Main", "Zed"), "Main"),
+        (("App", "Zed"), None),
+    ],
+)
+def test_every_command_agrees_on_the_entry_module(tmp_path, capsys, mains, entry):
+    """Without `entrypoint`: the only module with `main`, else Main."""
+    from geno.cli.build import bundle_project
+
+    helper = (
+        "export func {0}_helper(x: Int) -> Int\n"
+        "    example 1 -> 1\n    return x\nend func\n"
+    )
+    main = 'func main() -> Unit\n    print("{0}")\nend func\n'
+    (tmp_path / "geno.toml").write_text('name = "x"\n', encoding="utf-8")
+    for name in ("App", "ZTest", *mains, *(["Main"] if entry == "Main" else [])):
+        source = main if name in mains or name == "Main" else helper
+        (tmp_path / f"{name}.geno").write_text(
+            source.format(name if source is main else name.lower()), encoding="utf-8"
+        )
+
+    graph = resolve_project_context(tmp_path).dependency_graph
+    TypeChecker().check_project_graph(graph)
+    outputs = {
+        run_path(str(tmp_path), RunConfig(capabilities={"print"})).output,
+        *(
+            _run_cli("run", *flags, str(tmp_path)).stdout
+            for flags in ([], ["--unsafe"])
+        ),
+        run_python_code(
+            Compiler().compile_project(graph),
+            python_executable=sys.executable,
+            args=["--cap", "print"],
+        ).stdout,
+        run_node_code(
+            JSCompiler().compile_project(graph), args=["--cap", "print"]
+        ).stdout,
+    }
+    if entry is not None:
+        assert outputs == {f"{entry}\n"}
+        bundle_project(str(tmp_path / "geno.toml"))
+        assert json.loads(capsys.readouterr().out)["entrypoint"] == entry
+    else:
+        # Nothing selects one: the last module runs, and a bundle needs one.
+        assert len(outputs) == 1
+        with pytest.raises(SystemExit):
+            bundle_project(str(tmp_path / "geno.toml"))
+        assert "Entrypoint module 'Main' not found" in capsys.readouterr().err

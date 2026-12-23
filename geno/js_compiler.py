@@ -1450,7 +1450,7 @@ class JSCompiler(BaseCompiler):
         self._mappings = []
         self._deferred_mappings = []
 
-        entrypoint = dep_graph.project.entrypoint or dep_graph.sorted_modules[-1]
+        entrypoint = dep_graph.entry_module or dep_graph.sorted_modules[-1]
         ep_program = dep_graph.parsed.get(entrypoint)
         func_names: set[str] = set()
         main_def: FunctionDef | None = None

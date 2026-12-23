@@ -1263,8 +1263,7 @@ class Compiler(BaseCompiler, ASTVisitor):
         # Write runtime prelude once
         self.output.write(RUNTIME_PRELUDE)
 
-        # Find the entrypoint module (last in topo order, typically has main())
-        entrypoint = dep_graph.project.entrypoint or dep_graph.sorted_modules[-1]
+        entrypoint = dep_graph.entry_module or dep_graph.sorted_modules[-1]
         entry_main = next(
             (
                 defn
