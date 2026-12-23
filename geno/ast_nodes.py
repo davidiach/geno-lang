@@ -1195,6 +1195,11 @@ class ImportStatement(Definition):
     _alias_location: SourceLocation | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    # The module as the source names it, where ``module_name`` is the name that
+    # the project gives it (``dependency_graph._rewrite_dependency_imports``).
+    _source_name: str | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_import_statement(self)

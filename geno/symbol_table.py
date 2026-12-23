@@ -635,7 +635,7 @@ class SymbolTableBuilder:
                     self._bind_import(defn, scope, modules, resolved, direct=False)
 
         module_def = SymbolDef(
-            module_name,
+            import_stmt._source_name or module_name,
             import_stmt.location,
             "module",
             module_name=module_name,

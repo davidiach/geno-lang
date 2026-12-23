@@ -644,15 +644,18 @@ def _rewrite_dependency_imports(
                 # An unaliased import provides both unqualified exports and its
                 # original namespace. An explicit alias alone would hide the
                 # unqualified exports, so retain both import shapes.
-                definitions.append(
-                    ImportStatement(
-                        location=defn.location,
-                        module_name=rewritten_name,
-                        alias=defn.module_name,
-                    )
+                namespace = ImportStatement(
+                    location=defn.location,
+                    module_name=rewritten_name,
+                    alias=defn.module_name,
                 )
+                namespace._name_location = defn._name_location
+                namespace._alias_location = defn._name_location
+                namespace._source_name = defn.module_name
+                definitions.append(namespace)
                 source_name += f" import {rewritten_name} as {defn.module_name}"
             edits.append((defn.location, defn.module_name, source_name))
+            defn._source_name = defn.module_name
             defn.module_name = rewritten_name
         imports.append(defn.module_name)
 
