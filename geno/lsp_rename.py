@@ -185,6 +185,11 @@ def plan_rename(
                     f"Cannot rename '{old_name}': {path.name} imports this program "
                     f"and has a syntax error: {_first_line(error)}"
                 ) from error
+            if not other.complete:
+                raise RenameRefused(
+                    f"Cannot rename '{old_name}': {path.name} imports this program "
+                    f"and does not load: {other.errors[0]}"
+                )
             filename = other.filename_of(definition)
             if filename is None:
                 continue
