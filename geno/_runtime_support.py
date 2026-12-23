@@ -1551,8 +1551,10 @@ def _check_pow_result(result: Any) -> Any:
 
 def _safe_pow(a, b):
     """Exponentiation with pre-check and integer overflow guard."""
-    if isinstance(a, int) and isinstance(b, int) and a != 0 and b > 0:
-        est_bits = max(a.bit_length(), 1) * b
+    if isinstance(a, int) and isinstance(b, int) and a not in (-1, 0, 1) and b > 0:
+        # The least the result can take, and at least half of what it does;
+        # _check_pow_result checks the exact size.
+        est_bits = (a.bit_length() - 1) * b + 1
         if est_bits > _MAX_INTEGER_BITS:
             raise RuntimeError(
                 "Exponentiation result too large (estimated "

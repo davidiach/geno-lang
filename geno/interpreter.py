@@ -4687,9 +4687,10 @@ def _binop_pow(interp: "Interpreter", expr: BinaryOp, a: Any, b: Any) -> Any:
     if isinstance(b, int):
         if b < 0:
             pass  # Negative exponent produces float, not a bomb
-        elif isinstance(a, int) and a != 0 and b > 0:
-            # Estimate result bits: roughly |a|.bit_length() * b
-            est_bits = max(a.bit_length(), 1) * b
+        elif isinstance(a, int) and a not in (-1, 0, 1) and b > 0:
+            # The least the result can take, and at least half of what it does;
+            # the caller checks the exact size.
+            est_bits = (a.bit_length() - 1) * b + 1
             if est_bits > interp.sandbox_config.max_integer_bits:
                 raise RuntimeLimitError(
                     "Exponentiation result too large (estimated "

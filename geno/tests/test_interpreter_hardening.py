@@ -12,6 +12,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
 
+from geno.compiler import compile_and_exec
 from geno.interpreter import Interpreter, interpret
 from geno.interpreter import RuntimeError as GenoRuntimeError
 from geno.parser import parse
@@ -595,6 +596,30 @@ class TestExponentBombGuard:
         interp = Interpreter(check_examples=False, sandbox_config=config)
         with pytest.raises(GenoRuntimeError, match=r"too large"):
             interp.run(program)
+
+    @pytest.mark.parametrize("compiled", [False, True], ids=["interpreter", "python"])
+    @pytest.mark.parametrize(
+        ("power", "error"),
+        [
+            ("2 ** 33218 == 1 << 33218", None),  # 33,219 bits, the default limit
+            ("2 ** 33219 > 0", "Exponentiation result too large"),
+            ("3 ** 20958 > 0", None),  # 33,218 bits
+            ("3 ** 20960 > 0", r"Integer exceeds maximum size \(33221 bits\)"),
+        ],
+    )
+    def test_the_limit_applies_to_the_result(self, power, error, compiled):
+        source = f"func main() -> Bool\n    return ({power})\nend func\n"
+
+        def evaluate():
+            if compiled:
+                return compile_and_exec(source, timeout=None)["main"]()
+            return Interpreter(check_examples=False).run(parse(source))
+
+        if error is None:
+            assert evaluate() is True
+        else:
+            with pytest.raises(Exception, match=error):
+                evaluate()
 
     def test_float_exponent_overflow_becomes_runtime_error(self):
         """Float exponent overflow is reported as a Geno runtime error."""

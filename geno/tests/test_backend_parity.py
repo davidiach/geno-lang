@@ -1038,6 +1038,20 @@ end func
         id="negative_exponent",
     ),
     pytest.param(
+        # --- A small power of a large exponent is within the integer limit ---
+        """\
+func main() -> Unit
+    print(1 ** 100000)
+    print((0 - 1) ** 100001)
+    print((0 - 1) ** 100000)
+    print(0 ** 100000)
+    print(0.5 ** 100000)
+    return ()
+end func
+""",
+        id="large_exponent_small_result",
+    ),
+    pytest.param(
         # --- Integer comparisons and conditionals ---
         """\
 func main() -> Unit
