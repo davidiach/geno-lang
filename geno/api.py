@@ -506,7 +506,7 @@ def _in_memory_modules(
     return {
         file_path: source
         for name, source in (modules or {}).items()
-        if not (file_path := base_dir / f"{name}.geno").exists()
+        if not os.path.isfile(file_path := base_dir / f"{name}.geno")
     }
 
 
