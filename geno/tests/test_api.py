@@ -196,6 +196,31 @@ class TestRunErrors:
         assert "Invalid module name" in result.diagnostics[0].message
         assert result.timing.total_ms > 0
 
+    def test_a_program_nested_too_deeply_gets_a_diagnostic(self, tmp_path):
+        chain = "".join(
+            f"  else if x == {i} then\n    return {i}\n" for i in range(1, 2000)
+        )
+        source = (
+            '@untested("x")\nfunc f(x: Int) -> Int\n  if x == 0 then\n    return 0\n'
+            f"{chain}  else\n    return -1\n  end if\nend func\n"
+        )
+        program = tmp_path / "Main.geno"
+        program.write_text(source, encoding="utf-8")
+        importer = "import Big\nfunc main() -> Int\n  return 1\nend func\n"
+
+        for result in (
+            run(source),
+            check(source),
+            run_path(str(program)),
+            check_path(str(program)),
+            run(importer, RunConfig(modules={"Big": source})),
+            check(importer, modules={"Big": source}),
+        ):
+            assert result.ok is False
+            (diagnostic,) = result.diagnostics
+            assert diagnostic.code == ErrorCode.PROJECT_RESOLUTION_ERROR
+            assert "nesting is too deep" in diagnostic.message
+
     def test_deep_recursion_through_a_callback(self):
         """Calls made by `map` nest as deeply as direct calls do."""
         source = (
@@ -769,6 +794,23 @@ class TestStepCounting:
         result = run(source, config=config)
         assert result.ok is False
         assert any(d.code == ErrorCode.SANDBOX_STEP_LIMIT for d in result.diagnostics)
+
+    @pytest.mark.parametrize(
+        ("body", "config", "code"),
+        [
+            ("while true do\n i = i + 1\n end while", {"max_steps": 5000}, "E503"),
+            ("while i < 1000 do\n i = i + 1\n end while\n i = 1 / 0", {}, "E400"),
+            ("while true do\n i = i + 1\n end while", {"timeout": 0.2}, "E501"),
+        ],
+        ids=["step-limit", "panic", "timeout"],
+    )
+    def test_a_failed_run_reports_the_steps_it_used(self, body, config, code):
+        result = run(
+            f"func main() -> Int\n var i = 0\n {body}\n return i\nend func\n",
+            RunConfig(**config),
+        )
+        assert [d.code.value for d in result.diagnostics] == [code]
+        assert result.steps_used > 1000
 
     def test_positional_run_config_still_applies_capabilities(self):
         source = """

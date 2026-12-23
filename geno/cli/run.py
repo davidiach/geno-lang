@@ -43,6 +43,7 @@ from ..capabilities import (
 from ..execution_limits import (
     DEFAULT_MAX_RECURSION_DEPTH,
     DEFAULT_PROCESS_MAX_MEMORY_BYTES,
+    deep_nesting_message,
 )
 
 # A leaf module by design: the parent side of the process-isolated lane needs
@@ -772,11 +773,7 @@ def _format_process_frontend_error(
     if isinstance(error, SecurityViolation):
         return f"Security Error: {error}"
     if isinstance(error, RecursionError):
-        return (
-            f"Error: expression nesting is too deep to process in {filename} "
-            "(exceeded the interpreter's recursion limit). Simplify deeply "
-            "nested expressions such as very long operator chains."
-        )
+        return f"Error: {deep_nesting_message(filename)}"
     if isinstance(error, (TimeoutError, StepLimitExceeded)):
         label = "Limit Error"
     elif isinstance(error, SandboxError):

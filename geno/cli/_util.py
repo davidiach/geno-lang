@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, TextIO
 
+from ..execution_limits import deep_nesting_message
 from ..version_support import is_supported_python, unsupported_python_message
 
 if TYPE_CHECKING:
@@ -77,12 +78,7 @@ def report_deep_nesting_error(filename: str) -> None:
     should report this uniformly instead of dumping a raw Python traceback
     (H-08). Callers invoke this from an ``except RecursionError`` handler.
     """
-    print(
-        f"Error: expression nesting is too deep to process in {filename} "
-        "(exceeded the interpreter's recursion limit). Simplify deeply nested "
-        "expressions such as very long operator chains.",
-        file=sys.stderr,
-    )
+    print(f"Error: {deep_nesting_message(filename)}", file=sys.stderr)
     sys.exit(1)
 
 
