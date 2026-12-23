@@ -33,6 +33,7 @@ Pass `--allow-insecure` to explicitly opt in to unauthenticated access
 | `--service`        | `geno-api`  | Service name (for metrics)              |
 | `--revision`       | (none)      | Deployment revision identifier           |
 | `--allow-insecure` | (off)       | Allow non-loopback without API key auth  |
+| `--allow-capability` | `clock`, `print`, `random` | Capability `POST /run` may grant; repeatable, and replaces the default |
 
 Environment variables: `GENO_SERVICE`, `GENO_REVISION`, `GENO_API_KEY`,
 `GENO_ALLOWED_HOSTS`, `GENO_CORS_ALLOWED_ORIGINS`,

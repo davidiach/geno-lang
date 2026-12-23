@@ -90,9 +90,9 @@ def test_extra_target_row_and_section_are_reported():
     targets = _load_targets()
     docs_text = (ROOT / "docs" / "SUPPORTED_TARGETS.md").read_text(encoding="utf-8")
     docs_text = docs_text.replace(
-        "| `python-hosted` | Python | `geno serve` | `geno compile -o handler.py` |",
+        "| `python-hosted` | Python | `geno serve` | `geno compile Main.geno -o handler.py` |",
         (
-            "| `python-hosted` | Python | `geno serve` | `geno compile -o handler.py` |\n"
+            "| `python-hosted` | Python | `geno serve` | `geno compile Main.geno -o handler.py` |\n"
             "| `wasm-cli` | WebAssembly | `geno wasm` | `geno compile --target wasm` |"
         ),
         1,
@@ -109,8 +109,8 @@ def test_target_table_metadata_drift_is_reported():
     targets = _load_targets()
     docs_text = (ROOT / "docs" / "SUPPORTED_TARGETS.md").read_text(encoding="utf-8")
     docs_text = docs_text.replace(
-        "| `browser` | Browser | `geno build` | `geno build -o dist/` |",
-        "| `browser` | Browser | `geno serve` | `geno build -o dist/` |",
+        "| `browser` | Browser | `geno build Main.geno` | `geno build Main.geno -o dist/` |",
+        "| `browser` | Browser | `geno serve` | `geno build Main.geno -o dist/` |",
         1,
     )
 

@@ -1,6 +1,9 @@
 """Targeted parser regressions for runnable documentation snippets."""
 
 import re
+import shlex
+import subprocess
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -225,6 +228,109 @@ def test_docs_that_state_a_domain_pass_their_property_checks():
         )
     # `usage` takes no arguments, so it is out of scope.
     assert prompting_statuses == {"safe_div": "passed", "isqrt": "passed"}
+
+
+@pytest.mark.parametrize(
+    ("path", "marker", "capabilities", "output"),
+    [
+        ("docs/guide/language-tour.md", "array_new(size", (), ""),
+        ("docs/guide/language-tour.md", "json_parse(text", ("print",), "1 entries"),
+        ("docs/reference/common-pitfalls.md", "// Fix: use parameter names", (), ""),
+        (
+            "docs/llm-prompting.md",
+            "for i: Int in range(0, 10) do",
+            ("print",),
+            "\n".join(str(n) for n in range(10)),
+        ),
+    ],
+)
+def test_statement_snippets_run(path, marker, capabilities, output):
+    """The body of a snippet that shows statements, in a `main`."""
+    import geno
+
+    text = (ROOT / path).read_text(encoding="utf-8")
+    # Every fence opens or closes a block, so the odd pieces are the blocks.
+    blocks = re.split(r"^```.*\n", text, flags=re.M)[1::2]
+    [code] = [block for block in blocks if marker in block]
+
+    result = geno.run(
+        f"func main() -> Unit\n{code}end func\n",
+        config=geno.RunConfig(capabilities=set(capabilities)),
+    )
+
+    assert result.ok, result.diagnostics
+    assert result.output.strip() == output
+
+
+@pytest.mark.skipif(not Path("/bin/echo").exists(), reason="needs /bin/echo")
+def test_tour_exec_snippet_runs(tmp_path):
+    """With the command its first line gives."""
+    code = _geno_snippet_after_heading(
+        "docs/guide/language-tour.md", "## Process Execution"
+    )
+    path = tmp_path / "myfile.geno"
+    path.write_text(code, encoding="utf-8")
+    command = code.splitlines()[0].removeprefix("// geno ").split()
+    result = subprocess.run(
+        [sys.executable, "-m", "geno", *command],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert (result.returncode, result.stdout.strip()) == (0, "=> hello"), result.stderr
+
+
+def test_tour_propagation_snippet_passes_its_example():
+    code = _geno_snippet_after_heading(
+        "docs/guide/language-tour.md", "### The ? Propagation Operator"
+    )
+    interpret(code + "\nfunc main() -> Unit\nend func\n", check_examples=True)
+
+
+def test_spec_builtin_signatures_name_the_real_parameters():
+    """A call with three or more arguments names them, so a wrong name in the
+    spec is a call that does not compile."""
+    from geno.builtin_registry import BUILTIN_REGISTRY
+
+    names = {
+        spec.source_name: list(spec.source_param_names)
+        for spec in BUILTIN_REGISTRY.values()
+    }
+    text = (ROOT / "docs/spec/v0.7.md").read_text(encoding="utf-8")
+    checked = 0
+    for name, written in re.findall(r"^(\w+)\((.*?)\) *(?://|->)", text, re.M):
+        # Names and types, or names alone.
+        params = re.findall(r"(\w+):", written) or written.split(", ")
+        # The `step` of `range` is positional only.
+        if name in names and name != "range" and len(params) >= 3:
+            assert params == names[name], name
+            checked += 1
+    assert checked > 10
+
+
+def test_target_commands_name_real_options():
+    """Every `geno` command the targets page and targets.toml show parses."""
+    from geno.__main__ import build_parser
+
+    checked = 0
+    for source in ("docs/SUPPORTED_TARGETS.md", "targets.toml"):
+        text = (ROOT / source).read_text(encoding="utf-8")
+        # A command line, or the whole of a code span or TOML string.
+        for command in re.findall(
+            r"(?:^geno |[`\"]geno (?=[^`\"]*(?:Main|serve)))[^`\"&\n]*", text, re.M
+        ):
+            build_parser().parse_args(shlex.split(command.lstrip('`"'))[1:])
+            checked += 1
+    assert checked > 15
+
+
+def test_the_website_prompt_teaches_current_syntax():
+    page = (ROOT / "website/index.html").read_text(encoding="utf-8")
+    match = re.search(r'id="prompt-text">(.*?)</pre>', page, re.S)
+    assert match is not None
+    assert "end try" not in match.group(1)
+    assert "Python builtin" not in match.group(1)
 
 
 def test_spec_property_check_sample_matches_the_engine():

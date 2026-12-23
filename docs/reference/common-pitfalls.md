@@ -13,7 +13,7 @@ let result: String = replace("hello world", "world", "geno")
 
 ```
 // Fix: use parameter names
-let result: String = replace("hello world", old: "world", new: "geno")
+let result: String = replace(text: "hello world", old: "world", new: "geno")
 ```
 
 **Why:** Named arguments prevent argument-order bugs in functions with many
