@@ -62,6 +62,7 @@ from .test_runner import (
     SuiteResult,
     default_test_sandbox_config,
     discover_files,
+    discover_own_files,
     find_divergences,
     run_project_test_suite,
     run_test_suite,
@@ -914,11 +915,11 @@ class GenoMcpServer:
             raise _ToolInputError(f"Path not found: {raw_path}")
         return resolved
 
-    def _workspace_files(self, path: Path) -> list[Path]:
+    def _workspace_files(
+        self, path: Path, discover: Callable[[Path], list[Path]] = discover_files
+    ) -> list[Path]:
         """Validate expanded directory inputs before the first read or write."""
-        return list(
-            dict.fromkeys(self._resolve_path(str(p)) for p in discover_files(path))
-        )
+        return list(dict.fromkeys(self._resolve_path(str(p)) for p in discover(path)))
 
     def _display_path(self, path: Path) -> str:
         try:
@@ -1290,7 +1291,11 @@ class GenoMcpServer:
         if write and self.read_only:
             raise _ToolInputError("Refusing to write files in read-only mode")
         resolved = self._resolve_path(raw_path)
-        files = [resolved] if resolved.is_file() else self._workspace_files(resolved)
+        files = (
+            [resolved]
+            if resolved.is_file()
+            else self._workspace_files(resolved, discover_own_files)
+        )
         if not files:
             raise _ToolInputError(f"No .geno files found in '{raw_path}'")
 

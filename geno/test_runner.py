@@ -749,6 +749,17 @@ def discover_files(target: Path) -> List[Path]:
     return sorted(path for path in target.rglob("*.geno") if not path.is_dir())
 
 
+def discover_own_files(target: Path) -> List[Path]:
+    """The files of ``discover_files`` a tool may rewrite: no installed packages.
+
+    A path inside ``geno_modules`` that the user names is used as it is."""
+    return [
+        path
+        for path in discover_files(target)
+        if "geno_modules" not in path.relative_to(target).parts
+    ]
+
+
 def _suite_property_config(
     properties: PropertyConfig | None, filter_pattern: str | None
 ) -> PropertyConfig | None:

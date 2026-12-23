@@ -3155,6 +3155,31 @@ class TestUnreadableSource:
             compile_file(str(path))
 
 
+@pytest.mark.parametrize("command", ["fmt", "migrate"])
+def test_rewriting_a_directory_leaves_installed_packages(
+    tmp_path, monkeypatch, capsys, command
+):
+    """`geno install` replaces a package whose content changed."""
+    monkeypatch.chdir(tmp_path)
+    source = 'func risky( ) -> Int with throw\n    throw "bad"\nend func\n'
+    own = Path("sub", "Own.geno")
+    installed = Path("geno_modules", "kit", "Kit.geno")
+    for path in (own, installed):
+        path.parent.mkdir(parents=True)
+        path.write_text(source)
+
+    assert _exit_status([command, "--check", "."]) == 1
+    assert "geno_modules" not in capsys.readouterr().out
+    assert not _exit_status([command, "."])
+    assert not _exit_status([command, "--check", "."])
+    assert own.read_text() != source
+    assert installed.read_text() == source
+
+    # A path that names the package is used as it is.
+    assert not _exit_status([command, "geno_modules"])
+    assert installed.read_text() == own.read_text()
+
+
 class TestRewriteDiffs:
     """``fmt --diff`` and ``migrate --diff`` print patches that apply."""
 

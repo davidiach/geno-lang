@@ -120,6 +120,9 @@ geno fmt --check .    # exit 1 if any file would change (for CI)
 geno fmt --diff .     # show the changes without writing them
 ```
 
+Installed packages in `geno_modules/` are left as they are, unless the path is
+inside that directory.
+
 The layout is four-space indentation per block, with:
 
 - a match arm's body, when it is written below `| pattern ->`, indented under

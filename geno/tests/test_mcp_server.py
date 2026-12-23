@@ -685,6 +685,18 @@ class TestSecurityAndResources:
         for path in (local, outside):
             assert path.read_text(encoding="utf-8") == UNFORMATTED_SOURCE
 
+    def test_directory_format_leaves_installed_packages(self, tmp_path: Path) -> None:
+        own = tmp_path / "Own.geno"
+        installed = tmp_path / "geno_modules" / "kit" / "Kit.geno"
+        installed.parent.mkdir(parents=True)
+        for path in (own, installed):
+            path.write_text(UNFORMATTED_SOURCE, encoding="utf-8")
+        server = GenoMcpServer(McpServerConfig(root=tmp_path))
+        result = _call_tool(server, "geno_fmt", {"path": ".", "write": True})
+        files = result["structuredContent"]["files"]
+        assert [entry["path"] for entry in files] == ["Own.geno"]
+        assert installed.read_text(encoding="utf-8") == UNFORMATTED_SOURCE
+
     def test_doc_ignores_manifest_above_workspace(self, tmp_path: Path) -> None:
         (tmp_path / "geno.toml").write_text(
             '[project]\nname = "outer"\nversion = "0.1.0"\nentrypoint = "Outside"\n',

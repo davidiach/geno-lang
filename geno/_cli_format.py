@@ -88,7 +88,7 @@ def format_files(path: str, check: bool = False, diff: bool = False):
     """Format Geno source files."""
     from .formatter import FormatError, format_source
     from .source_files import rewrite_source
-    from .test_runner import discover_files
+    from .test_runner import discover_own_files
 
     target = Path(path)
     if not target.exists():
@@ -98,7 +98,7 @@ def format_files(path: str, check: bool = False, diff: bool = False):
     if target.is_file():
         files = [target]
     else:
-        files = discover_files(target)
+        files = discover_own_files(target)
 
     if not files:
         print(f"No .geno files found in '{path}'", file=sys.stderr)
