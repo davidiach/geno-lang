@@ -2366,7 +2366,7 @@ class GenoLanguageServer:
 
         result = self._checked_occurrences(uri, doc.source, line, char, word)
         if result:
-            defn = result[0]
+            defn = result[0].origin
             def_path = self._resolved_path_for_symbol_filename(
                 uri, defn.location.filename
             )
@@ -3159,7 +3159,7 @@ class GenoLanguageServer:
         if not defn:
             return None
 
-        return defn, table.all_locations(defn)
+        return defn.origin, table.all_locations(defn)
 
     def _checked_occurrences(
         self, uri: str, source: str, line: int, char: int, word: str

@@ -406,9 +406,9 @@ class SymbolTable:
         """Every place *defn* is named, and the name used there.
 
         That includes the definitions that share its name by construction,
-        and the uses of an import's alias for it.
+        and an import's alias for it.
         """
-        named = self.renamed_with(defn)
+        named = self.renamed_with(defn.origin)
         named += [
             d for d in self.definitions if d.alias_of is not None and d.origin in named
         ]

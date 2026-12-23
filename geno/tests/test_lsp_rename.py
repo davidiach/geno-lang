@@ -619,6 +619,10 @@ def test_an_import_alias_is_renamed_apart_from_what_it_names(tmp_path):
     renamed = project.rename("Picked", PICKED.index("size(shape)"), "extent")
     assert renamed["Picked"] == PICKED.replace("size", "extent")
     assert renamed["Util"] == UTIL
+    use = PICKED.index("size(shape)")
+    assert project.definition("Picked", use) == ("Util", UTIL.index("area(shape"))
+    found = project.references("Picked", use)
+    assert found >= {("Picked", use), ("Picked", PICKED.index("area as"))}
     renamed = project.rename("Main", MAIN.index("U.area"), "Tools")
     assert "import Util as Tools" in renamed["Main"]
     assert "Tools.area(shape:" in renamed["Main"]
