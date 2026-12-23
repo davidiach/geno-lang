@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import sys
 
-from ._util import write_text_output
+from ._util import refuse_to_overwrite_source, write_text_output
 
 
 def generate_docs(path: str, output: str, title: str):
     """Generate HTML documentation for a Geno file or project."""
     from ..doc_generator import generate_html
 
+    refuse_to_overwrite_source(output, path)
     try:
         modules = _resolve_doc_modules(path)
     except FileNotFoundError:

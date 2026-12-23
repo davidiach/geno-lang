@@ -52,8 +52,10 @@ from ._util import (
     _format_source_snippet,
     _print_error,
     _print_runtime_error,
+    format_unreadable_source,
     host_traceback_requested,
     report_deep_nesting_error,
+    report_unreadable_source,
     runtime_report_lines,
 )
 
@@ -736,6 +738,8 @@ def _format_process_frontend_error(
 
     if isinstance(error, FileNotFoundError):
         return f"Error: File not found: {filename}"
+    if isinstance(error, OSError) and error.filename is not None:
+        return format_unreadable_source(error)
     if isinstance(error, ProjectResolutionError):
         return f"Error: {error}"
     if isinstance(error, ProjectGraphError):
@@ -1171,7 +1175,12 @@ def run_file(
     from ..values import RuntimeError as GenoRuntimeError
 
     try:
-        resolved_run = _resolve_run_program(filename, target)
+        try:
+            resolved_run = _resolve_run_program(filename, target)
+        except FileNotFoundError:
+            raise
+        except OSError as e:
+            report_unreadable_source(e)
         dg = resolved_run.dependency_graph
         program = resolved_run.program
         parsed_modules = resolved_run.parsed_modules

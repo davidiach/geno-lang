@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, TextIO
+from typing import TYPE_CHECKING, NoReturn, TextIO
 
 from ..version_support import is_supported_python, unsupported_python_message
 
@@ -84,6 +84,49 @@ def report_deep_nesting_error(filename: str) -> None:
         file=sys.stderr,
     )
     sys.exit(1)
+
+
+def format_unreadable_source(error: OSError) -> str:
+    """The one-line report of a source file that exists but cannot be read."""
+    return f"Error: cannot read {error.filename}: {error.strerror}"
+
+
+def report_unreadable_source(error: OSError) -> NoReturn:
+    """Report a source file that cannot be read and exit 1.
+
+    Callers invoke this from an ``except OSError`` handler. An error that names
+    no file came from writing to stdout (a closed pipe, a full disk) and is
+    raised again.
+    """
+    if error.filename is None:
+        raise error
+    print(format_unreadable_source(error), file=sys.stderr)
+    sys.exit(1)
+
+
+def refuse_to_overwrite_source(output: str | Path, requested: str | Path) -> None:
+    """Exit 1 when the *output* path names an existing source or project file.
+
+    No command that takes ``-o`` writes Geno source or a manifest, so an
+    existing ``.geno`` file, ``geno.toml``, ``geno.lock`` or the *requested*
+    input would be lost.
+    """
+    try:
+        target = Path(output).resolve(strict=True)
+        source = Path(requested).resolve()
+    except (OSError, RuntimeError):
+        return  # nothing there to lose, or the write itself reports it
+    if (
+        target == source
+        or target.suffix.lower() == ".geno"
+        or target.name.lower() in {"geno.toml", "geno.lock"}
+    ) and target.is_file():
+        print(
+            f"Error: refusing to overwrite {output}: it is a Geno source or "
+            "project file. Choose another output path",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
 
 def write_text_output(

@@ -2831,6 +2831,163 @@ def _exit_status(argv):
         return error.code
 
 
+class TestOutputPaths:
+    """What ``-o`` may name, and where the files go."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            ["compile", "Main.geno"],
+            ["compile", ".", "--target", "js", "--source-map"],
+            ["build", ".", "--single-file"],
+            ["bundle"],
+            ["doc", "."],
+        ],
+        ids=lambda argv: " ".join(argv),
+    )
+    def test_refuses_to_overwrite_a_source(
+        self, tmp_path, monkeypatch, capsys, command
+    ):
+        monkeypatch.chdir(tmp_path)
+        files = {
+            "geno.toml": 'entrypoint = "Main"\n',
+            "geno.lock": "",
+            "Main.geno": f"import Util\n{MAIN_SOURCE}",
+            "Util.geno": "func one() -> Int\n  example () -> 1\n  return 1\nend func\n",
+        }
+        for name, source in files.items():
+            Path(name).write_text(source)
+        Path("link.out").symlink_to("Main.geno")
+
+        for output in [*files, "link.out", "./Util.geno"]:
+            assert _exit_status([*command, "-o", output]) == 1
+            assert f"refusing to overwrite {output}" in capsys.readouterr().err
+
+        assert {name: Path(name).read_text() for name in files} == files
+        assert sorted(os.listdir()) == sorted([*files, "link.out"])
+        # Nothing else changes: another path works, twice.
+        for _ in range(2):
+            assert not _exit_status([*command, "-o", "out.txt"])
+
+    def test_refuses_to_overwrite_an_input_without_the_geno_suffix(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        monkeypatch.chdir(tmp_path)
+        Path("app.toml").write_text('entrypoint = "Main"\n')
+        Path("Main.geno").write_text(MAIN_SOURCE)
+
+        assert _exit_status(["bundle", "--config", "app.toml", "-o", "app.toml"]) == 1
+        assert "refusing to overwrite app.toml" in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        ("output", "declarations"),
+        [
+            ("node.js/app.js", "node.js/app.d.ts"),
+            ("node.js/app.mjs", "node.js/app.d.mts"),
+            ("node.js/app.cjs", "node.js/app.d.cts"),
+            ("node.js/app.json", "node.js/app.json.d.ts"),
+            ("node.js/app", "node.js/app.d.ts"),
+        ],
+    )
+    def test_declarations_go_next_to_the_output(
+        self, tmp_path, monkeypatch, output, declarations
+    ):
+        monkeypatch.chdir(tmp_path)
+        Path("node.js").mkdir()
+        Path("Main.geno").write_text(MAIN_SOURCE)
+
+        assert not _exit_status(
+            ["compile", "Main.geno", "--target", "js", "-o", output]
+        )
+        assert {f"node.js/{name}" for name in os.listdir("node.js")} == {
+            output,
+            declarations,
+        }
+
+    @pytest.mark.parametrize("output", ["taken", "taken/dist"])
+    def test_build_reports_an_unusable_output_directory(
+        self, tmp_path, monkeypatch, capsys, output
+    ):
+        monkeypatch.chdir(tmp_path)
+        Path("Main.geno").write_text(MAIN_SOURCE)
+        Path("taken").write_text("")
+
+        assert _exit_status(["build", "Main.geno", "-o", output]) == 1
+        error = capsys.readouterr().err
+        assert error.startswith(f"Error: cannot create output directory {output}: ")
+
+
+class TestUnreadableSource:
+    @pytest.fixture
+    def main_file(self, tmp_path, monkeypatch):
+        path = tmp_path / "Main.geno"
+        path.write_text(MAIN_SOURCE)
+        read_text = Path.read_text
+
+        def refuse(self, *args, **kwargs):
+            if self == path:
+                raise PermissionError(13, "Permission denied", str(self))
+            return read_text(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", refuse)
+        return path
+
+    @pytest.mark.parametrize(
+        "command", [["check"], ["check", "--fix"], ["compile"], ["build"]]
+    )
+    def test_commands_report_one_line(self, main_file, capsys, command):
+        self._assert_reported(capsys, main_file, [*command, str(main_file)])
+
+    def test_unsafe_run_reports_one_line(self, main_file, capsys):
+        self._assert_reported(capsys, main_file, ["run", "--unsafe", str(main_file)])
+
+    def _assert_reported(self, capsys, main_file, argv):
+        assert _exit_status(argv) == 1
+        assert capsys.readouterr().err == (
+            f"Error: cannot read {main_file}: Permission denied\n"
+        )
+
+    def test_isolated_run_names_the_file(self, main_file):
+        from geno.cli.run import _format_process_frontend_error
+        from geno.project_resolution import resolve_project_context
+
+        with pytest.raises(PermissionError) as error:
+            resolve_project_context(main_file)
+        assert _format_process_frontend_error(str(main_file), error.value) == (
+            f"Error: cannot read {main_file}: Permission denied"
+        )
+
+    @pytest.mark.parametrize("function", ["check_path", "run_path"])
+    def test_api_returns_a_diagnostic(self, main_file, function):
+        import geno
+
+        result = getattr(geno, function)(str(main_file))
+        assert not result.ok
+        assert "Permission denied" in result.diagnostics[0].message
+
+    @pytest.mark.parametrize("backend", ["interpreter", "python"])
+    def test_test_command_reports_the_file(self, main_file, capsys, backend):
+        import json
+
+        argv = ["test", "--json", "--backend", backend, str(main_file)]
+        assert _exit_status(argv) == 1
+        report = json.loads(capsys.readouterr().out)
+        assert "Permission denied" in report["files"][0]["error"]
+
+    def test_a_closed_stdout_is_not_a_source_error(self, tmp_path, monkeypatch):
+        from geno.cli.compile import compile_file
+
+        path = tmp_path / "Main.geno"
+        path.write_text(MAIN_SOURCE)
+
+        def closed(*args, **kwargs):
+            raise BrokenPipeError(32, "Broken pipe")
+
+        monkeypatch.setattr("builtins.print", closed)
+        with pytest.raises(BrokenPipeError):
+            compile_file(str(path))
+
+
 class TestRewriteDiffs:
     """``fmt --diff`` and ``migrate --diff`` print patches that apply."""
 
