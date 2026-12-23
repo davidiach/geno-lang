@@ -45,7 +45,7 @@ FACADE = "export import Utils\nexport import Other (double as twice)\n"
         (
             "import Utils (double as f)\nimport Other (double as f)",
             "f",
-            r"both Utils\.double and Other\.double\. Qualify",
+            r"both Utils\.double and Other\.double\. Import one of them under",
         ),
         # Two functions of one module under one name.
         (
@@ -67,6 +67,54 @@ def test_a_name_is_ambiguous_only_between_two_functions(imports, name, message):
         return
     with pytest.raises(GenoTypeError, match=message):
         TypeChecker().check_program(parse(source), modules=modules)
+
+
+@pytest.mark.parametrize(
+    ("imports", "advice", "use"),
+    [
+        (
+            "import Utils\nimport Other",
+            "Qualify it as Utils.double or Other.double",
+            "Other.double(1)",
+        ),
+        # An import of names binds no namespace: `Other.double` is no name.
+        (
+            "import Utils\nimport Other (double)",
+            "Qualify it as Utils.double, or import it under another name, "
+            "as in `import Other (double as other_name)`",
+            "Utils.double(1)",
+        ),
+        (
+            "import Utils (double)\nimport Other as O\nimport Other (double)",
+            "Qualify it as O.double, or import it under another name, "
+            "as in `import Utils (double as other_name)`",
+            "O.double(1)",
+        ),
+        (
+            "import Utils (double)\nimport Other (double)",
+            "Import one of them under another name, "
+            "as in `import Other (double as other_name)`",
+            None,
+        ),
+    ],
+)
+def test_the_advice_names_only_what_the_imports_bind(imports, advice, use):
+    main = "\n\nfunc main() -> Unit\n  print({})\nend func\n"
+    with pytest.raises(GenoTypeError) as error:
+        _check(imports + main.format("double(1)"))
+    assert error.value.message.endswith(f"both Utils and Other. {advice}")
+    if use is None:
+        imports = imports.replace("Other (double)", "Other (double as other_name)")
+        use = "other_name(double(1))"
+    _check(imports + main.format(use))
+
+
+def test_a_name_of_a_module_imported_only_by_name_shows_the_import():
+    source = "import Utils (double)\n\nfunc main() -> Unit\n  print({}(1))\nend func\n"
+    with pytest.raises(
+        GenoTypeError, match=r"To write Utils\.double, add 'import Utils'"
+    ):
+        _check(source.format("Utils.double"))
 
 
 def test_qualified_uses_are_accepted():

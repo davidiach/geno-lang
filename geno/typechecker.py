@@ -2739,21 +2739,35 @@ class TypeChecker(ExhaustivenessMixin):
             scope = scope.parent
         if scope is not self.global_env:
             return False  # A local binding shadows the imports.
-        qualified = " or ".join(owners)
+        qualified: list[str] = []
+        rename = ""
+        for owner in owners:
+            module, _, exported = owner.rpartition(".")
+            if module in self._imported_module_names:
+                namespace = self._imported_module_names[module] or module
+                qualified.append(f"{namespace}.{exported}")
+            else:
+                # `import A (f)` does not make `A.f` a name.
+                rename = f", as in `import {module} ({exported} as other_name)`"
         if all(owner.endswith(f".{name}") for owner in owners):
             described = [owner[: -len(name) - 1] for owner in owners]
-            relation, advice = "is exported by", ""
+            relation = "is exported by"
         else:
             described = list(owners)
-            relation, advice = "stands for", ", or import it under another name"
+            relation = "stands for"
+        if not qualified:
+            advice = f"Import one of them under another name{rename}"
+        else:
+            advice = f"Qualify it as {' or '.join(qualified)}"
+            if rename or relation == "stands for":
+                advice += f", or import it under another name{rename}"
         described_text = (
             f"both {described[0]} and {described[1]}"
             if len(described) == 2
             else ", ".join(described)
         )
         self._error(
-            f"'{name}' is ambiguous: it {relation} {described_text}. "
-            f"Qualify it as {qualified}{advice}",
+            f"'{name}' is ambiguous: it {relation} {described_text}. {advice}",
             location,
             ErrorCode.TYPE_UNDEFINED_FUNC,
         )
@@ -7927,6 +7941,14 @@ class TypeChecker(ExhaustivenessMixin):
             return _ANY_TYPE
         hint = self._missing_import_hint(expr.name, constructor=True)
         fixes: tuple[Fix, ...] = ()
+        member = self._member_read_from(expr)
+        if (
+            member is not None
+            and expr.name in self._import_summaries
+            and expr.name not in self._imported_module_names
+        ):
+            # `A.g` with only `import A (f)`, which binds `f` and not `A`.
+            hint = f" To write {expr.name}.{member}, add 'import {expr.name}'"
         if not hint:
             hint, fixes = _rename_fixes(
                 expr.name, self._all_constructors(), expr.location
