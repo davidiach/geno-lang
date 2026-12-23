@@ -245,6 +245,29 @@ class Closure:
         return f"<function {self.name or 'anonymous'}>"
 
 
+@dataclass
+class TraitImpls:
+    """The implementations of one trait's method that a module declares."""
+
+    trait: str
+    param_names: list[str]  # of the trait's signature, for named arguments
+    impls: dict[str, Closure]  # by the receiver's constructor
+
+
+@dataclass
+class TraitMethod:
+    """A trait method as the code of one module calls it.
+
+    ``traits`` has one entry when the typechecker chose the trait, and every
+    trait of the module with a method of the name otherwise. ``fallback`` is
+    what the name meant before: the builtin a trait method is named after.
+    """
+
+    name: str
+    traits: list[TraitImpls]
+    fallback: Any = None
+
+
 class AsyncValue:
     """Represents a pending async computation (lazy evaluation in interpreter)."""
 
