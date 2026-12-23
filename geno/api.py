@@ -1869,7 +1869,7 @@ def _checked_host_callback(name: str, callback: Callable) -> Callable:
     result = None if signature is None else signature.return_type
     checks = [kind[1:] for kind in _HOST_RESULT_KINDS if isinstance(result, kind[0])]
     if not checks:
-        return callback
+        return lambda *args: _plain_host_value(callback(*args))
     [(expected, accepts)] = checks
 
     def call(*args: Any) -> Any:

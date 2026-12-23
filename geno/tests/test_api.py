@@ -1769,6 +1769,13 @@ class TestHostCallbacks:
             ),
             ("fs_read_text", 'fs_read_text("a") == Ok("x")', _Text.X),
             (
+                "http_respond",
+                'http_respond(status: 1, headers: [], body: "").body == "x"',
+                ConstructorValue(
+                    "HttpResponse", {"status": 200, "headers": [], "body": _Text.X}
+                ),
+            ),
+            (
                 "http_request",
                 'http_request(method: "GET", url: "u", headers: [], body: "")'
                 ".map(fn(r: HttpResponse) -> (r.status, r.headers))"
@@ -1793,7 +1800,7 @@ class TestHostCallbacks:
         self, name, expression, returned
     ):
         config = RunConfig(
-            capabilities={"print", "fs", "env", "http", "random"},
+            capabilities={"print", "fs", "env", "http", "random", "serve"},
             host_callbacks={name: lambda *args: returned},
         )
         source = f"func main() -> Unit\n    print({expression})\nend func"
