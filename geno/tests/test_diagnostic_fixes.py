@@ -494,6 +494,13 @@ def _usage(example: str) -> str:
             '    example 1, 0 panics "say \\"no\\"\\t\\\\"',
         ),
         (
+            # The inputs keep their grouping.
+            _divider("example (1 + 2) * 3, 0 -> panics"),
+            "example (1 + 2) * 3, 0 panics",
+            "Write 'panics'",
+            "    example (1 + 2) * 3, 0 panics",
+        ),
+        (
             _usage("example -> panics"),
             "example () panics",
             "Write '() panics'",

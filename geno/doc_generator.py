@@ -10,10 +10,12 @@ impl blocks, and /// doc comments.
 import html as _html
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, List, Mapping
+from typing import TYPE_CHECKING, Callable, Dict, List, Mapping, Sequence
 
 from .ast_nodes import (
     SLICE_OPERATOR,
+    ExampleClause,
+    Expression,
     FunctionDef,
     FunctionType,
     ImplDef,
@@ -21,13 +23,18 @@ from .ast_nodes import (
     SimpleType,
     TraitDef,
     TraitMethodSig,
+    TupleExpr,
     TypeAlias,
     TypeAnnotation,
     TypeDef,
+    TypeVariant,
     slice_bounds,
 )
 from .lexer import Lexer
+from .panic_outcome import quote_panic_message
 from .parser import Parser
+from .parser_base import code_on_one_line
+from .tokens import SourceLocation, Token, TokenType
 
 if TYPE_CHECKING:
     from .dependency_graph import DependencyGraph
@@ -56,12 +63,23 @@ def _render_type(t: TypeAnnotation) -> str:
     return str(t)
 
 
-def _render_param(p: Parameter) -> str:
-    """Render a parameter as 'name: Type'."""
-    base = f"{p.name}: {_render_type(p.param_type)}"
-    if p.default_value is not None:
-        base += " = ..."
-    return base
+def _render_field(name: str, type_: TypeAnnotation, defaults: Mapping[str, str]) -> str:
+    """Render a parameter or field as 'name: Type' or 'name: Type = default'."""
+    base = f"{name}: {_render_type(type_)}"
+    return f"{base} = {defaults[name]}" if name in defaults else base
+
+
+def _render_type_params(
+    names: Sequence[str], bounds: Mapping[str, Sequence[str]] | None = None
+) -> str:
+    """Render type parameters as '[T, U: Ord + Hash]', or '' for none."""
+    if not names:
+        return ""
+    shown = [
+        f"{name}: {' + '.join(bounds[name])}" if bounds and bounds.get(name) else name
+        for name in names
+    ]
+    return f"[{', '.join(shown)}]"
 
 
 # ---------------------------------------------------------------------------
@@ -120,13 +138,69 @@ def _extract_doc_comments(source: str) -> Dict[int, str]:
     return result
 
 
+def _definition_doc_comments(source: str, tokens: Sequence[Token]) -> Dict[int, str]:
+    """Doc comments keyed by the line of the ``func``, ``type``, ... they precede.
+
+    Annotations and ordinary comments may stand between the two.
+    """
+    result: Dict[int, str] = {}
+    index = 0
+    for line, text in sorted(_extract_doc_comments(source).items()):
+        while index < len(tokens) - 1 and tokens[index].location.line < line:
+            index += 1
+        result[tokens[index].location.line] = text
+        after = index
+        while tokens[after].type is TokenType.AT:
+            after += 2  # `@` and the annotation's name
+            depth = 0
+            while after < len(tokens) - 1:
+                if tokens[after].type is TokenType.LPAREN:
+                    depth += 1
+                elif tokens[after].type is TokenType.RPAREN:
+                    depth -= 1
+                elif depth == 0:
+                    break
+                after += 1
+        if after < len(tokens):
+            result[tokens[after].location.line] = text
+    return result
+
+
 # ---------------------------------------------------------------------------
-# Expression rendering (for examples)
+# Expressions
 # ---------------------------------------------------------------------------
+
+
+class _SourceParser(Parser):
+    """A parser that can say how each expression it parsed was written."""
+
+    def __init__(self, tokens: List[Token], source: str) -> None:
+        super().__init__(tokens, source)
+        self._spans: dict[int, tuple[SourceLocation, SourceLocation]] = {}
+
+    def _parse_expression(self) -> Expression:
+        start = self._token_start(self._current())
+        expr = super()._parse_expression()
+        # Parentheses return the expression inside them, so the widest span,
+        # recorded last, is the one kept.
+        self._spans[id(expr)] = (start, self._token_start(self._current()))
+        return expr
+
+    def text_of(self, expr: Expression) -> str:
+        """The source text of *expr*, on one line and without comments."""
+        raw = self._source_between(*self._spans[id(expr)])
+        return code_on_one_line(raw or "", _string_on_one_line)
+
+
+def _string_on_one_line(literal: str) -> str:
+    """A string literal, with the line breaks of a raw one written as escapes."""
+    if literal.startswith('"""') and "\n" in literal:
+        return quote_panic_message(literal[3:-3])
+    return literal
 
 
 def _render_expr(expr) -> str:
-    """Best-effort rendering of an AST expression node."""
+    """Best-effort rendering of an expression whose source text is not known."""
     from .ast_nodes import (
         BinaryOp,
         BooleanLiteral,
@@ -138,16 +212,20 @@ def _render_expr(expr) -> str:
         ListLiteral,
         MapLiteral,
         StringLiteral,
-        TupleExpr,
         UnaryOp,
     )
+
+    def operand(node: Expression) -> str:
+        text = _render_expr(node)
+        nested = isinstance(node, BinaryOp) and node.operator != SLICE_OPERATOR
+        return f"({text})" if nested else text
 
     if isinstance(expr, IntegerLiteral):
         return str(expr.value)
     if isinstance(expr, FloatLiteral):
         return str(expr.value)
     if isinstance(expr, StringLiteral):
-        return f'"{expr.value}"'
+        return quote_panic_message(expr.value)
     if isinstance(expr, BooleanLiteral):
         return "true" if expr.value else "false"
     if isinstance(expr, Identifier):
@@ -185,10 +263,11 @@ def _render_expr(expr) -> str:
                 "" if bound is None else _render_expr(bound)
                 for bound in slice_bounds(expr)
             )
-            return f"{_render_expr(expr.left)}[{start}:{stop}]"
-        return f"{_render_expr(expr.left)} {expr.operator} {_render_expr(expr.right)}"
+            return f"{operand(expr.left)}[{start}:{stop}]"
+        return f"{operand(expr.left)} {expr.operator} {operand(expr.right)}"
     if isinstance(expr, UnaryOp):
-        return f"{expr.operator}{_render_expr(expr.operand)}"
+        space = " " if expr.operator.isalpha() else ""
+        return f"{expr.operator}{space}{operand(expr.operand)}"
     return "..."
 
 
@@ -197,8 +276,36 @@ def _render_expr(expr) -> str:
 # ---------------------------------------------------------------------------
 
 
+_ExprText = Callable[[Expression], str]
+
+
+def _param_defaults(params: Sequence[Parameter], text_of: _ExprText) -> dict[str, str]:
+    return {
+        p.name: text_of(p.default_value) for p in params if p.default_value is not None
+    }
+
+
+class ExampleDoc:
+    __slots__ = ("input", "output", "panic_message")
+
+    def __init__(self, example: ExampleClause, text_of: _ExprText) -> None:
+        inputs = example.input_expr
+        if isinstance(inputs, TupleExpr) and inputs.location == example.location:
+            # Several inputs, or none, which the parser wraps in a tuple.
+            self.input = f"({', '.join(text_of(e) for e in inputs.elements)})"
+        else:
+            self.input = text_of(inputs)
+        # None for a panics example (proposal 0017): `1, 0 panics "division"`.
+        self.output = (
+            None if example.output_expr is None else text_of(example.output_expr)
+        )
+        self.panic_message = example.panic_message
+
+
 class FuncDoc:
     __slots__ = (
+        "anchor",
+        "defaults",
         "doc_comment",
         "effects",
         "ensures",
@@ -211,48 +318,83 @@ class FuncDoc:
         "params",
         "requires",
         "return_type",
+        "type_param_bounds",
         "type_params",
     )
 
     def __init__(
         self,
         fdef: FunctionDef,
+        text_of: _ExprText,
         doc: str | None = None,
         inferred_effects: frozenset[str] | None = None,
     ):
         self.name = fdef.name
+        self.anchor = f"fn-{fdef.name}"
         self.type_params = list(fdef.type_params)
+        self.type_param_bounds = fdef.type_param_bounds
         self.params = fdef.params
+        self.defaults = _param_defaults(fdef.params, text_of)
         self.return_type = fdef.return_type
         self.effects = fdef.effects
         # The effects the checker settled on, for a function that declares
         # none (proposal 0019, Unresolved Question 4); None when unknown.
         self.inferred_effects = inferred_effects
-        self.examples = fdef.specs.examples if fdef.specs else []
-        self.requires = fdef.specs.requires if fdef.specs else []
-        self.ensures = fdef.specs.ensures if fdef.specs else []
+        self.examples = [ExampleDoc(ex, text_of) for ex in fdef.specs.examples]
+        self.requires = [text_of(clause.condition) for clause in fdef.specs.requires]
+        self.ensures = [text_of(clause.condition) for clause in fdef.specs.ensures]
         self.doc_comment = doc
         self.is_async = fdef.is_async
         self.is_extern = fdef.is_extern
         self.exported = fdef.exported
 
 
-class TypeDoc:
-    __slots__ = ("doc_comment", "exported", "name", "type_params", "variants")
+class VariantDoc:
+    __slots__ = ("defaults", "doc_comment", "fields", "name")
 
-    def __init__(self, tdef: TypeDef, doc: str | None = None):
+    def __init__(
+        self, variant: TypeVariant, text_of: _ExprText, doc: str | None
+    ) -> None:
+        self.name = variant.name
+        self.fields = variant.fields
+        self.defaults = {
+            name: text_of(default) for name, default in variant.field_defaults.items()
+        }
+        self.doc_comment = doc
+
+    @property
+    def signature(self) -> str:
+        if not self.fields:
+            return self.name
+        fields = (_render_field(name, t, self.defaults) for name, t in self.fields)
+        return f"{self.name}({', '.join(fields)})"
+
+
+class TypeDoc:
+    __slots__ = ("anchor", "doc_comment", "exported", "name", "type_params", "variants")
+
+    def __init__(self, tdef: TypeDef, variants: list[VariantDoc], doc: str | None):
         self.name = tdef.name
+        self.anchor = f"type-{tdef.name}"
         self.type_params = tdef.type_params
-        self.variants = tdef.variants
+        self.variants = variants
         self.doc_comment = doc
         self.exported = tdef.exported
 
 
 class TypeAliasDoc:
-    __slots__ = ("doc_comment", "exported", "name", "target_type", "type_params")
+    __slots__ = (
+        "anchor",
+        "doc_comment",
+        "exported",
+        "name",
+        "target_type",
+        "type_params",
+    )
 
     def __init__(self, alias: TypeAlias, doc: str | None = None):
         self.name = alias.name
+        self.anchor = f"alias-{alias.name}"
         self.type_params = alias.type_params
         self.target_type = alias.target_type
         self.doc_comment = doc
@@ -260,35 +402,40 @@ class TypeAliasDoc:
 
 
 class TraitMethodDoc:
-    __slots__ = ("name", "params", "return_type")
+    __slots__ = ("defaults", "doc_comment", "name", "params", "return_type")
 
-    def __init__(self, method: TraitMethodSig):
+    def __init__(self, method: TraitMethodSig, text_of: _ExprText, doc: str | None):
         self.name = method.name
         self.params = method.params
+        self.defaults = _param_defaults(method.params, text_of)
         self.return_type = method.return_type
+        self.doc_comment = doc
 
 
 class TraitDoc:
-    __slots__ = ("doc_comment", "methods", "name")
+    __slots__ = ("anchor", "doc_comment", "methods", "name")
 
-    def __init__(self, trait: TraitDef, doc: str | None = None):
+    def __init__(self, trait: TraitDef, methods: list[TraitMethodDoc], doc: str | None):
         self.name = trait.name
-        self.methods = [TraitMethodDoc(m) for m in trait.methods]
+        self.anchor = f"trait-{trait.name}"
+        self.methods = methods
         self.doc_comment = doc
 
 
 class ImplDoc:
-    __slots__ = ("doc_comment", "methods", "target_type", "trait_name")
+    __slots__ = ("anchor", "doc_comment", "methods", "target_type", "trait_name")
 
-    def __init__(self, idef: ImplDef, doc: str | None = None):
+    def __init__(self, idef: ImplDef, methods: list[FuncDoc], doc: str | None):
         self.trait_name = idef.trait_name
         self.target_type = idef.target_type
-        self.methods = [FuncDoc(m) for m in idef.methods]
+        self.anchor = f"impl-{idef.trait_name}-{idef.target_type}"
+        self.methods = methods
         self.doc_comment = doc
 
 
 class ModuleDoc:
     __slots__ = (
+        "anchor",
         "functions",
         "impls",
         "name",
@@ -300,6 +447,7 @@ class ModuleDoc:
 
     def __init__(self, name: str, path: str):
         self.name = name
+        self.anchor = f"mod-{name}"
         self.path = path
         self.functions: List[FuncDoc] = []
         self.types: List[TypeDoc] = []
@@ -390,12 +538,12 @@ def parse_module(
     and has an entry is documented with them; the signature still shows only
     what it declares.
     """
-    doc_comments = _extract_doc_comments(source)
-
     lexer = Lexer(source, filename)
     tokens = lexer.tokenize()
-    parser = Parser(tokens)
+    parser = _SourceParser(tokens, source)
     program = parser.parse_program()
+    text_of = parser.text_of
+    doc_comments = _definition_doc_comments(source, tokens)
 
     mod_name = Path(filename).stem
     mod = ModuleDoc(mod_name, filename)
@@ -411,15 +559,34 @@ def parse_module(
                     if inferred_effects is not None and not defn.effects
                     else None
                 )
-                mod.functions.append(FuncDoc(defn, doc, inferred))
+                mod.functions.append(FuncDoc(defn, text_of, doc, inferred))
         elif isinstance(defn, TypeDef):
-            mod.types.append(TypeDoc(defn, doc))
+            # On the type's own line, a comment above it documents the type.
+            variants = [
+                VariantDoc(
+                    v,
+                    text_of,
+                    doc_comments.get(v.location.line)
+                    if v.location.line != line
+                    else None,
+                )
+                for v in defn.variants
+            ]
+            mod.types.append(TypeDoc(defn, variants, doc))
         elif isinstance(defn, TypeAlias):
             mod.type_aliases.append(TypeAliasDoc(defn, doc))
         elif isinstance(defn, TraitDef):
-            mod.traits.append(TraitDoc(defn, doc))
+            signatures = [
+                TraitMethodDoc(m, text_of, doc_comments.get(m.location.line))
+                for m in defn.methods
+            ]
+            mod.traits.append(TraitDoc(defn, signatures, doc))
         elif isinstance(defn, ImplDef):
-            mod.impls.append(ImplDoc(defn, doc))
+            methods = [
+                FuncDoc(m, text_of, doc_comments.get(m.location.line))
+                for m in defn.methods
+            ]
+            mod.impls.append(ImplDoc(defn, methods, doc))
 
     return mod
 
@@ -475,11 +642,24 @@ def _esc(text: str) -> str:
     return _html.escape(text)
 
 
+def _doc_comment_html(text: str | None) -> list[str]:
+    return [f'<p class="doc-comment">{_esc(text)}</p>'] if text else []
+
+
+def _params_html(params: Sequence[Parameter], defaults: Mapping[str, str]) -> str:
+    """Render a parameter list with syntax highlighting."""
+    return ", ".join(
+        f'<span class="param-name">{_esc(p.name)}</span>: '
+        f'<span class="type-name">{_esc(_render_type(p.param_type))}</span>'
+        + (f" = {_esc(defaults[p.name])}" if p.name in defaults else "")
+        for p in params
+    )
+
+
 def _render_signature_html(func: FuncDoc) -> str:
     """Render a function signature with syntax highlighting."""
     kw = '<span class="keyword">'
     tn = '<span class="type-name">'
-    pn = '<span class="param-name">'
     end = "</span>"
 
     if func.is_async and func.is_extern:
@@ -490,27 +670,20 @@ def _render_signature_html(func: FuncDoc) -> str:
         prefix = f"{kw}extern func{end}"
     else:
         prefix = f"{kw}func{end}"
-    params_parts = []
-    for p in func.params:
-        params_parts.append(
-            f"{pn}{_esc(p.name)}{end}: {tn}{_esc(_render_type(p.param_type))}{end}"
-        )
-    params_str = ", ".join(params_parts)
+    params_str = _params_html(func.params, func.defaults)
     ret = f"{tn}{_esc(_render_type(func.return_type))}{end}"
     effects = ""
     if func.effects:
         effects = f" {kw}with{end} {_esc(', '.join(sorted(func.effects)))}"
-    type_params = (
-        f"[{', '.join(f'{tn}{_esc(name)}{end}' for name in func.type_params)}]"
-        if func.type_params
-        else ""
-    )
+    type_params = _esc(_render_type_params(func.type_params, func.type_param_bounds))
+    if type_params:
+        type_params = f"{tn}{type_params}{end}"
     return f"{prefix} {_esc(func.name)}{type_params}({params_str}) -> {ret}{effects}"
 
 
 def _render_func_html(func: FuncDoc) -> str:
     """Render a complete function documentation block."""
-    parts = [f'<div class="func-doc" id="fn-{_esc(func.name)}">']
+    parts = [f'<div class="func-doc" id="{_esc(func.anchor)}">']
 
     # Header
     badges = ""
@@ -521,8 +694,7 @@ def _render_func_html(func: FuncDoc) -> str:
     parts.append(f"<h3>{_esc(func.name)}{badges}</h3>")
 
     # Doc comment
-    if func.doc_comment:
-        parts.append(f'<p class="doc-comment">{_esc(func.doc_comment)}</p>')
+    parts += _doc_comment_html(func.doc_comment)
 
     # Signature
     parts.append(f'<div class="signature">{_render_signature_html(func)}</div>')
@@ -539,30 +711,24 @@ def _render_func_html(func: FuncDoc) -> str:
     if func.examples:
         parts.append("<h4>Examples</h4>")
         for ex in func.examples:
-            inp = _esc(_render_expr(ex.input_expr))
-            if ex.output_expr is None:
-                # A panics example (proposal 0017): `1, 0 panics "division"`.
+            inp = _esc(ex.input)
+            if ex.output is None:
                 expectation = "panics"
                 if ex.panic_message is not None:
-                    expectation += f' "{ex.panic_message}"'
+                    expectation += f" {quote_panic_message(ex.panic_message)}"
                 parts.append(f'<div class="example">{inp} {_esc(expectation)}</div>')
                 continue
-            out = _esc(_render_expr(ex.output_expr))
-            parts.append(f'<div class="example">{inp} &rarr; {out}</div>')
+            parts.append(f'<div class="example">{inp} &rarr; {_esc(ex.output)}</div>')
 
     # Contracts
     if func.requires:
         parts.append("<h4>Requires</h4>")
-        for req in func.requires:
-            parts.append(
-                f'<div class="contract">requires {_esc(_render_expr(req.condition))}</div>'
-            )
+        for condition in func.requires:
+            parts.append(f'<div class="contract">requires {_esc(condition)}</div>')
     if func.ensures:
         parts.append("<h4>Ensures</h4>")
-        for ens in func.ensures:
-            parts.append(
-                f'<div class="contract">ensures {_esc(_render_expr(ens.condition))}</div>'
-            )
+        for condition in func.ensures:
+            parts.append(f'<div class="contract">ensures {_esc(condition)}</div>')
 
     parts.append("</div>")
     return "\n".join(parts)
@@ -570,7 +736,7 @@ def _render_func_html(func: FuncDoc) -> str:
 
 def _render_type_html(tdef: TypeDoc) -> str:
     """Render a type definition documentation block."""
-    parts = [f'<div class="type-doc" id="type-{_esc(tdef.name)}">']
+    parts = [f'<div class="type-doc" id="{_esc(tdef.anchor)}">']
 
     badges = ""
     if tdef.exported:
@@ -581,17 +747,11 @@ def _render_type_html(tdef: TypeDoc) -> str:
         tp = f"[{', '.join(tdef.type_params)}]"
     parts.append(f"<h3>{_esc(tdef.name)}{_esc(tp)}{badges}</h3>")
 
-    if tdef.doc_comment:
-        parts.append(f'<p class="doc-comment">{_esc(tdef.doc_comment)}</p>')
+    parts += _doc_comment_html(tdef.doc_comment)
 
     for v in tdef.variants:
-        if v.fields:
-            fields = ", ".join(
-                f"{_esc(fn)}: {_esc(_render_type(ft))}" for fn, ft in v.fields
-            )
-            parts.append(f'<div class="variant">| {_esc(v.name)}({fields})</div>')
-        else:
-            parts.append(f'<div class="variant">| {_esc(v.name)}</div>')
+        parts.append(f'<div class="variant">| {_esc(v.signature)}</div>')
+        parts += _doc_comment_html(v.doc_comment)
 
     parts.append("</div>")
     return "\n".join(parts)
@@ -599,7 +759,7 @@ def _render_type_html(tdef: TypeDoc) -> str:
 
 def _render_type_alias_html(alias: TypeAliasDoc) -> str:
     """Render a type alias documentation block."""
-    parts = [f'<div class="type-doc" id="alias-{_esc(alias.name)}">']
+    parts = [f'<div class="type-doc" id="{_esc(alias.anchor)}">']
 
     badges = ""
     if alias.exported:
@@ -610,8 +770,7 @@ def _render_type_alias_html(alias: TypeAliasDoc) -> str:
         tp = f"[{', '.join(alias.type_params)}]"
     parts.append(f"<h3>{_esc(alias.name)}{_esc(tp)}{badges}</h3>")
 
-    if alias.doc_comment:
-        parts.append(f'<p class="doc-comment">{_esc(alias.doc_comment)}</p>')
+    parts += _doc_comment_html(alias.doc_comment)
 
     parts.append(
         f'<div class="signature"><span class="keyword">type</span> '
@@ -627,31 +786,25 @@ def _render_trait_method_signature_html(method: TraitMethodDoc) -> str:
     """Render a trait method signature with syntax highlighting."""
     kw = '<span class="keyword">'
     tn = '<span class="type-name">'
-    pn = '<span class="param-name">'
     end = "</span>"
 
-    params_parts = []
-    for p in method.params:
-        params_parts.append(
-            f"{pn}{_esc(p.name)}{end}: {tn}{_esc(_render_type(p.param_type))}{end}"
-        )
-    params_str = ", ".join(params_parts)
+    params_str = _params_html(method.params, method.defaults)
     ret = f"{tn}{_esc(_render_type(method.return_type))}{end}"
     return f"{kw}func{end} {_esc(method.name)}({params_str}) -> {ret}"
 
 
 def _render_trait_html(trait: TraitDoc) -> str:
     """Render a trait documentation block."""
-    parts = [f'<div class="trait-doc" id="trait-{_esc(trait.name)}">']
+    parts = [f'<div class="trait-doc" id="{_esc(trait.anchor)}">']
     parts.append(f"<h3>{_esc(trait.name)}</h3>")
 
-    if trait.doc_comment:
-        parts.append(f'<p class="doc-comment">{_esc(trait.doc_comment)}</p>')
+    parts += _doc_comment_html(trait.doc_comment)
 
     for method in trait.methods:
         parts.append(
             f'<div class="signature">{_render_trait_method_signature_html(method)}</div>'
         )
+        parts += _doc_comment_html(method.doc_comment)
 
     parts.append("</div>")
     return "\n".join(parts)
@@ -659,13 +812,10 @@ def _render_trait_html(trait: TraitDoc) -> str:
 
 def _render_impl_html(idef: ImplDoc) -> str:
     """Render an impl block."""
-    parts = [
-        f'<div class="impl-block" id="impl-{_esc(idef.trait_name)}-{_esc(idef.target_type)}">'
-    ]
+    parts = [f'<div class="impl-block" id="{_esc(idef.anchor)}">']
     parts.append(f"<h3>impl {_esc(idef.trait_name)} for {_esc(idef.target_type)}</h3>")
 
-    if idef.doc_comment:
-        parts.append(f'<p class="doc-comment">{_esc(idef.doc_comment)}</p>')
+    parts += _doc_comment_html(idef.doc_comment)
 
     for method in idef.methods:
         parts.append(_render_func_html(method))
@@ -707,43 +857,80 @@ def _render_module_html(mod: ModuleDoc) -> str:
     return "\n".join(parts)
 
 
+def _assign_anchors(modules: Sequence[ModuleDoc]) -> None:
+    """Give every entry an HTML id of its own.
+
+    An id is the entry's name, such as ``fn-area``. A name the page already
+    has gets its module (``fn-Shapes-area``), then a number.
+    """
+    taken: set[str] = set()
+
+    def claim(kind: str, name: str, module: str) -> str:
+        anchor = f"{kind}-{name}"
+        if anchor in taken:
+            anchor = qualified = f"{kind}-{module}-{name}"
+            number = 2
+            while anchor in taken:
+                anchor = f"{qualified}-{number}"
+                number += 1
+        taken.add(anchor)
+        return anchor
+
+    for mod in modules:
+        mod.anchor = claim("mod", mod.name, Path(mod.path).parent.name)
+        for tdef in mod.types:
+            tdef.anchor = claim("type", tdef.name, mod.name)
+        for alias in mod.type_aliases:
+            alias.anchor = claim("alias", alias.name, mod.name)
+        for trait in mod.traits:
+            trait.anchor = claim("trait", trait.name, mod.name)
+        for func in mod.functions:
+            func.anchor = claim("fn", func.name, mod.name)
+        for idef in mod.impls:
+            owner = f"{idef.trait_name}-{idef.target_type}"
+            idef.anchor = claim("impl", owner, mod.name)
+            for method in idef.methods:
+                method.anchor = claim("method", f"{owner}-{method.name}", mod.name)
+
+
 def generate_html(modules: List[ModuleDoc], title: str = "Geno Documentation") -> str:
     """Generate a complete HTML documentation page for multiple modules."""
+    _assign_anchors(modules)
     # Navigation
     nav_parts = [f"<h2>{_esc(title)}</h2>"]
     for mod in modules:
         nav_parts.append(
-            f'<a class="module-link" href="#mod-{_esc(mod.name)}">{_esc(mod.name)}</a>'
+            f'<a class="module-link" href="#{_esc(mod.anchor)}">{_esc(mod.name)}</a>'
         )
         if mod.types:
             nav_parts.append('<div class="section-label">Types</div>')
             for type_doc in mod.types:
                 nav_parts.append(
-                    f'<a href="#type-{_esc(type_doc.name)}">{_esc(type_doc.name)}</a>'
+                    f'<a href="#{_esc(type_doc.anchor)}">{_esc(type_doc.name)}</a>'
                 )
         if mod.type_aliases:
             nav_parts.append('<div class="section-label">Type Aliases</div>')
             for alias in mod.type_aliases:
                 nav_parts.append(
-                    f'<a href="#alias-{_esc(alias.name)}">{_esc(alias.name)}</a>'
+                    f'<a href="#{_esc(alias.anchor)}">{_esc(alias.name)}</a>'
                 )
         if mod.traits:
             nav_parts.append('<div class="section-label">Traits</div>')
             for trait in mod.traits:
                 nav_parts.append(
-                    f'<a href="#trait-{_esc(trait.name)}">{_esc(trait.name)}</a>'
+                    f'<a href="#{_esc(trait.anchor)}">{_esc(trait.name)}</a>'
                 )
         if mod.functions:
             nav_parts.append('<div class="section-label">Functions</div>')
             for func in mod.functions:
                 nav_parts.append(
-                    f'<a href="#fn-{_esc(func.name)}">{_esc(func.name)}</a>'
+                    f'<a href="#{_esc(func.anchor)}">{_esc(func.name)}</a>'
                 )
         if mod.impls:
             nav_parts.append('<div class="section-label">Impl</div>')
             for impl in mod.impls:
                 nav_parts.append(
-                    f'<a href="#impl-{_esc(impl.trait_name)}-{_esc(impl.target_type)}">'
+                    f'<a href="#{_esc(impl.anchor)}">'
                     f"{_esc(impl.trait_name)} for {_esc(impl.target_type)}</a>"
                 )
 
@@ -752,7 +939,7 @@ def generate_html(modules: List[ModuleDoc], title: str = "Geno Documentation") -
     # Main content
     main_parts = []
     for mod in modules:
-        main_parts.append(f'<section id="mod-{_esc(mod.name)}">')
+        main_parts.append(f'<section id="{_esc(mod.anchor)}">')
         main_parts.append(_render_module_html(mod))
         main_parts.append("</section>")
     main_html = "\n".join(main_parts)

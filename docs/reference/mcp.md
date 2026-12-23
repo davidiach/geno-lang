@@ -62,6 +62,12 @@ Every tool returns both human-readable JSON text (`content`) and structured JSON
 With `path`, imports resolve from the files around it, and `modules` adds to
 those files or replaces the ones of the same name.
 
+### Expressions in `geno_doc`
+
+Contracts, examples, and default values are shown as written, on one line and
+without comments. In JSON, a parameter or field without a default value has
+`"default": null`.
+
 ### Inferred effects in `geno_doc`
 
 Function signatures and the JSON `effects` field show declared effects.

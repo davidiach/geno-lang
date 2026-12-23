@@ -576,6 +576,34 @@ end func
         assert from_path["structuredContent"]["module_count"] == 1
         assert from_path["structuredContent"]["modules"][0]["path"] == "Rich.geno"
 
+    def test_docs_show_bounds_defaults_and_contracts_as_written(
+        self, tmp_path: Path
+    ) -> None:
+        source = (
+            "/// Limits.\ntype Limits = Limits(low: Int, high: Int = 2 * 5)\n\n"
+            "func clamp[T: Ord](x: T, by: Int = 1 + 1) -> T\n"
+            "    requires not (by == 0)\n"
+            "    example 1 -> 1\n    return x\nend func\n"
+        )
+        server = GenoMcpServer(McpServerConfig(root=tmp_path))
+
+        body = _call_tool(server, "geno_doc", {"source": source})["structuredContent"]
+        (module,) = body["modules"]
+        (func,) = module["functions"]
+        assert func["signature"] == "func clamp[T: Ord](x: T, by: Int = 1 + 1) -> T"
+        assert func["type_param_bounds"] == {"T": ["Ord"]}
+        assert [p["default"] for p in func["params"]] == [None, "1 + 1"]
+        assert func["requires"] == ["not (by == 0)"]
+        fields = module["types"][0]["variants"][0]["fields"]
+        assert [f["default"] for f in fields] == [None, "2 * 5"]
+
+        markdown = _call_tool(
+            server, "geno_doc", {"source": source, "format": "markdown"}
+        )["structuredContent"]["markdown"]
+        assert f"- `{func['signature']}`" in markdown
+        assert "- `| Limits(low: Int, high: Int = 2 * 5)`" in markdown
+        assert "- `requires not (by == 0)`" in markdown
+
     @pytest.mark.parametrize("from_file", [False, True])
     def test_docs_distinguish_inferred_and_declared_effects(
         self, tmp_path: Path, from_file: bool

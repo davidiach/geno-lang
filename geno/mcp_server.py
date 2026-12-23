@@ -36,9 +36,9 @@ from .doc_generator import (
     TraitDoc,
     TypeAliasDoc,
     TypeDoc,
-    _render_expr,
-    _render_param,
+    _render_field,
     _render_type,
+    _render_type_params,
     document_inline_source,
     generate_html,
     parse_module,
@@ -555,8 +555,10 @@ def _func_signature_text(func: FuncDoc) -> str:
         prefix = "func"
     if func.exported:
         prefix = f"export {prefix}"
-    tp = f"[{', '.join(func.type_params)}]" if func.type_params else ""
-    params = ", ".join(_render_param(param) for param in func.params)
+    tp = _render_type_params(func.type_params, func.type_param_bounds)
+    params = ", ".join(
+        _render_field(p.name, p.param_type, func.defaults) for p in func.params
+    )
     ret = _render_type(func.return_type)
     effects = f" with {', '.join(sorted(func.effects))}" if func.effects else ""
     return f"{prefix} {func.name}{tp}({params}) -> {ret}{effects}"
@@ -565,21 +567,13 @@ def _func_signature_text(func: FuncDoc) -> str:
 def _func_doc_to_dict(func: FuncDoc) -> dict[str, Any]:
     examples: list[dict[str, Any]] = []
     for ex in func.examples:
-        if ex.output_expr is None:
-            entry: dict[str, Any] = {
-                "input": _render_expr(ex.input_expr),
-                "panics": True,
-            }
+        if ex.output is None:
+            entry: dict[str, Any] = {"input": ex.input, "panics": True}
             if ex.panic_message is not None:
                 entry["panic_message"] = ex.panic_message
             examples.append(entry)
         else:
-            examples.append(
-                {
-                    "input": _render_expr(ex.input_expr),
-                    "output": _render_expr(ex.output_expr),
-                }
-            )
+            examples.append({"input": ex.input, "output": ex.output})
     return {
         "name": func.name,
         "signature": _func_signature_text(func),
@@ -587,11 +581,15 @@ def _func_doc_to_dict(func: FuncDoc) -> dict[str, Any]:
         "async": func.is_async,
         "extern": func.is_extern,
         "type_params": list(func.type_params),
+        "type_param_bounds": {
+            name: list(bounds) for name, bounds in func.type_param_bounds.items()
+        },
         "params": [
             {
                 "name": p.name,
                 "type": _render_type(p.param_type),
-                "has_default": p.default_value is not None,
+                "has_default": p.name in func.defaults,
+                "default": func.defaults.get(p.name),
             }
             for p in func.params
         ],
@@ -601,8 +599,8 @@ def _func_doc_to_dict(func: FuncDoc) -> dict[str, Any]:
             sorted(func.inferred_effects) if func.inferred_effects is not None else None
         ),
         "doc": func.doc_comment,
-        "requires": [_render_expr(req.condition) for req in func.requires],
-        "ensures": [_render_expr(ens.condition) for ens in func.ensures],
+        "requires": list(func.requires),
+        "ensures": list(func.ensures),
         "examples": examples,
     }
 
@@ -612,9 +610,14 @@ def _type_doc_to_dict(tdef: TypeDoc) -> dict[str, Any]:
         {
             "name": variant.name,
             "fields": [
-                {"name": field_name, "type": _render_type(field_type)}
+                {
+                    "name": field_name,
+                    "type": _render_type(field_type),
+                    "default": variant.defaults.get(field_name),
+                }
                 for field_name, field_type in variant.fields
             ],
+            "doc": variant.doc_comment,
         }
         for variant in tdef.variants
     ]
@@ -649,6 +652,7 @@ def _trait_doc_to_dict(trait: TraitDoc) -> dict[str, Any]:
                     for p in method.params
                 ],
                 "return_type": _render_type(method.return_type),
+                "doc": method.doc_comment,
             }
             for method in trait.methods
         ],
@@ -690,13 +694,9 @@ def _render_modules_markdown(modules: list[ModuleDoc], title: str) -> str:
                 if tdef.doc_comment:
                     lines.append(f"  {tdef.doc_comment}")
                 for variant in tdef.variants:
-                    if variant.fields:
-                        fields = ", ".join(
-                            f"{fn}: {_render_type(ft)}" for fn, ft in variant.fields
-                        )
-                        lines.append(f"  - `| {variant.name}({fields})`")
-                    else:
-                        lines.append(f"  - `| {variant.name}`")
+                    lines.append(f"  - `| {variant.signature}`")
+                    if variant.doc_comment:
+                        lines.append(f"    {variant.doc_comment}")
         if module.type_aliases:
             lines.append("")
             lines.append("### Type Aliases")
@@ -715,10 +715,15 @@ def _render_modules_markdown(modules: list[ModuleDoc], title: str) -> str:
                 if trait.doc_comment:
                     lines.append(f"  {trait.doc_comment}")
                 for method in trait.methods:
-                    params = ", ".join(_render_param(p) for p in method.params)
+                    params = ", ".join(
+                        _render_field(p.name, p.param_type, method.defaults)
+                        for p in method.params
+                    )
                     lines.append(
                         f"  - `func {method.name}({params}) -> {_render_type(method.return_type)}`"
                     )
+                    if method.doc_comment:
+                        lines.append(f"    {method.doc_comment}")
         if module.functions:
             lines.append("")
             lines.append("### Functions")
@@ -733,10 +738,10 @@ def _render_modules_markdown(modules: list[ModuleDoc], title: str) -> str:
                     )
                 if func.doc_comment:
                     lines.append(f"  {func.doc_comment}")
-                for req in func.requires:
-                    lines.append(f"  - `requires {_render_expr(req.condition)}`")
-                for ens in func.ensures:
-                    lines.append(f"  - `ensures {_render_expr(ens.condition)}`")
+                for condition in func.requires:
+                    lines.append(f"  - `requires {condition}`")
+                for condition in func.ensures:
+                    lines.append(f"  - `ensures {condition}`")
     return "\n".join(lines) + "\n"
 
 
