@@ -6985,6 +6985,8 @@ class TypeChecker(ExhaustivenessMixin):
 
     def _record_expected_runtime_type(self, expr: Expression, expected: Type) -> None:
         """Attach concrete contextual types used by backend lowering."""
+        if self._reopens(expr._expected_runtime_type, expected):
+            return
         expr._expected_runtime_type = expected
         if isinstance(expr, PropagateExpr):
             # `let user: User = json_decode(text)?` decodes a User.
@@ -7069,6 +7071,7 @@ class TypeChecker(ExhaustivenessMixin):
                                     argument_expected, substitutions
                                 ),
                             )
+                    self._settle_callee(expr.function, substitutions)
             return
         if isinstance(expr, MatchExpr):
             for arm in expr.arms:
@@ -8690,11 +8693,16 @@ class TypeChecker(ExhaustivenessMixin):
         if generic_target is not None:
             func_expr._generic_callee = True
             instance = self._generic_instance(generic_target, subs)
-            func_expr._generic_instance = instance
+            previous = func_expr._generic_instance
+            if previous is None or not any(
+                map(self._reopens, previous.type_args, instance.type_args)
+            ):
+                func_expr._generic_instance = instance
             self._check_instance_bounds(
                 generic_target, instance.type_args, expr.location
             )
         self._record_builtin_callee_type(func_expr, func_type, subs)
+        self._settle_callee(func_expr, subs)
         # A later argument can settle the type an earlier argument expects,
         # as in `apply(show, 2.0)` or `pick(json_decode(text), fallback)`.
         self._settle_call_argument_types((arg.value for arg in arguments), subs)
@@ -8728,6 +8736,39 @@ class TypeChecker(ExhaustivenessMixin):
             callee._expected_runtime_type = self._apply_substitutions(
                 func_type, substitutions
             )
+
+    def _reopens(self, recorded: Type | None, type_: Type) -> bool:
+        """Whether effect inference would replace *recorded* by an open *type_*.
+
+        It re-checks a callee without the arguments that settled its type.
+        """
+        return (
+            self._effect_inference_depth > 0
+            and recorded is not None
+            and self._has_type_vars(type_)
+            and not self._has_type_vars(recorded)
+        )
+
+    def _settle_callee(
+        self, callee: Expression, substitutions: dict[str, Type]
+    ) -> None:
+        """Settle the types that only the call of a computed *callee* decides.
+
+        In `id(to_string)(2.0)` the outer call says what `to_string` takes.
+        """
+        while isinstance(callee, (FieldAccess, IndexAccess)):
+            callee = callee.target
+        type_ = getattr(callee, "_resolved_type", None)
+        if (
+            substitutions
+            and not isinstance(callee, Identifier)
+            and isinstance(type_, Type)
+            and self._has_type_vars(type_)
+        ):
+            self._record_expected_runtime_type(
+                callee, self._apply_substitutions(type_, substitutions)
+            )
+            callee._float_promotion = None  # the call widens its arguments
 
     def _settle_call_argument_types(
         self, arguments: Iterable[Expression], substitutions: dict[str, Type]
@@ -9778,6 +9819,7 @@ class TypeChecker(ExhaustivenessMixin):
                     generic_target, instance.type_args, stage.location
                 )
             self._record_builtin_callee_type(stage.function, func_type, subs)
+            self._settle_callee(stage.function, subs)
             self._settle_call_argument_types(stage.arguments, subs)
             stage._piped_promotions = {
                 index: self._promotion_shape(

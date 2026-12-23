@@ -554,6 +554,77 @@ def test_generic_function_may_come_before_the_argument_that_fixes_its_type() -> 
     )
 
 
+CALLED_AT_ONCE = """type Shower[T] = Shower(show: (T) -> String)
+
+@untested("returns a function")
+func same[T](x: T) -> T
+    return x
+end func
+
+@untested("returns a function")
+func shower[T]() -> (T) -> String
+    return fn(x: T) -> f"{x}"
+end func
+
+@untested("returns a function")
+func later[T](f: (T) -> String) -> () -> (T) -> String
+    return fn() -> f
+end func
+
+@untested("returns a function")
+func chain[A, B, C](f: (A) -> B, g: (B) -> C) -> (A) -> C
+    return fn(x: A) -> g(f(x))
+end func
+
+@untested("returns a function")
+func halver[T: Num]() -> (T) -> T
+    return fn(x: T) -> x / 2
+end func
+
+@untested("returns a function")
+func nested[T](x: T) -> String
+    return same(to_string)(x) + shower()(x)
+end func
+
+"""
+
+
+@pytest.mark.parametrize(
+    "expression, expected",
+    [
+        ("same(to_string)(4.0)", "4.0"),
+        ("same(to_string)([4.0])", "[4.0]"),
+        ("same(to_string)((4.0, 1))", "(4.0, 1)"),
+        ("shower()(4.0)", "4.0"),
+        ("shower()(4)", "4"),
+        ("later(to_string)()(4.0)", "4.0"),
+        ("same(shower)()(4.0)", "4.0"),
+        ("chain(to_string, to_upper)(4.0)", "4.0"),
+        ("Shower(to_string).show(4.0)", "4.0"),
+        ("same(Shower(shower())).show(4.0)", "4.0"),
+        ("[to_string, shower()][0](4.0)", "4.0"),
+        ("[to_string, shower()][1](4.0)", "4.0"),
+        ("(1, same(to_string)).1(4.0)", "4.0"),
+        ("unwrap(Some(to_string))(4.0)", "4.0"),
+        ("4.0 |> (same(to_string))", "4.0"),
+        ("halver()(5.0)", "2.5"),
+        ("halver()(5)", "2"),
+        ("nested(4.0)", "4.04.0"),
+    ],
+)
+def test_the_call_of_a_returned_function_settles_its_type(
+    expression: str, expected: str
+) -> None:
+    main = f"func main() -> Unit\n    print({expression})\nend func\n"
+    _assert_parity(CALLED_AT_ONCE + main, f"{expected}\n")
+
+
+def test_the_call_of_a_returned_function_checks_its_bounds() -> None:
+    main = 'func main() -> Unit\n    print(halver()("a"))\nend func\n'
+    (error,) = _errors(CALLED_AT_ONCE + main)
+    assert error.error_code == ErrorCode.TYPE_UNSATISFIED_BOUND
+
+
 @pytest.mark.parametrize(
     "expression, message",
     [
