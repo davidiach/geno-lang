@@ -283,6 +283,51 @@ end func
         'Rule(check: <function>)\n["<function>"]\n',
         id="function_values",
     ),
+    pytest.param(
+        """type Job = Job(done: Async[Unit], rate: Async[Float])
+async func one() -> Int
+    return 1
+end func
+async func half() -> Float
+    return 0.5
+end func
+async func nothing() -> Unit
+    return ()
+end func
+async func later() -> Async[Int]
+    return one()
+end func
+@untested("t")
+func show[T](x: T) -> String
+    return to_string(x)
+end func
+async func main() -> Unit
+    let a = one()
+    print(a)
+    print(half())
+    print(nothing())
+    print([half(), half()])
+    print((a, 1.0))
+    print(Some(a))
+    print(Job(nothing(), half()))
+    print(to_string(half()))
+    print(show([a]))
+    print(f"{a} {half()} {nothing()} {[a]} {Job(nothing(), half())}")
+    print(list_map([half()], to_string))
+    print(json_to_string({"a": a, "b": half()}))
+    print(await a)
+    print(a)
+    print(await later())
+end func
+""",
+        "<async>\n<async>\n<async>\n[<async>, <async>]\n(<async>, 1.0)\n"
+        "Some(value: <async>)\nJob(done: <async>, rate: <async>)\n"
+        "<async>\n[<async>]\n"
+        "<async> <async> <async> [<async>] Job(done: <async>, rate: <async>)\n"
+        '["<async>"]\n{"a":"<async>","b":"<async>"}\n'
+        "1\n<async>\n<async>\n",
+        id="async_values",
+    ),
 ]
 
 

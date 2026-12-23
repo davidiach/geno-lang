@@ -300,6 +300,10 @@ class _GenoFString {
     }
 
     appendValue(value, shape = null, topLevel = true) {
+        if (shape === "async") {
+            this.append("<async>");
+            return;
+        }
         if (shape === "unit" || value === null || value === undefined) {
             this.append("()");
             return;
@@ -316,6 +320,10 @@ class _GenoFString {
         }
         if (typeof value !== "object") {
             this.append(typeof value === "function" ? "<function>" : _GENO_STRING(value));
+            return;
+        }
+        if (value instanceof globalThis.Promise) {
+            this.append("<async>");
             return;
         }
         if (value instanceof globalThis.Uint8Array) {
@@ -972,6 +980,7 @@ function _formatValue(value) {
     if (value === null || value === undefined) return '()';
     if (typeof value === 'boolean') return _GENO_STRING(value);
     if (typeof value === 'function') return "<function>";
+    if (value instanceof globalThis.Promise) return "<async>";
     if (typeof value === 'string') return _reprString(value);
     if (typeof value === 'number') {
         return _GENO_NUMBER.isFinite(value) ? _GENO_STRING(value) : _formatFloat(value);
@@ -1042,6 +1051,7 @@ function _stringifyValue(value, seen, topLevel = true) {
     if (typeof value === 'string') return topLevel ? value : _reprString(value);
     if (typeof value === 'boolean') return _GENO_STRING(value);
     if (typeof value === 'function') return "<function>";
+    if (value instanceof globalThis.Promise) return "<async>";
     if (typeof value === 'number') {
         return _GENO_NUMBER.isFinite(value) ? _GENO_STRING(value) : _formatFloat(value);
     }
@@ -6598,6 +6608,9 @@ const _JSON_VALUE_TAGS = new _GENO_SET([
 ]);
 
 function _genoValueToJsonString(value, shape = null) {
+    if (shape === "async" || value instanceof globalThis.Promise) {
+        return _jsonStringLiteral("<async>");
+    }
     if (value === null || value === undefined) return "null";
     if (typeof value === "number") {
         const nonFinite = "json_to_string: Float must be finite";

@@ -272,7 +272,7 @@ def test_an_unawaited_async_result_is_not_a_status(
     )
 
     assert result.returncode == 0, result.stderr
-    assert result.stdout.startswith("=> ")
+    assert result.stdout == "=> <async>\n"
 
 
 @pytest.mark.parametrize("mode_args", _MODE_ARGS)

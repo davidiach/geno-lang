@@ -302,9 +302,7 @@ class AsyncValue:
         self.error: BaseException | None = None
 
     def __repr__(self) -> str:
-        if isinstance(self.closure, PromotedFunction):
-            return repr(self.args[0])
-        return f"<async {self.closure.name or 'anonymous'}>"
+        return "<async>"
 
 
 class ConstructorValue:

@@ -3132,14 +3132,7 @@ class JSCompiler(BaseCompiler):
             )
 
         if isinstance(resolved_type, AsyncType):
-            return self._compile_formatted_value(
-                value_ref,
-                resolved_type.result_type,
-                mode=mode,
-                top_level=top_level,
-                active_user_types=active_user_types,
-                seen_ref=seen_ref,
-            )
+            return self._js_string_literal("<async>")
 
         if isinstance(resolved_type, UnitType):
             return self._js_string_literal("()")
@@ -4631,7 +4624,7 @@ class JSCompiler(BaseCompiler):
         """
         resolved_type = self._static_type(resolved_type)
         if isinstance(resolved_type, AsyncType):
-            resolved_type = self._static_type(resolved_type.result_type)
+            return '"async"'
         if isinstance(resolved_type, FloatType):
             return '"float"'
         if isinstance(resolved_type, UnitType):
