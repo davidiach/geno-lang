@@ -965,6 +965,18 @@ function _formatValue(value) {
     return _GENO_STRING(value);
 }
 
+// Reject text that has no UTF-8 encoding: the host would write U+FFFD for it.
+function _requireUtf8Text(funcName, text) {
+    const lone = /[\ud800-\udfff]/u.exec(text);
+    if (lone !== null) {
+        throw new Error(
+            funcName + ": text contains the unpaired surrogate U+" +
+            lone[0].charCodeAt(0).toString(16).toUpperCase() +
+            ", which UTF-8 cannot encode"
+        );
+    }
+}
+
 function _reprString(value) {
     return _GENO_JSON.stringify(value);
 }
@@ -2528,7 +2540,9 @@ function map_get(m, key) {
 
 function print_(value) {
     _requireCap("print", "print");
-    console.log(typeof value === 'string' ? value : _formatValue(value));
+    const text = typeof value === 'string' ? value : _formatValue(value);
+    _requireUtf8Text("print", text);
+    console.log(text);
 }
 
 // =============================================================================
@@ -3301,6 +3315,7 @@ function bytes_from_utf8(text) {
         throw new Error("bytes_from_utf8: text must be a string");
     }
     _checkCollectionKind("Bytes", text.length);
+    _requireUtf8Text("bytes_from_utf8", text);
     const raw = new globalThis.TextEncoder().encode(text);
     _checkCollectionKind("Bytes", raw.length);
     return raw;
@@ -3440,7 +3455,11 @@ function fs_write_text(path, content) {
     }
     const fs = require("fs");
     try {
-        _genoQuietly(() => fs.writeFileSync(path, content, "utf-8"));
+        // As on the Python backends, text that UTF-8 cannot encode leaves the
+        // file empty and returns Err.
+        const encodable = !/[\ud800-\udfff]/u.test(content);
+        _genoQuietly(() => fs.writeFileSync(path, encodable ? content : "", "utf-8"));
+        _requireUtf8Text("fs_write_text", content);
     } catch (e) {
         return { _tag: "Err", error: e.message };
     }

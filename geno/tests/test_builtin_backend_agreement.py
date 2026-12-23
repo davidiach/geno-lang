@@ -4,8 +4,11 @@ Each case is an expression printed by a small program; the result must not
 depend on the backend, the Python version or CPython object identity.
 """
 
+import os
+import subprocess
 import sys
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 
@@ -64,6 +67,11 @@ _VALUE_CASES = [
     ('clock_parse("%2024%", "%%%Y%%")', "Some(value: 1704067200.0)"),
     ('datetime_parse("2024-01-01\\n", "%Y-%m-%d")', "None"),
     ("datetime_elapsed(100, 7)", "-93"),
+    # A quoted String escapes an unpaired surrogate, as JSON text does.
+    ("[from_char_code(55357)]", '["\\ud83d"]'),
+    ("to_string(Some(from_char_code(57343)))", 'Some(value: "\\udfff")'),
+    ('f"{[from_char_code(55296)]}"', '["\\ud800"]'),
+    ("bytes_from_utf8(from_char_code(128512))", "Bytes(f09f9880)"),
 ]
 
 
@@ -75,6 +83,7 @@ def test_builtin_values_agree() -> None:
 
 _CLOCK_RANGE = "clock_format: timestamp must be finite and before the year 10000"
 _CLOCK_REPEAT = "clock_parse: directive '%Y' appears more than once in format string"
+_SURROGATE = ": text contains the unpaired surrogate U+D800, which UTF-8 cannot encode"
 
 
 @pytest.mark.parametrize(
@@ -86,6 +95,8 @@ _CLOCK_REPEAT = "clock_parse: directive '%Y' appears more than once in format st
         ('clock_format(nan, "%Y")', _CLOCK_RANGE),
         ('clock_parse("2024 2024", "%Y %Y")', _CLOCK_REPEAT),
         ('datetime_parse("2024 01 2024", "%Y %m %Y")', _CLOCK_REPEAT),
+        ('"a" + from_char_code(55296)', "print" + _SURROGATE),
+        ("bytes_from_utf8(from_char_code(55296))", "bytes_from_utf8" + _SURROGATE),
     ],
 )
 def test_builtin_errors_agree(expression: str, message: str) -> None:
@@ -102,3 +113,50 @@ def test_datetime_elapsed_is_exact_beyond_the_javascript_range() -> None:
             assert "exceeds JavaScript safe integer range" in error
         else:
             assert (stdout, error) == ("9007199255855103\n", ""), backend
+
+
+def _file_system_runs(source: str, work: Path) -> Iterator[tuple[str, str]]:
+    """``(lane, stdout)`` of *source* on every lane, run from *work*."""
+    program = work / "main.geno"
+    program.write_text(source, encoding="utf-8")
+    (work / "main.py").write_text(compile_to_python(source), encoding="utf-8")
+    lanes = {
+        "isolated": [sys.executable, "-m", "geno", "run"],
+        "interpreter": [sys.executable, "-m", "geno", "run", "--unsafe"],
+        "python": [sys.executable, "main.py"],
+    }
+    if HAS_NODE:
+        code = compile_to_js(source)
+        assert isinstance(code, str)
+        (work / "main.js").write_text(code, encoding="utf-8")
+        lanes["js"] = ["node", "main.js"]
+    root = str(Path(__file__).resolve().parents[2])
+    env = {**os.environ, "PYTHONPATH": root, "PYTHONIOENCODING": "utf-8"}
+    for lane, argv in lanes.items():
+        file = ["main.geno"] if argv[-1] != "main.js" and "-m" in argv else []
+        result = subprocess.run(
+            [*argv, "--cap", "print,fs", *file],
+            capture_output=True,
+            encoding="utf-8",
+            timeout=60,
+            cwd=work,
+            env=env,
+        )
+        assert (result.returncode, result.stderr) == (0, ""), lane
+        yield lane, result.stdout
+
+
+def test_a_path_or_text_no_file_can_hold_is_reported_as_a_value(tmp_path) -> None:
+    source = """
+func main() -> Unit with io, fs
+    let nul = "a" + from_char_code(0)
+    print(fs_list_dir(nul).is_err())
+    print(fs_exists(nul))
+    print(fs_exists(from_char_code(55296)))
+    print(fs_write_text("kept.txt", "ab" + from_char_code(55296)).is_err())
+    print(fs_read_text("kept.txt"))
+end func
+"""
+    for lane, stdout in _file_system_runs(source, tmp_path):
+        expected = 'true\nfalse\nfalse\ntrue\nOk(value: "")\n'
+        assert stdout == expected, lane

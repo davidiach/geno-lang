@@ -31,6 +31,17 @@ same program must run on every backend.
 Ordered comparisons with a `nan` Float operand (`<`, `<=`, `>`, and `>=`)
 are always `false`, including comparisons between two NaN values.
 
+## Strings and UTF-8
+
+A `String` is a sequence of Unicode code points. `from_char_code` and a JSON
+escape such as `\ud800` can put an unpaired surrogate in one, which UTF-8
+cannot encode. `print` of such a String and `bytes_from_utf8` are runtime
+errors that name the code point, and `fs_write_text` returns `Err`. Inside a
+quoted String, as in `print([s])` or JSON text, it is written as an escape.
+A high surrogate followed by a low one becomes a single character in
+JavaScript only, so build characters above U+FFFF with one `from_char_code`
+call.
+
 ## Values and copies
 
 Primitive values, immutable collections, and user-defined constructor values

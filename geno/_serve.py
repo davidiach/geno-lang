@@ -674,14 +674,18 @@ def install_fs_callbacks(
             entries = sorted(os.listdir(path))
             result = ConstructorValue("Ok", {"value": entries})
             return _checked_callback_result(interpreter, result)
-        except (OSError, RuntimeError) as e:
+        except (OSError, RuntimeError, ValueError) as e:
             return ConstructorValue("Err", {"error": str(e)})
 
     def _fs_exists(path):
-        path = _resolve_scoped_path(
-            path, "fs_exists", fs_roots, allow_absolute_paths=absolute_ok
-        )
-        return os.path.exists(path)
+        try:
+            path = _resolve_scoped_path(
+                path, "fs_exists", fs_roots, allow_absolute_paths=absolute_ok
+            )
+            return os.path.exists(path)
+        except ValueError:
+            # No file has a name with a NUL or an unpaired surrogate in it.
+            return False
 
     def _metadata_value(stat_result: Any, fn_name: str) -> Any:
         return _metadata_value_from_parts(
@@ -1063,7 +1067,11 @@ def install_http_callbacks(
         )
 
     def _http_post(url, body):
-        return _http_body("POST", url, body.encode("utf-8"), "http_post")
+        try:
+            data = body.encode("utf-8")
+        except UnicodeEncodeError as e:
+            return ConstructorValue("Err", {"error": str(e)})
+        return _http_body("POST", url, data, "http_post")
 
     def _http_request(method, url, headers, body):
         try:

@@ -1642,6 +1642,7 @@ class Interpreter:
         keeps ``--json`` output clean.
         """
         output = self.format_display_value(value) + "\n"
+        _builtins.require_utf8_text("print", output)
 
         # Check output limit
         self._output_length += len(output)

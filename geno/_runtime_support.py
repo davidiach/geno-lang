@@ -275,7 +275,7 @@ def _geno_quote_string(value: str) -> str:
         escaped = escapes.get(char)
         if escaped is not None:
             parts += [escaped]
-        elif ord(char) < 0x20:
+        elif ord(char) < 0x20 or "\ud800" <= char <= "\udfff":
             parts += [backslash + "u" + f"{ord(char):04x}"]
         else:
             parts += [char]
@@ -1426,7 +1426,9 @@ def map_get(m: dict[Any, Any], key: Any) -> Any:
 
 def print_(value: Any) -> None:
     _require_cap("print", "print")
-    print(_geno_format(value))
+    text = _geno_format(value)
+    _require_utf8_text("print", text)
+    print(text)
     return None
 
 
@@ -1852,7 +1854,7 @@ class _GenoFString:
             escaped = escapes.get(char)
             if escaped is not None:
                 self.append(escaped)
-            elif ord(char) < 0x20:
+            elif ord(char) < 0x20 or "\ud800" <= char <= "\udfff":
                 self.append(backslash + "u" + f"{ord(char):04x}")
             else:
                 self.append(char)
@@ -3905,6 +3907,16 @@ def _json_container_bounds(
 # A UTF-16 surrogate code point. A Python str holds an astral character as one
 # code point, so every surrogate in one is unpaired.
 _GENO_LONE_SURROGATE_RE = _re.compile(r"[\ud800-\udfff]")
+
+
+def _require_utf8_text(func_name: str, text: str) -> None:
+    """Reject text that has no UTF-8 encoding, before the host fails on it."""
+    lone = _GENO_LONE_SURROGATE_RE.search(text)
+    if lone is not None:
+        raise RuntimeError(
+            f"{func_name}: text contains the unpaired surrogate "
+            f"U+{ord(lone.group()):04X}, which UTF-8 cannot encode"
+        )
 
 
 def _geno_escape_lone_surrogates(text: str) -> str:
@@ -7387,6 +7399,7 @@ def bytes_to_list(data: Any) -> list[int]:
 def bytes_from_utf8(text: Any) -> Any:
     _require_str("bytes_from_utf8", text, "text")
     _check_collection_kind("Bytes", len(text))
+    _require_utf8_text("bytes_from_utf8", text)
     raw = text.encode("utf-8")
     _check_collection_kind("Bytes", len(raw))
     return raw
@@ -7678,7 +7691,7 @@ def fs_list_dir(path: str):
         # Isolated `geno run`: the facade lists a directory inside the roots.
         try:
             entries = host.list_dir(path, "fs_list_dir")
-        except (OSError, RuntimeError) as e:
+        except (OSError, RuntimeError, ValueError) as e:
             return Err(str(e))
         return _check_collection_size(Ok(entries))
     import os
@@ -7686,7 +7699,7 @@ def fs_list_dir(path: str):
     try:
         path = _resolve_fs_path(path, "fs_list_dir")
         entries = sorted(os.listdir(path))
-    except (OSError, RuntimeError) as e:
+    except (OSError, RuntimeError, ValueError) as e:
         return Err(str(e))
     return _check_collection_size(Ok(entries))
 
@@ -7695,13 +7708,17 @@ def fs_exists(path: str) -> bool:
     """Check if a path exists."""
     _require_cap("fs", "fs_exists")
     host = _geno_host_module("fs")
-    if host is not None:
-        # Isolated `geno run`: a path outside the roots raises, as standalone.
-        return bool(host.exists(path, "fs_exists"))
-    import os.path
+    try:
+        if host is not None:
+            # Isolated `geno run`: a path outside the roots raises, as standalone.
+            return bool(host.exists(path, "fs_exists"))
+        import os.path
 
-    path = _resolve_fs_path(path, "fs_exists")
-    return os.path.exists(path)
+        path = _resolve_fs_path(path, "fs_exists")
+        return os.path.exists(path)
+    except ValueError:
+        # No file has a name with a NUL or an unpaired surrogate in it.
+        return False
 
 
 def _file_metadata_from_stat(stat_result: Any, fn_name: str) -> FileMetadata:
@@ -8048,7 +8065,11 @@ def http_fetch_bytes(url: str) -> Any:
 def http_post(url: str, body: str) -> Any:
     """POST JSON to a URL, returning Result[String, String] with the body."""
     _require_cap("http", "http_post")
-    return _http_body("POST", url, body.encode("utf-8"), "http_post")
+    try:
+        data = body.encode("utf-8")
+    except UnicodeEncodeError as e:
+        return Err(str(e))
+    return _http_body("POST", url, data, "http_post")
 
 
 def http_request(method: str, url: str, headers, body):

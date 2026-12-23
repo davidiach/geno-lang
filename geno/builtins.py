@@ -951,7 +951,7 @@ def _format_string_literal(value: str) -> str:
         escaped = escapes.get(char)
         if escaped is not None:
             parts.append(escaped)
-        elif ord(char) < 0x20:
+        elif ord(char) < 0x20 or "\ud800" <= char <= "\udfff":
             parts.append(backslash + "u" + f"{ord(char):04x}")
         else:
             parts.append(char)
@@ -2638,6 +2638,16 @@ def _json_container_bounds(
 _LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
 
+def require_utf8_text(func_name: str, text: str) -> None:
+    """Reject text that has no UTF-8 encoding, before the host fails on it."""
+    lone = _LONE_SURROGATE_RE.search(text)
+    if lone is not None:
+        raise RuntimeError(
+            f"{func_name}: text contains the unpaired surrogate "
+            f"U+{ord(lone.group()):04X}, which UTF-8 cannot encode"
+        )
+
+
 def _escape_lone_surrogates(text: str) -> str:
     """JSON *text* with each lone surrogate written as ``\\udxxx``.
 
@@ -4207,6 +4217,7 @@ def builtin_bytes_from_utf8(
         raise RuntimeError("bytes_from_utf8: text must be a string")
     limit = _effective_max_collection_size(max_collection_size)
     _check_collection_size("Bytes", len(text), limit)
+    require_utf8_text("bytes_from_utf8", text)
     raw = text.encode("utf-8")
     _check_collection_size("Bytes", len(raw), limit)
     return raw
