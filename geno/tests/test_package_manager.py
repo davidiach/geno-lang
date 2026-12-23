@@ -922,7 +922,7 @@ class TestDependencyCommands:
         text = (tmp_path / "geno.toml").read_text()
         reloaded = parse_manifest(tmp_path / "geno.toml")
         dep = reloaded.dependencies["utils"]
-        assert cloned_refs == ["v0.1.0"]
+        assert cloned_refs == ["refs/tags/v0.1.0"]
         assert parse_lockfile(tmp_path / "geno.lock").dependencies["utils"].tag == (
             "v0.1.0"
         )
@@ -3876,3 +3876,182 @@ class TestAddManifestTransaction:
 
         assert [orphan.exists() for orphan in orphans] == [False, False]
         assert unrelated.read_text() == "keep"
+
+
+# =========================================================================
+# Installs through a real git, from a repository on disk
+# =========================================================================
+
+
+class _GitProject:
+    """A consumer project and the repository its ``dep`` dependency names."""
+
+    URL = "https://example.invalid/dep"
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.config = tmp_path / "gitconfig"
+        self.config.write_text("[user]\nname = Fixture\nemail = fixture@example.test\n")
+        self.remote = tmp_path / "remote"
+        self.root = tmp_path / "project"
+        self.dep = self.root / "geno_modules" / "dep"
+        self.rewrite = f"url.{self.remote.as_uri()}.insteadOf"
+        for repo in (self.remote, self.root):
+            self.git(tmp_path, "init", "--initial-branch=main", repo)
+        self.tagged = self.commit(self.remote, "Dep.geno", "tagged\n")
+        self.git(self.remote, "tag", "v1.0.0")
+        self.head = self.commit(self.root, "Main.geno", "main\n")
+
+    def git(self, cwd: Path, *arguments) -> str:
+        return subprocess.run(
+            ["git", *map(str, arguments)],
+            cwd=cwd,
+            env={
+                **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+                "GIT_CONFIG_GLOBAL": str(self.config),
+                "GIT_CONFIG_NOSYSTEM": "1",
+            },
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        ).stdout.strip()
+
+    def configure(self, key: str, value: str) -> None:
+        self.git(self.root, "config", "--file", self.config, key, value)
+
+    def commit(self, repo: Path, name: str, text: str) -> str:
+        (repo / name).parent.mkdir(exist_ok=True)
+        (repo / name).write_bytes(text.encode())
+        self.git(repo, "add", "--all")
+        self.git(repo, "commit", "-m", name)
+        return self.git(repo, "rev-parse", "HEAD")
+
+    def declare(self, pin: str = 'tag = "v1.0.0"') -> None:
+        table = f'\n[dependencies.dep]\ngit = "{self.URL}"\n{pin}\n' if pin else ""
+        (self.root / "geno.toml").write_text(f'entrypoint = "Main"\n{table}')
+
+    def locked(self) -> dict[str, str]:
+        lockfile = parse_lockfile(self.root / "geno.lock")
+        return {name: dep.commit for name, dep in lockfile.dependencies.items()}
+
+
+@pytest.fixture
+def git_project(tmp_path, monkeypatch):
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+    project = _GitProject(tmp_path)
+    project.configure(project.rewrite, project.URL)
+    project.declare()
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(project.config))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    return project
+
+
+class TestInstallWithGit:
+    def test_tag_wins_over_a_branch_of_the_same_name(self, git_project):
+        git_project.git(git_project.remote, "checkout", "-b", "v1.0.0")
+        git_project.commit(git_project.remote, "Dep.geno", "branch\n")
+        git_project.commit(git_project.remote, "Extra.geno", "branch\n")
+
+        # The first pass resolves the tag; the second clones a locked commit.
+        for _ in range(2):
+            assert install(git_project.root) == ["dep"]
+            assert git_project.locked() == {"dep": git_project.tagged}
+            assert (git_project.dep / "Dep.geno").read_text() == "tagged\n"
+            assert not (git_project.dep / "Extra.geno").exists()
+            shutil.rmtree(git_project.dep)
+
+    def test_tag_that_is_only_a_branch_is_an_error(self, git_project):
+        git_project.declare('tag = "main"')
+        with pytest.raises(RuntimeError, match="refs/tags/main"):
+            install(git_project.root)
+        assert not (git_project.root / "geno.lock").exists()
+        assert not git_project.dep.exists()
+
+    def test_callers_repository_variables_do_not_reach_git(
+        self, git_project, monkeypatch
+    ):
+        root, git_dir = git_project.root, git_project.root / ".git"
+        for name, value in {
+            "GIT_DIR": git_dir,
+            "GIT_WORK_TREE": root,
+            "GIT_INDEX_FILE": git_dir / "index",
+            "GIT_OBJECT_DIRECTORY": git_dir / "objects",
+            "GIT_PREFIX": "sub/",
+        }.items():
+            monkeypatch.setenv(name, str(value))
+        index = (git_dir / "index").read_bytes()
+
+        assert install(root) == ["dep"]
+        assert install(root) == []
+        assert git_project.locked() == {"dep": git_project.tagged}
+        assert (git_dir / "index").read_bytes() == index
+        assert git_project.git(root, "rev-parse", "HEAD") == git_project.head
+        assert git_project.git(root, "ls-files") == "Main.geno"
+
+    def test_configuration_in_the_environment_is_kept(self, git_project, monkeypatch):
+        """A URL rewrite still applies; hooks from the dependency never run."""
+        hook = "hooks/post-checkout"
+        git_project.commit(git_project.remote, hook, "#!/bin/sh\necho ran > ran\n")
+        git_project.git(git_project.remote, "update-index", "--chmod=+x", hook)
+        git_project.git(git_project.remote, "commit", "-m", "executable hook")
+        git_project.git(git_project.remote, "tag", "v2.0.0")
+        git_project.declare('tag = "v2.0.0"')
+        git_project.git(
+            git_project.root,
+            *("config", "--file", git_project.config, "--unset", git_project.rewrite),
+        )
+        monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+        monkeypatch.setenv("GIT_CONFIG_KEY_0", git_project.rewrite)
+        monkeypatch.setenv("GIT_CONFIG_VALUE_0", git_project.URL)
+        # As exported by `git -c core.hooksPath=hooks commit`.
+        monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'core.hooksPath'='hooks'")
+
+        assert install(git_project.root) == ["dep"]
+        assert (git_project.dep / hook).exists()
+        assert not (git_project.dep / "ran").exists()
+
+    @pytest.mark.parametrize("setting", ["autocrlf", "eol", "attributesFile"])
+    def test_locked_files_ignore_line_ending_settings(
+        self, git_project, tmp_path, setting
+    ):
+        if setting == "eol":
+            git_project.commit(git_project.remote, ".gitattributes", "* text=auto\n")
+            git_project.git(git_project.remote, "tag", "-f", "v1.0.0")
+        attributes = tmp_path / "attributes"
+        attributes.write_text("* text eol=crlf\n")
+        assert install(git_project.root) == ["dep"]
+        lock = (git_project.root / "geno.lock").read_bytes()
+        shutil.rmtree(git_project.dep)
+
+        value = {"autocrlf": "true", "eol": "crlf", "attributesFile": attributes}
+        git_project.configure(f"core.{setting}", str(value[setting]))
+        assert install(git_project.root) == ["dep"]
+        assert (git_project.dep / "Dep.geno").read_bytes() == b"tagged\n"
+        assert (git_project.root / "geno.lock").read_bytes() == lock
+
+    @pytest.mark.parametrize("command", [install, update])
+    def test_undeclared_dependency_is_removed(self, git_project, command, caplog):
+        install(git_project.root)
+        by_hand = git_project.root / "geno_modules" / "vendored"
+        by_hand.mkdir()
+        git_project.declare(pin="")
+
+        assert command(project_root=git_project.root) == []
+        assert git_project.locked() == {}
+        assert not git_project.dep.exists()
+        assert by_hand.exists()
+        assert "'dep' is no longer declared in geno.toml" in caplog.text
+
+    def test_undeclared_dependency_survives_a_failed_install(self, git_project):
+        install(git_project.root)
+        manifest = (git_project.root / "geno.toml").read_text()
+        (git_project.root / "geno.toml").write_text(
+            manifest.replace("[dependencies.dep]", "[dependencies.other]").replace(
+                "v1.0.0", "v9.9.9"
+            )
+        )
+        with pytest.raises(RuntimeError, match="Git command failed"):
+            install(git_project.root)
+        assert git_project.locked() == {"dep": git_project.tagged}
+        assert git_project.dep.exists()
