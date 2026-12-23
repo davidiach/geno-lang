@@ -3837,6 +3837,19 @@ class TypeChecker(ExhaustivenessMixin):
 
         # Verify target type exists
         if defn.target_type not in self.type_defs:
+            builtin = defn.target_type in (
+                _BUILTIN_SIMPLE_TYPES.keys() | _PARAMETERIZED_BUILTIN_ARITY.keys()
+            )
+            if builtin or defn.target_type in self.type_aliases:
+                self._error(
+                    f"Cannot implement '{defn.trait_name}' for '{defn.target_type}', "
+                    f"{'a built-in type' if builtin else 'a type alias'}: an impl "
+                    "needs a type declared with constructors, such as "
+                    "'type Name = Name(value: Int)'",
+                    defn._target_location or defn.location,
+                    ErrorCode.TYPE_UNDEFINED_TYPE,
+                )
+                return
             missing = self._missing_import_hint(defn.target_type, constructor=False)
             hint = (
                 f".{missing}"

@@ -628,6 +628,25 @@ end func
         assert "Did you mean 'Point'?" in error.message
         assert geno.api.fix(source).source == self.SOURCE
 
+    @pytest.mark.parametrize(
+        ("target", "kind"), [("Int", "a built-in type"), ("Id", "a type alias")]
+    )
+    def test_a_target_without_constructors_is_not_called_unknown(
+        self, target: str, kind: str
+    ) -> None:
+        source = (
+            "type Id = Int\n"
+            "trait Named\n    func name(self) -> String\nend trait\n"
+            f"impl Named for {target}\n"
+            "    func name(self) -> String\n"
+            '        example 1 -> "n"\n        return "n"\n'
+            "    end func\nend impl\n"
+        )
+        error = geno.check(source).diagnostics[0]
+        assert f"Cannot implement 'Named' for '{target}', {kind}" in error.message
+        assert error.location is not None
+        assert (error.location.line, error.location.column) == (5, 16)
+
     def test_a_free_function_still_types_its_parameters(self) -> None:
         source = "func f(self) -> Int\n    example 1 -> 1\n    return 1\nend func\n"
         assert not geno.check(source).ok
