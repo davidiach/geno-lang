@@ -241,6 +241,24 @@ end func
         id="builtins_with_their_own_call_rules",
     ),
     pytest.param(
+        """type User = User(name: String, age: Float)
+@untested("t")
+func age_of(user: Result[User, String]) -> Float
+    return user.unwrap_or(User("?", 0.0)).age
+end func
+func main() -> Unit
+    let text = "{\\"name\\": \\"b\\", \\"age\\": 2}"
+    print([text, "x"].map(fn(t) -> (t |> json_decode).unwrap_or(User("?", 0.0)).age))
+    print([text] |> map(fn(t) -> t |> json_decode |> age_of))
+    let named: Result[User, String] = (text |> json_decode()).map_err(fn(e) -> e + "!")
+    print(named)
+    print([1, 2].map(fn(n) -> [n] |> json_encode))
+end func
+""",
+        '[2.0, 0.0]\n[2.0]\nOk(value: User(name: "b", age: 2.0))\n["[1]", "[2]"]\n',
+        id="typed_json_checked_again_with_its_context",
+    ),
+    pytest.param(
         """trait Area
     func area(self: Self, scale: Float, extra: Float) -> Float
 end trait

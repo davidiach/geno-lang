@@ -10053,7 +10053,7 @@ class TypeChecker(ExhaustivenessMixin):
             current_type if not any(placeholders) or placeholders[0] else _ANY_TYPE
         )
         if stage.argument_names is None:
-            stage._call = None
+            checked_as, stage._call = stage._call, None
             stage._trait_method_type = self._resolve_trait_stage(
                 stage, current_type, env
             )
@@ -10065,7 +10065,9 @@ class TypeChecker(ExhaustivenessMixin):
                     stage.function.name, self._name_env(stage.function, env)
                 )
             ):
-                stage._call = stage.as_call()
+                # Every check of the stage is of one call: the context can
+                # settle the type of a `json_decode` checked earlier.
+                stage._call = checked_as or stage.as_call()
         # A method cannot be a stage, so a qualified name is resolved first.
         if stage._call is not None and not isinstance(stage.function, FieldAccess):
             return self._check_stage_as_call(
