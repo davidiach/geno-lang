@@ -10,7 +10,7 @@ Syntax highlighting and error diagnostics for the [Geno](https://github.com/davi
 - **Language server integration (LSP)** — diagnostics with quick fixes, hover types, go-to-definition, receiver method/field completion, signature help, rename, references, and formatting when `geno-lang[lsp]` is installed
 - **Fallback diagnostics** — runs `geno check` on save when the LSP extra is unavailable
 - **Code snippets** for common patterns (`func`, `if`, `match`, `matchres`/`matchresult`, `matchoption`, `type`, `trait`, `impl`, `for`, `while`, `pipe`)
-- **Comment toggling**, bracket matching, and a **Run Geno File** command (`Ctrl+Shift+R` / `Cmd+Shift+R`). It runs `geno run` as a VS Code task; the panel stays open after the program ends, and a new run replaces one that is still going
+- **Comment toggling**, bracket matching, and a **Run Geno File** command (`Ctrl+Shift+R` / `Cmd+Shift+R`). It runs `geno run` as a VS Code task: unsaved files are saved first (`task.saveBeforeRun`), the panel stays open after the program ends, and a new run replaces one that is still going
 
 ## Requirements
 
