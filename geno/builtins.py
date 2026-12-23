@@ -1837,6 +1837,9 @@ def _unsupported_regex_construct(pattern: str) -> str | None:
     """Name a construct whose meaning differs across the Python and JS engines."""
     i = 0
     in_class = False
+    class_start = 0
+    open_groups = 0
+    repeatable = False
     while i < len(pattern):
         ch = pattern[i]
         if ch == "\\":
@@ -1854,12 +1857,22 @@ def _unsupported_regex_construct(pattern: str) -> str | None:
                     "\\ . ^ $ | ? * + ( ) [ ] { } and write a character class "
                     "such as [0-9] for a set of characters"
                 )
+            repeatable = True
             i += 2
             continue
         if in_class:
-            in_class = ch != "]"
+            if ch == "]":
+                in_class = False
+                for low, high in _REGEX_CLASS_ITEM_RE.findall(pattern, class_start, i):
+                    if high and low[-1] > high[-1]:
+                        return (
+                            f"'{low}-{high}' in a character class is not supported, "
+                            "because the range runs backwards"
+                        )
             i += 1
             continue
+        has_operand = repeatable
+        repeatable = ch not in "^|("
         if ch == "[":
             member = i + 1
             if member < len(pattern) and pattern[member] == "^":
@@ -1870,6 +1883,7 @@ def _unsupported_regex_construct(pattern: str) -> str | None:
                     "write '\\]' for a ']' in a character class"
                 )
             in_class = True
+            class_start = member
         elif ch in "].$}":
             return f"'{ch}' {_REGEX_DIFFERS}; write '\\{ch}' for the character itself"
         elif ch == "|":
@@ -1884,12 +1898,19 @@ def _unsupported_regex_construct(pattern: str) -> str | None:
                     "at an end of the pattern is not supported, because an "
                     "alternative may not be empty"
                 )
-        elif ch == "{":
-            end = _portable_regex_quantifier_end(pattern, i)
+        elif ch in "*+?{":
+            end: int | None = i + (2 if pattern[i + 1 : i + 2] == "?" else 1)
+            if ch == "{":
+                end = _portable_regex_quantifier_end(pattern, i)
             if end is None:
                 return (
                     "'{' must start a count such as {2}, {2,} or {2,5} of at most "
                     f"{_MAX_REGEX_REPEAT}; write '\\{{' for the character itself"
+                )
+            if not has_operand:
+                return (
+                    f"'{pattern[i:end]}' has nothing before it to repeat; "
+                    f"write '\\{ch}' for the character itself"
                 )
             # Python 3.11 reads a second quantifier as possessive (`a{2}+`);
             # Python 3.10 and JavaScript refuse it.
@@ -1898,6 +1919,7 @@ def _unsupported_regex_construct(pattern: str) -> str | None:
                     f"'{pattern[i : end + 1]}' {_REGEX_DIFFERS}; "
                     "a quantifier cannot follow another"
                 )
+            repeatable = False
             i = end
             continue
         elif ch == "(":
@@ -1905,11 +1927,16 @@ def _unsupported_regex_construct(pattern: str) -> str | None:
                 return f"'(?' {_REGEX_DIFFERS}; only plain groups '(...)' are supported"
             if pattern[i + 1 : i + 2] == ")":
                 return "'()' is not supported, because an empty group matches nothing"
-        elif ch in "*+?" and pattern[i + 1 : i + 2] == "+":
-            return f"'{ch}+' {_REGEX_DIFFERS}; a quantifier cannot follow another"
+            open_groups += 1
+        elif ch == ")":
+            if not open_groups:
+                return "')' has no opening '('; write '\\)' for the character itself"
+            open_groups -= 1
         i += 1
     if in_class:
         return "'[' has no closing ']'; write '\\[' for the character itself"
+    if open_groups:
+        return "'(' has no closing ')'; write '\\(' for the character itself"
     return None
 
 

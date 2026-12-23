@@ -321,6 +321,19 @@ REGEX_REFUSALS = [
         "write '\\{' for the character itself",
     ),
     ("a++", f"'++' {DIFFERS}; a quantifier cannot follow another"),
+    ("x*{2}", f"'*{{' {DIFFERS}; a quantifier cannot follow another"),
+    # Python and JavaScript word these errors differently.
+    ("*a", "'*' has nothing before it to repeat; write '\\*' for the character itself"),
+    ("(+?)", "'+?' has nothing before it to repeat; write '\\+' for the character"),
+    ("^{2}", "'{2}' has nothing before it to repeat; write '\\{' for the character"),
+    ("(a", "'(' has no closing ')'; write '\\(' for the character itself"),
+    ("a)", "')' has no opening '('; write '\\)' for the character itself"),
+    (
+        "[^a-c\U0001f600-a]",
+        "'\U0001f600-a' in a character class is not supported, because the range runs "
+        "backwards",
+    ),
+    (r"[\]-A]", r"'\]-A' in a character class is not supported, because the range"),
     ("(?:a)", f"'(?' {DIFFERS}; only plain groups '(...)' are supported"),
     ("a()", "'()' is not supported, because an empty group matches nothing"),
     ("(a|)", EMPTY_ALTERNATIVE),
@@ -349,7 +362,17 @@ REGEX_ACCEPTED = [
         "([a-z]+)@",
         "a*b[0-9]",
     ),
-    *("^[a-z]+", "ab*?c", "(ab){2}", "[a-z]{2,5}", r"[|+]|\|", r"[\]\^\-]", r"\\k<x>"),
+    *(
+        "^[a-z]+",
+        "a+[;]",
+        "[--a]",
+        "ab*?c",
+        "(ab){2}",
+        "[a-z]{2,5}",
+        r"[|+]|\|",
+        r"[\]\^\-]",
+        r"\\k<x>",
+    ),
 ]
 
 

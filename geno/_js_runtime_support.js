@@ -4599,9 +4599,20 @@ function _portableRegexQuantifierEnd(pattern, start) {
     return end;
 }
 
+// The members of a character class, each with the end of its range.
+const _REGEX_CLASS_ITEM_RE = /(\\[^]|[^])(?:-(\\[^]|[^]))?/gu;
+
+// The code point of a class member, which may be escaped.
+function _regexMember(text) {
+    return text.codePointAt(text[0] === "\\" ? 1 : 0);
+}
+
 function _unsupportedRegexConstruct(pattern) {
     let i = 0;
     let inClass = false;
+    let classStart = 0;
+    let openGroups = 0;
+    let repeatable = false;
     while (i < pattern.length) {
         const ch = pattern[i];
         if (ch === "\\") {
@@ -4618,14 +4629,26 @@ function _unsupportedRegexConstruct(pattern) {
                     "\\ . ^ $ | ? * + ( ) [ ] { } and write a character class " +
                     "such as [0-9] for a set of characters";
             }
+            repeatable = true;
             i += 2;
             continue;
         }
         if (inClass) {
-            inClass = ch !== "]";
+            if (ch === "]") {
+                inClass = false;
+                const members = pattern.slice(classStart, i);
+                for (const [, low, high] of members.matchAll(_REGEX_CLASS_ITEM_RE)) {
+                    if (high !== undefined && _regexMember(low) > _regexMember(high)) {
+                        return "'" + low + "-" + high + "' in a character class is not " +
+                            "supported, because the range runs backwards";
+                    }
+                }
+            }
             i++;
             continue;
         }
+        const hasOperand = repeatable;
+        repeatable = !"^|(".includes(ch);
         if (ch === "[") {
             const member = pattern[i + 1] === "^" ? i + 2 : i + 1;
             if (pattern[member] === "]") {
@@ -4633,6 +4656,7 @@ function _unsupportedRegexConstruct(pattern) {
                     "; write '\\]' for a ']' in a character class";
             }
             inClass = true;
+            classStart = member;
         } else if ("].$}".includes(ch)) {
             return "'" + ch + "' " + _REGEX_DIFFERS + "; write '\\" + ch +
                 "' for the character itself";
@@ -4645,11 +4669,17 @@ function _unsupportedRegexConstruct(pattern) {
                     "at an end of the pattern is not supported, because an " +
                     "alternative may not be empty";
             }
-        } else if (ch === "{") {
-            const end = _portableRegexQuantifierEnd(pattern, i);
+        } else if ("*+?{".includes(ch)) {
+            const end = ch === "{"
+                ? _portableRegexQuantifierEnd(pattern, i)
+                : i + (pattern[i + 1] === "?" ? 2 : 1);
             if (end === null) {
                 return "'{' must start a count such as {2}, {2,} or {2,5} of at most " +
                     _MAX_REGEX_REPEAT + "; write '\\{' for the character itself";
+            }
+            if (!hasOperand) {
+                return "'" + pattern.slice(i, end) + "' has nothing before it to repeat; " +
+                    "write '\\" + ch + "' for the character itself";
             }
             // Python 3.11 reads a second quantifier as possessive (`a{2}+`);
             // Python 3.10 and JavaScript refuse it.
@@ -4657,6 +4687,7 @@ function _unsupportedRegexConstruct(pattern) {
                 return "'" + pattern.slice(i, end + 1) + "' " + _REGEX_DIFFERS +
                     "; a quantifier cannot follow another";
             }
+            repeatable = false;
             i = end;
             continue;
         } else if (ch === "(") {
@@ -4666,14 +4697,20 @@ function _unsupportedRegexConstruct(pattern) {
             if (pattern[i + 1] === ")") {
                 return "'()' is not supported, because an empty group matches nothing";
             }
-        } else if ("*+?".includes(ch) && pattern[i + 1] === "+") {
-            return "'" + ch + "+' " + _REGEX_DIFFERS + "; a quantifier cannot follow another";
+            openGroups++;
+        } else if (ch === ")") {
+            if (openGroups === 0) {
+                return "')' has no opening '('; write '\\)' for the character itself";
+            }
+            openGroups--;
         }
         i++;
     }
-    return inClass
-        ? "'[' has no closing ']'; write '\\[' for the character itself"
-        : null;
+    if (inClass) return "'[' has no closing ']'; write '\\[' for the character itself";
+    if (openGroups > 0) {
+        return "'(' has no closing ')'; write '\\(' for the character itself";
+    }
+    return null;
 }
 
 function _countVariableRegexQuantifiers(pattern) {
