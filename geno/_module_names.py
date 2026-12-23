@@ -35,6 +35,15 @@ class Symbol:
     definition: FunctionDef | TypeVariant = field(compare=False, repr=False)
 
 
+@dataclass(frozen=True)
+class TypeSymbol:
+    """A type or type alias: the module defining it and its name there."""
+
+    module: str
+    name: str
+    definition: TypeDef | TypeAlias = field(compare=False, repr=False)
+
+
 @dataclass
 class ModuleNames:
     """The functions and constructors one module defines, exports and imports."""
@@ -50,6 +59,10 @@ class ModuleNames:
     imports: dict[str, Symbol] = field(default_factory=dict)
     # The modules reachable qualified, by alias or module name.
     namespaces: dict[str, str] = field(default_factory=dict)
+    # The types and aliases the module's annotations can name, and those an
+    # importer's can.
+    types: dict[str, TypeSymbol] = field(default_factory=dict)
+    type_exports: dict[str, TypeSymbol] = field(default_factory=dict)
 
 
 def resolve_module_names(
@@ -82,6 +95,10 @@ def _resolve_module(
     for defn in sorted(
         program.definitions, key=lambda defn: not isinstance(defn, ImportStatement)
     ):
+        if isinstance(defn, (TypeAlias, TypeDef)):
+            names.types[defn.name] = TypeSymbol(module, defn.name, defn)
+            if defn.exported or not has_exports:
+                names.type_exports[defn.name] = names.types[defn.name]
         if isinstance(defn, FunctionDef):
             names.own.append(defn.name)
             if defn.exported or not has_exports:
@@ -100,13 +117,16 @@ def _resolve_module(
             if source is None:
                 continue
             bound, types = _imported_symbols(defn, source)
+            type_names = _imported_types(defn, source)
             if defn.exported:
                 names.exports.update(bound)
                 names.exported_types.update(types)
+                names.type_exports.update(type_names)
             if defn.items is None:
                 names.namespaces[defn.alias or defn.module_name] = defn.module_name
             if defn.alias is not None:
                 continue
+            names.types.update(type_names)
             for name, symbol in bound.items():
                 is_function = isinstance(symbol.definition, FunctionDef)
                 if (
@@ -145,3 +165,16 @@ def _imported_symbols(
         elif symbol is not None:
             bound[item.local_name] = symbol
     return bound, types
+
+
+def _imported_types(
+    statement: ImportStatement, source: ModuleNames
+) -> dict[str, TypeSymbol]:
+    """The names *statement* gives the types and aliases *source* exports."""
+    if statement.items is None:
+        return source.type_exports
+    return {
+        item.local_name: source.type_exports[item.name]
+        for item in statement.items
+        if item.name in source.type_exports
+    }

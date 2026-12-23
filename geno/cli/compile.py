@@ -140,7 +140,14 @@ def compile_file(
                     write_text_output(map_file, sm_json)
                 # Generate .d.ts file
                 entrypoint_mod = resolved.entrypoint
-                dts = generate_dts(dg.parsed[entrypoint_mod])
+                dts = generate_dts(
+                    dg.parsed[entrypoint_mod],
+                    (
+                        (mod_name, dg.parsed[mod_name])
+                        for mod_name in dg.sorted_modules
+                        if mod_name != entrypoint_mod
+                    ),
+                )
                 if dts:
                     write_text_output(_declaration_path(output), dts)
         else:
