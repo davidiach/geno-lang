@@ -1554,10 +1554,10 @@ def map_get(m: dict[Any, Any], key: Any) -> Any:
 _geno_stdout: Any = None
 
 
-def _geno_write_output(text: str) -> None:
+def _geno_write_output(text: str, flush: bool = False) -> None:
     """Print a line of the program's output."""
     try:
-        print(text)
+        print(text, flush=flush)
     except OSError as exc:
         if _geno_stdout is None:
             raise
@@ -1565,7 +1565,7 @@ def _geno_write_output(text: str) -> None:
 
 
 def _geno_flush_output() -> None:
-    """Let a standalone program's output out before it ends."""
+    """Let a standalone program's output out, before it waits or ends."""
     if _geno_stdout is not None:
         try:
             _geno_stdout.flush()
@@ -2903,6 +2903,7 @@ def sleep_ms(ms):
         )
     if ms == 0:
         return None
+    _geno_flush_output()
     _runtime_time.sleep(ms / 1000.0)
     return None
 
@@ -6754,7 +6755,7 @@ def http_listen(port):
         server = HTTPServer(("127.0.0.1", port), Handler)
     except OSError as exc:
         raise RuntimeError(f"http_listen: failed to bind port {port}: {exc}") from exc
-    _geno_write_output(f"Listening on http://127.0.0.1:{port}")
+    _geno_write_output(f"Listening on http://127.0.0.1:{port}", flush=True)
     server.serve_forever()
 
 
@@ -7639,6 +7640,7 @@ def _capture_process_output(
             stdin_file = cleanup.enter_context(_tempfile.TemporaryFile())
             stdin_file.write(input_text.encode("utf-8"))
             stdin_file.seek(0)
+        _geno_flush_output()
         if _time.monotonic() >= deadline:
             raise _subprocess.TimeoutExpired(argv, timeout)
         process = _subprocess.Popen(  # noqa: S603 - validated executable/argv
@@ -8509,6 +8511,7 @@ def _send_http_request(
 
     _validate_http_scheme(url, fn_name)
     req = _http_client_request(method, url, headers, data, fn_name)
+    _geno_flush_output()
     response: Any
     try:
         response = _open_http_url(req, timeout=30, fn_name=fn_name)
@@ -8780,6 +8783,7 @@ def stdin_read_all():
 
     if _sys.stdin is None:
         return Err("stdin is not available")
+    _geno_flush_output()
     try:
         buffered = getattr(_sys.stdin, "buffer", None)
         data = buffered.read() if buffered is not None else _sys.stdin.read()
@@ -8863,10 +8867,17 @@ def stdin_each_line(callback: Any) -> Any:
 
     if _sys.stdin is None:
         return Err("stdin is not available")
+
+    def answered(line: str) -> Any:
+        outcome = callback(line)
+        _geno_flush_output()
+        return outcome
+
+    _geno_flush_output()
     buffered = getattr(_sys.stdin, "buffer", None)
     if buffered is not None:
-        return _stream_limited_utf8_bytes_lines(buffered, callback, "stdin_each_line")
-    return _stream_limited_text_lines(_sys.stdin, callback, "stdin_each_line")
+        return _stream_limited_utf8_bytes_lines(buffered, answered, "stdin_each_line")
+    return _stream_limited_text_lines(_sys.stdin, answered, "stdin_each_line")
 
 
 # =============================================================================

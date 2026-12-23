@@ -11,6 +11,7 @@ argument parsing and dispatch.
 
 import logging
 import re
+import sys
 from collections.abc import Callable, Iterable
 from typing import Any, cast
 
@@ -1822,7 +1823,11 @@ def install_serve_callbacks(interpreter):
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
-    from .cli._util import host_traceback_requested, runtime_report_lines
+    from .cli._util import (
+        end_without_stdout,
+        host_traceback_requested,
+        runtime_report_lines,
+    )
     from .sandbox import SandboxError, StepLimitExceeded, TimeoutError
     from .values import BuiltinFunction, GenoRuntimeError
 
@@ -2014,7 +2019,10 @@ def install_serve_callbacks(interpreter):
             server = HTTPServer(("127.0.0.1", port), Handler)
         except OSError as e:
             raise RuntimeError(f"Cannot bind to port {port}: {e}")
-        print(f"Listening on http://127.0.0.1:{port}")
+        try:
+            print(f"Listening on http://127.0.0.1:{port}", flush=True)
+        except OSError as exc:
+            sys.exit(end_without_stdout(exc))
         server.serve_forever()
         return None
 

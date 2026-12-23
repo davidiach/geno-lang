@@ -16,6 +16,7 @@ from typing import Any, NamedTuple, cast
 import pytest
 
 from geno.api import RunConfig, run
+from geno.compiler import compile_to_python
 from geno.diagnostics import ErrorCode
 
 
@@ -1455,3 +1456,71 @@ def test_a_request_line_without_a_version_is_a_bad_request(tmp_path, lane):
         assert response.endswith(b"\r\n\r\nRequest line has no HTTP version")
         assert server.exchange("GET", "/ok") == (200, b"fine")
         assert server.stderr.read_bytes() == b""
+
+
+def _wait_for_output(path: Path, expected: bytes) -> bytes:
+    """What *path* holds once it holds *expected*, or after ten seconds."""
+    deadline = time.monotonic() + 10
+    while (content := path.read_bytes()) != expected and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return content
+
+
+@pytest.mark.parametrize("lane", ["unsafe", "python"])
+def test_a_server_writes_its_output_while_it_runs(tmp_path, lane):
+    """Not only at exit: a log file would stay empty, and a signal loses it."""
+    source = """@untested("server")
+func main() -> Unit
+  print("starting")
+  http_listen(PORT)
+end func
+"""
+    with _listening(tmp_path, lane, source) as server:
+        banner = f"starting\nListening on http://127.0.0.1:{server.port}\n".encode()
+        assert _wait_for_output(server.stdout, banner) == banner
+
+
+@pytest.mark.parametrize(
+    "wait",
+    [
+        "sleep_ms(60000)",
+        'match http_fetch("http://127.0.0.1:PORT/") with\n'
+        "        | _ -> ()\n"
+        "    end match",
+        'match spawn("PYTHON", ["-c", "import time; time.sleep(60)"]) with\n'
+        "        | _ -> ()\n"
+        "    end match",
+        "match stdin_read_all() with\n        | _ -> ()\n    end match",
+        "match stdin_each_line(fn(line: String) -> Ok(true)) with\n"
+        "        | _ -> ()\n"
+        "    end match",
+    ],
+    ids=["sleep", "http", "process", "stdin", "stdin-lines"],
+)
+def test_compiled_python_writes_its_output_before_it_waits(tmp_path, wait):
+    out = tmp_path / "out"
+    with socket.create_server(("127.0.0.1", 0)) as silent, out.open("wb") as stdout:
+        wait = wait.replace("PORT", str(silent.getsockname()[1]))
+        source = f"""func main() -> Unit
+    print("before")
+    {wait.replace("PYTHON", Path(sys.executable).as_posix())}
+end func
+"""
+        program = tmp_path / "app.py"
+        program.write_text(compile_to_python(source), encoding="utf-8")
+        env = {**os.environ, "GENO_HTTP_ALLOW_PRIVATE": "1"}
+        env.pop("PYTHONUNBUFFERED", None)
+        caps = "print,clock,http,process,stdin"
+        process = subprocess.Popen(
+            [sys.executable, str(program), "--cap", caps],
+            stdin=subprocess.PIPE,
+            stdout=stdout,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        try:
+            assert _wait_for_output(out, b"before\n") == b"before\n"
+            assert process.poll() is None, process.communicate()[1]
+        finally:
+            process.kill()
+            process.communicate()
