@@ -1016,6 +1016,76 @@ class TestNonFiniteMatchExhaustiveness:
         assert "non-exhaustive" in error.message.lower()
         assert "default arm" in error.message
 
+    @pytest.mark.parametrize(
+        ("element", "arms"),
+        [
+            ("(String, Int)", ["[]", "[(name, n), ...rest]"]),
+            ("(String, Int)", ["[]", "[...rest, (name, n)]"]),
+            ("Point", ["[]", "[Point(x, y), ...rest]"]),
+            ("Point", ["[]", "[Point(x: a, ..)]", "[_, Point(_, _), ...]"]),
+            ("Bool", ["[]", "[true, ...rest]", "[false, ...rest]"]),
+            ("Option[Bool]", ["[]", "[None, ...]", "[Some(true), ...]"]),
+            # The last element of a list of one is also its first.
+            (
+                "Bool",
+                ["[]", "[_]", "[true, ...]", "[..., true]", "[false, ..., false]"],
+            ),
+        ],
+    )
+    def test_list_match_covered_by_element_patterns(self, element, arms):
+        def source(patterns):
+            lines = "".join(f"        | {pattern} -> 1\n" for pattern in patterns)
+            return (
+                "type Point = Point(x: Int, y: Int)\n"
+                '@untested("exhaustiveness")\n'
+                f"func check(xs: List[{element}]) -> Int\n"
+                f"    return match xs with\n{lines}    end match\n"
+                "end func\n"
+            )
+
+        if element == "Option[Bool]":
+            expect_type_error(source(arms))
+            arms = [*arms, "[Some(false), ...]"]
+        check_program(source(arms))
+        for index in range(len(arms)):
+            error = expect_type_error(source(arms[:index] + arms[index + 1 :]))
+            assert "default arm" in error.message
+
+    def test_list_match_covers_only_the_lengths_its_patterns_reach(self):
+        # A list of four can start with (true, true) and end with neither, which
+        # no list of three can: prefix and suffix overlap there.
+        source = """
+        @untested("exhaustiveness")
+        func check(xs: List[Bool]) -> Int
+            return match xs with
+                | [] -> 0
+                | [_] -> 1
+                | [_, _] -> 2
+                | [_, _, _] -> 3
+                | [true, _, ...] -> 4
+                | [..., _, false] -> 5
+                | [false, _, ..., true, true] -> 6
+            end match
+        end func
+        """
+        error = expect_type_error(source)
+        assert "default arm" in error.message
+        check_program(source.replace("true, true] -> 6", "_, true] -> 6"))
+
+    def test_nested_list_match_names_the_missing_element(self):
+        source = """
+        @untested("exhaustiveness")
+        func check(xs: Option[List[Bool]]) -> Int
+            return match xs with
+                | None -> 0
+                | Some([]) -> 1
+                | Some([true, ...]) -> 2
+            end match
+        end func
+        """
+        error = expect_type_error(source)
+        assert "missing Some([false])" in error.message
+
     def test_list_match_catchall_head_with_rest_is_exhaustive(self):
         # The companion to the test above: a catch-all head with a rest does
         # cover its whole length class, so this stays exhaustive.
