@@ -298,6 +298,14 @@ def test_type_parameter_may_not_shadow_a_user_type() -> None:
     assert "same name as the type 'Point'" in message
 
 
+def test_a_taken_type_parameter_name_is_not_suggested() -> None:
+    message = _messages(
+        "type T = A | B\ntype U = C | D\n"
+        "func f[T, V](x: T, y: V) -> T\n    example 1, 2 -> 1\n    return x\nend func\n"
+    )
+    assert "same name as the type 'T'; choose another name, such as 'W'" in message
+
+
 def test_entrypoint_cannot_be_generic() -> None:
     errors = _errors("func main[T]() -> Unit\n    print(1)\nend func\n")
     assert any(

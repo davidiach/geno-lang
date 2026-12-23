@@ -4219,10 +4219,12 @@ class TypeChecker(ExhaustivenessMixin):
                 continue
             seen.add(name)
             if name in known_types:
+                taken = known_types.union(defn.type_params)
+                free = next((p for p in "TUVWXYZ" if p not in taken), f"{name}Param")
                 self._error(
                     f"Type parameter '{name}' of function '{defn.name}' has the "
                     f"same name as the type '{name}'; choose another name, "
-                    "such as 'T'",
+                    f"such as '{free}'",
                     defn.location,
                     ErrorCode.TYPE_GENERIC_PARAMS,
                 )
