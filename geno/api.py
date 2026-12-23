@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import math
+import operator
 import os
 import re
 import time
@@ -1755,12 +1756,41 @@ _FUNCTION_HOST_CALLBACKS = frozenset(
 )
 
 
+def _plain_host_value(value: Any) -> Any:
+    """*value* without subclasses of str, int, float, list and tuple.
+
+    Values are equal, and patterns match, by the exact type. A member of a
+    StrEnum or IntEnum gives its value.
+    """
+    from .values import ConstructorValue
+
+    kind = type(value)
+    if kind in (str, int, float, bool, bytes):
+        return value
+    if isinstance(value, str):
+        return str.__str__(value)
+    if isinstance(value, int):
+        return int.__int__(value)
+    if isinstance(value, float):
+        return float.__float__(value)
+    if isinstance(value, (list, tuple)):
+        plain = [_plain_host_value(item) for item in value]
+        if kind in (list, tuple) and all(map(operator.is_, plain, value)):
+            return value
+        return plain if isinstance(value, list) else tuple(plain)
+    if isinstance(value, ConstructorValue):
+        fields = {k: _plain_host_value(v) for k, v in value.fields.items()}
+        if any(fields[k] is not v for k, v in value.fields.items()):
+            return ConstructorValue(value.constructor, fields)
+    return value
+
+
 def _result_host_callback(callback: Callable) -> Callable:
     from .values import ConstructorValue
 
     def call(*args: Any) -> Any:
         try:
-            value = callback(*args)
+            value = _plain_host_value(callback(*args))
         except (OSError, ValueError, RuntimeError) as exc:
             return ConstructorValue("Err", {"error": str(exc)})
         if isinstance(value, ConstructorValue) and value.constructor in {"Ok", "Err"}:
@@ -1783,15 +1813,16 @@ class _HostFunction:
 
     def __call__(self, *args: Any) -> Any:
         interp, value = self._interp, self.value
+        plain = [_plain_host_value(arg) for arg in args]
         if not self._route:
-            return interp._call_function(value, list(args))
+            return interp._call_function(value, plain)
         # A route handler outlives the call that installs it, and can outlive
         # the run: each request has its own budget and stack, as under
         # `geno run --unsafe`.
         from ._serve import _run_serve_handler
 
         return interp.run_with_recursion_room(
-            lambda: _run_serve_handler(interp, value, *args)
+            lambda: _run_serve_handler(interp, value, *plain)
         )
 
     def __getattr__(self, name: str) -> Any:
@@ -1846,7 +1877,7 @@ def _checked_host_callback(name: str, callback: Callable) -> Callable:
         if isinstance(value, tuple) and isinstance(result, ListType):
             value = list(value)
         if accepts(value):
-            return value
+            return _plain_host_value(value)
         kind = f"a Python {type(value).__name__}"
         if isinstance(value, ConstructorValue):
             kind = f"ConstructorValue {value.constructor}"

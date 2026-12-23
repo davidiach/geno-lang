@@ -10,6 +10,8 @@ import json
 import sys
 import time
 from copy import copy
+from enum import Enum
+from http import HTTPStatus
 from pathlib import Path
 
 import pytest
@@ -36,6 +38,19 @@ from geno.values import (
     ConstructorValue,
     value_to_json,
 )
+
+
+class _Text(str, Enum):
+    X = "x"
+
+
+class _Half(float):
+    pass
+
+
+class _Texts(list):
+    pass
+
 
 # =============================================================================
 # geno.run() - Basic execution
@@ -1738,6 +1753,83 @@ class TestHostCallbacks:
         )
         result = run(f"func main() -> Unit\n    print({call})\nend func", config=config)
         assert result.output == output + "\n", result.diagnostics
+
+    @pytest.mark.parametrize(
+        ("name", "expression", "returned"),
+        [
+            ("env_get_or", 'env_get_or("A", "") == "x"', _Text.X),
+            ("random_int", "random_int(1, 9) == 200", HTTPStatus.OK),
+            ("random_float", 'f"{random_float():.1f}" == "0.5"', _Half(0.5)),
+            ("cli_args", 'cli_args() == ["x"]', _Texts([_Text.X])),
+            (
+                "env_get",
+                'env_get("A") == Some("x")',
+                ConstructorValue("Some", {"value": _Text.X}),
+            ),
+            ("fs_read_text", 'fs_read_text("a") == Ok("x")', _Text.X),
+            (
+                "http_request",
+                'http_request(method: "GET", url: "u", headers: [], body: "")'
+                ".map(fn(r: HttpResponse) -> (r.status, r.headers))"
+                ' == Ok((200, [("x", "x")]))',
+                ConstructorValue(
+                    "Ok",
+                    {
+                        "value": ConstructorValue(
+                            "HttpResponse",
+                            {
+                                "status": HTTPStatus.OK,
+                                "headers": [(_Text.X, "x")],
+                                "body": "",
+                            },
+                        )
+                    },
+                ),
+            ),
+        ],
+    )
+    def test_a_subclass_a_callback_returns_is_the_value_it_holds(
+        self, name, expression, returned
+    ):
+        config = RunConfig(
+            capabilities={"print", "fs", "env", "http", "random"},
+            host_callbacks={name: lambda *args: returned},
+        )
+        source = f"func main() -> Unit\n    print({expression})\nend func"
+        result = run(source, config=config)
+        assert result.output == "true\n", result.diagnostics
+
+    def test_a_subclass_a_callback_passes_to_a_function_is_the_value_it_holds(self):
+        source = """
+        @untested("http")
+        func handle(req: HttpRequest) -> HttpResponse
+            let body = to_string(req.method == "x")
+            return http_respond(status: 200, headers: [], body: body)
+        end func
+
+        @untested("io")
+        func main() -> Unit with io, fs, http
+            print(fs_each_line("x", fn(line: String) -> Ok(line == "x")))
+            http_route(method: "GET", path: "/", handler: handle)
+        end func
+        """
+        bodies = []
+
+        def route(method, path, handler):
+            fields = {"method": _Text.X, "path": path, "query": "", "headers": []}
+            request = ConstructorValue("HttpRequest", {**fields, "body": ""})
+            bodies.append(handler(request).fields["body"])
+
+        config = RunConfig(
+            capabilities={"print", "fs", "serve", "http"},
+            host_callbacks={
+                "fs_each_line": lambda path, function: function(_Text.X),
+                "http_route": route,
+            },
+        )
+        result = run(source, config=config)
+        assert result.output == "Ok(value: true)\n", result.diagnostics
+        assert bodies == ["true"]
 
     @staticmethod
     def _each(*args):

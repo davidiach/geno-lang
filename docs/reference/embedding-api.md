@@ -316,6 +316,10 @@ def env_get(name):
     return ConstructorValue("Some", {"value": value})
 ```
 
+A subclass of `str`, `int` or `float`, such as a member of a `StrEnum` or
+`HTTPStatus.OK`, becomes the plain value that it holds, also inside a list or a
+`ConstructorValue`.
+
 A callback that returns another kind of value ends the run with an error that
 names it: `The host callback for 'env_get' must return ConstructorValue Some or
 None, not a Python str`. The value inside an `Ok` or a `Some` is not checked,
