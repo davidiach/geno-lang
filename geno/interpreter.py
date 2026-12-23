@@ -2321,7 +2321,7 @@ class Interpreter:
                 for x, y in zip(a, b)
             )
         if isinstance(a, dict):
-            if a.keys() != b.keys():
+            if a.keys() != b.keys() or _builtins.holds_nan(list(a)):
                 return False
             return all(
                 self._values_equal(
@@ -2330,7 +2330,7 @@ class Interpreter:
                 for k in a
             )
         if isinstance(a, MutableMapValue):
-            if a._data.keys() != b._data.keys():
+            if a._data.keys() != b._data.keys() or _builtins.holds_nan(list(a._data)):
                 return False
             return all(
                 self._values_equal(
@@ -2345,7 +2345,7 @@ class Interpreter:
             if len(a) != len(b):
                 return False
             if not approximate_floats:
-                return bool(a == b)
+                return bool(a == b) and not _builtins.holds_nan(a)
             left_items = list(a._data)
             right_items = list(b._data)
             edges: list[list[int]] = []

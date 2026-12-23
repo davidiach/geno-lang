@@ -240,9 +240,42 @@ def builtin_concat(
     return lst1 + lst2
 
 
+def holds_nan(value: Any) -> bool:
+    """Whether *value* is or contains a nan, so that it equals nothing.
+
+    Python's ``==`` and ``in`` take two references to one object in a
+    collection as equal without comparing them. That is only wrong for nan, so
+    a positive answer from them stands unless the value holds one.
+    """
+    pending: list[Any] = [(value,)]
+    seen: set[int] = set()
+    while pending:
+        for item in pending.pop():
+            kind = type(item)
+            if kind is float:
+                if item != item:
+                    return True
+                continue
+            if kind in (int, str, bool, bytes) or item is None or id(item) in seen:
+                continue
+            seen.add(id(item))
+            if isinstance(item, (list, tuple)):
+                pending.append(item)
+            elif isinstance(item, ConstructorValue):
+                pending.append(item.fields.values())
+            elif isinstance(item, (ArrayValue, VecValue)):
+                pending.append(item._elements)
+            elif isinstance(item, SetValue):
+                pending.append(item._data)
+            elif isinstance(item, (dict, MutableMapValue)):
+                entries = item if isinstance(item, dict) else item._data
+                pending += [entries.keys(), entries.values()]
+    return False
+
+
 def builtin_contains(lst: list[Any], item: Any) -> bool:
     _require_list("contains", lst)
-    return item in lst
+    return item in lst and not holds_nan(item)
 
 
 def builtin_split(
@@ -544,6 +577,8 @@ def builtin_list_index_of(lst: list[Any], item: Any) -> ConstructorValue:
     _require_list("list_index_of", lst)
     for index, element in enumerate(lst):
         if element == item:
+            if holds_nan(item):
+                break
             return ConstructorValue("Some", {"value": index})
     return ConstructorValue("None", {})
 
@@ -555,11 +590,11 @@ def builtin_unique(lst: list[Any]) -> list[Any]:
     seen: set[Any] = set()
     for item in lst:
         try:
-            if item in seen:
+            if item in seen and not holds_nan(item):
                 continue
             seen.add(item)
         except TypeError:  # an unhashable value (a list): compare instead
-            if item in result:
+            if item in result and not holds_nan(item):
                 continue
         result.append(item)
     return result

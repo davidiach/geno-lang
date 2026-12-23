@@ -622,8 +622,34 @@ function array_to_list(arr) {
 // Value Equality (Structural)
 // =============================================================================
 
+// Whether `value` contains a nan, so that it does not even equal itself.
+function _holdsNan(value) {
+    const pending = [value];
+    const seen = new _GENO_SET();
+    while (pending.length > 0) {
+        const item = pending.pop();
+        if (typeof item === 'number') {
+            if (_GENO_NUMBER.isNaN(item)) return true;
+            continue;
+        }
+        if (item === null || typeof item !== 'object' || seen.has(item)) continue;
+        if (item instanceof globalThis.Uint8Array) continue;
+        seen.add(item);
+        let children;
+        if (Array.isArray(item)) children = item;
+        else if (item instanceof GenoArray || item instanceof GenoVec) children = item._elements;
+        else if (item instanceof GenoSet) children = item._data.values();
+        else if (item instanceof _GENO_MAP || item instanceof GenoMutableMap) {
+            children = [];
+            for (const [k, v] of item instanceof _GENO_MAP ? item : item._data) children.push(k, v);
+        } else children = Object.values(item);
+        for (const child of children) pending.push(child);
+    }
+    return false;
+}
+
 function _valuesEqual(a, b) {
-    if (a === b) return true;
+    if (a === b) return a === None_ || typeof a !== 'object' || !_holdsNan(a);
     // Unit is `null`, but a function that ends without a `return` yields
     // `undefined`: both are the one Unit value.
     if (a === undefined) a = null;
@@ -655,7 +681,7 @@ function _valuesEqual(a, b) {
         if (a.size !== b.size) return false;
         for (const [k, v] of a) {
             const other = _mapGetValue(b, k);
-            if (other === _MAP_MISSING || !_valuesEqual(v, other)) return false;
+            if (other === _MAP_MISSING || _holdsNan(k) || !_valuesEqual(v, other)) return false;
         }
         return true;
     }
@@ -663,7 +689,7 @@ function _valuesEqual(a, b) {
         if (a._data.size !== b._data.size) return false;
         for (const [k, v] of a._data) {
             const other = _mapGetValue(b._data, k);
-            if (other === _MAP_MISSING || !_valuesEqual(v, other)) return false;
+            if (other === _MAP_MISSING || _holdsNan(k) || !_valuesEqual(v, other)) return false;
         }
         return true;
     }
@@ -1806,7 +1832,7 @@ function unique(lst) {
     for (const x of lst) {
         const kind = typeof x;
         if (kind === 'number' || kind === 'string' || kind === 'boolean') {
-            if (seen.has(x)) continue;
+            if (seen.has(x) && !_GENO_NUMBER.isNaN(x)) continue;
             seen.add(x);
         } else if (result.some(y => _valuesEqual(x, y))) {
             continue;

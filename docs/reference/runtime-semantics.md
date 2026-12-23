@@ -29,7 +29,10 @@ limit (33,219 bits by default). Keep values inside the portable range when the
 same program must run on every backend.
 
 Ordered comparisons with a `nan` Float operand (`<`, `<=`, `>`, and `>=`)
-are always `false`, including comparisons between two NaN values.
+are always `false`, including comparisons between two NaN values. `nan` equals
+nothing, itself included, and neither does a collection, tuple or constructor
+value that contains one: `xs == xs` is `false` for `[nan]`, and `contains`,
+`in` and `list_index_of` do not find it.
 
 ## Strings and UTF-8
 

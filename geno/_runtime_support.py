@@ -869,8 +869,53 @@ def fold(lst: list[Any], init: Any, func: Callable[..., Any]) -> Any:
     return acc
 
 
+def _geno_holds_nan(value: Any) -> bool:
+    """Whether *value* is or contains a nan, so that it equals nothing.
+
+    Python's ``==`` and ``in`` take two references to one object in a
+    collection as equal without comparing them. That is only wrong for nan, so
+    a positive answer from them stands unless the value holds one.
+    """
+    pending: list[Any] = [(value,)]
+    seen: dict[int, list[tuple[Any, Any]]] = {}
+    while pending:
+        for item in pending.pop():
+            kind = type(item)
+            if kind is float:
+                if item != item:
+                    return True
+                continue
+            if kind in (int, str, bool, _GenoBytes) or item is None:
+                continue
+            if _identity_find(seen, item) is not None:
+                continue
+            _identity_store(seen, item)
+            if isinstance(item, (list, tuple)):
+                pending.append(item)
+            elif isinstance(item, Constructor):
+                pending.append(
+                    [
+                        _object_getattribute(item, field.name)
+                        for field in _dataclasses_fields(item)
+                    ]
+                )
+            elif isinstance(item, (_GenoArray, _GenoVec)):
+                pending.append(item._elements)
+            elif isinstance(item, _GenoSet):
+                pending.append(item._data)
+            elif isinstance(item, (dict, _GenoMutableMap)):
+                entries = item if isinstance(item, dict) else item._data
+                pending += [entries.keys(), entries.values()]
+    return False
+
+
+def _geno_equal(a: Any, b: Any) -> bool:
+    """Geno's ``==`` on values that can hold a Float."""
+    return bool(a == b) and not _geno_holds_nan(a)
+
+
 def contains(lst: list[Any], item: Any) -> bool:
-    return item in lst
+    return item in lst and not _geno_holds_nan(item)
 
 
 def _geno_slice(target: Any, start: Any, stop: Any) -> Any:
@@ -1141,6 +1186,8 @@ def is_empty(lst: list) -> bool:
 def list_index_of(lst: list, item: Any) -> Any:
     for index, element in enumerate(lst):
         if element == item:
+            if _geno_holds_nan(item):
+                break
             return Some(index)
     return None_
 
@@ -1154,11 +1201,11 @@ def unique(lst: list) -> list:
     seen: set = set()
     for item in lst:
         try:
-            if item in seen:
+            if item in seen and not _geno_holds_nan(item):
                 continue
             seen.add(item)
         except TypeError:  # an unhashable value (a list): compare instead
-            if item in result:
+            if item in result and not _geno_holds_nan(item):
                 continue
         result.append(item)
     return result

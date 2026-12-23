@@ -105,6 +105,54 @@ def test_builtin_errors_agree(expression: str, message: str) -> None:
         assert message in error, backend
 
 
+def test_nan_equals_nothing_at_any_depth() -> None:
+    """Not even itself: Python's ``==`` and ``in`` pass over identical objects."""
+    values = {
+        "list": "[nan]",
+        "tuple": "(nan, 1)",
+        "map value": '{"a": nan}',
+        "option": "Some(nan)",
+        "record": "P(nan)",
+        "nested": "Some([P(nan)])",
+        "set": "set_from_list([nan])",
+        "vec": "vec_from_list([nan])",
+        "array": "array_from_list([nan])",
+    }
+    body = "".join(
+        f"""
+    let v{i} = {value}
+    print((v{i} == v{i}, {value} == {value}, v{i} != v{i}, contains(list: [v{i}], element: v{i}), v{i} in [v{i}], list_index_of([v{i}], v{i}), length(unique([v{i}, v{i}]))))
+"""
+        for i, value in enumerate(values.values())
+    )
+    source = f"""
+type P = P(x: Float)
+type Node = Node(v: Float, children: Vec[Node])
+
+func same[T](a: T, b: T) -> Bool
+    example 1, 1 -> true
+    return a == b
+end func
+
+func main() -> Unit with io, mutation
+    let inf = 1.0e308 * 10.0
+    let nan = inf - inf
+{body}
+    print((contains(list: [nan], element: nan), nan in [nan], same([nan], [nan])))
+    print((same([inf], [inf]), P(1.0) == P(1.0), [1.0] == [1], contains(list: [(1.0, 2)], element: (1.0, 2))))
+    let kids: Vec[Node] = vec_new()
+    vec_push(kids, Node(1.0, kids))
+    print(kids == kids)
+    vec_push(kids, Node(nan, kids))
+    print(kids == kids)
+end func
+"""
+    expected = "(false, false, true, false, false, None, 2)\n" * len(values)
+    expected += "(false, false, false)\n(true, true, true, true)\ntrue\nfalse\n"
+    for backend, stdout, error in _runs(source):
+        assert (stdout, error) == (expected, ""), backend
+
+
 def test_datetime_elapsed_is_exact_beyond_the_javascript_range() -> None:
     """The Python backends hold larger integers; only JavaScript cannot."""
     source = _program([("datetime_elapsed(-9007199254740991, 1114112)", "")])
