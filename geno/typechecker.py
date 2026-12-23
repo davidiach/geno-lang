@@ -2435,7 +2435,7 @@ class TypeChecker(ExhaustivenessMixin):
                     program,
                     # Even empty: the first module's own imports must still resolve.
                     modules=module_summaries,
-                    is_entrypoint=mod_name == dep_graph.project.entrypoint,
+                    is_entrypoint=mod_name == dep_graph.entry_module,
                     module_name=mod_name,
                 )
             except TypeError as error:

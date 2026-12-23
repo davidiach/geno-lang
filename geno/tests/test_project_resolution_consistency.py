@@ -2376,3 +2376,16 @@ def test_unknown_module_without_a_file_has_no_reason(tmp_path):
 
     completed = _run_cli("check", str(tmp_path))
     assert "Unknown module: 'Lib'\n" in completed.stderr
+
+
+@pytest.mark.parametrize("command", [["check"], ["run"], ["run", "--unsafe"]])
+@pytest.mark.parametrize("entry", ["App", "Main"])
+def test_the_entry_module_without_entrypoint_has_its_main_checked(
+    tmp_path, entry, command
+):
+    (tmp_path / "geno.toml").write_text('name = "x"\n', encoding="utf-8")
+    source = "func main(x: Int) -> Int\n    example 1 -> 1\n    return x\nend func\n"
+    (tmp_path / f"{entry}.geno").write_text(source, encoding="utf-8")
+    result = _run_cli(*command, str(tmp_path))
+    assert result.returncode == 1
+    assert "The entrypoint `main` must take no parameters" in result.stderr
