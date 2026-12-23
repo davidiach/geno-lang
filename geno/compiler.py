@@ -145,7 +145,7 @@ from .runtime_report import TRACE_AWAIT_KEY, TRACE_CALL_KEY, TRACE_TABLE_PLACEHO
 from .runtime_report import TraceRecorder as _TraceRecorder
 from .tail_calls import TailCallPlan, plan_tail_calls
 from .tokens import SourceLocation
-from .types import AsyncType, FloatType, ListType, TupleType
+from .types import AsyncType, FloatType, TupleType
 
 
 @dataclass
@@ -744,15 +744,35 @@ class Compiler(BaseCompiler, ASTVisitor):
             yield
 
     @contextmanager
-    def _comprehension_scope(self, variable: str) -> Iterator[None]:
-        # Comprehension induction bindings are immutable, so capturing their
-        # values at lambda creation is sufficient; statement loops use cells.
-        self._active_loop_vars.append(variable)
+    def _expression_scope(self, overrides: dict[str, str]) -> Iterator[None]:
+        """Scope names bound inside one Python expression, by Geno name.
+
+        A lambda in that expression may become a `def` ahead of the whole
+        statement, where Python cannot see them. They are immutable, so
+        capturing their values at lambda creation is sufficient; statement
+        loops use cells.
+        """
+        outer_loop_vars = self._active_loop_vars
+        self._active_loop_vars = [*outer_loop_vars, *overrides]
         try:
-            with self._with_shadowed_bindings([variable]):
+            with self._with_name_overrides(overrides):
                 yield
         finally:
-            self._active_loop_vars.pop()
+            self._active_loop_vars = outer_loop_vars
+
+    @contextmanager
+    def _comprehension_scope(self, variable: str) -> Iterator[str]:
+        """Scope a comprehension's variable, yielding its Python name.
+
+        CPython 3.12+ inlines a comprehension into the enclosing function
+        (PEP 709). A lambda beside it that reads an outer variable of the same
+        name then finds the comprehension's, so a shadowing variable is renamed.
+        """
+        name = self._mangle_name(variable)
+        if any(variable in overrides for overrides in self._name_overrides):
+            name = self._fresh_temp()
+        with self._expression_scope({variable: name}):
+            yield name
 
     def _collect_loop_var_refs_in_value(
         self,
@@ -2984,13 +3004,7 @@ class Compiler(BaseCompiler, ASTVisitor):
 
         if expr_type is ListLiteral:
             list_expr = cast(ListLiteral, expr)
-            elements = ", ".join(
-                self._promote_list_element(
-                    self._compile_expr(element),
-                    getattr(element, "_expected_runtime_type", None),
-                )
-                for element in list_expr.elements
-            )
+            elements = ", ".join(map(self._compile_stored_value, list_expr.elements))
             return f"_check_collection_size([{elements}])"
 
         if expr_type is BinaryOp:
@@ -3059,15 +3073,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             return cast(str, self._compile_with_expr(cast(WithExpr, expr)))
 
         if expr_type is ListComprehension:
-            list_comp = cast(ListComprehension, expr)
-            var = self._mangle_name(list_comp.variable)
-            iterable = self._compile_comprehension_iterable(list_comp.iterable)
-            with self._comprehension_scope(list_comp.variable):
-                elem = self._compile_expr(list_comp.element_expr)
-                if list_comp.condition is not None:
-                    cond = self._compile_expr(list_comp.condition)
-                    return f"_check_collection_size([{elem} for {var} in {iterable} if {cond}])"
-                return f"_check_collection_size([{elem} for {var} in {iterable}])"
+            return self._compile_list_comprehension(cast(ListComprehension, expr))
 
         if expr_type is AwaitExpr:
             await_expr = cast(AwaitExpr, expr)
@@ -3174,13 +3180,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             return self._compile_map_literal(expr)
 
         if isinstance(expr, ListLiteral):
-            elements = ", ".join(
-                self._promote_list_element(
-                    self._compile_expr(element),
-                    getattr(element, "_expected_runtime_type", None),
-                )
-                for element in expr.elements
-            )
+            elements = ", ".join(map(self._compile_stored_value, expr.elements))
             return f"_check_collection_size([{elements}])"
 
         if isinstance(expr, BinaryOp):
@@ -3233,13 +3233,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             return cast(str, self._compile_with_expr(expr))
 
         if isinstance(expr, ListComprehension):
-            elem = self._compile_expr(expr.element_expr)
-            var = self._mangle_name(expr.variable)
-            iterable = self._compile_comprehension_iterable(expr.iterable)
-            if expr.condition is not None:
-                cond = self._compile_expr(expr.condition)
-                return f"_check_collection_size([{elem} for {var} in {iterable} if {cond}])"
-            return f"_check_collection_size([{elem} for {var} in {iterable}])"
+            return self._compile_list_comprehension(expr)
 
         if isinstance(expr, AwaitExpr):
             inner = self._compile_await_operand(expr.expr)
@@ -3247,10 +3241,21 @@ class Compiler(BaseCompiler, ASTVisitor):
 
         raise CompileError(f"Unsupported expression node: {type(expr).__name__}")
 
+    def _compile_list_comprehension(self, expr: ListComprehension) -> str:
+        iterable = self._compile_comprehension_iterable(expr.iterable)
+        with self._comprehension_scope(expr.variable) as var:
+            elem = self._compile_expr(expr.element_expr)
+            condition = (
+                f" if {self._compile_expr(expr.condition)}"
+                if expr.condition is not None
+                else ""
+            )
+        return f"_check_collection_size([{elem} for {var} in {iterable}{condition}])"
+
     def _compile_map_literal(self, expr: MapLiteral) -> str:
         pairs = ", ".join(
-            f"({self._promote_list_element(self._compile_expr(entry.key), getattr(entry.key, '_expected_runtime_type', None))}, "
-            f"{self._promote_list_element(self._compile_expr(entry.value), getattr(entry.value, '_expected_runtime_type', None))})"
+            f"({self._compile_stored_value(entry.key)}, "
+            f"{self._compile_stored_value(entry.value)})"
             for entry in expr.entries
         )
         return f"_map_literal([{pairs}])"
@@ -3305,14 +3310,14 @@ class Compiler(BaseCompiler, ASTVisitor):
             super()._compile_call_argument(value), shape
         )
 
-    def _promote_list_element(self, value: str, expected_type: object) -> str:
-        if isinstance(expected_type, ListType):
-            item: str = self._fresh_temp()
-            promoted = self._promote_list_element(item, expected_type.element_type)
-            if promoted != item:
-                return f"[{promoted} for {item} in {value}]"
-            return value
-        return self._promote_expr_to_expected_float(value, expected_type)
+    def _compile_stored_value(self, item: Expression) -> str:
+        """Compile an element of a literal, widened for its type (#137)."""
+        value = self._compile_expr(item)
+        if isinstance(item, (ListLiteral, MapLiteral)):
+            return value  # widens its own elements
+        return self._promote_expr_to_expected_float(
+            value, item._expected_runtime_type, item
+        )
 
     @staticmethod
     def _is_indexable_type(expr: Expression) -> bool:
@@ -4191,8 +4196,11 @@ class Compiler(BaseCompiler, ASTVisitor):
                 )
 
             return_stmt = arm.body[0]
-            bound_names = sorted(self._pattern_bound_names(arm.pattern))
-            with self._with_shadowed_bindings(bound_names):
+            bound_names = {
+                name: self._mangle_name(name)
+                for name in sorted(self._pattern_bound_names(arm.pattern))
+            }
+            with self._expression_scope(bound_names):
                 body_expr = self._compile_expr(return_stmt.value)
             awaits_body = awaits_arms and _awaits_directly(arm.body)
             for var_name, var_expr in reversed(bindings):
@@ -4201,7 +4209,7 @@ class Compiler(BaseCompiler, ASTVisitor):
                 )
 
             if arm.guard is not None:
-                with self._with_shadowed_bindings(bound_names):
+                with self._expression_scope(bound_names):
                     guard_code = self._compile_expr(arm.guard)
                 if bindings:
                     # Need bindings available for guard evaluation too
