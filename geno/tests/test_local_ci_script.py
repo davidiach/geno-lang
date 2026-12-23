@@ -443,6 +443,8 @@ class TestBuildChangedSteps:
                     "test_lsp_typed.py",
                 ],
             ),
+            (".dockerignore", ["test_packaging.py"]),
+            ("Dockerfile", ["test_packaging.py"]),
         ],
     )
     def test_shared_inputs_run_their_consumer_suites(self, path, targets):

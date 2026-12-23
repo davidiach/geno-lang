@@ -384,6 +384,8 @@ SUBSYSTEMS: tuple[Subsystem, ...] = (
         patterns=(
             "pyproject.toml",
             "requirements*",
+            "Dockerfile",
+            ".dockerignore",
             "scripts/audit_release_lock.py",
             "scripts/check_version_alignment.py",
             "scripts/release-gate-*.sh",
