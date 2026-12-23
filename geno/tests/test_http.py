@@ -1057,6 +1057,7 @@ _RAW_RESPONSES = {
     b"/line-indented": b"HTTP/1.1 200 OK\r\n X-A: a" + _LONGER,
     b"/line-status": b"HTTP/1.1 200 OK\rX-A: a" + _LONGER,
     b"/line-interim": b"HTTP/1.1 103 Early Hints\r\nbroken line\r\n\r\n" + _FINAL,
+    b"/reason-control": b"HTTP/1.1 200 O\0\x1b\x7fK\r\nContent-Length: 3\r\n\r\nabc",
     b"/cut-head": b"HTTP/1.1 200 OK\r\nX-A: a\r\n",
     b"/cut-line": b"HTTP/1.1 200 OK\r\nContent-Length: 0",
 }
@@ -1161,6 +1162,7 @@ _HTTP_CLIENT_CASES = [
     ('http_fetch("{base}/line-indented")', _BAD_LINE),
     ('http_fetch("{base}/line-status")', _BAD_LINE),
     ('http_fetch("{base}/line-interim")', _BAD_LINE),
+    ('http_fetch("{base}/reason-control")', "OK abc"),
     ('http_fetch("{base}/cut-head")', _CUT_HEAD),
     ('http_fetch("{base}/cut-line")', _CUT_HEAD),
     # Interim responses.

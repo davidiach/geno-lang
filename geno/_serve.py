@@ -919,7 +919,9 @@ class _HttpHeadLines:
         text = line[:-1].removesuffix(b"\r").decode("latin-1")
         valid = bool(_HEADER_VALUE_RE.fullmatch(text))
         if self._line_number == 1:
-            pass  # The status line, whose fields http.client checks.
+            # http.client checks the fields of the status line, and Node lets the
+            # reason phrase contain any character but a line end.
+            valid = "\r" not in text
         elif not text:
             self._line_number = 0  # Another head follows an interim response.
         elif text[0] in " \t":
