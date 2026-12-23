@@ -431,3 +431,24 @@ class TestInitPathTraversal:
         monkeypatch.chdir(tmp_path)
         with pytest.raises(SystemExit):
             init_project(name)
+
+    @pytest.mark.parametrize("name", ["", "  "])
+    def test_blank_name_rejected(self, name, tmp_path, monkeypatch, capsys):
+        from geno.__main__ import init_project
+
+        monkeypatch.chdir(tmp_path)
+        with pytest.raises(SystemExit) as exit_info:
+            init_project(name)
+
+        assert exit_info.value.code == 1
+        assert f"'{name}' is not a valid project name" in capsys.readouterr().err
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.parametrize("name", ['a"b', "a\nb", "a{b}", "caf\u00e9"])
+    @pytest.mark.parametrize("template", ["minimal", "lib"])
+    def test_unusual_name_gives_a_valid_manifest(self, name, template, tmp_path):
+        from geno.manifest import parse_manifest
+
+        create_project(tmp_path / name, template)
+
+        assert parse_manifest(tmp_path / name / "geno.toml").name == name

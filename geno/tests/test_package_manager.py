@@ -386,6 +386,29 @@ class TestManifestNewFields:
         assert m.targets == ["python-cli"]
 
 
+class TestTomlStrings:
+    # Everything TOML forbids unescaped in a basic string, and the tab it allows.
+    ODD = "a" + "".join(map(chr, range(0x20))) + '\x7f"\\b'
+
+    def test_manifest_strings_survive_a_save(self, tmp_path):
+        path = tmp_path / "geno.toml"
+        save_manifest(Manifest(name=self.ODD, _raw={self.ODD: [self.ODD]}), path)
+
+        reloaded = parse_manifest(path)
+        assert reloaded.name == self.ODD
+        assert reloaded._raw[self.ODD] == [self.ODD]
+
+    def test_lockfile_strings_survive_a_save(self, tmp_path):
+        path = tmp_path / "geno.lock"
+        url = "https://example.test/a\rb\x7f"
+        save_lockfile(
+            Lockfile({"dep": LockedDependency("dep", url, "a" * 40)}),
+            path,
+        )
+
+        assert parse_lockfile(path).dependencies["dep"].git == url
+
+
 class TestManifestPreserveUnknownKeys:
     """Tests for preserving unknown TOML keys across save_manifest round-trips."""
 
@@ -478,6 +501,18 @@ class TestManifestPreserveUnknownKeys:
         text = (tmp_path / "geno.toml").read_text()
         assert 'plugins = [{ name = "a" }, { name = "b" }]' in text
         assert reloaded._raw.get("plugins") == [{"name": "a"}, {"name": "b"}]
+
+    def test_keys_of_known_tables_preserved(self, tmp_path):
+        path = tmp_path / "geno.toml"
+        path.write_text(
+            '[exports]\nmodules = ["A"]\nnote = "public"\n\n'
+            '[dependencies.dep]\ngit = "https://example.test/dep"\n'
+            'tag = "v1"\nbranch = "dev"\nowner = { team = "core" }\n'
+        )
+        before = parse_manifest(path)
+        save_manifest(before, path)
+
+        assert parse_manifest(path) == before
 
     def test_known_keys_not_duplicated(self, tmp_path):
         (tmp_path / "geno.toml").write_text('name = "proj"\nentrypoint = "Main"\n')

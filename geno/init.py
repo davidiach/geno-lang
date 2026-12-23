@@ -407,7 +407,7 @@ def create_project(project_path: Path, template: str = "minimal") -> List[str]:
 
     project_path.mkdir(parents=True, exist_ok=True)
     project_name = project_path.resolve().name
-    from .manifest import kebab_to_pascal
+    from .manifest import _toml_escape, kebab_to_pascal
 
     created = []
     for filename, content in _TEMPLATES[template].items():
@@ -416,7 +416,10 @@ def create_project(project_path: Path, template: str = "minimal") -> List[str]:
         filepath.parent.mkdir(parents=True, exist_ok=True)
         if filename == "geno.toml" or filename == "README.md":
             content = content.format(
-                name=project_name, module_name=kebab_to_pascal(project_name)
+                name=_toml_escape(project_name)
+                if filename == "geno.toml"
+                else project_name,
+                module_name=kebab_to_pascal(project_name),
             )
         filepath.write_text(content, encoding="utf-8")
         created.append(str(project_path / filename))
