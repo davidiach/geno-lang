@@ -145,6 +145,7 @@ from .float_promotion import float_shape
 from .host_names import HOST_NAME_SUFFIX, geno_runtime_names
 from .manifest import validate_module_name
 from .parser_patterns import pattern_bound_names
+from .project_graph import module_display_name
 from .runtime_prelude import RUNTIME_PRELUDE
 from .runtime_report import TRACE_AWAIT_KEY, TRACE_CALL_KEY, TRACE_TABLE_PLACEHOLDER
 from .runtime_report import TraceRecorder as _TraceRecorder
@@ -1302,7 +1303,9 @@ class Compiler(BaseCompiler, ASTVisitor):
                 program, names, module_bindings, CompileError
             )
 
-            self.output.write(f"\n\n# === Module: {mod_name} ===\n")
+            self.output.write(
+                f"\n\n# === Module: {module_display_name(mod_name)} ===\n"
+            )
             self._display_module = None if mod_name == entrypoint else mod_name
             self._test_module = mod_name
             factory_name = f"_geno_module_{self._mangle_name(mod_name)}"

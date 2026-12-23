@@ -108,6 +108,7 @@ from .float_promotion import float_shape
 from .format_spec import INT_TOO_LARGE_FOR_FLOAT, format_value, runtime_kind
 from .harness import example_call_args, example_numbers_match
 from .panic_outcome import evaluate_panics_call
+from .project_graph import module_display_name
 from .runtime_report import (
     ARGUMENT_DISPLAY_LIMIT,
     EXAMPLE_ORIGIN,
@@ -1944,7 +1945,7 @@ class Interpreter:
             return
         if name not in modules:
             raise RuntimeError(
-                f"Unknown module: '{name}'",
+                f"Unknown module: '{module_display_name(name)}'",
                 import_stmt.location,
             )
 
@@ -1965,7 +1966,8 @@ class Interpreter:
             if isinstance(defn, ImportStatement):
                 if defn.module_name == name:
                     raise RuntimeError(
-                        f"Circular import detected: module '{name}' imports itself",
+                        "Circular import detected: module "
+                        f"'{module_display_name(name)}' imports itself",
                         defn.location,
                     )
                 self._resolve_module_import(
@@ -2040,7 +2042,7 @@ class Interpreter:
                     name=defn.name,
                     specs=defn.specs,
                     is_async=defn.is_async,
-                    display_name=f"{name}.{defn.name}",
+                    display_name=f"{module_display_name(name)}.{defn.name}",
                     tail_snapshots=tail_plan is not None and tail_plan.snapshots,
                 )
                 module_env.bind(defn.name, closure)

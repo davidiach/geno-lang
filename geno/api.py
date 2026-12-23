@@ -45,7 +45,7 @@ from .execution_limits import (
 from .lexer import LexerError
 from .manifest import module_example_policy
 from .parser_base import ParseError, ParseErrors
-from .project_graph import ProjectGraphError
+from .project_graph import ProjectGraphError, module_display_name, module_source_label
 from .project_resolution import (
     ProjectResolutionError,
     describe_project_resolution_error,
@@ -585,7 +585,7 @@ def _module_filename(name: str, source: str) -> str:
         raise ValueError(
             f"Invalid module name {name!r}: expected a simple PascalCase identifier"
         )
-    stdlib_path = (_STDLIB_DIR / f"{name}.geno").resolve()
+    stdlib_path = (_STDLIB_DIR / f"{module_display_name(name)}.geno").resolve()
     if not stdlib_path.is_relative_to(_STDLIB_DIR):
         raise ValueError(f"Invalid module name {name!r}")
     try:
@@ -593,7 +593,7 @@ def _module_filename(name: str, source: str) -> str:
             return str(stdlib_path)
     except OSError:
         pass
-    return f"<module:{name}>"
+    return f"<module:{module_source_label(name)}>"
 
 
 def _imported_module_names(source: str) -> list[str]:
@@ -796,7 +796,10 @@ def _remap_module_diagnostic_locations(
     user-facing overlay name, so overlays resolved onto internal graph keys
     surface under the name the caller supplied.
     """
-    preserved = overlay_modules or {}
+    preserved = {
+        module_source_label(key): name for key, name in (overlay_modules or {}).items()
+    }
+    paths = {module_source_label(key): path for key, path in module_paths.items()}
 
     def remap(location: SourceLocation | None) -> SourceLocation | None:
         if (
@@ -812,7 +815,7 @@ def _remap_module_diagnostic_locations(
                 return location
             filename = f"<module:{display_name}>"
         else:
-            path = module_paths.get(module_name)
+            path = paths.get(module_name)
             if path is None:
                 return location
             filename = path

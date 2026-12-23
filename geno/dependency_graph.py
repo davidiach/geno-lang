@@ -29,7 +29,7 @@ from .ast_nodes import ImportStatement, Program
 from .lexer import Lexer
 from .module_resolver import _STD_DIR
 from .parser import Parser
-from .project_graph import ProjectGraph, ResolvedFile
+from .project_graph import ProjectGraph, ResolvedFile, module_display_name
 from .source_files import read_source
 
 logger = logging.getLogger(__name__)
@@ -135,7 +135,7 @@ class CircularDependencyError(DependencyGraphError):
 
     def __init__(self, cycle: List[str]):
         self.cycle = cycle
-        cycle_str = " -> ".join(cycle)
+        cycle_str = " -> ".join(map(module_display_name, cycle))
         super().__init__(f"Circular import detected: {cycle_str}")
 
 

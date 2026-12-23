@@ -131,7 +131,7 @@ from .mutation_ownership import (
     mutated_stage_argument,
 )
 from .parser_patterns import pattern_bound_names
-from .project_graph import describe_module, source_module_name
+from .project_graph import describe_module, module_display_name
 from .stdlib_scope import binds_unqualified
 from .tokens import SourceLocation
 from .typechecker_calls import resolve_call_parameter_info
@@ -2238,7 +2238,7 @@ class TypeChecker(ExhaustivenessMixin):
         self._write_classifications.clear()
 
         self._imported_module_names = {
-            defn.module_name: defn.alias
+            module_display_name(defn.module_name): defn.alias
             for defn in program.definitions
             if isinstance(defn, ImportStatement) and defn.items is None
         }
@@ -2576,7 +2576,7 @@ class TypeChecker(ExhaustivenessMixin):
             return  # Already imported
         if name not in modules:
             raise TypeError(
-                f"Unknown module: '{name}'",
+                f"Unknown module: '{module_display_name(name)}'",
                 import_stmt.location,
             )
 
@@ -2588,12 +2588,13 @@ class TypeChecker(ExhaustivenessMixin):
                 imported_name = nested_import.module_name
                 if imported_name == name:
                     raise TypeError(
-                        f"Circular import detected: module '{name}' imports itself",
+                        "Circular import detected: module "
+                        f"'{module_display_name(name)}' imports itself",
                         nested_import.location,
                     )
                 if imported_name not in modules:
                     raise TypeError(
-                        f"Unknown module: '{imported_name}'",
+                        f"Unknown module: '{module_display_name(imported_name)}'",
                         nested_import.location,
                     )
                 self._resolve_import(
@@ -2615,7 +2616,8 @@ class TypeChecker(ExhaustivenessMixin):
             if isinstance(defn, ImportStatement):
                 if defn.module_name == name:
                     raise TypeError(
-                        f"Circular import detected: module '{name}' imports itself",
+                        "Circular import detected: module "
+                        f"'{module_display_name(name)}' imports itself",
                         defn.location,
                     )
                 self._resolve_import(
@@ -2738,7 +2740,7 @@ class TypeChecker(ExhaustivenessMixin):
                     continue
                 origin = origins.get(exported, (defn.module_name, exported))
                 sources.setdefault(name, {}).setdefault(
-                    origin, f"{defn.module_name}.{exported}"
+                    origin, f"{module_display_name(defn.module_name)}.{exported}"
                 )
         return {
             name: tuple(owners.values())
@@ -2750,12 +2752,13 @@ class TypeChecker(ExhaustivenessMixin):
     def _ambiguous_reexport_message(
         name: str, module: str, sources: tuple[tuple[str, str], ...]
     ) -> str:
-        source, original = sources[0]
+        original = sources[0][1]
         item = name if original == name else f"{original} as {name}"
+        origins = [module_display_name(source) for source, _name in sources]
         return (
-            f"'{name}' is ambiguous: {module} re-exports it from "
-            f"{' and '.join(source for source, _name in sources)}. Import it "
-            f"from one of them, as in `import {source} ({item})`"
+            f"'{name}' is ambiguous: {module_display_name(module)} re-exports it "
+            f"from {' and '.join(origins)}. Import it "
+            f"from one of them, as in `import {origins[0]} ({item})`"
         )
 
     def _reject_ambiguous_reexport_use(
@@ -2789,7 +2792,7 @@ class TypeChecker(ExhaustivenessMixin):
         rename = ""
         for owner in owners:
             module, _, exported = owner.rpartition(".")
-            written = source_module_name(module)
+            written = module_display_name(module)
             sources.append((written, exported))
             if module in self._imported_module_names:
                 namespace = self._imported_module_names[module] or written
@@ -3398,13 +3401,14 @@ class TypeChecker(ExhaustivenessMixin):
 
         if orig in summary.private_names:
             self._error(
-                f"Symbol '{orig}' in module '{module_name}' is private and not exported",
+                f"Symbol '{orig}' in module '{module_display_name(module_name)}' "
+                "is private and not exported",
                 loc,
                 ErrorCode.TYPE_UNDEFINED_VAR,
             )
         else:
             self._error(
-                f"Module '{module_name}' does not export '{orig}'",
+                f"Module '{module_display_name(module_name)}' does not export '{orig}'",
                 loc,
                 ErrorCode.TYPE_UNDEFINED_VAR,
             )
@@ -7496,6 +7500,7 @@ class TypeChecker(ExhaustivenessMixin):
         hint = _bound_hint(bound, type_)
         if self._own_trait_fits(bound, module):
             return hint
+        module = module_display_name(module)
         if bound in self.trait_defs:
             return (
                 f"; the bound means trait {bound} of module {module}, and the "
@@ -7732,6 +7737,8 @@ class TypeChecker(ExhaustivenessMixin):
             module
             for module, summary in self._import_summaries.items()
             if module not in self._imported_module_names
+            # Only the package itself can import its private modules.
+            and module == module_display_name(module)
             and (
                 name in summary.reexported_constructors
                 or self._find_constructor_owner(summary, name) is not None

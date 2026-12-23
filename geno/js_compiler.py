@@ -140,6 +140,7 @@ from .copy_elision import CopyElisionPlan
 from .host_names import HOST_NAME_SUFFIX, geno_runtime_names
 from .js_runtime_prelude import JS_RUNTIME_PRELUDE
 from .manifest import validate_module_name
+from .project_graph import module_display_name
 from .runtime_report import (
     TRACE_ANY_MARKER,
     TRACE_AWAIT_KEY,
@@ -1510,7 +1511,7 @@ class JSCompiler(BaseCompiler):
                 program, names, module_bindings, JSCompileError
             )
 
-            self._write(f"\n\n// === Module: {mod_name} ===\n")
+            self._write(f"\n\n// === Module: {module_display_name(mod_name)} ===\n")
             self._writeln(f"const {module_bindings[mod_name]} = (() => {{")
             self._indent()
 
@@ -5080,7 +5081,7 @@ class _TypeScriptDeclarations:
         if symbol not in self._foreign:
             name = symbol.name
             if name in self._taken:
-                name = f"{symbol.module}_{name}"
+                name = f"{module_display_name(symbol.module)}_{name}"
             while name in self._taken:
                 name += "_"
             self._taken.add(name)

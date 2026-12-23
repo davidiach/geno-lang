@@ -74,6 +74,7 @@ from .copy_elision import CopyElisionPlan
 from .entrypoint import _awaits_directly
 from .host_names import HOST_NAME_SUFFIX, geno_runtime_names
 from .parser_patterns import pattern_bound_names
+from .project_graph import module_display_name
 from .tokens import SourceLocation
 from .types import TupleType, UserType
 
@@ -1707,7 +1708,7 @@ class BaseCompiler(ABC):
         if self._display_name_override is not None:
             return self._display_name_override
         if self._display_module is not None:
-            return f"{self._display_module}.{defn.name}"
+            return f"{module_display_name(self._display_module)}.{defn.name}"
         return defn.name
 
     @contextmanager

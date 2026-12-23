@@ -99,31 +99,41 @@ def dependency_private_graph_name(package_name: str, module_name: str) -> str:
     return f"GenoDep{safe_package}__{safe_module}"
 
 
-_DEPENDENCY_PRIVATE_NAME = re.compile(
-    r"GenoDep([0-9A-F]+(?:_[0-9A-F]+)*)__([0-9A-F]+(?:_[0-9A-F]+)*)"
+_PRIVATE_GRAPH_NAME_RE = re.compile(
+    r"GenoDep(Empty|[0-9A-F]+(?:_[0-9A-F]+)*)__([0-9A-F]+(?:_[0-9A-F]+)*)"
 )
 
 
-def _source_names(graph_key: str) -> tuple[str, str | None]:
-    """A module's name in its source, and its package if private to one."""
-    match = _DEPENDENCY_PRIVATE_NAME.fullmatch(graph_key)
+def _split_graph_name(graph_key: str) -> tuple[str | None, str]:
+    """Return the package, if the key names one, and the module of *graph_key*."""
+    match = _PRIVATE_GRAPH_NAME_RE.fullmatch(graph_key)
     if match is None:
-        return graph_key, None
+        return None, graph_key
     package, module = (
-        "".join(chr(int(code, 16)) for code in part.split("_"))
+        "std"
+        if part == "Empty"
+        else "".join(chr(int(code, 16)) for code in part.split("_"))
         for part in match.groups()
     )
-    return module, package
+    return package, module
 
 
-def source_module_name(graph_key: str) -> str:
-    """The name an `import` of the module writes."""
-    return _source_names(graph_key)[0]
+def module_display_name(graph_key: str) -> str:
+    """Return the name an ``import`` uses for the module with *graph_key*."""
+    return _split_graph_name(graph_key)[1]
+
+
+def module_source_label(graph_key: str) -> str:
+    """Name the module with *graph_key* apart from every other of the program.
+
+    Reports use it where only a file name tells two modules apart."""
+    package, module = _split_graph_name(graph_key)
+    return module if package is None else f"{package}/{module}"
 
 
 def describe_module(graph_key: str) -> str:
-    """Name a module for a diagnostic as its source does."""
-    module, package = _source_names(graph_key)
+    """Name the module with *graph_key* for a message, with its package if private."""
+    package, module = _split_graph_name(graph_key)
     return f"module '{module}'" + (f" of package '{package}'" if package else "")
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -10,6 +11,8 @@ import pytest
 
 from geno.api import RunConfig, check_path, run_path
 from geno.cli.watch import _resolve_watch_files
+from geno.compiler import Compiler
+from geno.js_compiler import JSCompiler
 from geno.lsp_server import _load_project_module_index, create_server
 from geno.project_graph import ProjectGraphError
 from geno.project_resolution import (
@@ -18,10 +21,12 @@ from geno.project_resolution import (
     resolve_project_context,
 )
 from geno.test_runner import run_project_test_suite
+from geno.tests._script_runner import run_node_code, run_python_code
 from geno.tests.project_resolution_fixture_helpers import (
     write_dependency_collision_fixture,
     write_dependency_private_collision_fixture,
 )
+from geno.typechecker import TypeChecker
 
 try:
     from lsprotocol import types
@@ -1815,3 +1820,162 @@ class TestProjectResolutionConsistency:
             "String" in diag.message and "Int" in diag.message
             for diag in latest[std_math_file.as_uri()]
         )
+
+
+def _write_package_project(
+    root: Path, packages: dict[str, dict[str, str]], **modules: str
+) -> Path:
+    """Write an application with installed packages; return its Main.geno."""
+    manifest = 'entrypoint = "Main"\n'
+    for package, files in packages.items():
+        manifest += f'[dependencies.{package}]\ngit = "https://example.test/x"\n'
+        directory = root / "geno_modules" / package
+        directory.mkdir(parents=True)
+        for name, source in files.items():
+            (directory / name).write_text(source, encoding="utf-8")
+    (root / "geno.toml").write_text(manifest, encoding="utf-8")
+    for name, source in modules.items():
+        (root / f"{name}.geno").write_text(source, encoding="utf-8")
+    return root / "Main.geno"
+
+
+class TestPrivateModuleNames:
+    """A package's private module is shown under the name its source imports."""
+
+    NEED = (
+        "export func need(x: Int) -> Int\n"
+        "    requires x < 5\n"
+        "    example 1 -> 1\n"
+        "    return x\n"
+        "end func\n"
+    )
+
+    def _write(self, root: Path, entry: str, **files: str) -> Path:
+        package = {f"{name}.geno": source for name, source in files.items()}
+        return _write_package_project(
+            root,
+            {"err-kit": {"ErrKit.geno": entry, "Deep.geno": self.NEED, **package}},
+            Main="import ErrKit\n"
+            "func main() -> Unit\n    print(ErrKit.pre(9))\nend func\n",
+        )
+
+    def test_runtime_reports_name_the_module(self, tmp_path, capsys):
+        from geno.api import run
+        from geno.cli.build import bundle_project
+
+        self._write(
+            tmp_path,
+            "import Deep\n"
+            "export func pre(x: Int) -> Int\n"
+            "    example 1 -> 1\n    return Deep.need(x)\nend func\n",
+        )
+        message = "Precondition failed: Deep.need(x: 9) requires x < 5"
+
+        result = run_path(str(tmp_path), RunConfig(capabilities={"print"}))
+        diagnostic = result.diagnostics[0]
+        assert diagnostic.message == message
+        assert [frame.function for frame in diagnostic.stack.frames] == [
+            "main",
+            "ErrKit.pre",
+            "Deep.need",
+        ]
+        assert diagnostic.contract.function == "Deep.need"
+
+        # A bundle holds the sources alone, so a report can only name modules.
+        bundle_project(str(tmp_path / "geno.toml"))
+        modules = json.loads(capsys.readouterr().out)["modules"]
+        config = RunConfig(capabilities={"print"}, modules=modules)
+        diagnostic = run(modules.pop("Main"), config=config).diagnostics[0]
+        assert diagnostic.message == message
+        assert diagnostic.location.filename == "<module:err-kit/Deep>"
+
+        graph = resolve_project_context(tmp_path).dependency_graph
+        TypeChecker().check_project_graph(graph)
+        outputs = [
+            _run_cli("run", *flags, str(tmp_path)).stderr
+            for flags in ([], ["--unsafe"])
+        ]
+        outputs.append(
+            run_python_code(
+                Compiler().compile_project(graph),
+                python_executable=sys.executable,
+                args=["--cap", "print"],
+            ).stderr
+        )
+        outputs.append(
+            run_node_code(
+                JSCompiler().compile_project(graph), args=["--cap", "print"]
+            ).stderr
+        )
+        for output in outputs:
+            assert message in output
+            assert "in Deep.need" in output
+            assert "GenoDep" not in output
+
+    @pytest.mark.parametrize(
+        ("entry", "message"),
+        [
+            ("import Deep (nope)\n", "Module 'Deep' does not export 'nope'"),
+            (
+                "import Deep\nimport Other\n",
+                "'need' is ambiguous: it is exported by both Deep and Other. "
+                "Qualify it as Deep.need or Other.need",
+            ),
+            ("import Loop\n", "Circular import detected: Loop -> Round -> Loop"),
+        ],
+    )
+    def test_static_errors_name_the_module(self, tmp_path, entry, message):
+        self._write(
+            tmp_path,
+            f"{entry}export func pre(x: Int) -> Int\n"
+            "    example 1 -> 1\n    return need(x)\nend func\n",
+            Other=self.NEED,
+            Loop="import Round\n" if "Loop" in entry else "",
+            Round="import Loop\n" if "Loop" in entry else "",
+        )
+
+        completed = _run_cli("check", str(tmp_path))
+        assert completed.returncode == 1
+        assert message in completed.stderr
+        assert "GenoDep" not in completed.stderr
+
+    def test_typescript_declarations_name_the_module(self, tmp_path):
+        """Two foreign types of one name are told apart by their module."""
+        token = (
+            "export type Token = Token(id: {0})\n"
+            "export func make(x: {0}) -> Token\n"
+            "    example {1} -> Token({1})\n    return Token(x)\nend func\n"
+        )
+        entry = (
+            "export import Deep (Token)\nimport Deep\n"
+            "export func {0}(x: {1}) -> Token\n"
+            "    example {2} -> Token({2})\n    return Deep.make(x)\nend func\n"
+        )
+        _write_package_project(
+            tmp_path,
+            {
+                "one": {
+                    "One.geno": entry.format("one", "Int", "1"),
+                    "Deep.geno": token.format("Int", "1"),
+                },
+                "two": {
+                    "Two.geno": entry.format("two", "String", '"a"'),
+                    "Deep.geno": token.format("String", '"a"'),
+                },
+            },
+            Main="import One\nimport Two (Token as Other, two)\n"
+            "export func first(x: Int) -> Token\n"
+            "    example 1 -> one(1)\n    return one(x)\nend func\n"
+            "export func second(x: String) -> Other\n"
+            '    example "a" -> two("a")\n    return two(x)\nend func\n'
+            "func main() -> Unit\n    print(first(1))\nend func\n",
+        )
+
+        output = tmp_path / "out.mjs"
+        completed = _run_cli(
+            "compile", str(tmp_path), "--target", "js", "--esm", "-o", str(output)
+        )
+        assert completed.returncode == 0, completed.stderr
+        declarations = output.with_suffix(".d.mts").read_text(encoding="utf-8")
+        assert "second(x: string): Deep_Token;" in declarations
+        assert "GenoDep" not in declarations
