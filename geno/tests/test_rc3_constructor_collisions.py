@@ -18,8 +18,8 @@ from geno.types import GenoTypeError
 MODULES = {
     "A": "export type AValue = Shared(left: Int)\n",
     "B": "export type BValue = Shared(right: String)\n",
-    "ViaA": "import A\n",
-    "ViaB": "import B\n",
+    "ViaA": "export import A\n",
+    "ViaB": "export import B\n",
 }
 MAIN = "func main() -> Int\n    return 0\nend func\n"
 
@@ -68,6 +68,17 @@ def test_project_and_source_imports_report_the_same_collision(
         assert error.location.line == 1
         failures.append(error)
     assert failures[0].location == failures[1].location
+
+
+@pytest.mark.parametrize(
+    "imports", ["import ViaA\nimport B\n", "import A\nimport ViaB\n"]
+)
+def test_a_constructor_behind_a_private_import_does_not_collide(tmp_path, imports):
+    modules = {**MODULES, "ViaA": "import A\n", "ViaB": "import B\n"}
+    _project(tmp_path, imports + MAIN, modules)
+    assert check(imports + MAIN, modules=modules).ok
+    assert check_path(tmp_path).ok
+    assert run_path(tmp_path).ok
 
 
 @pytest.mark.parametrize(

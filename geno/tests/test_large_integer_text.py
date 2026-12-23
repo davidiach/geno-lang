@@ -146,6 +146,7 @@ def test_big_int_text_and_division_work_in_the_isolated_lane(tmp_path: Path) -> 
     assert outputs[0].stdout == outputs[1].stdout != ""
 
 
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Python 3.12 added _pylong")
 def test_the_isolated_lane_does_not_hand_out_pylong() -> None:
     from geno.sandbox import (
         ProcessSandboxConfig,

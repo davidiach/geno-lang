@@ -20,6 +20,7 @@ from unittest.mock import patch
 
 import pytest
 
+import geno
 from geno.api import RunConfig, RunResult
 from geno.monitoring import RunMetrics, RunOutcome, RuntimeMetricsCollector
 from geno.server import (
@@ -3671,7 +3672,10 @@ class TestStartupSettings:
             ):
                 result = _serve_cli(args, env)
                 assert result.returncode == 1, (args, env, result.stderr)
-                assert "Traceback" not in result.stderr, (args, env, result.stderr)
+                # A traceback of ours names a file of the package; coverage can
+                # print one of its own as the process exits.
+                package = os.path.dirname(geno.__file__)
+                assert package not in result.stderr, (args, env, result.stderr)
                 last = result.stderr.strip().splitlines()[-1]
                 assert last.startswith("Error: ") and message in last, last
 
