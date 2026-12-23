@@ -1120,7 +1120,11 @@ class JSCompiler(BaseCompiler):
         if is_async:
             self._writeln("(async () => {")
             self._indent()
+            if traced:
+                self._writeln("_genoMainRunning = true;")
             self._writeln(f"const _main_result = await {call};")
+            if traced:
+                self._writeln("_genoMainRunning = false;")
         elif traced:
             self._writeln("try {")
             self._indent()

@@ -296,6 +296,7 @@ class AsyncValue:
         self.args = args
         # The first await runs the body; later awaits get the same outcome
         # instead of running it again (#136).
+        self.running = False
         self.done = False
         self.result: Any = None
         self.error: BaseException | None = None

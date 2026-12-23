@@ -2674,37 +2674,46 @@ class _GenoAsync:
     A Python coroutine can only be awaited once. The first await runs it;
     an await that arrives while that run is in flight waits for it, and a
     later await gets its result, or its error raised again, as a
-    JavaScript Promise does.
+    JavaScript Promise does. An await that the run itself reaches would wait
+    forever, so it is an error.
     """
 
-    __slots__ = ("_awaitable", "_done", "_error", "_result", "_started")
+    __slots__ = ("_awaitable", "_done", "_error", "_result", "_run")
 
     def __init__(self, awaitable):
         self._awaitable = awaitable
-        self._started = False
+        self._run: Any = None
         self._done = False
         self._result = None
         self._error = None
 
     def __await__(self):
-        if not self._started:
-            self._started = True
-            finished = False
-            try:
-                self._result = yield from self._awaitable.__await__()
-                finished = True
-            except (RuntimeError, IndexError) as exc:
-                # A panic: an awaiter that is already waiting sees it too.
-                self._error = exc
-                finished = True
-                raise
-            finally:
-                if not finished:
-                    # Cancelled or interrupted: later awaiters must not
-                    # wait forever or read a result that never came.
-                    self._error = RuntimeError("Async value did not finish")
-                self._done = True
-            return self._result
+        if self._run is None:
+            self._run = self._first_await()
+            return self._run
+        return self._later_await()
+
+    def _first_await(self) -> Any:
+        finished = False
+        try:
+            self._result = yield from self._awaitable.__await__()
+            finished = True
+        except (RuntimeError, IndexError) as exc:
+            # A panic: an awaiter that is already waiting sees it too.
+            self._error = exc
+            finished = True
+            raise
+        finally:
+            if not finished:
+                # Cancelled or interrupted: later awaiters must not
+                # wait forever or read a result that never came.
+                self._error = RuntimeError("Async value did not finish")
+            self._done = True
+        return self._result
+
+    def _later_await(self) -> Any:
+        if self._run.gi_running:
+            raise RuntimeError("An Async value cannot await itself")
         while not self._done:
             # Another awaiter is driving the run: hand control back to the
             # event loop until it finishes. No asyncio import: the sandbox

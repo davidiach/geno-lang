@@ -2511,6 +2511,11 @@ function _genoReportUncaught(error, table, anchor) {
     process.exit(1);
 }
 
+// When Node has no work left and an async `main` is still running, it waits
+// for an Async that waits for itself (or for a host promise that nothing
+// settles). Node would exit with status 0 as if the program had ended.
+let _genoMainRunning = false;
+
 // The entry path's process-wide settings (never made when an ES module
 // build is imported): an unlimited stack trace limit, since V8 keeps only
 // the innermost frames of a deeper stack and a report shows the outermost
@@ -2539,6 +2544,11 @@ function _genoInstallReporter(table, anchor) {
         }
     }
     process.on("unhandledRejection", (reason) => _genoReportUncaught(reason, table, anchor));
+    process.on("beforeExit", () => {
+        if (!_genoMainRunning) return;
+        const _grError = new Error("main awaits an Async value that cannot finish");
+        _genoReportUncaught(_grError, table, anchor);
+    });
 }
 
 // =============================================================================

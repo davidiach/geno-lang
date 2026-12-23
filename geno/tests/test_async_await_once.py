@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
+
 import pytest
 
+from geno.tests._script_runner import GENERATED_PROGRAM_TIMEOUT
 from geno.tests.test_backend_parity import (
     HAS_NODE,
     _assert_expected_backend_outputs,
@@ -45,8 +49,6 @@ def test_second_await_reuses_the_first_result() -> None:
 
 
 def test_default_geno_run_awaits_twice(tmp_path) -> None:
-    import subprocess
-    import sys
     from pathlib import Path
 
     program = tmp_path / "prog.geno"
@@ -139,3 +141,71 @@ def test_cancelled_run_does_not_strand_other_awaiters() -> None:
         return "no error"
 
     assert asyncio.run(scenario()) == "Async value did not finish"
+
+
+SELF_AWAIT = """
+async func tick() -> Int
+    return 1
+end func
+
+async func step(tasks: Vec[Async[Int]], next: Int) -> Int
+    let one = await tick()
+    print("step " + to_string(next))
+    return one + await vec_get(tasks, next)
+end func
+
+func main() -> Unit
+    let tasks: Vec[Async[Int]] = vec_new()
+    let first = step(tasks, NEXT)
+    let second = step(tasks, 0)
+    vec_push(tasks, first)
+    vec_push(tasks, second)
+    print(await first)
+end func
+"""
+
+
+@pytest.mark.parametrize("target", ["unsafe", "run", "python", "js"])
+@pytest.mark.parametrize(
+    ("following", "printed"),
+    [("0", "step 0\n"), ("1", "step 1\nstep 0\n")],
+    ids=["itself", "cycle"],
+)
+def test_an_async_that_awaits_itself_is_an_error(
+    tmp_path, target: str, following: str, printed: str
+) -> None:
+    """Its body ran up to the recursion limit, or the program hung."""
+    if target == "js" and not HAS_NODE:
+        pytest.skip("Node.js not available")
+    program = tmp_path / "prog.geno"
+    program.write_text(SELF_AWAIT.replace("NEXT", following), encoding="utf-8")
+    geno = [sys.executable, "-m", "geno"]
+    command = [*geno, "run", "--timeout", "20", str(program)]
+    if target == "unsafe":
+        command.insert(4, "--unsafe")
+    elif target != "run":
+        artifact = tmp_path / f"prog.{target}"
+        subprocess.run(
+            [*geno, "compile", "--target", target, "-o", str(artifact), str(program)],
+            check=True,
+            capture_output=True,
+            timeout=GENERATED_PROGRAM_TIMEOUT,
+        )
+        host = "node" if target == "js" else sys.executable
+        command = [host, str(artifact), "--cap", "print"]
+    result = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        timeout=GENERATED_PROGRAM_TIMEOUT,
+        check=False,
+    )
+    message = (
+        "main awaits an Async value that cannot finish"
+        if target == "js"
+        else "An Async value cannot await itself"
+    )
+    assert f"Runtime Error: {message}\n" in result.stderr
+    if target != "js":
+        assert result.stdout == printed
+    assert result.returncode == 1

@@ -3924,6 +3924,9 @@ class Interpreter:
                 if value.error is not None:
                     raise value.error
                 return value.result
+            if value.running:
+                raise RuntimeError("An Async value cannot await itself", location)
+            value.running = True
             finished = False
             try:
                 value.result = self._run_async_value(value, location)
