@@ -42,7 +42,8 @@ selfhost parser does not yet implement:
 - Tuple patterns in match arms, including nested tuple patterns.
 - Inferred types: every `let`, `var`, tuple `let` and `for` variable needs its
   type annotation.
-- Named arguments in constructor calls (`Point(x: 1, y: 2)`).
+- Named arguments in constructor calls (`Point(x: 1, y: 2)`) and in pipeline
+  stages (`x |> f(n: 2)`).
 - Number literals in hexadecimal, with `_` separators or with an exponent.
 - Generic functions (`func first_or[T](xs: List[T], fallback: T) -> T`), from
   the 0.6 draft specification.

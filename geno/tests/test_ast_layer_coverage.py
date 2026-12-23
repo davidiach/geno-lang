@@ -28,9 +28,7 @@ LAYER_SOURCES: dict[str, tuple[str, ...]] = {
 }
 
 # Nodes the interpreter evaluates without a dispatch-table entry.
-INTERPRETER_DISPATCH_EXEMPT = {
-    "PlaceholderExpr": "substituted while its enclosing Pipeline stage is called",
-}
+INTERPRETER_DISPATCH_EXEMPT: dict[str, str] = {}
 
 
 def _concrete_nodes(base: type) -> list[type]:

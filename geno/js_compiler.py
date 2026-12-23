@@ -3888,6 +3888,9 @@ class JSCompiler(BaseCompiler):
         if isinstance(expr, FunctionCall):
             return self._compile_function_call(expr)
 
+        if isinstance(expr, PlaceholderExpr):
+            return self._piped_values[-1]
+
         if isinstance(expr, IndexAccess):
             target = self._compile_expr(expr.target)
             index = self._compile_expr(expr.index)
@@ -4464,6 +4467,15 @@ class JSCompiler(BaseCompiler):
 
         for stage in expr.stages:
             current_temp = self._fresh_temp()
+            if stage._call is not None:
+                current = self._bind_match_value(
+                    current_temp,
+                    current,
+                    self._compile_stage_call(stage._call, current_temp),
+                    _awaits_directly(stage.arguments),
+                )
+                current_expr = None
+                continue
             func = self._compile_expr(stage.function)
             argument = self._snapshot_call_value(current_temp, current_expr)
             args = []

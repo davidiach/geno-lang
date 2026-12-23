@@ -3013,6 +3013,9 @@ class Compiler(BaseCompiler, ASTVisitor):
                 return f"{name}()"
             return name
 
+        if expr_type is PlaceholderExpr:
+            return self._piped_values[-1]
+
         if expr_type is MapLiteral:
             return self._compile_map_literal(cast(MapLiteral, expr))
 
@@ -4055,6 +4058,15 @@ class Compiler(BaseCompiler, ASTVisitor):
 
         for stage in expr.stages:
             current_temp = self._fresh_temp()
+            if stage._call is not None:
+                current = self._bind_match_value(
+                    current_temp,
+                    current,
+                    self._compile_stage_call(stage._call, current_temp),
+                    _awaits_directly(stage.arguments),
+                )
+                current_expr = None
+                continue
             func = self._compile_expr(stage.function)
             piped = self._snapshot_call_value(current_temp, current_expr)
             promotions = stage._piped_promotions

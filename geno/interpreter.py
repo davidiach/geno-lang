@@ -313,6 +313,11 @@ _EXPECTED_BUILTIN_ERRORS = (
 _MAX_NESTED_COMPARATOR_SORTS = 500
 
 
+# The name a pipeline stage's call finds the piped value under: no program can
+# read a name spelled so.
+_PIPED_VALUE = "_"
+
+
 class _ModuleNamespace:
     """A module namespace bound in the importing module's lexical environment."""
 
@@ -3988,6 +3993,12 @@ class Interpreter:
         current_type = expr.initial._resolved_type
 
         for stage in expr.stages:
+            if stage._call is not None:
+                stage_env = env.child()
+                stage_env.bind(_PIPED_VALUE, current)
+                current = self._eval_function_call(stage._call, stage_env)
+                current_type = stage._call._resolved_type
+                continue
             func = self.eval_expr(stage.function, env)
 
             # Without a placeholder the piped value is the first argument,
@@ -4022,6 +4033,10 @@ class Interpreter:
             )
 
         return current
+
+    def _eval_placeholder(self, expr: PlaceholderExpr, env: Environment) -> Any:
+        """The value piped into the stage whose call *expr* stands in."""
+        return env.lookup(_PIPED_VALUE)
 
     def _eval_lambda(self, expr: LambdaExpr, env: Environment) -> Closure:
         """Evaluate a lambda expression."""
@@ -4930,6 +4945,7 @@ _EXPR_DISPATCH: dict[type, Any] = {
     IndexAccess: Interpreter._eval_index_access,
     FieldAccess: Interpreter._eval_field_access,
     Pipeline: Interpreter._eval_pipeline,
+    PlaceholderExpr: Interpreter._eval_placeholder,
     LambdaExpr: Interpreter._eval_lambda,
     ConstructorCall: Interpreter._eval_constructor_call,
     TupleExpr: Interpreter._eval_tuple,

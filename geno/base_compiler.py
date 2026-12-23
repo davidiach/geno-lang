@@ -45,6 +45,7 @@ from .ast_nodes import (
     Parameter,
     Pattern,
     PatternDestructureStatement,
+    PipelineStage,
     Program,
     RestPattern,
     ReturnStatement,
@@ -212,6 +213,9 @@ class BaseCompiler(ABC):
         # JSON builtin, in which case each type definition registers its
         # constructors for `json_decode` to build values with.
         self._registers_json_constructors = False
+        # What the `_` of each pipeline stage call being compiled stands for,
+        # innermost last.
+        self._piped_values: list[str] = []
         self._test_module: str | None = None
         self._test_impl: tuple[str, str, str] | None = None
         # The function a trace table is being recorded for, and the names it
@@ -1050,6 +1054,14 @@ class BaseCompiler(ABC):
         """Compile one argument, preserving the value read at the call site."""
         return self._snapshot_call_value(self._compile_expr(value), value)
 
+    def _compile_stage_call(self, call: FunctionCall, piped: str) -> str:
+        """Compile the *call* a pipeline stage means; *piped* names its `_`."""
+        self._piped_values.append(piped)
+        try:
+            return self._compile_expr(call)
+        finally:
+            self._piped_values.pop()
+
     def _snapshot_call_value(self, value: str, expr: Expression | None) -> str:
         # Field writes already unshare each descendant in the write path.
         # Only the root needs separating here; explicit reference types
@@ -1503,6 +1515,8 @@ class BaseCompiler(ABC):
                     return True
                 stack.append(node.function)
                 stack.extend(argument.value for argument in node.arguments)
+            elif ntype is PipelineStage and node._call is not None:
+                stack.append(node._call)
             elif (
                 ntype is FunctionDef
                 and node._extern_shapes is not None

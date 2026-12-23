@@ -165,6 +165,17 @@ func main() -> Unit
     print(f"inc {text} {«inc»(1)}")
 end func
 """,
+    "parameter named in a pipeline stage": """
+func scaled(x: Int, «factor»: Int) -> Int
+    example (2, 3) -> 6
+    return x * «factor»
+end func
+
+func f(factor: Int) -> Int
+    example 2 -> 12
+    return factor |> scaled(«factor»: 3) |> scaled(x: _, «factor»: factor)
+end func
+""",
     "constructor in example": """
 type Shape = «Circle»(radius: Int) | Square(side: Int)
 

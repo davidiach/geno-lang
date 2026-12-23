@@ -155,13 +155,7 @@ class ExpressionParserMixin(ParserBase):
             stages: list[PipelineStage] = []
             while self._current_type is TokenType.PIPE:
                 self._advance()
-                stage_location = self._current().location
-                func, args = self._parse_pipeline_stage()
-                stages.append(
-                    PipelineStage(
-                        function=func, arguments=args, location=stage_location
-                    )
-                )
+                stages.append(self._parse_pipeline_stage())
                 if self._current_type in self._PIPELINE_POSTFIX:
                     # `xs |> map(_, f)[0]` indexes the stage's result rather
                     # than leaving `[0]` behind as a statement of its own
@@ -184,21 +178,22 @@ class ExpressionParserMixin(ParserBase):
         """Apply the postfixes (index, field, `?`, call) that follow a stage."""
         return self._parse_postfix_chain(expr)
 
-    def _parse_pipeline_stage(self) -> tuple[Expression, list[Expression]]:
+    def _parse_pipeline_stage(self) -> PipelineStage:
         """Parse a single pipeline stage: f or f(args)"""
+        location = self._current().location
         func = self._parse_pipeline_stage_function()
-        args: list[Expression] = []
-
+        args: list[CallArg] = []
         if self._current_type is TokenType.LPAREN:
-            self._advance()
-            if self._current_type is not TokenType.RPAREN:
-                args.append(self._parse_pipeline_arg())
-                while self._current_type is TokenType.COMMA:
-                    self._advance()
-                    args.append(self._parse_pipeline_arg())
-            self._expect(TokenType.RPAREN)
-
-        return func, args
+            args = self._parse_call_arguments(placeholders=True)
+        named = any(arg.name is not None for arg in args)
+        stage = PipelineStage(
+            function=func,
+            arguments=[arg.value for arg in args],
+            location=location,
+            argument_names=[arg.name for arg in args] if named else None,
+        )
+        stage._argument_name_locations = tuple(arg._name_location for arg in args)
+        return stage
 
     def _parse_pipeline_stage_function(self) -> Expression:
         """Parse a pipeline stage callable, allowing qualified names."""
@@ -213,14 +208,6 @@ class ExpressionParserMixin(ParserBase):
                 name_location=name.location,
             )
         return func
-
-    def _parse_pipeline_arg(self) -> Expression:
-        """Parse a pipeline argument (may include placeholder _)."""
-        if self._current_type is TokenType.UNDERSCORE:
-            location = self._current().location
-            self._advance()
-            return PlaceholderExpr(location=location)
-        return self._parse_expression()
 
     def _parse_logical_expr(self, min_precedence: int) -> Expression:
         """Parse logical `or` / `and` expressions using precedence climbing."""
@@ -532,6 +519,13 @@ class ExpressionParserMixin(ParserBase):
     def _parse_function_call(
         self, callee: Expression, type_argument: TypeAnnotation | None = None
     ) -> FunctionCall:
+        args = self._parse_call_arguments()
+        call = FunctionCall(location=callee.location, function=callee, arguments=args)
+        call._type_argument = type_argument
+        return call
+
+    def _parse_call_arguments(self, *, placeholders: bool = False) -> list[CallArg]:
+        """Parse `(a, name: b)`; a pipeline stage's may be the `_` placeholder."""
         self._advance()  # consume '('
         args: list[CallArg] = []
         if self._current_type is not TokenType.RPAREN:
@@ -549,7 +543,10 @@ class ExpressionParserMixin(ParserBase):
                         if self._current_type is TokenType.BAR:
                             self._reject_closure_bars()
                         value_start = self.pos
-                        value = self._parse_expression()
+                        if placeholders and self._current_type is TokenType.UNDERSCORE:
+                            value = PlaceholderExpr(location=self._advance().location)
+                        else:
+                            value = self._parse_expression()
                         if self._current_type is TokenType.ARROW:
                             self._reject_arrow_lambda(value_start)
                     arg = CallArg(value=value, name=name)
@@ -560,7 +557,11 @@ class ExpressionParserMixin(ParserBase):
                         self._reject_closure_bars()
                     argument_start = self.pos
                     first_token = self._current_token
-                    argument = CallArg(value=self._parse_expression())
+                    if placeholders and self._current_type is TokenType.UNDERSCORE:
+                        value = PlaceholderExpr(location=self._advance().location)
+                    else:
+                        value = self._parse_expression()
+                    argument = CallArg(value=value)
                     argument._start = self._token_start(first_token)
                     args.append(argument)
                     if self._current_type is TokenType.ARROW:
@@ -571,9 +572,7 @@ class ExpressionParserMixin(ParserBase):
                 if self._current_type is TokenType.RPAREN:
                     break
         self._expect(TokenType.RPAREN)
-        call = FunctionCall(location=callee.location, function=callee, arguments=args)
-        call._type_argument = type_argument
-        return call
+        return args
 
     def _try_parse_typed_json_call(self, expr: Identifier) -> FunctionCall | None:
         """Read brackets as a type only when they are followed by a call."""

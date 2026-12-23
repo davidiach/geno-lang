@@ -496,6 +496,19 @@ class PipelineStage:
     function: Expression
     arguments: list[Expression]  # May contain PlaceholderExpr
     location: SourceLocation
+    # Parameter names for ``x |> f(_, factor: 7)`` (None per positional
+    # argument); None when every argument is positional.
+    argument_names: list[str | None] | None = None
+    # Where each entry of ``argument_names`` is written.
+    _argument_name_locations: tuple[SourceLocation | None, ...] = field(
+        default=(), init=False, repr=False, compare=False
+    )
+    # The stage as the call it means, when its function and arguments alone do
+    # not say it: with named arguments, or for a builtin whose calls the
+    # checker checks by their own rules, as `range(n)`.
+    _call: FunctionCall | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
     # How the piped value is widened for each parameter that takes it, by the
     # parameter's index, as ``Expression._float_promotion`` is for an argument.
     _piped_promotions: dict[int, Any] = field(
@@ -507,10 +520,38 @@ class PipelineStage:
     _piped_type: Any = field(default=None, init=False, repr=False, compare=False)
     _resolved_type: Any = field(default=None, init=False, repr=False, compare=False)
 
+    def __post_init__(self) -> None:
+        if self.argument_names is not None:
+            self._call = self.as_call()
+
+    def as_call(self) -> FunctionCall:
+        """The call the stage means: `x |> f(_, a)` is `f(x, a)`.
+
+        A PlaceholderExpr stands for the piped value, which is the first
+        argument when the stage writes none.
+        """
+        names = self.argument_names or [None] * len(self.arguments)
+        arguments = [CallArg(*written) for written in zip(self.arguments, names)]
+        for argument, location in zip(arguments, self._argument_name_locations):
+            argument._name_location = location
+        if not any(isinstance(value, PlaceholderExpr) for value in self.arguments):
+            arguments.insert(0, CallArg(PlaceholderExpr(location=self.location)))
+        return FunctionCall(
+            location=self.location, function=self.function, arguments=arguments
+        )
+
 
 @dataclass
 class PlaceholderExpr(Expression):
     """Placeholder _ in pipeline stages."""
+
+    # Set by the typechecker in a stage's ``_call``: the type of the piped
+    # value, and the expression it is written as. Only the first stage has
+    # one; a later stage takes what the stage before it returns.
+    _piped_type: Any = field(default=None, init=False, repr=False, compare=False)
+    _piped_value: Expression | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_placeholder(self)

@@ -1107,6 +1107,14 @@ _REMOVED_BUILTIN_RENAMES = {
 }
 
 
+def _is_stage_call(call: FunctionCall) -> bool:
+    """Whether *call* is what a pipeline stage means.
+
+    A stage may leave its arguments unnamed, however many there are.
+    """
+    return any(isinstance(arg.value, PlaceholderExpr) for arg in call.arguments)
+
+
 def _name_arguments_fix(
     arguments: Sequence[CallArg], param_names: Sequence[str]
 ) -> tuple[Fix, ...]:
@@ -4883,6 +4891,8 @@ class TypeChecker(ExhaustivenessMixin):
         the value was not written as an expression, as for a pipeline stage
         that receives the previous stage's result.
         """
+        if isinstance(value, PlaceholderExpr):
+            value = value._piped_value
         if not (
             isinstance(value, LambdaExpr)
             and isinstance(expected, FuncType)
@@ -5402,6 +5412,8 @@ class TypeChecker(ExhaustivenessMixin):
         caller: FunctionCall | PipelineStage | None = None,
     ) -> set[str]:
         """Effects performed when an effect-polymorphic builtin calls *expr*."""
+        if isinstance(expr, PlaceholderExpr) and expr._piped_value is not None:
+            expr = expr._piped_value
         if isinstance(expr, LambdaExpr):
             lambda_env = env.child()
             for param in expr.params:
@@ -5522,6 +5534,10 @@ class TypeChecker(ExhaustivenessMixin):
             effects |= self._infer_expr_effects(expr.initial, env)
             piped: Expression | None = expr.initial
             for stage in expr.stages:
+                if stage._call is not None:
+                    effects |= self._infer_expr_effects(stage._call, env)
+                    piped = None
+                    continue
                 effects |= self._infer_expr_effects(stage.function, env)
                 callee_type = stage._trait_method_type or self._check_expression(
                     stage.function, env
@@ -7546,6 +7562,8 @@ class TypeChecker(ExhaustivenessMixin):
             return self._check_field_access(cast(FieldAccess, expr), env)
         elif expr_type is Pipeline:
             return self._check_pipeline(cast(Pipeline, expr), env)
+        elif expr_type is PlaceholderExpr:
+            return cast(PlaceholderExpr, expr)._piped_type or _ANY_TYPE
         elif expr_type is LambdaExpr:
             return self._check_lambda(cast(LambdaExpr, expr), env)
         elif expr_type is ConstructorCall:
@@ -8508,7 +8526,7 @@ class TypeChecker(ExhaustivenessMixin):
                 1 for arg in arguments[receiver:] if arg.name is None
             )
             written = max(len(arguments), len(impl_func_type.param_types)) - receiver
-            if written >= 3 and positional_count > 0:
+            if written >= 3 and positional_count > 0 and not _is_stage_call(expr):
                 self._error(
                     f"Function '{method_name}' has {len(impl_func_type.param_types)} parameters; use named arguments for clarity (e.g., param_name: value)",
                     expr.location,
@@ -8674,7 +8692,7 @@ class TypeChecker(ExhaustivenessMixin):
         # dot, so it is not one of them: `xs.fold(0, f)` stays positional.
         receiver = 1 if expr._method_call is not None else 0
         required_param_count = max(len(arguments), min_args) - receiver
-        if required_param_count >= 3:
+        if required_param_count >= 3 and not _is_stage_call(expr):
             positional_count = sum(
                 1 for arg in arguments[receiver:] if arg.name is None
             )
@@ -8861,14 +8879,30 @@ class TypeChecker(ExhaustivenessMixin):
             result_type = self._apply_substitutions(func_type.return_type, subs)
         else:
             result_type = func_type.return_type
-        reported = len(self.errors)
-        self._validate_keyed_collection_type(result_type, expr.location)
-        if len(self.errors) == reported:
-            for param_type, location in open_arguments:
-                self._validate_keyed_collection_type(
-                    self._apply_substitutions(param_type, subs), location
-                )
+        self._validate_call_collections(
+            result_type, expr.location, open_arguments, subs
+        )
         return result_type
+
+    def _validate_call_collections(
+        self,
+        result_type: Type,
+        location: SourceLocation,
+        open_arguments: list[tuple[Type, SourceLocation]],
+        subs: dict[str, Type],
+    ) -> None:
+        """Reject a call that settles a keyed collection on a type it cannot hold.
+
+        *open_arguments* are the parameter types of the arguments that left a
+        type open, with where each argument is written.
+        """
+        reported = len(self.errors)
+        self._validate_keyed_collection_type(result_type, location)
+        if len(self.errors) == reported:
+            for param_type, argument_location in open_arguments:
+                self._validate_keyed_collection_type(
+                    self._apply_substitutions(param_type, subs), argument_location
+                )
 
     def _record_call_instance(
         self,
@@ -8973,9 +9007,12 @@ class TypeChecker(ExhaustivenessMixin):
             and self._has_type_vars(result)
             and self._types_compatible_with_subs(result, expected, substitutions)
         ):
-            self._settle_generic_call(stage, expected)
-            self._settle_callee(stage.function, substitutions)
-            self._settle_call_argument_types(stage.arguments, substitutions)
+            if stage._call is not None:
+                self._settle_open(stage._call, expected)
+            else:
+                self._settle_generic_call(stage, expected)
+                self._settle_callee(stage.function, substitutions)
+                self._settle_call_argument_types(stage.arguments, substitutions)
             self._settle_pipeline(
                 expr,
                 stages - 1,
@@ -9834,224 +9871,283 @@ class TypeChecker(ExhaustivenessMixin):
     def _check_pipeline(self, expr: Pipeline, env: TypeEnv) -> Type:
         """Type check a pipeline expression."""
         current_type = self._check_expression(expr.initial, env)
+        for index in range(len(expr.stages)):
+            current_type = self._check_stage(expr, index, current_type, env)
+        return current_type
+
+    def _check_stage(
+        self, expr: Pipeline, index: int, current_type: Type, env: TypeEnv
+    ) -> Type:
+        """Type check the stage at *index*, into which a *current_type* is piped."""
+        stage = expr.stages[index]
         # The expression the piped value is written as: only the first stage
         # receives one; a later stage receives what the stage before returns.
-        piped_value: Expression | None = expr.initial
-
-        for index, stage in enumerate(expr.stages):
-            self._stage_checked = stage.function
+        piped_value = expr.initial if index == 0 else None
+        self._stage_checked = stage.function
+        if stage.argument_names is None:
+            stage._call = None
             stage._trait_method_type = self._resolve_trait_stage(
                 stage, current_type, env
             )
-            func_type = stage._trait_method_type or self._check_expression(
-                stage.function, env
-            )
             if (
-                isinstance(stage.function, Identifier)
-                and stage.function._resolved_builtin_name in MUTATED_ARGUMENTS
+                stage._trait_method_type is None
+                and isinstance(stage.function, Identifier)
+                and stage.function.name in TYPED_JSON_BUILTINS
+                and self._identifier_resolves_to_builtin(
+                    stage.function.name, self._name_env(stage.function, env)
+                )
             ):
-                self._classify_builtin_write(
-                    stage, mutated_stage_argument(stage, piped_value), env
+                stage._call = stage.as_call()
+        # A method cannot be a stage, so a qualified name is resolved first.
+        if stage._call is not None and not isinstance(stage.function, FieldAccess):
+            return self._check_stage_as_call(
+                expr, index, stage._call, current_type, env
+            )
+        func_type = stage._trait_method_type or self._check_expression(
+            stage.function, env
+        )
+        if (
+            isinstance(stage.function, Identifier)
+            and stage.function._resolved_builtin_name in MUTATED_ARGUMENTS
+        ):
+            self._classify_builtin_write(
+                stage, mutated_stage_argument(stage, piped_value), env
+            )
+        if self._already_reported(func_type):
+            for arg_expr in stage.arguments:
+                if not isinstance(arg_expr, PlaceholderExpr):
+                    self._check_expression(arg_expr, env)
+            return _ANY_TYPE
+        if stage._call is not None:
+            return self._check_stage_as_call(
+                expr, index, stage._call, current_type, env
+            )
+        if not isinstance(func_type, FuncType):
+            self._error(
+                f"Pipeline stage must be function, got {func_type}", stage.location
+            )
+            return current_type
+
+        if len(func_type.param_types) == 0:
+            as_call = self._check_rejected_stage(expr, index, current_type, env)
+            if as_call is not None:
+                return as_call
+            self._error(
+                "Pipeline function must take at least one argument", stage.location
+            )
+            return current_type
+
+        use_subs = any(
+            self._has_type_vars(pt) for pt in func_type.param_types
+        ) or self._has_type_vars(func_type.return_type)
+        subs: dict[str, Type] = {}
+        open_arguments: list[tuple[Type, SourceLocation]] = []
+        piped_open = self._has_type_vars(current_type)
+        if piped_open:
+            # As for an argument: the piped value's variables are not the
+            # stage function's.
+            current_type = self._freshen_type_vars(
+                current_type,
+                "__pipe_",
+                self._placeholder_identity_mapping(current_type),
+            )
+
+        placeholder_positions = {
+            i
+            for i, arg_expr in enumerate(stage.arguments)
+            if isinstance(arg_expr, PlaceholderExpr)
+        }
+
+        # Build expected argument count based on whether placeholders
+        # consume the piped value or whether it is prepended.
+        if placeholder_positions:
+            expected_arg_count = len(stage.arguments)
+        else:
+            expected_arg_count = len(stage.arguments) + 1
+
+        max_args = len(func_type.param_types)
+        min_args = max_args
+        if stage._trait_method_type is None:
+            min_args -= resolve_call_parameter_info(
+                stage.function,
+                self.func_param_names,
+                self._module_param_names,
+                self.func_default_counts,
+                self._module_default_counts,
+                lexical_env=env,
+                global_env=self.global_env,
+            ).default_count
+        if not min_args <= expected_arg_count <= max_args:
+            as_call = self._check_rejected_stage(expr, index, current_type, env)
+            if as_call is not None:
+                return as_call
+            wanted = (
+                f"{max_args}" if min_args == max_args else f"{min_args} to {max_args}"
+            )
+            self._error(
+                f"Pipeline stage expects {wanted} arguments, got {expected_arg_count}",
+                stage.location,
+                ErrorCode.TYPE_WRONG_ARITY,
+            )
+            return func_type.return_type
+
+        for param_index in sorted(placeholder_positions or {0}):
+            expected_piped_type = func_type.param_types[param_index]
+            if piped_open:
+                open_arguments.append((expected_piped_type, stage.location))
+            accepted = (
+                self._types_compatible_with_subs(
+                    expected_piped_type, current_type, subs
                 )
-            if self._already_reported(func_type):
-                for arg_expr in stage.arguments:
-                    if not isinstance(arg_expr, PlaceholderExpr):
-                        self._check_expression(arg_expr, env)
-                current_type = _ANY_TYPE
-                piped_value = None
-                continue
-            if not isinstance(func_type, FuncType):
+                if use_subs
+                else self._types_compatible(expected_piped_type, current_type)
+            )
+            if not accepted:
+                as_call = self._check_rejected_stage(expr, index, current_type, env)
+                if as_call is not None:
+                    return as_call
+                resolved = self._apply_substitutions(expected_piped_type, subs)
                 self._error(
-                    f"Pipeline stage must be function, got {func_type}", stage.location
-                )
-                continue
-
-            if len(func_type.param_types) == 0:
-                self._error(
-                    "Pipeline function must take at least one argument", stage.location
-                )
-                continue
-
-            use_subs = any(
-                self._has_type_vars(pt) for pt in func_type.param_types
-            ) or self._has_type_vars(func_type.return_type)
-            subs: dict[str, Type] = {}
-            if self._has_type_vars(current_type):
-                # As for an argument: the piped value's variables are not the
-                # stage function's.
-                current_type = self._freshen_type_vars(
-                    current_type,
-                    "__pipe_",
-                    self._placeholder_identity_mapping(current_type),
-                )
-
-            placeholder_positions = {
-                i
-                for i, arg_expr in enumerate(stage.arguments)
-                if isinstance(arg_expr, PlaceholderExpr)
-            }
-
-            # Build expected argument count based on whether placeholders
-            # consume the piped value or whether it is prepended.
-            if placeholder_positions:
-                expected_arg_count = len(stage.arguments)
-            else:
-                expected_arg_count = len(stage.arguments) + 1
-
-            max_args = len(func_type.param_types)
-            min_args = max_args
-            if stage._trait_method_type is None:
-                min_args -= resolve_call_parameter_info(
-                    stage.function,
-                    self.func_param_names,
-                    self._module_param_names,
-                    self.func_default_counts,
-                    self._module_default_counts,
-                    lexical_env=env,
-                    global_env=self.global_env,
-                ).default_count
-            if not min_args <= expected_arg_count <= max_args:
-                wanted = (
-                    f"{max_args}"
-                    if min_args == max_args
-                    else f"{min_args} to {max_args}"
-                )
-                self._error(
-                    f"Pipeline stage expects {wanted} arguments, got {expected_arg_count}",
+                    f"Pipeline type mismatch: function expects {_display_type(resolved)}, got {_display_type(current_type)}"
+                    + self._lambda_effect_cause(
+                        resolved, current_type, piped_value, env
+                    ),
                     stage.location,
-                    ErrorCode.TYPE_WRONG_ARITY,
                 )
-                current_type = func_type.return_type
-                piped_value = None
+
+        # As in a call, a lambda whose parameters need context waits
+        # until the piped value and the other arguments have bound what
+        # they can: `xs |> fold(_, 0, fn(acc, x) -> acc + x)`.
+        for i in sorted(
+            range(len(stage.arguments)),
+            key=lambda index: self._needs_context(stage.arguments[index]),
+        ):
+            arg_expr = stage.arguments[i]
+            if i in placeholder_positions:
                 continue
 
-            if placeholder_positions:
-                for param_index in sorted(placeholder_positions):
-                    expected_piped_type = func_type.param_types[param_index]
-                    if use_subs:
-                        if not self._types_compatible_with_subs(
-                            expected_piped_type, current_type, subs
-                        ):
-                            resolved = self._apply_substitutions(
-                                expected_piped_type, subs
-                            )
-                            self._error(
-                                f"Pipeline type mismatch: function expects {_display_type(resolved)}, got {_display_type(current_type)}"
-                                + self._lambda_effect_cause(
-                                    resolved, current_type, piped_value, env
-                                ),
-                                stage.location,
-                            )
-                    elif not self._types_compatible(expected_piped_type, current_type):
-                        self._error(
-                            f"Pipeline type mismatch: function expects {_display_type(expected_piped_type)}, got {_display_type(current_type)}"
-                            + self._lambda_effect_cause(
-                                expected_piped_type, current_type, piped_value, env
-                            ),
-                            stage.location,
-                        )
-            else:
-                expected_piped_type = func_type.param_types[0]
-                if use_subs:
-                    if not self._types_compatible_with_subs(
-                        expected_piped_type, current_type, subs
-                    ):
-                        resolved = self._apply_substitutions(expected_piped_type, subs)
-                        self._error(
-                            f"Pipeline type mismatch: function expects {_display_type(resolved)}, got {_display_type(current_type)}"
-                            + self._lambda_effect_cause(
-                                resolved, current_type, piped_value, env
-                            ),
-                            stage.location,
-                        )
-                elif not self._types_compatible(expected_piped_type, current_type):
-                    self._error(
-                        f"Pipeline type mismatch: function expects {_display_type(expected_piped_type)}, got {_display_type(current_type)}"
-                        + self._lambda_effect_cause(
-                            expected_piped_type, current_type, piped_value, env
-                        ),
-                        stage.location,
-                    )
-
-            # As in a call, a lambda whose parameters need context waits
-            # until the piped value and the other arguments have bound what
-            # they can: `xs |> fold(_, 0, fn(acc, x) -> acc + x)`.
-            for i in sorted(
-                range(len(stage.arguments)),
-                key=lambda index: self._needs_context(stage.arguments[index]),
-            ):
-                arg_expr = stage.arguments[i]
-                if i in placeholder_positions:
-                    continue
-
-                param_index = i if placeholder_positions else i + 1
-                self._prime_lambda(
-                    arg_expr,
-                    self._apply_substitutions(func_type.param_types[param_index], subs),
-                )
-                arg_type = self._check_expression(arg_expr, env)
-                if self._has_type_vars(arg_type):
-                    arg_type = self._freshen_type_vars(
-                        arg_type, f"__pipe{param_index}_"
-                    )
-                expected_type = func_type.param_types[param_index]
-                if use_subs:
-                    if not self._types_compatible_with_subs(
-                        expected_type, arg_type, subs
-                    ):
-                        resolved = self._apply_substitutions(expected_type, subs)
-                        self._error(
-                            f"Pipeline argument type mismatch: expected {_display_type(resolved)}, got {_display_type(arg_type)}"
-                            + self._lambda_effect_cause(
-                                resolved, arg_type, arg_expr, env
-                            ),
-                            stage.location,
-                        )
-                elif not self._types_compatible(expected_type, arg_type):
-                    self._error(
-                        f"Pipeline argument type mismatch: expected {_display_type(expected_type)}, got {_display_type(arg_type)}"
-                        + self._lambda_effect_cause(
-                            expected_type, arg_type, arg_expr, env
-                        ),
-                        stage.location,
-                    )
-                self._record_expected_runtime_type(
-                    arg_expr, self._apply_substitutions(expected_type, subs)
-                )
-
-            # A stage is a call: a generic stage function and a generic
-            # function passed to it are instantiated by its substitution, as
-            # in `xs |> List.take(1)` and `xs |> map(show)`.
-            generic_target = getattr(stage.function, "_generic_target", None)
-            if generic_target is not None:
-                stage.function._generic_callee = True
-                self._record_call_instance(
-                    stage.function, generic_target, subs, stage.location
-                )
-            self._record_builtin_callee_type(stage.function, func_type, subs)
-            self._settle_callee(stage.function, subs)
-            self._settle_call_argument_types(stage.arguments, subs)
-            stage._piped_promotions = {
-                index: self._promotion_shape(
-                    self._apply_substitutions(func_type.param_types[index], subs),
-                    current_type,
-                )
-                for index in placeholder_positions or {0}
-            }
-
-            current_type = (
-                self._apply_substitutions(func_type.return_type, subs)
-                if use_subs and subs
-                else func_type.return_type
+            param_index = i if placeholder_positions else i + 1
+            self._prime_lambda(
+                arg_expr,
+                self._apply_substitutions(func_type.param_types[param_index], subs),
             )
-            stage._resolved_type = current_type
-            stage._piped_type = self._apply_substitutions(
-                func_type.param_types[min(placeholder_positions or {0})], subs
+            arg_type = self._check_expression(arg_expr, env)
+            expected_type = func_type.param_types[param_index]
+            if self._has_type_vars(arg_type):
+                open_arguments.append((expected_type, arg_expr.location))
+                arg_type = self._freshen_type_vars(arg_type, f"__pipe{param_index}_")
+            accepted = (
+                self._types_compatible_with_subs(expected_type, arg_type, subs)
+                if use_subs
+                else self._types_compatible(expected_type, arg_type)
             )
-            self._settle_pipeline(expr, index, stage._piped_type)
-            piped_value = None
+            if not accepted and 0 not in (placeholder_positions or {0}):
+                as_call = self._check_rejected_stage(expr, index, current_type, env)
+                if as_call is not None:
+                    return as_call
+            if not accepted:
+                resolved = self._apply_substitutions(expected_type, subs)
+                self._error(
+                    f"Pipeline argument type mismatch: expected {_display_type(resolved)}, got {_display_type(arg_type)}"
+                    + self._lambda_effect_cause(resolved, arg_type, arg_expr, env),
+                    stage.location,
+                )
+            self._record_expected_runtime_type(
+                arg_expr, self._apply_substitutions(expected_type, subs)
+            )
 
+        # A stage is a call: a generic stage function and a generic
+        # function passed to it are instantiated by its substitution, as
+        # in `xs |> List.take(1)` and `xs |> map(show)`.
+        generic_target = getattr(stage.function, "_generic_target", None)
+        if generic_target is not None:
+            stage.function._generic_callee = True
+            self._record_call_instance(
+                stage.function, generic_target, subs, stage.location
+            )
+        self._record_builtin_callee_type(stage.function, func_type, subs)
+        self._settle_callee(stage.function, subs)
+        self._settle_call_argument_types(stage.arguments, subs)
+        stage._piped_promotions = {
+            index: self._promotion_shape(
+                self._apply_substitutions(func_type.param_types[index], subs),
+                current_type,
+            )
+            for index in placeholder_positions or {0}
+        }
+
+        current_type = (
+            self._apply_substitutions(func_type.return_type, subs)
+            if use_subs and subs
+            else func_type.return_type
+        )
+        self._validate_call_collections(
+            current_type, stage.location, open_arguments, subs
+        )
+        stage._resolved_type = current_type
+        stage._piped_type = self._apply_substitutions(
+            func_type.param_types[min(placeholder_positions or {0})], subs
+        )
+        self._settle_pipeline(expr, index, stage._piped_type)
         return current_type
+
+    def _check_stage_as_call(
+        self,
+        expr: Pipeline,
+        index: int,
+        call: FunctionCall,
+        piped_type: Type,
+        env: TypeEnv,
+    ) -> Type:
+        """Type check the stage at *index* as *call*, the call it means."""
+        placeholders = [
+            argument.value
+            for argument in call.arguments
+            if isinstance(argument.value, PlaceholderExpr)
+        ]
+        for placeholder in placeholders:
+            placeholder._piped_type = piped_type
+            placeholder._piped_value = expr.initial if index == 0 else None
+        stage = expr.stages[index]
+        result = self._check_expression(call, env)
+        stage._resolved_type = result
+        stage.function = call.function  # the overload the call chose
+        stage._piped_type = placeholders[0]._expected_runtime_type or piped_type
+        self._settle_pipeline(expr, index, stage._piped_type)
+        return result
+
+    def _check_rejected_stage(
+        self, expr: Pipeline, index: int, piped_type: Type, env: TypeEnv
+    ) -> Type | None:
+        """Check a stage its function's type rejects as a call, if that may differ.
+
+        The call `f(x, a)` may mean another function (``_overload_target``),
+        have rules of its own (`range(n)`, the `length` of a String), or, in
+        `x |> f(a, _)`, take the types of `a` first. Returns None otherwise.
+        """
+        stage = expr.stages[index]
+        call = stage.as_call()
+        name = stage.function.name if isinstance(stage.function, Identifier) else ""
+        if (
+            isinstance(call.arguments[0].value, PlaceholderExpr)
+            and self._overload_target(call, piped_type, env) is None
+            and not (
+                self._identifier_resolves_to_builtin(
+                    name, self._name_env(stage.function, env)
+                )
+                and (
+                    (name == "range" and len(call.arguments) in (1, 3))
+                    or (name == "sort" and len(call.arguments) == 1)
+                    or (
+                        name == "length"
+                        and isinstance(piped_type, (StringType, BytesType, ArrayType))
+                    )
+                )
+            )
+        ):
+            return None
+        stage._call = call
+        return self._check_stage_as_call(expr, index, call, piped_type, env)
 
     @contextmanager
     def _function_context(

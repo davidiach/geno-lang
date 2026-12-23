@@ -1228,9 +1228,7 @@ class SymbolTableBuilder:
         elif isinstance(expr, Pipeline):
             self._resolve_expr(expr.initial, scope)
             for stage in expr.stages:
-                self._resolve_expr(stage.function, scope)
-                for stage_arg in stage.arguments:
-                    self._resolve_expr(stage_arg, scope)
+                self._resolve_call(stage.as_call(), scope)
 
         elif isinstance(expr, WithExpr):
             self._resolve_expr(expr.target, scope)
