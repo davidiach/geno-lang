@@ -116,7 +116,12 @@ from .exhaustiveness import ExhaustivenessMixin
 from .extern import ExternCodec, ExternShapeBuilder, ExternTypeError
 from .float_promotion import Variants, float_shape, promotion_shape
 from .format_spec import FormatSpecError, parse_format_spec, value_kind
-from .json_shape import JsonTypeError, build_codec, validate_type_json_mapping
+from .json_shape import (
+    JsonTypeError,
+    build_codec,
+    rename_wire_name,
+    validate_type_json_mapping,
+)
 from .manifest import VALID_EXAMPLE_POLICIES, module_example_policy
 from .mutation_ownership import (
     function_owned_names,
@@ -4008,12 +4013,15 @@ class TypeChecker(ExhaustivenessMixin):
                 types = [self._resolve_type(param.param_type) for param in sig.params]
                 types.append(self._resolve_type(sig.return_type))
             if any(self._substitute_trait_self(t, self_type) != t for t in types):
+                # Not the method's own name: a type that does implement the
+                # trait makes that name the trait's.
+                prefix = rename_wire_name(defn.target_type, "snake_case")
                 raise TypeError(
                     f"Trait '{defn.trait_name}' cannot be implemented for "
                     f"'{defn.target_type}', a generic type: method '{sig.name}' uses "
                     f"Self, and an impl cannot say which {defn.target_type}"
                     f"[{type_params}] that is. Write a generic function instead, as in "
-                    f"func {sig.name}[{type_params}]"
+                    f"func {prefix}_{sig.name}[{type_params}]"
                     f"(self: {defn.target_type}[{type_params}])",
                     defn._target_location or defn.location,
                 )

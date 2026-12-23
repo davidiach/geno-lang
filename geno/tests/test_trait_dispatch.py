@@ -888,8 +888,35 @@ def test_a_trait_with_self_cannot_be_implemented_for_a_generic_type(
         "Trait 'Container' cannot be implemented for 'Stack', a generic type: "
         "method 'size' uses Self"
     )
-    assert "as in func size[T](self: Stack[T])" in error.message
+    assert error.message.endswith("as in func stack_size[T](self: Stack[T])")
     assert error.location is not None and error.location.line == 5
+
+
+def test_the_function_advised_for_a_generic_type_works_beside_the_trait() -> None:
+    # `func size[T](self: Stack[T])` would conflict with the trait of `Box`.
+    source = """trait Container
+    func size(self) -> Int
+end trait
+type Box = Box(n: Int)
+impl Container for Box
+    func size(self) -> Int
+        example Box(1) -> 1
+        return self.n
+    end func
+end impl
+type Stack[T] = Stack(items: List[T])
+func stack_size[T](self: Stack[T]) -> Int
+    example Stack([1]) -> 1
+    return self.items.length()
+end func
+func main() -> Unit
+    print(Box(4).size())
+    print(Stack(["a", "b"]).stack_size())
+    print(Stack([1]) |> stack_size)
+end func
+"""
+    outputs = _outputs(source)
+    assert outputs == dict.fromkeys(outputs, "4\n2\n1\n")
 
 
 def test_a_trait_of_one_instance_is_implemented_for_a_generic_type() -> None:
