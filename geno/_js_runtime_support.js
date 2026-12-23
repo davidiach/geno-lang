@@ -4431,6 +4431,9 @@ function _portableRegexQuantifierEnd(pattern, start) {
     ) return null;
     let end = i + 1;
     if (end < pattern.length && pattern[end] === "?") end++;
+    // Python 3.11 reads a second quantifier as possessive (`a{2}+`); Python
+    // 3.10 and JavaScript refuse it.
+    if (end < pattern.length && "*+?{".includes(pattern[end])) return null;
     return end;
 }
 
@@ -4908,6 +4911,40 @@ function _advanceRegexEmptyMatchIndex(text, index) {
     return index + (codePoint > 0xFFFF ? 2 : 1);
 }
 
+// Calls onMatch(match, index) for every match of `re`, as Python's re.finditer
+// finds them: after an empty match it looks for a non-empty one at the same
+// index before moving on. Only a lazy quantifier (`a??`) prefers the empty
+// match where a non-empty one exists.
+function _forEachRegexMatch(re, text, onMatch) {
+    let atStart = null;
+    let afterStart = null;
+    if (/[*+?}]\?/.test(re.source)) {
+        // The assertion refuses a match that ends where it began: at the
+        // start of the text, or one character after it.
+        const body = "(?:" + re.source + ")";
+        atStart = new RegExp(body + "(?!^)", "uy");
+        afterStart = new RegExp(body + "(?<!^[^])", "uy");
+    }
+    let match;
+    while ((match = re.exec(text)) !== null) {
+        const index = match.index;
+        onMatch(match, index);
+        if (match[0] !== "") continue;
+        re.lastIndex = _advanceRegexEmptyMatchIndex(text, index);
+        if (atStart === null || index >= text.length) continue;
+        // Search from one character before `index`, so that `^` cannot match
+        // there and no more than that character is scanned again.
+        let from = _GENO_MATH.max(index - 1, 0);
+        if (from > 0 && text.codePointAt(from - 1) > 0xFFFF) from -= 1;
+        const nonEmpty = index === 0 ? atStart : afterStart;
+        nonEmpty.lastIndex = index - from;
+        const longer = nonEmpty.exec(text.slice(from));
+        if (longer === null) continue;
+        onMatch(longer, index);
+        re.lastIndex = index + longer[0].length;
+    }
+}
+
 function regex_match(pattern, text) {
     _requireCap("regex", "regex_match");
     _validateRegexPattern(pattern, "regex_match");
@@ -4933,14 +4970,12 @@ function regex_find_all(pattern, text) {
         throw new Error("regex_find_all: invalid pattern: " + e.message);
     }
     const result = [];
-    let match;
-    while ((match = re.exec(text)) !== null) {
+    _forEachRegexMatch(re, text, (match) => {
         const value = match[0];
         _checkStringResultSize("regex_find_all", _stringLength(value));
         _checkCollectionKind("List", result.length + 1);
         result.push(value);
-        if (value === "") re.lastIndex = _advanceRegexEmptyMatchIndex(text, re.lastIndex);
-    }
+    });
     return result;
 }
 
@@ -4958,9 +4993,8 @@ function regex_replace(pattern, replacement, text) {
     const pieces = [];
     let total = 0;
     let lastEnd = 0;
-    let match;
-    while ((match = re.exec(text)) !== null) {
-        const prefix = text.slice(lastEnd, match.index);
+    _forEachRegexMatch(re, text, (match, index) => {
+        const prefix = text.slice(lastEnd, index);
         const prefixSize = _stringLength(prefix);
         _checkStringResultSize("regex_replace", total + prefixSize);
         const expanded = _expandRegexReplacement(
@@ -4969,11 +5003,8 @@ function regex_replace(pattern, replacement, text) {
         pieces.push(prefix);
         pieces.push(expanded.text);
         total += prefixSize + expanded.size;
-        lastEnd = match.index + match[0].length;
-        if (match[0] === "") {
-            re.lastIndex = _advanceRegexEmptyMatchIndex(text, re.lastIndex);
-        }
-    }
+        lastEnd = index + match[0].length;
+    });
     const tail = text.slice(lastEnd);
     const tailSize = _stringLength(tail);
     _checkStringResultSize("regex_replace", total + tailSize);

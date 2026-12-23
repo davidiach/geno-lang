@@ -1756,6 +1756,10 @@ def _portable_regex_quantifier_end(pattern: str, start: int) -> int | None:
     end = i + 1
     if end < len(pattern) and pattern[end] == "?":
         end += 1
+    # Python 3.11 reads a second quantifier as possessive (`a{2}+`); Python 3.10
+    # and JavaScript refuse it.
+    if end < len(pattern) and pattern[end] in "*+?{":
+        return None
     return end
 
 
@@ -2221,12 +2225,40 @@ def _validate_regex_text(text: str, func_name: str, arg_name: str = "text") -> N
         )
 
 
+# `re` prints a FutureWarning, with the host's source line, for a class member
+# it may one day read as a set operator: `[[a]`, `[a&&b]`, `[a--b]`.
+_REGEX_SET_WARNING_RE = re.compile(r"\[\^?\[|--|&&|~~|\|\|")
+_REGEX_CLASS_RE = re.compile(r"\\.|(\[\^?)((?:\\.|[^\\\]])*)\]", re.DOTALL)
+_REGEX_CLASS_ITEM_RE = re.compile(r"(\\.|.)(?:-(\\.|.))?", re.DOTALL)
+
+
+def _compile_regex(pattern: str) -> Any:
+    """Compile a validated pattern, escaping class members `re` warns about."""
+
+    def member(text: str) -> str:
+        return "\\" + text if text in ("[", "-", "&", "~", "|") else text
+
+    def item(match: Any) -> str:
+        low, high = match.groups()
+        return member(low) if high is None else f"{member(low)}-{member(high)}"
+
+    def char_class(match: Any) -> str:
+        start, members = match.groups()
+        if start is None:
+            return str(match.group())
+        return f"{start}{_REGEX_CLASS_ITEM_RE.sub(item, members)}]"
+
+    if _REGEX_SET_WARNING_RE.search(pattern):
+        pattern = _REGEX_CLASS_RE.sub(char_class, pattern)
+    return re.compile(pattern)
+
+
 def builtin_regex_match(pattern: str, text: str) -> ConstructorValue:
     """Return first match or None."""
     _validate_regex_pattern(pattern, "regex_match")
     _validate_regex_text(text, "regex_match")
     try:
-        m = re.search(pattern, text)
+        m = _compile_regex(pattern).search(text)
     except (re.error, OverflowError) as e:
         raise RuntimeError(f"regex_match: invalid pattern: {e}")
     if m is None:
@@ -2243,7 +2275,7 @@ def builtin_regex_find_all(
     limit = _effective_max_collection_size(max_collection_size)
     try:
         result: list[str] = []
-        for match in re.finditer(pattern, text):
+        for match in _compile_regex(pattern).finditer(text):
             value = match.group()
             _check_result_string_size("regex_find_all", len(value), limit)
             _check_collection_size("List", len(result) + 1, limit)
@@ -2318,7 +2350,7 @@ def _bounded_regex_replace(
     text: str,
     max_collection_size: int,
 ) -> str:
-    compiled = re.compile(pattern)
+    compiled = _compile_regex(pattern)
     pieces: list[str] = []
     total = 0
     last_end = 0
