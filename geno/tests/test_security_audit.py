@@ -818,7 +818,7 @@ class TestServeHeaderValidation:
         with pytest.raises(RuntimeError, match="Invalid response header name"):
             _validate_response_headers([("X-Test\r\nX-Evil", "yes")])
 
-    def test_route_handler_propagates_sandbox_errors(self, monkeypatch):
+    def test_route_handler_logs_sandbox_errors(self, monkeypatch, caplog):
         import http.server
         import io
 
@@ -868,10 +868,12 @@ class TestServeHeaderValidation:
         handler.send_header = lambda _name, _value: None
         handler.end_headers = lambda: None
 
-        with pytest.raises(StepLimitExceeded, match="step budget exhausted"):
+        with caplog.at_level("ERROR", logger="geno._serve"):
             handler._handle()
 
-        # The client is told, without details, before the error propagates.
+        # The server's log names the limit; the client is told without details.
+        (record,) = caplog.records
+        assert record.message.endswith("\nLimit Error: step budget exhausted")
         assert handler.statuses == [500]
         assert handler.wfile.getvalue() == b"Internal Server Error"
 

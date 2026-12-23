@@ -6542,6 +6542,11 @@ def http_listen(port):
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
+    try:
+        trace: Any = (_GENO_TRACE, _geno_trace_anchor)
+    except NameError:  # a library without `main` carries no table
+        trace = (None, None)
+
     def _plain(handler: Any, status: int, body: str) -> None:
         encoded = body.encode("utf-8", errors="replace")
         handler.send_response(status)
@@ -6643,10 +6648,13 @@ def http_listen(port):
                         )
                         response_body = response.body.encode("utf-8")
                         bodyless = _validate_http_response_status(status, response_body)
-                    except Exception:
-                        import traceback
-
-                        traceback.print_exc(file=sys.stderr)
+                    except Exception as exc:
+                        print(
+                            "Unhandled error in serve handler for "
+                            f"{self.command} {self.path}",
+                            file=sys.stderr,
+                        )
+                        _geno_report_uncaught(exc, *trace, sys.stderr)
                         _plain(self, 500, "Internal Server Error")
                         return
                     self.send_response(status)
@@ -8884,7 +8892,8 @@ def cli_args():
 # host lines back to Geno source (geno/runtime_report.py's TraceRecorder
 # documents the records), and `_geno_trace_anchor`, whose `def` line is the
 # table's host line 0. When a failure escapes `main`, the standalone guard
-# calls `_geno_report_uncaught`; the default `geno run` lane's trusted worker
+# calls `_geno_report_uncaught`, as `http_listen` does for a failed route
+# handler; the default `geno run` lane's trusted worker
 # imports `_geno_failure_report` from this module and never uses the copy in
 # the program's namespace. Mapping reads only host objects (the traceback,
 # its frames and code objects) and the table, which it treats as untrusted
@@ -8893,6 +8902,8 @@ def cli_args():
 # keep compiled output standalone; geno/tests/test_trace_table.py pins that
 # they agree.
 
+_GENO_TRACE: str
+_geno_trace_anchor: Any
 _GENO_STACK_HEAD = 10
 _GENO_STACK_TAIL = 10
 _GENO_STACK_HEADER = "Stack trace (most recent call last):"
@@ -9200,11 +9211,14 @@ def _geno_uncaught_message(exc: Any) -> str:
 
 
 def _geno_report_uncaught(exc: Any, table: Any, anchor: Any, stream: Any) -> None:
-    """Print the Geno report of a failure that escaped ``main``.
+    """Print the Geno report of a failure that escaped ``main`` or a route handler.
 
     The frames come from the trace table; when the table or the mapping
     fails, the report is the message line alone, never a host traceback.
+    That needs ``GENO_TRACEBACK=host``, for debugging Geno itself.
     """
+    import os
+
     try:
         message = _geno_uncaught_message(exc)
     except Exception:
@@ -9215,6 +9229,11 @@ def _geno_report_uncaught(exc: Any, table: Any, anchor: Any, stream: Any) -> Non
         lines = []
     lines.append("Runtime Error: " + message)
     stream.write("\n".join(lines) + "\n")
+    if os.environ.get("GENO_TRACEBACK") == "host":
+        import traceback
+
+        print("Host traceback (GENO_TRACEBACK=host):", file=stream)
+        traceback.print_exception(exc, file=stream)
 
 
 # =============================================================================

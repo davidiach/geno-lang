@@ -915,16 +915,16 @@ this case on every lane, and the spec documents the precision.
 
 1. flushes stdout;
 2. calls the prelude's `_geno_report_uncaught(exc, _GENO_TRACE,
-   _geno_trace_anchor, sys.stderr)`;
-3. when `os.environ.get("GENO_TRACEBACK") == "host"`, prints
-   `Host traceback (GENO_TRACEBACK=host):` (the CLI lanes' header) and
-   `traceback.print_exception(exc, file=sys.stderr)`, the single-argument form
-   Python 3.10 added, because the worker validates the guard's text too and
-   rejects a `__traceback__` attribute in it;
-4. raises `SystemExit(1)`.
+   _geno_trace_anchor, sys.stderr)`, which `http_listen` also calls for a
+   failed route handler. When `os.environ.get("GENO_TRACEBACK") == "host"`, it
+   then prints `Host traceback (GENO_TRACEBACK=host):` (the CLI lanes' header)
+   and `traceback.print_exception(exc, file=stream)`, the single-argument form
+   Python 3.10 added, because the worker validates this text too and rejects a
+   `__traceback__` attribute in it;
+3. raises `SystemExit(1)`.
 
-The guard imports `os`, `sys` and, when needed, `traceback` locally, as it
-already imports `sys`; the prelude gains no imports. `SystemExit` is not
+The reporter imports `os` and, when needed, `traceback` locally, and the guard
+`sys`; the prelude gains no module-level imports. `SystemExit` is not
 caught. A `KeyboardInterrupt` prints nothing: the guard flushes stdout and ends
 the process by SIGINT. The message rule is the worker's existing
 one: `str(e)` for the `RuntimeError` family, otherwise `TypeName: str(e)`. The

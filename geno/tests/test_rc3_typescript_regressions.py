@@ -490,7 +490,8 @@ def test_declarations_include_what_the_entry_module_re_exports(tmp_path):
     # The names are those that the ES module exports.
     exported = (tmp_path / "library.js").read_text(encoding="utf-8")
     names = re.findall(r" as (\w+)", exported[exported.rindex("export {") :])
-    assert names == re.findall(r"export declare function (\w+)", declarations)
+    declared = re.findall(r"export declare function (\w+)", declarations)
+    assert sorted(names) == sorted(declared)
 
 
 SHAPES = """

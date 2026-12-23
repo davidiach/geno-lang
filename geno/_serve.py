@@ -1822,7 +1822,8 @@ def install_serve_callbacks(interpreter):
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
-    from .sandbox import SandboxError
+    from .cli._util import host_traceback_requested, runtime_report_lines
+    from .sandbox import SandboxError, StepLimitExceeded, TimeoutError
     from .values import BuiltinFunction, GenoRuntimeError
 
     routes: list[tuple[str, str, Any]] = []
@@ -1934,19 +1935,27 @@ def install_serve_callbacks(interpreter):
                             bodyless = _validate_http_response_status(
                                 status, response_body
                             )
-                        except SandboxError:
-                            # The limit stays an error of the server, which
-                            # logs it; the client still gets an answer.
-                            _plain_response(self, 500, "Internal Server Error")
-                            raise
-                        except Exception:
-                            # Log the failure server-side (with traceback) but
-                            # return a generic 500 — never leak handler internals
-                            # (exception message/type) to the HTTP client (M-05).
-                            logger.exception(
-                                "Unhandled error in serve handler for %s %s",
+                        except Exception as exc:
+                            # Log the failure server-side as `geno run` reports
+                            # one (proposal 0018) but return a generic 500 —
+                            # never leak handler internals (exception
+                            # message/type) to the HTTP client (M-05).
+                            if isinstance(exc, (TimeoutError, StepLimitExceeded)):
+                                label = "Limit Error"
+                            elif isinstance(exc, SandboxError):
+                                label = "Sandbox Error"
+                            else:
+                                label = "Runtime Error"
+                            report = runtime_report_lines(exc, label)
+                            host_traceback = host_traceback_requested()
+                            if host_traceback:
+                                report.append("Host traceback (GENO_TRACEBACK=host):")
+                            logger.error(
+                                "Unhandled error in serve handler for %s %s\n%s",
                                 self.command,
                                 self.path,
+                                "\n".join(report),
+                                exc_info=host_traceback,
                             )
                             _plain_response(self, 500, "Internal Server Error")
                             return

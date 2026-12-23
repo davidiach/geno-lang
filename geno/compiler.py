@@ -4652,16 +4652,11 @@ _STANDALONE_FAILURE_HANDLER = """\
             os.kill(os.getpid(), signal.SIGINT)
         raise SystemExit(130)
     except Exception as _geno_uncaught:
-        import os
         import sys
         sys.stdout.flush()
         _geno_report_uncaught(
             _geno_uncaught, _GENO_TRACE, _geno_trace_anchor, sys.stderr
         )
-        if os.environ.get("GENO_TRACEBACK") == "host":
-            import traceback
-            print("Host traceback (GENO_TRACEBACK=host):", file=sys.stderr)
-            traceback.print_exception(_geno_uncaught, file=sys.stderr)
         raise SystemExit(1)
 """
 

@@ -9,8 +9,9 @@ import sys
 import time
 from contextlib import contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from threading import Thread
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 import pytest
 
@@ -1301,41 +1302,60 @@ end func
 """
 
 
-@contextmanager
-def _geno_server(tmp_path, program, lane, caps):
-    """Serve *program* on a free port; yields a function that sends a request."""
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    (tmp_path / "s.geno").write_text(program.replace("PORT", str(port)))
-    geno = [sys.executable, "-m", "geno"]
-    if lane == "unsafe":
-        command = [*geno, "run", "--unsafe", "--cap", caps, "s.geno"]
-    else:
-        subprocess.run(
-            [*geno, "compile", "--target", "python", "-o", "s.py", "s.geno"],
-            cwd=tmp_path,
-            check=True,
-            capture_output=True,
-            timeout=60,
-        )
-        command = [sys.executable, "s.py", "--cap", caps]
+class _Listening(NamedTuple):
+    """A program that is serving, and what it printed so far."""
 
-    def exchange(method: str, path: str) -> tuple[int, bytes]:
-        """Return the status and every byte after the head of the response."""
-        with socket.create_connection(("127.0.0.1", port), timeout=60) as conn:
-            conn.sendall(
-                f"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode()
-            )
+    port: int
+    process: subprocess.Popen
+    stdout: Path
+    stderr: Path
+
+    def send(self, request: bytes) -> bytes:
+        """The whole answer to the raw *request*."""
+        with socket.create_connection(("127.0.0.1", self.port), timeout=60) as conn:
+            conn.sendall(request)
             response = b""
             while chunk := conn.recv(65_536):
                 response += chunk
+        return response
+
+    def exchange(self, method: str, path: str) -> tuple[int, bytes]:
+        """Return the status and every byte after the head of the response."""
+        response = self.send(
+            f"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n\r\n".encode()
+        )
         head, _, rest = response.partition(b"\r\n\r\n")
         assert b"Content-Length: " in head, (method, path, response)
         return int(head.split()[1]), rest
 
-    with (tmp_path / "log").open("wb") as log:
-        server = subprocess.Popen(command, cwd=tmp_path, stdout=log, stderr=log)
+
+@contextmanager
+def _listening(directory, lane: str, source: str, **env: str):
+    """Serve the program *source*, which listens on ``PORT``, in its own process."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    (directory / "s.geno").write_text(source.replace("PORT", str(port)))
+    geno = [sys.executable, "-m", "geno"]
+    caps = ["--cap", "serve,http,print,fs"]
+    if lane == "unsafe":
+        command = [*geno, "run", "--unsafe", *caps, "s.geno"]
+    else:
+        subprocess.run(
+            [*geno, "compile", "--target", "python", "-o", "s.py", "s.geno"],
+            cwd=directory,
+            check=True,
+            capture_output=True,
+            timeout=60,
+        )
+        command = [sys.executable, "s.py", *caps]
+    environment = {**os.environ, **env}
+    environment.pop("PYTHONUNBUFFERED", None)
+    out, err = directory / "out", directory / "err"
+    with out.open("wb") as stdout, err.open("wb") as stderr:
+        server = subprocess.Popen(
+            command, cwd=directory, stdout=stdout, stderr=stderr, env=environment
+        )
         try:
             deadline = time.monotonic() + 60
             while server.poll() is None and time.monotonic() < deadline:
@@ -1344,7 +1364,7 @@ def _geno_server(tmp_path, program, lane, caps):
                     break
                 except OSError:
                     time.sleep(0.05)
-            yield exchange
+            yield _Listening(port, server, out, err)
         finally:
             server.kill()
             server.wait(timeout=10)
@@ -1352,12 +1372,12 @@ def _geno_server(tmp_path, program, lane, caps):
 
 @pytest.mark.parametrize("lane", ["unsafe", "python"])
 def test_http_listen_serves_every_method_and_survives_handler_limits(tmp_path, lane):
-    with _geno_server(tmp_path, _SERVE_PROGRAM, lane, "serve,http,print") as exchange:
-        assert exchange("GET", "/deep") == (500, b"Internal Server Error")
-        assert exchange("GET", "/ok") == (200, b"fine")
-        assert exchange("HEAD", "/ok") == (201, b"")
-        assert exchange("HEAD", "/missing") == (404, b"")
-        assert exchange("PURGE", "/ok") == (200, b"PURGE")
+    with _listening(tmp_path, lane, _SERVE_PROGRAM) as server:
+        assert server.exchange("GET", "/deep") == (500, b"Internal Server Error")
+        assert server.exchange("GET", "/ok") == (200, b"fine")
+        assert server.exchange("HEAD", "/ok") == (201, b"")
+        assert server.exchange("HEAD", "/missing") == (404, b"")
+        assert server.exchange("PURGE", "/ok") == (200, b"PURGE")
 
 
 _EFFECTFUL_HANDLERS = """
@@ -1383,9 +1403,44 @@ end func
 @pytest.mark.parametrize("lane", ["unsafe", "python"])
 def test_http_handlers_may_print_read_files_and_keep_state(tmp_path, lane):
     (tmp_path / "data.txt").write_text("from disk")
-    with _geno_server(
-        tmp_path, _EFFECTFUL_HANDLERS, lane, "serve,http,print,fs"
-    ) as exchange:
-        assert exchange("GET", "/file") == (200, b"from disk")
-        assert exchange("GET", "/count") == (200, b"2")
-        assert exchange("GET", "/count") == (200, b"3")
+    with _listening(tmp_path, lane, _EFFECTFUL_HANDLERS) as server:
+        assert server.exchange("GET", "/file") == (200, b"from disk")
+        assert server.exchange("GET", "/count") == (200, b"2")
+        assert server.exchange("GET", "/count") == (200, b"3")
+
+
+_FAILING_HANDLER = """@untested("handler")
+func boom(req: HttpRequest) -> HttpResponse
+  let n = req.path.length() - 5
+  return http_respond(status: 200 / n, headers: [], body: "x")
+end func
+
+@untested("server")
+func main() -> Unit
+  http_route(method: "GET", path: "/boom", handler: boom)
+  http_listen(PORT)
+end func
+"""
+
+
+@pytest.mark.parametrize("switch", ["", "host"])
+@pytest.mark.parametrize("lane", ["unsafe", "python"])
+def test_a_failing_handler_is_logged_as_a_geno_report(tmp_path, lane, switch):
+    """The host traceback needs the documented GENO_TRACEBACK=host (0018)."""
+    with _listening(tmp_path, lane, _FAILING_HANDLER, GENO_TRACEBACK=switch) as server:
+        assert server.exchange("GET", "/boom") == (500, b"Internal Server Error")
+        log = server.stderr.read_text(encoding="utf-8")
+
+    report, header, host = log.partition("Host traceback (GENO_TRACEBACK=host):\n")
+    lines = report.splitlines()
+    assert lines[:2] == [
+        "Unhandled error in serve handler for GET /boom",
+        "Stack trace (most recent call last):",
+    ]
+    assert re.fullmatch(r"  (.*/)?s\.geno:4:31 in boom", lines[3 - (lane == "python")])
+    assert lines[-1].startswith("Runtime Error: Division by zero")
+    assert "Traceback" not in report
+    if switch:
+        assert header and host.startswith("Traceback (most recent call last):\n")
+    else:
+        assert not header

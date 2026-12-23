@@ -317,6 +317,10 @@ loop shows the function once, and no count of the replaced calls. Such calls
 do not count toward the recursion depth limit; the step limit and the timeout
 still stop a tail loop that never ends.
 
+A failure in an `http_route` handler does not end the program: the client gets
+`500 Internal Server Error` without details, and the same report is logged on
+stderr after `Unhandled error in serve handler for <METHOD> <path>`.
+
 Set `GENO_TRACEBACK=host` to also print the host's own traceback after the
 report: the interpreter's or the worker's Python traceback on `geno run`, the
 generated code's traceback in standalone Python, and the V8 stack in Node.
