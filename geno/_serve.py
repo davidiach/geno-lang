@@ -1000,8 +1000,10 @@ def _open_validated_http_request(
             for name, value in fields:
                 self.headers.add_header(name, value)
             if self.headers.get("transfer-encoding", "").lower() == "chunked":
-                # Not recognized by http.client when a blank follows it.
-                self.chunked, self.chunk_left = True, None
+                # http.client misses it when a blank follows, and also expects
+                # chunks after a status that never has a body.
+                self.chunked = self.status not in (204, 304)
+                self.chunk_left = None
 
     class _ExactRequest:
         response_class: Any = _FinalResponse

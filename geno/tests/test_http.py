@@ -1028,6 +1028,8 @@ _RAW_RESPONSES = {
     b"/length-blank": b"HTTP/1.1 200 OK\r\nContent-Length: 3 \r\n\r\nabc",
     b"/chunked-blank": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked \r\n"
     b"\r\n3\r\nabc\r\n0\r\n\r\n",
+    b"/chunked-204": b"HTTP/1.1 204 None\r\nTransfer-Encoding: chunked \r\n\r\n",
+    b"/chunked-304": b"HTTP/1.1 304 Same\r\nTransfer-Encoding: chunked\r\n\r\n",
     b"/blank-value": b"HTTP/1.1 200 OK\r\nX-A: a b \t\r\nX-B:\r\n"
     b"Content-Length: 0\r\n\r\n",
     b"/folded-value": b"HTTP/1.1 200 OK\r\nX-A: a \r\n  b\r\n\tc\r\n"
@@ -1115,6 +1117,8 @@ _HTTP_CLIENT_CASES = [
     ('http_fetch("{base}/length-twice")', _BAD_LENGTH),
     ('http_fetch("{base}/length-blank")', "OK abc"),
     ('http_fetch("{base}/chunked-blank")', "OK abc"),
+    (_http_request_call("GET", "/chunked-204"), "OK 204 "),
+    (_http_request_call("GET", "/chunked-304"), "OK 304 "),
     ('http_fetch("{base}/close")', "OK until close"),
     ('http_fetch("{base}/bom")', "OK \ufeffhi"),
     (_http_request_call("GET", "/upgrade"), "OK 101 "),
