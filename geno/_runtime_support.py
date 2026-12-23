@@ -1549,11 +1549,53 @@ def map_get(m: dict[Any, Any], key: Any) -> Any:
     return None_
 
 
+# A standalone program's stdout: its `__main__` guard sets this. Elsewhere the
+# host owns stdout, and decides when it is flushed and what a failed write means.
+_geno_stdout: Any = None
+
+
+def _geno_write_output(text: str) -> None:
+    """Print a line of the program's output."""
+    try:
+        print(text)
+    except OSError as exc:
+        if _geno_stdout is None:
+            raise
+        _geno_end_without_stdout(exc)
+
+
+def _geno_flush_output() -> None:
+    """Let a standalone program's output out before it ends."""
+    if _geno_stdout is not None:
+        try:
+            _geno_stdout.flush()
+        except OSError as exc:
+            _geno_end_without_stdout(exc)
+
+
+def _geno_end_without_stdout(exc: Any) -> None:
+    """End a standalone program whose stdout takes no more output.
+
+    When its reader went away (`program | head`) there is nothing to say: it
+    ends quietly, as `geno run` and other Unix tools do.
+    """
+    import errno
+    import os
+    import sys
+
+    # Python's own flush at exit must not fail again.
+    os.dup2(os.open(os.devnull, os.O_WRONLY), _geno_stdout.fileno())
+    if exc.errno != errno.EPIPE:
+        reason = exc.strerror or exc
+        print(f"Error: cannot write output: {reason}", file=sys.stderr)
+    sys.exit(1)
+
+
 def print_(value: Any) -> None:
     _require_cap("print", "print")
     text = _geno_format(value)
     _require_utf8_text("print", text)
-    print(text)
+    _geno_write_output(text)
     return None
 
 
@@ -6654,7 +6696,7 @@ def http_listen(port):
                             f"{self.command} {self.path}",
                             file=sys.stderr,
                         )
-                        _geno_report_uncaught(exc, *trace, sys.stderr)
+                        _geno_report_uncaught(exc, trace[0], trace[1], sys.stderr)
                         _plain(self, 500, "Internal Server Error")
                         return
                     self.send_response(status)
@@ -6712,7 +6754,7 @@ def http_listen(port):
         server = HTTPServer(("127.0.0.1", port), Handler)
     except OSError as exc:
         raise RuntimeError(f"http_listen: failed to bind port {port}: {exc}") from exc
-    print(f"Listening on http://127.0.0.1:{port}")
+    _geno_write_output(f"Listening on http://127.0.0.1:{port}")
     server.serve_forever()
 
 

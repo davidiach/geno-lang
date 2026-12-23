@@ -279,6 +279,30 @@ end func
     )
 
 
+@pytest.mark.parametrize("prefix", ["", "async "], ids=["sync", "async"])
+def test_a_standalone_program_may_use_the_names_of_host_modules(
+    tmp_path: Path, prefix: str
+) -> None:
+    """The `__main__` guard needs these modules, and must not replace them."""
+    names = ["asyncio", "os", "signal", "sys", "threading", "warnings"]
+    functions = "".join(
+        f"func {name}() -> Int\n    example () -> 1\n    return 1\nend func\n\n"
+        for name in names
+    )
+    total = " + ".join(f"{name}()" for name in names)
+    source = f"{functions}{prefix}func main() -> Unit\n    print({total})\nend func\n"
+    program = tmp_path / "app.py"
+    program.write_text(compile_to_python(source), encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, str(program), "--cap", "print"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert (result.stdout, result.stderr) == ("6\n", "")
+
+
 def test_a_trait_method_may_use_a_host_name() -> None:
     _assert_parity(
         """trait Sized

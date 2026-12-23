@@ -4645,18 +4645,21 @@ _STANDALONE_FAILURE_HANDLER = """\
     except KeyboardInterrupt:
         import os
         import signal
-        import sys
-        sys.stdout.flush()
-        if os.name == "posix":
-            signal.signal(signal.SIGINT, signal.SIG_DFL)
-            os.kill(os.getpid(), signal.SIGINT)
-        raise SystemExit(130)
+        try:
+            _geno_flush_output()
+        finally:
+            if os.name == "posix":
+                signal.signal(signal.SIGINT, signal.SIG_DFL)
+                os.kill(os.getpid(), signal.SIGINT)
+            raise SystemExit(130)
     except Exception as _geno_uncaught:
         import sys
-        sys.stdout.flush()
-        _geno_report_uncaught(
-            _geno_uncaught, _GENO_TRACE, _geno_trace_anchor, sys.stderr
-        )
+        try:
+            _geno_flush_output()
+        finally:
+            _geno_report_uncaught(
+                _geno_uncaught, _GENO_TRACE, _geno_trace_anchor, sys.stderr
+            )
         raise SystemExit(1)
 """
 
@@ -4673,8 +4676,10 @@ _STANDALONE_FAILURE_HANDLER = """\
 _STANDALONE_RECURSION_FRAMES = DEFAULT_MAX_RECURSION_DEPTH * 6 + 100
 _STANDALONE_DEEP_RUNNER = f"""\
     def _geno_run_deep(body):
+        global _geno_stdout
         import signal
         import sys
+        _geno_stdout = sys.stdout
         interrupt = signal.default_int_handler
         if signal.getsignal(signal.SIGINT) is interrupt:
             signal.signal(signal.SIGINT, lambda *args: interrupt(*args))
@@ -4725,8 +4730,10 @@ def _compiled_main_guard(
         opening += (
             "    if isinstance(result, Err):\n"
             "        import sys\n"
-            "        sys.stdout.flush()\n"
-            '        print("Error: " + _geno_format(result.error), file=sys.stderr)\n'
+            "        try:\n"
+            "            _geno_flush_output()\n"
+            "        finally:\n"
+            '            print("Error: " + _geno_format(result.error), file=sys.stderr)\n'
             "        raise SystemExit(1)\n"
             "    result = result.value\n"
         )
@@ -4737,15 +4744,19 @@ def _compiled_main_guard(
         # one definition of the modulo, but a standalone artifact must not
         # import geno, so the expression is inlined here; Python's `%` floors,
         # which is exactly what that module documents, so a negative result
-        # normalizes the same way in both places. `SystemExit` rather than
-        # `os._exit` so buffered output still flushes on the way out.
-        return opening + "    raise SystemExit(result % 256)\n"
+        # normalizes the same way in both places.
+        return (
+            opening
+            + "    _geno_flush_output()\n"
+            + "    raise SystemExit(result % 256)\n"
+        )
     # `Unit` already arrives as `None` and so prints nothing, which is the
     # behaviour the specification asks for; every other kind keeps its display.
     return (
         opening
         + "    if result is not None:\n"
-        + "        print(_geno_format(result))\n"
+        + "        _geno_write_output(_geno_format(result))\n"
+        + "    _geno_flush_output()\n"
     )
 
 

@@ -467,6 +467,19 @@ def test_ctrl_c_ends_a_command_without_a_traceback(
         assert result.stdout == stdout
 
 
+def _compiled_command(tmp_path: Path, backend: str, source: str) -> list[str]:
+    """Compile *source* and return the command that runs it, output unbuffered."""
+    if backend == "python":
+        artifact = tmp_path / "app.py"
+        artifact.write_text(compile_to_python(source), encoding="utf-8")
+        return [sys.executable, "-u", str(artifact), "--cap", "print"]
+    if shutil.which("node") is None:
+        pytest.skip("Node.js not found")
+    artifact = tmp_path / "app.js"
+    artifact.write_text(compile_to_js(source), encoding="utf-8")
+    return ["node", str(artifact), "--cap", "print"]
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
 @pytest.mark.parametrize("prefix", ["", "async "], ids=["sync", "async"])
 @pytest.mark.parametrize("backend", ["python", "js"])
@@ -474,17 +487,7 @@ def test_ctrl_c_ends_a_compiled_program_without_a_traceback(
     tmp_path: Path, backend: str, prefix: str
 ) -> None:
     """An async ``main`` ends too: ``asyncio.run`` would only cancel its task."""
-    source = _SPIN.format(prefix=prefix)
-    if backend == "python":
-        artifact = tmp_path / "app.py"
-        artifact.write_text(compile_to_python(source), encoding="utf-8")
-        command = [sys.executable, "-u", str(artifact), "--cap", "print"]
-    else:
-        if shutil.which("node") is None:
-            pytest.skip("Node.js not found")
-        artifact = tmp_path / "app.js"
-        artifact.write_text(compile_to_js(source), encoding="utf-8")
-        command = ["node", str(artifact), "--cap", "print"]
+    command = _compiled_command(tmp_path, backend, _SPIN.format(prefix=prefix))
     process = subprocess.Popen(
         command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
     )
@@ -535,3 +538,107 @@ def test_ctrl_c_ends_the_hosted_server_after_its_shutdown(program: str) -> None:
         process.kill()
         process.wait()
     _assert_ended_by_ctrl_c(process.returncode, stderr)
+
+
+# ---------------------------------------------------------------------------
+# Output that cannot be written
+# ---------------------------------------------------------------------------
+
+_ENDLESS = """\
+{prefix}func main() -> Unit
+    var i = 0
+    while true do
+        print(i)
+        i += 1
+    end while
+end func
+"""
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX pipes")
+@pytest.mark.parametrize("prefix", ["", "async "], ids=["sync", "async"])
+@pytest.mark.parametrize("backend", ["python"])
+def test_a_compiled_program_ends_quietly_when_its_reader_leaves(
+    tmp_path: Path, backend: str, prefix: str
+) -> None:
+    """``program | head -1`` ends, also for a program that never would."""
+    command = _compiled_command(tmp_path, backend, _ENDLESS.format(prefix=prefix))
+    process = subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    try:
+        assert process.stdout is not None
+        assert process.stdout.readline() == "0\n"
+        process.stdout.close()
+        assert process.wait(timeout=GENERATED_PROGRAM_TIMEOUT) == 1
+        assert process.stderr is not None
+        assert process.stderr.read() == ""
+    finally:
+        process.kill()
+        process.communicate()
+
+
+def _run_on_a_full_device(command: list[str]) -> subprocess.CompletedProcess[str]:
+    if not os.path.exists("/dev/full"):
+        pytest.skip("needs /dev/full")
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"}
+    with open("/dev/full", "wb") as full:
+        return subprocess.run(
+            command,
+            stdout=full,
+            stderr=subprocess.PIPE,
+            env=env,
+            text=True,
+            timeout=GENERATED_PROGRAM_TIMEOUT,
+            check=False,
+        )
+
+
+@pytest.mark.parametrize("buffered", [True, False], ids=["buffered", "unbuffered"])
+@pytest.mark.parametrize(
+    "source",
+    [
+        'func main() -> Unit\n    print("hello")\nend func\n',
+        'func main() -> String\n    return "hello"\nend func\n',
+        'func main() -> Int\n    print("hello")\n    return 7\nend func\n',
+    ],
+    ids=["print", "result", "status"],
+)
+@pytest.mark.parametrize("backend", ["python"])
+def test_a_compiled_program_reports_output_it_cannot_write(
+    tmp_path: Path, backend: str, source: str, buffered: bool
+) -> None:
+    command = _compiled_command(tmp_path, backend, source)
+    if buffered and backend == "python":
+        command.remove("-u")
+    result = _run_on_a_full_device(command)
+    assert result.stderr.startswith("Error: cannot write output: ")
+    assert "no space left on device" in result.stderr.lower()
+    assert result.stderr.count("\n") == 1
+    assert result.returncode == 1
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        (
+            "    let xs = [1]\n    print(xs[4])\n    return Ok(())\n",
+            "Runtime Error: Index 4 out of bounds for list of length 1\n",
+        ),
+        ('    return Err("bad")\n', "Error: bad\n"),
+    ],
+    ids=["failure", "err"],
+)
+def test_lost_output_does_not_hide_why_a_compiled_program_failed(
+    tmp_path: Path, body: str, message: str
+) -> None:
+    source = (
+        f'func main() -> Result[Unit, String]\n    print("hello")\n{body}end func\n'
+    )
+    command = _compiled_command(tmp_path, "python", source)
+    command.remove("-u")
+    result = _run_on_a_full_device(command)
+    assert result.stderr.startswith("Error: cannot write output: ")
+    assert result.stderr.endswith(message)
+    assert "Traceback" not in result.stderr
+    assert result.returncode == 1
