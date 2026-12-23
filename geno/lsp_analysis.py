@@ -333,7 +333,8 @@ def _check_in_project(
         ),
         None,
     )
-    if module is None:
+    if module is None or any(name not in graph.parsed for name in graph.edges[module]):
+        # An unresolved import stops the project check before the bodies.
         return None
     with contextlib.suppress(*_CHECK_ERRORS):
         checker.check_project_graph(graph)

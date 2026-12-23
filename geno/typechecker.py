@@ -2294,10 +2294,10 @@ class TypeChecker(ExhaustivenessMixin):
                 mod_checker.binding_types = []
             if self.binding_types is not None or retain_module_checkers:
                 self.module_checkers[mod_name] = mod_checker
-            modules = module_summaries or None
             mod_checker.check_program(
                 program,
-                modules=modules,
+                # Even empty: the first module's own imports must still resolve.
+                modules=module_summaries,
                 is_entrypoint=mod_name == dep_graph.project.entrypoint,
                 module_name=mod_name,
             )
