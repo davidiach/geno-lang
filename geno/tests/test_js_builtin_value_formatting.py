@@ -102,6 +102,49 @@ end func
         id="tuple_through_a_type_parameter",
     ),
     pytest.param(
+        # Types that differ only where no Float or tuple is share a copy.
+        """func show[T](x: T) -> String
+    example 1 -> "1"
+    return to_string(x)
+end func
+func pair[A, B](a: A, b: B) -> String
+    example 1, 2 -> "(1, 2)"
+    return show((a, b))
+end func
+func main() -> Unit
+    print(pair(1, ([1], [2])))
+    print(pair(1, (1, "a")))
+    print(pair(1, (Some(1), {"k": 1})))
+    print(pair(1.0, [1]))
+    print(pair(1.0, "a"))
+end func
+""",
+        "(1, ([1], [2]))\n"
+        '(1, (1, "a"))\n'
+        '(1, (Some(value: 1), {"k": 1}))\n'
+        "(1.0, [1])\n"
+        '(1.0, "a")\n',
+        id="types_that_share_a_copy",
+    ),
+    pytest.param(
+        # Each of the calls in `main` recurs at ever larger types.
+        """@untested("t")
+func grow[A, B](a: A, b: B, n: Int) -> String
+    if n == 0 then
+        return f"{a} {b}"
+    end if
+    return grow(a: b, b: (a, n), n: n - 1)
+end func
+func main() -> Unit
+    print(grow(a: 1, b: "x", n: 3))
+    print(grow(a: 1.0, b: [1], n: 3))
+    print(grow(a: [1], b: 1.0, n: 3))
+end func
+""",
+        '("x", 2) ((1, 3), 1)\n([1], 2) ((1.0, 3), 1)\n(1.0, 2) (([1], 3), 1)\n',
+        id="several_growing_recursions",
+    ),
+    pytest.param(
         # Each call instantiates itself at a larger type, which names the
         # function's own type parameters again.
         """@untested("t")

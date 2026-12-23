@@ -280,3 +280,58 @@ def test_python_versions_agree_on_a_second_quantifier() -> None:
     for pattern in ("a{2}", "a{2}?", "a{2}b", "a{2}[+]"):
         assert not builtins._has_unsupported_regex_construct(pattern), pattern
         assert not runtime._has_unsupported_regex_construct(pattern), pattern
+
+
+EQUALITY_TYPES = """
+type Cell = Empty | Wall | Num(n: Int)
+type Tree[T] = Leaf | Node(left: Tree[T], value: T)
+type Board = Board(cells: List[Cell], seen: Map[String, Set[Int]])
+type Weights = Weights(cells: List[Cell], by_name: Map[String, Tree[Float]])
+"""
+
+
+@pytest.mark.parametrize(
+    ("type_name", "can_hold_nan"),
+    [
+        ("Cell", False),
+        ("Board", False),
+        ("Tree[Cell]", False),
+        ("(Int, List[Option[String]])", False),
+        ("Tree[Float]", True),
+        ("Weights", True),
+        ("Option[Weights]", True),
+        ("Result[Int, Float]", True),
+        ("Tree[JsonValue]", True),
+    ],
+)
+def test_equality_looks_for_a_nan_only_where_a_float_can_be(
+    type_name: str, can_hold_nan: bool
+) -> None:
+    """The search visits every part of two equal values."""
+    source = (
+        f'{EQUALITY_TYPES}\n@untested("compares")\n'
+        f"func same(a: {type_name}, b: {type_name}) -> Bool\n"
+        "    return a == b\nend func\n"
+    )
+    assert ("_geno_equal(a, b)" in compile_to_python(source)) is can_hold_nan
+    assert ("return _valuesEqual(a, b, true)" in compile_to_js(source)) is (
+        not can_hold_nan
+    )
+
+
+@needs_node
+def test_a_value_that_holds_a_nan_does_not_equal_itself() -> None:
+    source = f"""{EQUALITY_TYPES}
+func main() -> Unit with io
+    let inf = 1.0e308 * 10.0
+    let tree = Node(left: Leaf, value: inf - inf)
+    let weights = Weights(cells: [Wall], by_name: {{"a": tree}})
+    print((tree == tree, weights == weights, [weights] != [weights]))
+    let board = Board(cells: [Wall, Num(1)], seen: {{"a": set_from_list([1])}})
+    print((board == board, board != board, board == board with (cells: [Wall])))
+end func
+"""
+    expected = ("(false, false, true)\n(true, false, false)\n", "")
+    assert _outputs(source) == dict.fromkeys(
+        ("interpreter", "python", "javascript"), expected
+    )

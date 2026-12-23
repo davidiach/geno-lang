@@ -3633,8 +3633,8 @@ class Compiler(BaseCompiler, ASTVisitor):
             left = self._compile_addsub_operand(expr.left)
             right = self._compile_addsub_operand(expr.right)
             if expr.operator in ("==", "!=") and (
-                needs_structural_equality(expr.left)
-                and needs_structural_equality(expr.right)
+                needs_structural_equality(expr.left, self._copy_elision_plan)
+                and needs_structural_equality(expr.right, self._copy_elision_plan)
             ):
                 negation = "not " if expr.operator == "!=" else ""
                 return f"({negation}_geno_equal({left}, {right}))"
