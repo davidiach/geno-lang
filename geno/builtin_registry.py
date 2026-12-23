@@ -601,10 +601,11 @@ _BUILTIN_SIGNATURES: dict[str, FuncType] = {
             FuncType(
                 (UserType("HttpRequest"),),
                 UserType("HttpResponse"),
-                frozenset({"http"}),
+                VALID_EFFECTS,
             ),
         ),
         UnitType(),
+        effect_polymorphic=True,
     ),
     "http_respond": FuncType(
         (

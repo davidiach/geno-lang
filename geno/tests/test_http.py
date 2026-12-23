@@ -1301,16 +1301,16 @@ end func
 """
 
 
-@pytest.mark.parametrize("lane", ["unsafe", "python"])
-def test_http_listen_serves_every_method_and_survives_handler_limits(tmp_path, lane):
+@contextmanager
+def _geno_server(tmp_path, program, lane, caps):
+    """Serve *program* on a free port; yields a function that sends a request."""
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    (tmp_path / "s.geno").write_text(_SERVE_PROGRAM.replace("PORT", str(port)))
+    (tmp_path / "s.geno").write_text(program.replace("PORT", str(port)))
     geno = [sys.executable, "-m", "geno"]
-    caps = ["--cap", "serve,http,print"]
     if lane == "unsafe":
-        command = [*geno, "run", "--unsafe", *caps, "s.geno"]
+        command = [*geno, "run", "--unsafe", "--cap", caps, "s.geno"]
     else:
         subprocess.run(
             [*geno, "compile", "--target", "python", "-o", "s.py", "s.geno"],
@@ -1319,7 +1319,7 @@ def test_http_listen_serves_every_method_and_survives_handler_limits(tmp_path, l
             capture_output=True,
             timeout=60,
         )
-        command = [sys.executable, "s.py", *caps]
+        command = [sys.executable, "s.py", "--cap", caps]
 
     def exchange(method: str, path: str) -> tuple[int, bytes]:
         """Return the status and every byte after the head of the response."""
@@ -1344,11 +1344,48 @@ def test_http_listen_serves_every_method_and_survives_handler_limits(tmp_path, l
                     break
                 except OSError:
                     time.sleep(0.05)
-            assert exchange("GET", "/deep") == (500, b"Internal Server Error")
-            assert exchange("GET", "/ok") == (200, b"fine")
-            assert exchange("HEAD", "/ok") == (201, b"")
-            assert exchange("HEAD", "/missing") == (404, b"")
-            assert exchange("PURGE", "/ok") == (200, b"PURGE")
+            yield exchange
         finally:
             server.kill()
             server.wait(timeout=10)
+
+
+@pytest.mark.parametrize("lane", ["unsafe", "python"])
+def test_http_listen_serves_every_method_and_survives_handler_limits(tmp_path, lane):
+    with _geno_server(tmp_path, _SERVE_PROGRAM, lane, "serve,http,print") as exchange:
+        assert exchange("GET", "/deep") == (500, b"Internal Server Error")
+        assert exchange("GET", "/ok") == (200, b"fine")
+        assert exchange("HEAD", "/ok") == (201, b"")
+        assert exchange("HEAD", "/missing") == (404, b"")
+        assert exchange("PURGE", "/ok") == (200, b"PURGE")
+
+
+_EFFECTFUL_HANDLERS = """
+@untested("handler")
+func read_file(req: HttpRequest) -> HttpResponse
+  print("read " + req.path)
+  return http_respond(status: 200, headers: [], body: fs_read_text("data.txt").unwrap_or("none"))
+end func
+
+@untested("server")
+func main() -> Unit with http, io, fs, mutation
+  var hits: MutableMap[String, Int] = mutable_map_new()
+  http_route(method: "GET", path: "/file", handler: read_file)
+  http_route(method: "GET", path: "/count", handler: fn(req: HttpRequest) do
+    hits[req.path] = hits.get(req.path).unwrap_or(0) + 1
+    return http_respond(status: 200, headers: [], body: to_string(hits.length() + hits.get(req.path).unwrap_or(0)))
+  end fn)
+  http_listen(PORT)
+end func
+"""
+
+
+@pytest.mark.parametrize("lane", ["unsafe", "python"])
+def test_http_handlers_may_print_read_files_and_keep_state(tmp_path, lane):
+    (tmp_path / "data.txt").write_text("from disk")
+    with _geno_server(
+        tmp_path, _EFFECTFUL_HANDLERS, lane, "serve,http,print,fs"
+    ) as exchange:
+        assert exchange("GET", "/file") == (200, b"from disk")
+        assert exchange("GET", "/count") == (200, b"2")
+        assert exchange("GET", "/count") == (200, b"3")

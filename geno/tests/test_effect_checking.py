@@ -1612,6 +1612,21 @@ end func
             "First use: 'io' from passing 'echo' to 'fs_each_line' at 9:31"
         )
 
+    def test_names_a_handler_passed_to_http_route(self) -> None:
+        message = _e310("""@untested("needs a request")
+func echo(req: HttpRequest) -> HttpResponse with http, io
+    print(req.path)
+    return http_respond(status: 200, headers: [], body: req.path)
+end func
+
+func main() -> Unit with http
+    http_route(method: "GET", path: "/", handler: echo)
+end func
+""")
+        assert message.endswith(
+            "First use: 'io' from passing 'echo' to 'http_route' at 8:51"
+        )
+
     def test_names_a_call_inside_a_callback_lambda(self) -> None:
         message = _e310("""func each(path: String) -> Result[Unit, String] with fs
     example "missing" -> Err("missing")
