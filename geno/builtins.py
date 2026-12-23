@@ -2828,6 +2828,13 @@ def _geno_value_to_python(
     return converted
 
 
+def _json_key_text(key: Any) -> str:
+    """The JSON object key for a Map key: its display text, unless a scalar."""
+    if isinstance(key, (str, bool, int, float)):
+        return _scalar_text(key)
+    return format_value(key)
+
+
 def _convert_geno_value_for_json(
     value: Any, limit: int | None, memo: dict[int, tuple[Any, Any]]
 ) -> Any:
@@ -2867,7 +2874,7 @@ def _convert_geno_value_for_json(
         if limit is not None:
             _check_collection_size("Map", len(value), limit)
         return {
-            _scalar_text(k): _geno_value_to_python(v, limit, memo)
+            _json_key_text(k): _geno_value_to_python(v, limit, memo)
             for k, v in value.items()
         }
     if isinstance(value, (list, tuple)):

@@ -5246,32 +5246,6 @@ function _jsonValueToString(value, context) {
     }
 }
 
-function _jsonValueToPython(value) {
-    if (!value || !value._tag) {
-        throw new Error("json_stringify: expected JsonValue");
-    }
-    switch (value._tag) {
-        case "JsonNull": return null;
-        case "JsonBool": return value.value;
-        case "JsonInt": return _requireSafeJsInt(value.value, "json_stringify JsonInt");
-        case "JsonFloat":
-            if (!_GENO_NUMBER.isFinite(value.value)) {
-                throw new Error("json_stringify: JsonFloat must be finite");
-            }
-            return value.value;
-        case "JsonString": return value.value;
-        case "JsonArray": return value.items.map(_jsonValueToPython);
-        case "JsonObject": {
-            const result = {};
-            for (const entry of value.entries) {
-                result[entry[0]] = _jsonValueToPython(entry[1]);
-            }
-            return result;
-        }
-        default: throw new Error("json_stringify: unknown JsonValue constructor: " + value._tag);
-    }
-}
-
 function _escapeJsonAscii(text) {
     let result = "";
     for (const ch of _stringCodePoints(text)) {
@@ -6249,58 +6223,43 @@ async function _genoExternCallAsync(name, binding, args, params, result, types =
     }
 }
 
-function _genoValueToJs(value) {
-    if (value === null || value === undefined) return null;
-    if (typeof value === "number") {
-        if (!_GENO_NUMBER.isFinite(value)) {
-            throw new Error("json_to_string: Float must be finite");
-        }
-        return value;
-    }
-    if (typeof value === "boolean" || typeof value === "string") return value;
-    if (Array.isArray(value)) {
-        // Tuple (array of 2 used for pairs) or list
-        return value.map(_genoValueToJs);
-    }
-    if (value && typeof value === "object" && value._tag !== undefined) {
-        // JsonValue constructors
-        if (["JsonNull","JsonBool","JsonInt","JsonFloat","JsonString","JsonArray","JsonObject"].includes(value._tag)) {
-            return _jsonValueToPython(value);
-        }
-        if (value._tag === "None") return null;
-        if (value._tag === "Some") return _genoValueToJs(value.value);
-        if (value._tag === "Ok") return _genoValueToJs(value.value);
-        if (value._tag === "Err") return { error: _genoValueToJs(value.error) };
-        // Generic ADT
-        const result = { _tag: value._tag };
-        for (const [k, v] of Object.entries(value)) {
-            if (k !== "_tag") result[k] = _genoValueToJs(v);
-        }
-        return result;
-    }
-    if (value instanceof _GENO_MAP) {
-        const result = {};
-        for (const [k, v] of value.entries()) {
-            result[_GENO_STRING(k)] = _genoValueToJs(v);
-        }
-        return result;
-    }
-    if (typeof value === "object") {
-        const result = {};
-        for (const [k, v] of Object.entries(value)) {
-            result[k] = _genoValueToJs(v);
-        }
-        return result;
-    }
-    return _GENO_STRING(value);
+// Shapes describe static types as _compile_fstring_shape writes them: a number
+// alone does not say that it is a Float, nor an array that it is a tuple.
+function _displayShaped(value, shape) {
+    const writer = new _GenoFString();
+    writer.appendValue(value, shape, false);
+    return writer.finish();
 }
 
-function _genoValueToJsonString(value) {
+// A record's [name, shape] fields: from its own shape, or else from its
+// constructor, which knows the types its declaration gives.
+function _recordFields(value, shape) {
+    let fields = shape && shape[0] === "record" ? shape[1][value._tag] : null;
+    const formatter = value[_GENO_FORMATTER];
+    if (!fields && typeof formatter === "function") {
+        formatter(value, undefined, false, {
+            appendValue(_value, own) { fields = own[1][value._tag]; },
+        });
+    }
+    return fields || Object.keys(value).filter((key) => key !== "_tag").map((key) => [key, null]);
+}
+
+function _jsonObjectKey(key, shape) {
+    if (typeof key === "string") return key;
+    if (typeof key === "boolean") return key ? "True" : "False";
+    return _displayShaped(key, shape);
+}
+
+const _JSON_VALUE_TAGS = new _GENO_SET([
+    "JsonNull", "JsonBool", "JsonInt", "JsonFloat", "JsonString", "JsonArray", "JsonObject",
+]);
+
+function _genoValueToJsonString(value, shape = null) {
     if (value === null || value === undefined) return "null";
     if (typeof value === "number") {
-        if (!_GENO_NUMBER.isFinite(value)) {
-            throw new Error("json_to_string: Float must be finite");
-        }
+        const nonFinite = "json_to_string: Float must be finite";
+        if (shape === "float") return _jsonFloatToString(value, nonFinite);
+        if (!_GENO_NUMBER.isFinite(value)) throw new Error(nonFinite);
         return _GENO_JSON.stringify(value);
     }
     if (typeof value === "boolean") return value ? "true" : "false";
@@ -6312,32 +6271,38 @@ function _genoValueToJsonString(value) {
         || value instanceof GenoSet
         || value instanceof globalThis.Uint8Array
     ) {
-        return _jsonStringLiteral(_stringifyValue(value));
+        return _jsonStringLiteral(_displayShaped(value, shape));
     }
+    const kind = shape ? shape[0] : null;
     if (Array.isArray(value)) {
-        return "[" + value.map(_genoValueToJsonString).join(",") + "]";
+        return "[" + value.map((item, index) => _genoValueToJsonString(
+            item, kind === "tuple" ? shape[1][index] : kind === "sequence" ? shape[1] : null,
+        )).join(",") + "]";
     }
     if (value && typeof value === "object" && value._tag !== undefined) {
-        if (["JsonNull","JsonBool","JsonInt","JsonFloat","JsonString","JsonArray","JsonObject"].includes(value._tag)) {
+        if (_JSON_VALUE_TAGS.has(value._tag)) {
             return _jsonValueToString(value, "json_to_string");
         }
         if (value._tag === "None") return "null";
-        if (value._tag === "Some") return _genoValueToJsonString(value.value);
-        if (value._tag === "Ok") return _genoValueToJsonString(value.value);
-        if (value._tag === "Err") {
-            return "{\"error\":" + _genoValueToJsonString(value.error) + "}";
+        const fields = _recordFields(value, shape);
+        if (value._tag === "Some" || value._tag === "Ok") {
+            return _genoValueToJsonString(value.value, fields[0][1]);
         }
-        const entries = [];
-        entries.push(_jsonStringLiteral("_tag") + ":" + _jsonStringLiteral(value._tag));
-        for (const [k, v] of Object.entries(value)) {
-            if (k !== "_tag") entries.push(_jsonStringLiteral(k) + ":" + _genoValueToJsonString(v));
+        // Constructor and field names are ASCII identifiers: nothing to escape.
+        let result = value._tag === "Err" ? "{" : `{"_tag":"${value._tag}"`;
+        for (const [name, fieldShape] of fields) {
+            if (result.length > 1) result += ",";
+            result += `"${name}":` + _genoValueToJsonString(value[name], fieldShape);
         }
-        return "{" + entries.join(",") + "}";
+        return result + "}";
     }
     if (value instanceof _GENO_MAP) {
+        const [keyShape, valueShape] = kind === "map" ? shape.slice(1) : [null, null];
         const entries = [];
         for (const [k, v] of value.entries()) {
-            entries.push(_jsonStringLiteral(_GENO_STRING(k)) + ":" + _genoValueToJsonString(v));
+            entries.push(
+                _jsonStringLiteral(_jsonObjectKey(k, keyShape)) + ":" + _genoValueToJsonString(v, valueShape),
+            );
         }
         return "{" + entries.join(",") + "}";
     }
@@ -6348,12 +6313,12 @@ function _genoValueToJsonString(value) {
         }
         return "{" + entries.join(",") + "}";
     }
-    return _jsonStringLiteral(_GENO_STRING(value));
+    return _jsonStringLiteral(_displayShaped(value, null));
 }
 
-function json_to_string(value) {
+function json_to_string(value, shape = null) {
     _checkCollectionSize(value);
-    const result = _genoValueToJsonString(value);
+    const result = _genoValueToJsonString(value, shape);
     _checkStringResultSize("json_to_string", _stringLength(result));
     return result;
 }

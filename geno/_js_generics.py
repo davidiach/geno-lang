@@ -5,13 +5,14 @@ holding ``2`` are the same runtime value. The JS backend therefore formats a
 number by its static type, which the Python backend and the interpreter never
 need to. Inside the body of ``func show[T](x: T)`` the static type of ``x`` is
 the opaque ``T``, so a single compiled body would print ``show(2.0)`` as
-``2`` where every other backend prints ``2.0``.
+``2`` where every other backend prints ``2.0``. A tuple and a ``List`` are the
+same JavaScript array in the same way.
 
 This module plans one extra copy of a generic function for each distinct way
-its type arguments involve ``Float``, and the backend compiles each copy with
-the type parameters replaced by those arguments. Instantiations that involve
-no ``Float`` share the ordinary, erased definition, so a program that never
-passes a ``Float`` through a type parameter compiles exactly as before.
+its type arguments involve ``Float`` or a tuple, and the backend compiles each
+copy with the type parameters replaced by those arguments. Instantiations that
+involve neither share the ordinary, erased definition, so a program that never
+passes one through a type parameter compiles exactly as before.
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ from .types import (
     FloatType,
     FuncType,
     GenericInstance,
+    TupleType,
     Type,
     TypeParam,
     map_type,
@@ -43,12 +45,15 @@ from .types import (
 # (``f[T]`` calling ``f[List[T]]``) would otherwise plan copies forever.
 # Instantiations past this many per function use the erased definition.
 MAX_SPECIALIZATIONS_PER_FUNCTION = 32
+# So does an instantiation at a type of more than this many parts: calling
+# ``f[(T, T)]`` doubles the type at every step.
+MAX_TYPE_PARTS = 256
 
 _ERASED = "_"
 
 
-def float_key(type_: Type) -> str:
-    """Describe where *type_* holds a ``Float``, or ``"_"`` if nowhere.
+def representation_key(type_: Type) -> str:
+    """Describe where *type_* holds a ``Float`` or a tuple, or ``"_"`` if nowhere.
 
     Function and async types are opaque inside a generic body: it can pass
     such a value along but never call or await it, so what they return does
@@ -61,11 +66,22 @@ def float_key(type_: Type) -> str:
     parts = type_children(type_)
     if parts is None:
         return _ERASED
-    children = [float_key(child) for child in parts[0]]
-    if all(child == _ERASED for child in children):
+    children = [representation_key(child) for child in parts[0]]
+    if not isinstance(type_, TupleType) and all(child == _ERASED for child in children):
         return _ERASED
     label = type(type_).__name__ + str(getattr(type_, "name", ""))
     return f"{label}[{','.join(children)}]"
+
+
+def _is_small(type_: Type) -> bool:
+    stack = [type_]
+    for _ in range(MAX_TYPE_PARTS):
+        parts = type_children(stack.pop())
+        if parts is not None:
+            stack.extend(parts[0])
+        if not stack:
+            return True
+    return False
 
 
 def substitute_type_params(type_: Type, subst: Mapping[str, Type]) -> Type:
@@ -75,6 +91,18 @@ def substitute_type_params(type_: Type, subst: Mapping[str, Type]) -> Type:
     if isinstance(type_, TypeParam):
         return subst.get(type_.name, type_)
     return map_type(type_, lambda child: substitute_type_params(child, subst))
+
+
+def _detach_type_params(type_: Type) -> Type:
+    """Rename the type parameters left in *type_*, a copy's type argument.
+
+    They belong to the erased body that asks for the copy. Under their own
+    names the copy would take them for its parameters and replace them again.
+    """
+    if isinstance(type_, TypeParam):
+        name = type_.name if type_.name.endswith("$") else type_.name + "$"
+        return TypeParam(name, type_.bounds)
+    return map_type(type_, _detach_type_params)
 
 
 @dataclass
@@ -139,9 +167,10 @@ class SpecializationPlan:
     def _key(
         instance: GenericInstance, subst: Mapping[str, Type]
     ) -> tuple[str, ...] | None:
-        key = tuple(
-            float_key(substitute_type_params(arg, subst)) for arg in instance.type_args
-        )
+        args = [substitute_type_params(arg, subst) for arg in instance.type_args]
+        if not all(_is_small(arg) for arg in args):
+            return None
+        key = tuple(representation_key(arg) for arg in args)
         return None if all(part == _ERASED for part in key) else key
 
     def _request(
@@ -165,7 +194,7 @@ class SpecializationPlan:
         spec = Specialization(
             export_name=f"{defn.name}$g{len(specs) + 1}",
             subst={
-                param: substitute_type_params(arg, subst)
+                param: _detach_type_params(substitute_type_params(arg, subst))
                 for param, arg in zip(defn.type_params, instance.type_args)
             },
         )
@@ -212,7 +241,7 @@ def plan_specializations(
     *,
     examples: bool = False,
 ) -> SpecializationPlan:
-    """Plan every Float-dependent copy the compiled program can reach.
+    """Plan every copy the compiled program can reach.
 
     That is every copy named by non-generic code or by a generic function's
     erased body, and then by the copies those need. With *examples* (a
@@ -246,7 +275,7 @@ def plan_specializations(
         for defn in program.definitions:
             if isinstance(defn, FunctionDef):
                 # A generic function's erased body is compiled too, and it may
-                # call another generic function at concrete Float types.
+                # call another generic function at concrete types.
                 visit(defn, {}, module)
             elif isinstance(defn, ImplDef):
                 visit(defn.methods, {}, module)

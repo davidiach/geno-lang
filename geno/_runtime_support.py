@@ -5457,6 +5457,13 @@ async def _geno_extern_call_async(
         raise _geno_panic_error(str(failure)) from None
 
 
+def _geno_json_key_text(key: Any) -> str:
+    """The JSON object key for a Map key: its display text, unless a scalar."""
+    if isinstance(key, (str, bool, int, float)):
+        return _geno_scalar_text(key)
+    return _geno_format(key)
+
+
 def _geno_value_to_python(value):
     """Convert any Geno value to a Python object for JSON serialization."""
     # JsonValue constructors
@@ -5496,7 +5503,7 @@ def _geno_value_to_python(value):
     # Dict (Map)
     if isinstance(value, dict):
         return {
-            _geno_scalar_text(k): _geno_value_to_python(v) for k, v in value.items()
+            _geno_json_key_text(k): _geno_value_to_python(v) for k, v in value.items()
         }
     # List/tuple
     if isinstance(value, (list, tuple)):

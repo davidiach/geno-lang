@@ -467,8 +467,6 @@ _JS_EMITTED_LOCAL_HELPER_NAMES = frozenset(
         "_genoContractViolation",
         "_compareGenoValues",
         "_compareOrderedValues",
-        "_jsonFloatToString",
-        "_jsonStringLiteral",
         "_mapSet",
         "_safe_bitnot",
         "_safe_neg",
@@ -730,8 +728,8 @@ class JSCompiler(BaseCompiler):
         # (`let x = 1` then `let x = 2`) used to emit, making the program a
         # SyntaxError that would not run at all.
         self._js_block_scopes: list[_JSBlockScope] = []
-        # Float-dependent copies of generic functions (see _js_generics), the
-        # module being compiled, and while compiling a copy, the types that
+        # Copies of generic functions (see _js_generics), the module
+        # being compiled, and while compiling a copy, the types that
         # replace its type parameters and the name it is emitted under.
         self._spec_plan = SpecializationPlan()
         self._current_module: str | None = None
@@ -2104,8 +2102,8 @@ class JSCompiler(BaseCompiler):
             if trace is None:
                 self._compile_function_def_untraced(defn, None)
                 if self._function_name_override is None:
-                    # A Float-dependent copy of a generic function is the same
-                    # source function: its examples are registered once.
+                    # A copy of a generic function is the same source
+                    # function: its examples are registered once.
                     self._register_examples(defn, self._mangle_name(defn.name))
                 return
             index = trace.function(
@@ -2778,7 +2776,7 @@ class JSCompiler(BaseCompiler):
         return f"_genoContractViolation({', '.join(parts)})"
 
     def _compile_specializations(self, defn: FunctionDef) -> None:
-        """Emit each planned Float-dependent copy of a generic function."""
+        """Emit each planned copy of a generic function."""
         if not defn.type_params:
             return
         for spec in self._spec_plan.specializations(self._current_module, defn.name):
@@ -3296,7 +3294,9 @@ class JSCompiler(BaseCompiler):
         variant_active_user_types = active_user_types
         if isinstance(resolved_type, UserType):
             shared_fmt = self._shared_formatters
-            if mode == "stringify" and shared_fmt is not None:
+            if shared_fmt is not None:
+                # One function serves both modes: they differ only at the top
+                # level of a value whose type is not a user type.
                 shared_key = (self._current_module, resolved_type)
                 existing_fmt = shared_fmt.get(shared_key)
                 if existing_fmt is not None:
@@ -3312,7 +3312,7 @@ class JSCompiler(BaseCompiler):
                     body = self._compile_variant_formatted_value(
                         v_var,
                         variants,
-                        mode=mode,
+                        mode="stringify",
                         active_user_types=active_user_types | {resolved_type},
                         seen_ref=ns_var,
                         fallback_seen_ref=s_var,
@@ -3366,308 +3366,37 @@ class JSCompiler(BaseCompiler):
         )
         return f"(({temp}) => {formatted})({value})"
 
-    def _compile_json_object_key_value(
-        self, value_ref: str, resolved_type: Type | None
-    ) -> str | None:
-        resolved_type = self._static_type(resolved_type)
-        if resolved_type is None or isinstance(
-            resolved_type, (AnyType, TypeVar, TypeParam)
+    def _compile_formatter_value(self, expr: Identifier) -> str | None:
+        """`to_string`, `print` or `json_to_string` used as a function value.
+
+        Such a function formats by the static type of its argument, so the
+        value is a wrapper for the parameter type its context expects.
+        ``None`` when the runtime function needs no such help.
+        """
+        name = expr._resolved_builtin_name
+        type_ = self._static_type(expr._expected_runtime_type)
+        if name not in ("to_string", "print", "json_to_string") or not isinstance(
+            type_, FuncType
         ):
             return None
-
-        if isinstance(resolved_type, AsyncType):
-            return self._compile_json_object_key_value(
-                value_ref, resolved_type.result_type
-            )
-
-        if isinstance(resolved_type, UnitType):
-            return self._js_string_literal("None")
-
-        if isinstance(resolved_type, BoolType):
-            return f"({value_ref} ? 'True' : 'False')"
-
-        if isinstance(resolved_type, StringType):
-            return value_ref
-
-        if isinstance(resolved_type, BytesType):
-            return f"_formatBytes({value_ref})"
-
-        if isinstance(resolved_type, IntType):
-            return f"_GENO_STRING({value_ref})"
-
-        if isinstance(resolved_type, FloatType):
-            return f"_formatFloat({value_ref})"
-
-        return None
-
-    def _compile_json_display_sequence_string_value(
-        self,
-        values_ref: str,
-        element_type: Type,
-        *,
-        prefix: str,
-        suffix: str,
-    ) -> str:
-        item_var = self._fresh_temp()
-        item_display = self._compile_formatted_value(
-            item_var,
-            element_type,
-            mode="stringify",
-            top_level=False,
-        )
-        display = (
-            f"{self._js_string_literal(prefix)} + "
-            f"{values_ref}.map(({item_var}) => {item_display}).join("
-            f"{self._js_string_literal(', ')}) + "
-            f"{self._js_string_literal(suffix)}"
-        )
-        return f"_jsonStringLiteral({display})"
-
-    def _compile_json_display_mutable_map_string_value(
-        self,
-        value_ref: str,
-        resolved_type: MutableMapType,
-    ) -> str:
-        key_var = self._fresh_temp()
-        value_var = self._fresh_temp()
-        key_display = self._compile_formatted_value(
-            key_var,
-            resolved_type.key_type,
-            mode="stringify",
-            top_level=False,
-        )
-        value_display = self._compile_formatted_value(
-            value_var,
-            resolved_type.value_type,
-            mode="stringify",
-            top_level=False,
-        )
-        entry_display = (
-            f"{key_display} + {self._js_string_literal(': ')} + {value_display}"
-        )
-        display = (
-            f"{self._js_string_literal('MutableMap({')} + "
-            f"[...{value_ref}._data.entries()].map(([{key_var}, {value_var}]) => "
-            f"{entry_display}).join({self._js_string_literal(', ')}) + "
-            f"{self._js_string_literal('})')}"
-        )
-        return f"_jsonStringLiteral({display})"
-
-    def _compile_json_variant_value(
-        self,
-        value_ref: str,
-        variants: dict[str, list[tuple[str, Type | None]]],
-        active_user_types: frozenset[str],
-    ) -> str | None:
-        cases: list[str] = []
-        for variant_name, fields in variants.items():
-            parts = [
-                self._js_string_literal(
-                    f"{_json.dumps('_tag')}:{_json.dumps(variant_name)}"
-                )
-            ]
-            for field_name, field_type in fields:
-                field_json = self._compile_json_string_value(
-                    f"{value_ref}.{field_name}",
-                    field_type,
-                    active_user_types,
-                )
-                if field_json is None:
-                    return None
-                parts.append(
-                    f"{self._js_string_literal(',' + _json.dumps(field_name) + ':')} "
-                    f"+ {field_json}"
-                )
-            rendered = (
-                f"{self._js_string_literal('{')} + "
-                + " + ".join(parts)
-                + f" + {self._js_string_literal('}')}"
-            )
-            cases.append(
-                f"case {self._js_string_literal(variant_name)}: return {rendered};"
-            )
-
-        return (
-            "(() => { "
-            f"switch ({value_ref}._tag) {{ "
-            + " ".join(cases)
-            + f" default: return json_to_string({value_ref}); "
-            + "} })()"
-        )
-
-    def _compile_json_string_value(
-        self,
-        value_ref: str,
-        resolved_type: Type | None,
-        active_user_types: frozenset[str] = frozenset(),
-    ) -> str | None:
-        resolved_type = self._static_type(resolved_type)
-        if resolved_type is None or isinstance(
-            resolved_type, (AnyType, TypeVar, TypeParam)
-        ):
+        param_type = type_.param_types[0]
+        shape = self._compile_fstring_shape(param_type)
+        if shape == "null":
             return None
-
-        if isinstance(resolved_type, AsyncType):
-            return self._compile_json_string_value(
-                value_ref, resolved_type.result_type, active_user_types
-            )
-
-        if isinstance(resolved_type, UnitType):
-            return self._js_string_literal("null")
-
-        if isinstance(resolved_type, BoolType):
-            return f'({value_ref} ? "true" : "false")'
-
-        if isinstance(resolved_type, StringType):
-            return f"_jsonStringLiteral({value_ref})"
-
-        if isinstance(resolved_type, BytesType):
-            return f"_jsonStringLiteral(_formatBytes({value_ref}))"
-
-        if isinstance(resolved_type, IntType):
-            return f"_GENO_STRING({value_ref})"
-
-        if isinstance(resolved_type, FloatType):
-            return (
-                f"_jsonFloatToString({value_ref}, "
-                f"{self._js_string_literal('json_to_string: Float must be finite')})"
-            )
-
-        if isinstance(resolved_type, ArrayType):
-            return self._compile_json_display_sequence_string_value(
-                f"{value_ref}._elements",
-                resolved_type.element_type,
-                prefix="Array([",
-                suffix="])",
-            )
-
-        if isinstance(resolved_type, VecType):
-            return self._compile_json_display_sequence_string_value(
-                f"{value_ref}._elements",
-                resolved_type.element_type,
-                prefix="Vec([",
-                suffix="])",
-            )
-
-        if isinstance(resolved_type, SetType):
-            return self._compile_json_display_sequence_string_value(
-                f"[...{value_ref}._data.values()].sort(_compareGenoValues)",
-                resolved_type.element_type,
-                prefix="Set({",
-                suffix="})",
-            )
-
-        if isinstance(resolved_type, MutableMapType):
-            return self._compile_json_display_mutable_map_string_value(
-                value_ref, resolved_type
-            )
-
-        if isinstance(resolved_type, ListType):
-            item_var = self._fresh_temp()
-            item_json = self._compile_json_string_value(
-                item_var, resolved_type.element_type, active_user_types
-            )
-            if item_json is None:
-                return None
-            return (
-                f"{self._js_string_literal('[')} + "
-                f"{value_ref}.map(({item_var}) => {item_json}).join("
-                f"{self._js_string_literal(',')}) + "
-                f"{self._js_string_literal(']')}"
-            )
-
-        if isinstance(resolved_type, TupleType):
-            if not resolved_type.element_types:
-                return self._js_string_literal("null")
-            elements = [
-                self._compile_json_string_value(
-                    f"{value_ref}[{index}]", element_type, active_user_types
-                )
-                for index, element_type in enumerate(resolved_type.element_types)
-            ]
-            if any(element is None for element in elements):
-                return None
-            return (
-                f"{self._js_string_literal('[')} + "
-                + f" + {self._js_string_literal(',')} + ".join(
-                    element for element in elements if element is not None
-                )
-                + f" + {self._js_string_literal(']')}"
-            )
-
-        if isinstance(resolved_type, MapType):
-            key_var = self._fresh_temp()
-            value_var = self._fresh_temp()
-            key_string = self._compile_json_object_key_value(
-                key_var, resolved_type.key_type
-            )
-            value_json = self._compile_json_string_value(
-                value_var, resolved_type.value_type, active_user_types
-            )
-            if key_string is None or value_json is None:
-                return None
-            return (
-                f"{self._js_string_literal('{')} + "
-                f"[...{value_ref}.entries()].map(([{key_var}, {value_var}]) => "
-                f"_jsonStringLiteral({key_string}) + {self._js_string_literal(':')} + "
-                f"{value_json}).join({self._js_string_literal(',')}) + "
-                f"{self._js_string_literal('}')}"
-            )
-
-        if isinstance(resolved_type, OptionType):
-            some_json = self._compile_json_string_value(
-                f"{value_ref}.value", resolved_type.value_type, active_user_types
-            )
-            if some_json is None:
-                return None
-            return f"({value_ref}._tag === 'Some' ? {some_json} : 'null')"
-
-        if isinstance(resolved_type, ResultType):
-            ok_json = self._compile_json_string_value(
-                f"{value_ref}.value", resolved_type.ok_type, active_user_types
-            )
-            err_json = self._compile_json_string_value(
-                f"{value_ref}.error", resolved_type.err_type, active_user_types
-            )
-            if ok_json is None or err_json is None:
-                return None
-            error_prefix = self._js_string_literal('{"error":')
-            object_suffix = self._js_string_literal("}")
-            return (
-                f"({value_ref}._tag === 'Ok' ? {ok_json} : "
-                f"{error_prefix} + {err_json} + {object_suffix})"
-            )
-
-        if isinstance(resolved_type, UserType) and resolved_type.name == "JsonValue":
-            return f"json_to_string({value_ref})"
-
-        if isinstance(resolved_type, UserType):
-            if resolved_type.name in active_user_types:
-                return None
-            variants = self._variant_field_types(resolved_type)
-            if variants is None:
-                return None
-            return self._compile_json_variant_value(
-                value_ref, variants, active_user_types | frozenset({resolved_type.name})
-            )
-
-        return None
-
-    def _compile_json_string_expr(self, expr: Expression) -> str | None:
-        resolved_type = getattr(expr, "_resolved_type", None)
-        if not isinstance(resolved_type, Type):
-            return None
-        value = self._compile_expr(expr)
-        temp = self._fresh_temp()
-        result = self._fresh_temp()
-        json_string = self._compile_json_string_value(temp, resolved_type)
-        if json_string is None:
-            return None
-        return (
-            f"(({temp}) => (_checkCollectionSize({temp}), "
-            f"(({result}) => _checkCollectionSize({result}))"
-            f"({json_string})))({value})"
+        value = self._fresh_temp()
+        if name == "json_to_string":
+            func = self._global_reference(name)
+            return f"(({value}) => {func}({value}, {shape}))"
+        formatted = self._compile_formatted_value(
+            value,
+            param_type,
+            mode="display" if name == "print" else "stringify",
+            top_level=True,
         )
+        func = (
+            self._global_reference(name) if name == "print" else "_checkCollectionSize"
+        )
+        return f"(({value}) => {func}({formatted}))"
 
     def _compile_module_constants(self, program: Program) -> None:
         """Emit module-level constants ahead of every other definition."""
@@ -4078,6 +3807,9 @@ class JSCompiler(BaseCompiler):
                 raise JSCompileError(
                     "First-class divide requires a concrete Int or Float function type"
                 )
+            formatter = self._compile_formatter_value(expr)
+            if formatter is not None:
+                return formatter
             specialized = self._specialized_name(expr)
             if specialized is not None:
                 return self._compiled_identifier_name(specialized)
@@ -4418,9 +4150,11 @@ class JSCompiler(BaseCompiler):
             return f"_checkCollectionSize({formatted})"
 
         if builtin_name == "json_to_string" and len(call_args) == 1:
-            json_fast_path = self._compile_json_string_expr(call_args[0].value)
-            if json_fast_path is not None:
-                return json_fast_path
+            value_expr = call_args[0].value
+            shape = self._compile_fstring_shape(value_expr._resolved_type)
+            if shape != "null":
+                func = self._global_reference("json_to_string")
+                return f"{func}({self._compile_expr(value_expr)}, {shape})"
 
         if builtin_name == "print" and len(call_args) == 1:
             formatted = self._compile_formatted_expr(call_args[0].value, mode="display")
