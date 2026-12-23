@@ -61,9 +61,10 @@ project that defines `main`, or the `init`, `update` and `render` of a browser
 app, or `Main` when several do and it is one of them. Every command uses the
 same rule. A `main` with parameters is an ordinary function in a module that
 another one of the project imports. So is any `main` when the importing module
-has exports: the project is then a library. Selecting another function such as `cli_main` is tracked in
-[#80](https://github.com/davidiach/geno-lang/issues/80). A returned `String` is
-displayed and exits 0. A returned `Int` sets the exit status modulo 256.
+has exports: the project is then a library. Selecting another function such as
+`cli_main` is tracked in [#80](https://github.com/davidiach/geno-lang/issues/80).
+A returned `String` is displayed and exits 0. A returned `Int` sets the exit
+status modulo 256.
 
 If you add `cli_args()`, use `geno run Main.geno --cap env -- input.csv`.
 This grants exactly `env` inside the process sandbox. Include `print` in

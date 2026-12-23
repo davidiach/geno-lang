@@ -16,7 +16,7 @@ from geno.js_compiler import JSCompiler
 from geno.lexer import Lexer
 from geno.lsp_server import _load_project_module_index, create_server
 from geno.parser import Parser
-from geno.project_graph import ProjectGraphError
+from geno.project_graph import ProjectGraphError, explain_unknown_module
 from geno.project_resolution import (
     ProjectResolutionError,
     resolve_file_context,
@@ -2599,6 +2599,28 @@ def test_unknown_module_of_a_project_says_why(tmp_path, manifest, file_name, rea
         assert error in bundled.stderr
         assert check_path(str(tmp_path)).diagnostics[0].message in error
         assert run_path(str(tmp_path)).diagnostics[0].message in error
+
+
+@pytest.mark.parametrize(
+    ("manifest", "lists_others"),
+    [
+        (None, False),
+        ('entrypoint = "Main"\n', False),
+        ('files = ["Main", "Lib"]\n', False),
+        ('files = ["Main"]\n', True),
+    ],
+)
+def test_the_files_advice_needs_a_list_that_lacks_the_module(
+    tmp_path, manifest, lists_others
+):
+    if manifest is not None:
+        (tmp_path / "geno.toml").write_text(manifest, encoding="utf-8")
+    for name in ("Main", "Lib"):
+        (tmp_path / f"{name}.geno").write_text("", encoding="utf-8")
+    message = "Unknown module: 'Lib'"
+    explained = explain_unknown_module(message, str(tmp_path / "Main.geno"))
+    advice = ". `files` in geno.toml does not list Lib.geno" if lists_others else ""
+    assert explained == message + advice
 
 
 def test_unknown_module_without_a_file_has_no_reason(tmp_path):

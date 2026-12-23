@@ -145,6 +145,17 @@ def describe_module(graph_key: str) -> str:
     return f"module '{module}'" + (f" of package '{package}'" if package else "")
 
 
+def _listed_files(source_file: Path) -> list[Path]:
+    """The ``files`` of the geno.toml of *source_file*'s project, if it has any."""
+    from .manifest import parse_manifest
+
+    root = _find_project_root(source_file)
+    if root is None:
+        return []
+    files = parse_manifest(root / "geno.toml").files
+    return [_file_entry_to_path(root, name).resolve() for name in files]
+
+
 def explain_unknown_module(message: str, importer: str) -> str:
     """Add to an "Unknown module" *message* why a project lacks the module.
 
@@ -161,7 +172,10 @@ def explain_unknown_module(message: str, importer: str) -> str:
         if path.name.lower() == wanted.lower()
     ]
     if wanted in siblings:
-        return f"{message}. `files` in geno.toml does not list {wanted}"
+        listed = _listed_files(Path(importer))
+        if listed and Path(importer).with_name(wanted).resolve() not in listed:
+            return f"{message}. `files` in geno.toml does not list {wanted}"
+        return message
     if siblings:
         return f"{message}. The file {siblings[0]} must be named {wanted}"
     return message
