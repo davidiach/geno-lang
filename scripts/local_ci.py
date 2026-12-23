@@ -195,6 +195,7 @@ SUBSYSTEMS: tuple[Subsystem, ...] = (
             "geno/_serve.py",
             "geno/execution_limits.py",
             "geno/_darwin_resource.py",
+            "geno/_parent_death.py",
             "geno/monitoring.py",
             "geno/tests/security_corpus/*",
             "scripts/security_bounty.py",
