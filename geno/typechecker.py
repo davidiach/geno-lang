@@ -1553,6 +1553,7 @@ class TypeChecker(ExhaustivenessMixin):
         self._access_checked: FieldAccess | None = None
         # The pipeline stage being checked: `xs.name` there is already called.
         self._stage_checked: Expression | None = None
+        self._stage_receiver: Type = _ANY_TYPE  # its first argument, if piped
 
         # Trait support
         self.trait_defs: dict[str, TraitDef] = {}
@@ -7681,8 +7682,10 @@ class TypeChecker(ExhaustivenessMixin):
                 if env.lookup("self") is not None:
                     fixes = (replace_fix(expr.location, "this", "self"),)
             else:
-                hint, fixes = _rename_fixes(
-                    expr.name, self._env_names(env), expr.location
+                hint, fixes = (
+                    self._stage_name_hint(expr, env)
+                    if expr is self._stage_checked
+                    else _rename_fixes(expr.name, self._env_names(env), expr.location)
                 )
                 message = f"Undefined variable: {expr.name}{'.' if hint else ''}{hint}"
                 member = self._member_read_from(expr)
@@ -7725,6 +7728,34 @@ class TypeChecker(ExhaustivenessMixin):
             expr._generic_target = target
             self._generic_value_refs.append(expr)
         return type_
+
+    def _stage_name_hint(
+        self, stage: Identifier, env: TypeEnv
+    ) -> tuple[str, tuple[Fix, ...]]:
+        """The hint for an undefined name used as a pipeline stage, and its fix.
+
+        As for a method, what another language calls by the name counts only if
+        the first argument has it: `get` is `unwrap` for an Option, not a Map.
+        """
+        name, receiver = stage.name, self._stage_receiver
+        if not isinstance(receiver, AnyType):
+            method = self._method_target(name, receiver)
+            if method is not None:
+                hint = (
+                    f" It is a method of {receiver}: write value.{name}(...), "
+                    f"or name its function here: {method}"
+                )
+                return hint, ()
+            for target in _FOREIGN_NAMES.get(name, ()):
+                function = self._method_target(target, receiver)
+                if function is not None:
+                    if env.binding_scope(target) is self.global_env:
+                        function = target
+                    fix = replace_fix(stage.location, name, function)
+                    return f" Did you mean '{function}'?", (fix,)
+        if name in _FOREIGN_NAMES:
+            return "", ()
+        return _rename_fixes(name, self._env_names(env), stage.location)
 
     def _record_captured_binding(
         self, name: str, env: TypeEnv, *, require_mutable: bool = False
@@ -9923,6 +9954,10 @@ class TypeChecker(ExhaustivenessMixin):
         # receives one; a later stage receives what the stage before returns.
         piped_value = expr.initial if index == 0 else None
         self._stage_checked = stage.function
+        placeholders = [isinstance(arg, PlaceholderExpr) for arg in stage.arguments]
+        self._stage_receiver = (
+            current_type if not any(placeholders) or placeholders[0] else _ANY_TYPE
+        )
         if stage.argument_names is None:
             stage._call = None
             stage._trait_method_type = self._resolve_trait_stage(

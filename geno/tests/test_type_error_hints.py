@@ -509,3 +509,37 @@ def test_a_constructor_used_as_a_function_is_not_called_unknown(
     assert message in error.message
     # It is the right name: a similar one is not what the program means.
     assert not error.fixes
+
+
+@pytest.mark.parametrize(
+    ("stage", "message", "fixed"),
+    [
+        (
+            'ages |> get("ann")',
+            "Undefined variable: get. It is a method of Map[String, Int]: "
+            "write value.get(...), or name its function here: map_get",
+            None,
+        ),
+        ("[1, 2] |> get(0)", "or name its function here: list_get", None),
+        ("5 |> get", "Undefined variable: get", None),
+        ("0 |> get([1, 2], _)", "Undefined variable: get", None),
+        ("Some(1) |> get", "Did you mean 'unwrap'?", "Some(1) |> unwrap"),
+        ("[1, 2] |> len", "Did you mean 'length'?", "[1, 2] |> length"),
+        (
+            'ages |> has("ann")',
+            "Did you mean 'map_contains_key'?",
+            'ages |> map_contains_key("ann")',
+        ),
+        ("[1, 2] |> lenght", "Did you mean 'length'?", "[1, 2] |> length"),
+    ],
+)
+def test_an_unknown_pipeline_stage_is_renamed_to_what_the_value_has(
+    stage: str, message: str, fixed: str | None
+) -> None:
+    line = 'let ages = {"ann": 31}\n    print(ages)\n    print(%s)'
+    source = _source(line % stage)
+    (error,) = geno.check(source).diagnostics
+    assert error.message.endswith(message)
+    result = geno.fix(source)
+    assert result.source == (source if fixed is None else _source(line % fixed))
+    assert geno.check(result.source).ok is (fixed is not None)
