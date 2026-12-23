@@ -432,7 +432,7 @@ class DependencyGraph:
 
     @cached_property
     def entry_module(self) -> str | None:
-        """The module that every command runs, bundles or compiles.
+        """The module that a project selects to run, bundle or compile.
 
         The manifest's ``entrypoint``; else the only module of the project
         itself that defines ``main`` or, if it may target the browser, an app;
@@ -466,6 +466,21 @@ class DependencyGraph:
         if len(candidates) == 1 and candidates[0] not in library_parts:
             return candidates[0]
         return "Main" if "Main" in (candidates or own_modules) else None
+
+    @cached_property
+    def start_module(self) -> str:
+        """The module that commands run or compile, also when none is selected.
+
+        It is ``entry_module``; else the last one of the project itself in
+        dependency order. A package's ``main`` is never the entrypoint."""
+        if self.entry_module is not None:
+            return self.entry_module
+        own_modules = [
+            name
+            for name in self.sorted_modules
+            if name in self.file_map and _is_application_file(self.file_map[name])
+        ]
+        return (own_modules or self.sorted_modules)[-1]
 
     @classmethod
     def resolve(

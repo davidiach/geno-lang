@@ -2281,6 +2281,24 @@ class TestPrivateModuleNames:
         assert "GenoDep" not in declarations
 
 
+def _outputs_of_every_run(root: Path) -> set[str]:
+    """What the project in the directory *root* prints, over the ways to run it."""
+    graph = resolve_project_context(root).dependency_graph
+    TypeChecker().check_project_graph(graph)
+    return {
+        run_path(str(root), RunConfig(capabilities={"print"})).output,
+        *(_run_cli("run", *flags, str(root)).stdout for flags in ([], ["--unsafe"])),
+        run_python_code(
+            Compiler().compile_project(graph),
+            python_executable=sys.executable,
+            args=["--cap", "print"],
+        ).stdout,
+        run_node_code(
+            JSCompiler().compile_project(graph), args=["--cap", "print"]
+        ).stdout,
+    }
+
+
 @pytest.mark.parametrize(
     ("mains", "entry"),
     [
@@ -2306,23 +2324,7 @@ def test_every_command_agrees_on_the_entry_module(tmp_path, capsys, mains, entry
             source.format(name if source is main else name.lower()), encoding="utf-8"
         )
 
-    graph = resolve_project_context(tmp_path).dependency_graph
-    TypeChecker().check_project_graph(graph)
-    outputs = {
-        run_path(str(tmp_path), RunConfig(capabilities={"print"})).output,
-        *(
-            _run_cli("run", *flags, str(tmp_path)).stdout
-            for flags in ([], ["--unsafe"])
-        ),
-        run_python_code(
-            Compiler().compile_project(graph),
-            python_executable=sys.executable,
-            args=["--cap", "print"],
-        ).stdout,
-        run_node_code(
-            JSCompiler().compile_project(graph), args=["--cap", "print"]
-        ).stdout,
-    }
+    outputs = _outputs_of_every_run(tmp_path)
     if entry is not None:
         assert outputs == {f"{entry}\n"}
         bundle_project(str(tmp_path / "geno.toml"))
@@ -2472,6 +2474,26 @@ COUNTER = (
     "export func update(x: Int) -> Int\n    example 0 -> 1\n    return x + 1\nend func\n"
     "export func render(x: Int) -> Unit\n    print(x)\nend func\n"
 )
+
+
+@pytest.mark.parametrize(
+    ("apps", "output"), [((), ""), (("App", "Bee"), "Bee\n")], ids=["library", "apps"]
+)
+def test_a_package_is_never_the_program(tmp_path, apps, output):
+    """Without `entrypoint` the last module of the project itself runs."""
+    program = 'func main() -> Unit\n    print("{0}")\nend func\n'
+    _write_package_project(
+        tmp_path,
+        {"zoo": {"Zoo.geno": program.format("Zoo")}},
+        Area=APP_MATH,
+        **{name: program.format(name) for name in apps},
+    )
+    manifest = tmp_path / "geno.toml"
+    manifest.write_text(
+        manifest.read_text(encoding="utf-8").replace('entrypoint = "Main"\n', ""),
+        encoding="utf-8",
+    )
+    assert _outputs_of_every_run(tmp_path) == {output}
 
 
 @pytest.mark.parametrize("target", ["python-cli", "node-cli"])

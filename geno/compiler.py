@@ -1263,7 +1263,7 @@ class Compiler(BaseCompiler, ASTVisitor):
         # Write runtime prelude once
         self.output.write(RUNTIME_PRELUDE)
 
-        entrypoint = dep_graph.entry_module or dep_graph.sorted_modules[-1]
+        entrypoint = dep_graph.start_module
         entry_main = next(
             (
                 defn

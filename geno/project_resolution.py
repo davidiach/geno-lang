@@ -1214,9 +1214,7 @@ def _resolve_project_context_unlocked(
     elif not project.entrypoint and not dependency_graph.sorted_modules:
         raise ProjectResolutionError("No modules found in project")
     else:
-        entrypoint = (
-            dependency_graph.entry_module or dependency_graph.sorted_modules[-1]
-        )
+        entrypoint = dependency_graph.start_module
     project, dependency_graph, entrypoint = _maybe_expand_single_file_project(
         requested_path,
         project,

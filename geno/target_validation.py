@@ -180,10 +180,9 @@ def validate_default_run_lowering(dependency_graph: DependencyGraph) -> None:
     """
     from .target_profile import TargetProfile
 
-    entrypoint = dependency_graph.entry_module or (
-        dependency_graph.sorted_modules[-1] if dependency_graph.sorted_modules else None
-    )
-    if entrypoint is None or not _has_entrypoint(dependency_graph.parsed[entrypoint]):
+    if not dependency_graph.sorted_modules or not _has_entrypoint(
+        dependency_graph.parsed[dependency_graph.start_module]
+    ):
         return
     validate_project_for_target(
         dependency_graph, TargetProfile.load(DEFAULT_RUN_TARGET)
