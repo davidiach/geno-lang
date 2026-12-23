@@ -1282,8 +1282,9 @@ function _safe_power(a, b) {
         if (a === 0) _divZero();
         return _checkPowerNumberResult(a ** b);
     }
-    if (typeof b === 'number' && b > _MAX_INTEGER_BITS) throw new Error("Exponent too large (" + b + " bits)");
     if (_GENO_NUMBER.isInteger(a) && _GENO_NUMBER.isInteger(b)) {
+        // Only -1, 0 and 1 have small powers of every exponent.
+        if (_GENO_MATH.abs(a) > 1 && b > _MAX_INTEGER_BITS) throw new Error("Exponent too large (" + b + " bits)");
         const result = _toSafeJsBigInt(a, "Exponentiation operand")
             ** _toSafeJsBigInt(b, "Exponentiation operand");
         return _fromSafeJsBigInt(result, "Exponentiation result");

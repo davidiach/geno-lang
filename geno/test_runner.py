@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, List, Mapping
 
+from ._serve import install_clock_callbacks
 from .ast_nodes import ExampleClause, FunctionDef, TestBlock
 from .diagnostics import GenoStack, format_labeled_error, location_to_dict
 from .execution_limits import (
@@ -943,6 +944,7 @@ def run_project_test_suite(
         # still resolve through their own lexical environments. Carry counters
         # forward so isolation does not grant each module a fresh suite budget.
         interp = Interpreter(check_examples=False, sandbox_config=sandbox_config)
+        install_clock_callbacks(interp)
         interp.steps = suite_steps
         interp._output_length = suite_output_length
         try:
@@ -1142,6 +1144,7 @@ def _test_file(
         if total_examples > 0 or len(test_blocks) > 0:
             # Load into interpreter (don't auto-verify — we verify per-function)
             interp = Interpreter(check_examples=False, sandbox_config=sandbox_config)
+            install_clock_callbacks(interp)
             # Match project-mode tests: register definitions without running main().
             interp.run(program, modules=parsed_modules, execute_main=False)
 

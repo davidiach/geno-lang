@@ -122,7 +122,7 @@ def _check_result_string_size(
     try:
         _check_collection_size("String", size, limit)
     except RuntimeLimitError as exc:
-        raise RuntimeLimitError(f"{func_name}: {exc}", limit=exc.limit) from exc
+        raise RuntimeLimitError(f"{func_name}: {exc.message}", limit=exc.limit) from exc
 
 
 def _require_safe_js_int(value: int, context: str) -> int:

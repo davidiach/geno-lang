@@ -6,16 +6,17 @@ Runtime interpreter for Geno programs.
 Executes AST nodes and manages program state.
 """
 
+import builtins as _python
 import logging
 import math
 import sys
 import threading
 import time
-from collections.abc import Callable, Collection, Generator, Sequence
+from collections.abc import Callable, Collection, Generator, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
-from types import MappingProxyType
+from types import MappingProxyType, MethodType
 from typing import Any, TypeVar, cast
 
 from . import builtins as _builtins
@@ -117,6 +118,7 @@ from .runtime_report import (
 )
 from .sandbox import (
     RecursionLimitError,
+    ResourceLimitExceeded,
     SandboxConfig,
     SandboxError,
     StepLimitExceeded,
@@ -293,8 +295,8 @@ _COLLECTION_LIMITED_BUILTINS = frozenset(
 # builtin-call catch-all is an internal toolchain defect, not user error, so
 # it is logged with its traceback before being surfaced. Base classes only —
 # subclasses (KeyError/IndexError ⊂ LookupError, ZeroDivisionError ⊂
-# ArithmeticError) are covered transitively; RuntimeError subclasses such as
-# NotImplementedError are handled by the earlier RuntimeError re-raise.
+# ArithmeticError) are covered transitively. Python's own RuntimeError has its
+# own arm there, because of its subclass RecursionError.
 _EXPECTED_BUILTIN_ERRORS = (
     ValueError,
     TypeError,
@@ -303,6 +305,12 @@ _EXPECTED_BUILTIN_ERRORS = (
     LookupError,
     OSError,
 )
+
+
+# How many ``sort`` calls may run inside one another's comparators. Each holds
+# about 6 KiB of C stack in ``sorted``, which Python's recursion limits do not
+# account for: unbounded nesting would overflow the stack and kill the process.
+_MAX_NESTED_COMPARATOR_SORTS = 500
 
 
 class _ModuleNamespace:
@@ -637,6 +645,7 @@ class Interpreter:
             or self.MAX_RECURSION_DEPTH
         )
         self.call_depth = 0
+        self._comparator_sorts = 0
         # One (display name, call site) entry per active Geno call; the name is
         # None for a lambda, which reports do not show as a frame (0018).
         self._call_stack: list[tuple[str | None, SourceLocation | None]] = []
@@ -657,6 +666,9 @@ class Interpreter:
 
         # Output capture for sandboxed execution
         self.output_buffer: list[str] = []
+        # Called with each piece of program output as it is printed. Example
+        # output never reaches it.
+        self.output_sink: Callable[[str], None] | None = None
         self._output_length = 0
         # Output the last example check printed before it was discarded. The
         # isolated `geno run` lane charges it to `main` (one budget per run).
@@ -1670,23 +1682,30 @@ class Interpreter:
         def comparator(a, b):
             return self._call_function(cmp, [a, b])
 
-        return sorted(lst, key=functools.cmp_to_key(comparator))
+        if self._comparator_sorts >= _MAX_NESTED_COMPARATOR_SORTS:
+            raise RecursionLimitError(
+                f"Maximum depth of nested sorts exceeded "
+                f"({_MAX_NESTED_COMPARATOR_SORTS}). Check for infinite recursion."
+            )
+        self._comparator_sorts += 1
+        try:
+            return sorted(lst, key=functools.cmp_to_key(comparator))
+        finally:
+            self._comparator_sorts -= 1
 
     def _builtin_sort_by(self, lst: Any, key_fn: Any) -> list:
         if not isinstance(lst, list):
             raise RuntimeError(f"sort_by expects list, got {type(lst).__name__}")
-        return sorted(
-            lst,
-            key=lambda x: _builtins._geno_sort_key(self._call_function(key_fn, [x])),
-        )
+        # Keys first: a callback inside sorted() recurses through its C frame.
+        keys = [_builtins._geno_sort_key(self._call_function(key_fn, [x])) for x in lst]
+        return [lst[i] for i in sorted(range(len(lst)), key=keys.__getitem__)]
 
     def _builtin_print(self, value: Any) -> None:
-        """Print a value, capturing to output buffer only.
+        """Print a value to the output buffer, and to ``output_sink`` if set.
 
-        Output is NOT written to host stdout — callers that want visible
-        output (e.g. the REPL) should read ``get_output()`` and print it
-        themselves.  This avoids duplicate output in ``--unsafe`` mode and
-        keeps ``--json`` output clean.
+        Output is NOT written to host stdout: a caller that wants visible
+        output reads ``get_output()`` afterwards (the REPL, ``--json``) or
+        sets ``output_sink`` to get it as it is printed (``--unsafe``).
         """
         output = self.format_display_value(value) + "\n"
         _builtins.require_utf8_text("print", output)
@@ -1700,6 +1719,8 @@ class Interpreter:
             )
 
         self.output_buffer.append(output)
+        if self.output_sink is not None:
+            self.output_sink(output)
         return None
 
     def _format_value(self, value: Any) -> str:
@@ -1749,9 +1770,12 @@ class Interpreter:
             SandboxTimeout: If execution exceeds timeout
             RuntimeError: For runtime errors
         """
-        return self.run_with_recursion_room(
-            lambda: self._run_program(program, modules, execute_main)
-        )
+        try:
+            return self.run_with_recursion_room(
+                lambda: self._run_program(program, modules, execute_main)
+            )
+        except MemoryError:
+            raise self._memory_limit_error() from None
 
     def run_with_recursion_room(self, body: Callable[[], _T]) -> _T:
         """Run ``body`` with the Python stack this interpreter's depth needs.
@@ -1853,9 +1877,11 @@ class Interpreter:
             # adversarial example clauses could do up to max_steps work
             # in verification *and* another max_steps in `main`.
             if self.check_examples:
+                output_sink, self.output_sink = self.output_sink, None
                 try:
                     self._verify_examples()
                 finally:
+                    self.output_sink = output_sink
                     # Example output is never program output, even when
                     # verification fails and callers report what was
                     # printed so far (#130).
@@ -2188,26 +2214,36 @@ class Interpreter:
         """Evaluate an example's inputs, widened as a call's arguments are."""
         return self._eval_stored(example.input_expr, env)
 
+    def _callables_with_examples(self) -> Iterator[tuple[str, FunctionDef | Closure]]:
+        """Every function, then every impl method, with the name errors give it."""
+        yield from self.functions.items()
+        for (trait, target), methods in self.trait_impls.items():
+            for method_name, closure in methods.items():
+                # The name `geno test` reports for the same method.
+                yield f"{target}.{trait}.{method_name}", closure
+
     def _verify_examples(self) -> None:
-        """Verify all example clauses in function definitions."""
-        for name, func_def in self.functions.items():
-            for example in func_def.specs.examples:
+        """Verify all example clauses of functions and impl methods."""
+        for name, definition in list(self._callables_with_examples()):
+            for example in definition.specs.examples if definition.specs else ():
                 try:
                     # Examples resolve names in the defining module, just like
                     # the function body and its default arguments.
-                    func = self._function_closures.get(name)
-                    if func is None:
-                        func = self.global_env.lookup(name)
+                    func: Any = definition
+                    if isinstance(definition, FunctionDef):
+                        func = self._function_closures.get(name)
+                        if func is None:
+                            func = self.global_env.lookup(name)
                     example_env = (
                         func.env if isinstance(func, Closure) else self.global_env
                     )
                     input_val = self.eval_example_input(example, example_env)
                     call_args = example_call_args(
                         input_val,
-                        param_count=len(func_def.params),
+                        param_count=len(definition.params),
                         required_count=sum(
                             1
-                            for param in func_def.params
+                            for param in definition.params
                             if param.default_value is None
                         ),
                     )
@@ -2571,7 +2607,7 @@ class Interpreter:
         try:
             return self._builtin_stringify_value(value)
         except RecursionError:
-            raise self._value_depth_error("an f-string", location) from None
+            raise self._host_depth_error("an f-string", location) from None
 
     def _eval_list_literal(self, expr: ListLiteral, env: Environment) -> list:
         self._check_collection_size("List", len(expr.elements), expr.location)
@@ -2699,7 +2735,7 @@ class Interpreter:
         try:
             result = op_func(self, expr, left, right)
         except RecursionError:
-            raise self._value_depth_error(f"'{operator}'", expr.location) from None
+            raise self._host_depth_error(f"'{operator}'", expr.location) from None
         except ZeroDivisionError:
             raise RuntimeError(
                 f"Division by zero: cannot compute {self._format_value(left)} {operator} {self._format_value(right)}",
@@ -3315,8 +3351,15 @@ class Interpreter:
                 )
             ]
             self._step()
+            implementation = func.func
             try:
-                result = func.func(*args)
+                # Python runs a bound method called as ``method(*args)`` in a
+                # new C frame, and its C recursion limit would stop nested
+                # callbacks far short of ``max_recursion_depth``.
+                if type(implementation) is MethodType:
+                    result = implementation.__func__(implementation.__self__, *args)
+                else:
+                    result = implementation(*args)
                 if result is None:
                     result = ()
             # These arms run only once a builtin has failed, so a successful
@@ -3333,7 +3376,15 @@ class Interpreter:
                 self._locate_builtin_failure(e, location)
                 raise
             except RecursionError:
-                raise self._value_depth_error(func.name, location) from None
+                # A limit, not a panic: Python's own stack ran out first, in a
+                # callback or in the builtin itself.
+                raise self._host_depth_error(func.name, location) from None
+            except MemoryError:
+                raise self._memory_limit_error(location) from None
+            except _python.RuntimeError as e:
+                # How a host callback (geno/_serve.py, an embedder's) reports
+                # a refusal or a failure. Chained for GENO_TRACEBACK=host.
+                raise RuntimeError(str(e), location) from e
             except _EXPECTED_BUILTIN_ERRORS as e:
                 # Ordinary user-facing error from a builtin (bad argument,
                 # arithmetic, lookup): surface as a Geno runtime error with no
@@ -3498,18 +3549,27 @@ class Interpreter:
         return error
 
     @staticmethod
-    def _value_depth_error(
+    def _host_depth_error(
         operation: str, location: SourceLocation | None
     ) -> RecursionLimitError:
         """The limit error for an *operation* that ran out of host stack.
 
         Comparing, hashing and formatting recurse into a value, which can be
-        nested deeper than any call was.
+        nested deeper than any call was, and a builtin's callback can recurse.
         """
         error = RecursionLimitError(
             f"Maximum recursion depth exceeded in {operation}. "
-            "A value may be nested too deeply."
+            "A value or the calls it makes may be nested too deeply."
         )
+        error.location = location
+        return error
+
+    @staticmethod
+    def _memory_limit_error(
+        location: SourceLocation | None = None,
+    ) -> ResourceLimitExceeded:
+        """The limit error for memory that ran out at *location*."""
+        error = ResourceLimitExceeded("Memory limit exceeded")
         error.location = location
         return error
 
@@ -3533,7 +3593,14 @@ class Interpreter:
                 error.location = location
         captured = error.geno_stack
         if isinstance(captured, CapturedStack):
-            captured.locate_entry(len(self._call_stack), location)
+            depth = len(self._call_stack)
+            captured.locate_entry(depth, location)
+            if captured.location is None and all(
+                name is None for name, _site in captured.entries[depth:]
+            ):
+                # A lambda is not a report frame, so the innermost frame is the
+                # one that called the builtin.
+                captured.location = location
 
     def _check_requires(self, func: Closure, env: Environment, args: list[Any]) -> None:
         """Check all requires (precondition) clauses."""
@@ -4710,9 +4777,10 @@ def _binop_pow(interp: "Interpreter", expr: BinaryOp, a: Any, b: Any) -> Any:
     if isinstance(b, int):
         if b < 0:
             pass  # Negative exponent produces float, not a bomb
-        elif isinstance(a, int) and a != 0 and b > 0:
-            # Estimate result bits: roughly |a|.bit_length() * b
-            est_bits = max(a.bit_length(), 1) * b
+        elif isinstance(a, int) and a not in (-1, 0, 1) and b > 0:
+            # The least the result can take, and at least half of what it does;
+            # the caller checks the exact size.
+            est_bits = (a.bit_length() - 1) * b + 1
             if est_bits > interp.sandbox_config.max_integer_bits:
                 raise RuntimeLimitError(
                     "Exponentiation result too large (estimated "

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -89,6 +90,24 @@ def test_output_before_process_timeout_is_printed(tmp_path: Path):
     assert "timed out" in result.stderr
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="stdout is in text mode there")
+@pytest.mark.parametrize("flags", [[], ["--unsafe"]], ids=["process", "unsafe"])
+def test_carriage_returns_are_printed_as_written(tmp_path: Path, flags: list[str]):
+    program = tmp_path / "prog.geno"
+    program.write_text(
+        'func main() -> Unit\n    print("a\\rb")\n    print("c\\r\\nd")\nend func\n',
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "geno", "run", *flags, str(program)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        timeout=120,
+        check=False,
+    )
+    assert result.stdout == b"a\rb\nc\r\nd\n", result.stderr
+
+
 FAILING_EXAMPLE_PROGRAM = """func noisy(n: Int) -> Int
     example (1) -> 99
     print("from example")
@@ -107,3 +126,55 @@ def test_failed_example_output_is_not_program_output():
     result = run(FAILING_EXAMPLE_PROGRAM, config=RunConfig(capabilities={"print"}))
     assert not result.ok
     assert result.output == ""
+
+
+STREAM_PROGRAM = """func note(n: Int) -> Int
+    example 1 -> 1
+    print("example output")
+    return n
+end func
+
+func main() -> Unit
+    print("first")
+    sleep_ms(3000)
+    print("second")
+end func
+"""
+
+
+def test_unsafe_output_is_shown_as_it_is_printed(tmp_path: Path):
+    program = tmp_path / "prog.geno"
+    program.write_text(STREAM_PROGRAM, encoding="utf-8")
+    with subprocess.Popen(
+        [sys.executable, "-m", "geno", "run", "--unsafe", str(program)],
+        cwd=REPO_ROOT,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as process:
+        assert process.stdout is not None
+        lines = [(line, time.monotonic()) for line in process.stdout]
+    # The example's output never shows, and the lines come 3 s apart.
+    assert [line for line, _at in lines] == ["first\n", "second\n"]
+    assert lines[1][1] - lines[0][1] > 1
+
+
+def test_unsafe_output_survives_a_reader_that_leaves(tmp_path: Path):
+    program = tmp_path / "prog.geno"
+    program.write_text(
+        "func main() -> Unit\n"
+        "    for i in range(0, 15000) do\n        print(i)\n    end for\n"
+        "end func\n",
+        encoding="utf-8",
+    )
+    with subprocess.Popen(
+        [sys.executable, "-m", "geno", "run", "--unsafe", str(program)],
+        cwd=REPO_ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as process:
+        assert process.stdout is not None and process.stderr is not None
+        assert process.stdout.readline() == "0\n"
+        process.stdout.close()
+        assert process.stderr.read() == ""
+    assert process.returncode == 1

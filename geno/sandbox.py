@@ -11,6 +11,7 @@ import ast
 import base64
 import errno
 import hashlib
+import io
 import json
 import logging
 import math
@@ -926,6 +927,9 @@ def _create_safe_import(max_collection_size: int = 10_000_000) -> Callable:
 
     Returned modules are wrapped in a proxy that enforces attribute-access
     filtering even for C-level helpers like ``operator.attrgetter``.
+
+    ``_pylong`` is CPython's own import, made in C for the arithmetic and text
+    of large ints; it reads ``sys.modules``, so the caller here gets no module.
     """
     real_import = (
         __builtins__["__import__"]
@@ -944,6 +948,9 @@ def _create_safe_import(max_collection_size: int = 10_000_000) -> Callable:
         if top_level in _SAFE_IMPORT_ALLOWLIST:
             mod = real_import(name, globals, locals, fromlist, level)
             return _create_module_proxy(mod, max_collection_size)
+        if name == "_pylong":
+            real_import(name)
+            return None
         if top_level in BLOCKED_MODULES:
             raise SecurityViolation(
                 f"Blocked operation: import of '{name}' is not allowed in sandbox"
@@ -1325,6 +1332,10 @@ class ProcessSandbox:
     # runtime_report.TRACE_PAYLOAD_LIMIT; the message's share is unchanged.
     _STDERR_TRACE_OVERHEAD = 3072
     _STDERR_TRUNCATION_MARKER = "[stderr truncated by ProcessSandbox]"
+    # The worker's own timer ends it when the parent died before its timeout.
+    # It runs this much later, so a live parent's kill always comes first.
+    _ORPHAN_GRACE_SECONDS = 2.0
+    _MAX_ORPHAN_SECONDS = 10.0**8  # setitimer refuses much larger values
 
     def __init__(self, config: ProcessSandboxConfig | None = None):
         self.config = config or ProcessSandboxConfig()
@@ -1983,6 +1994,9 @@ class ProcessSandbox:
         )
 
         try:
+            if isinstance(process.stdout, io.TextIOWrapper):
+                # Text mode would turn the program's "\r" and "\r\n" into "\n".
+                process.stdout.reconfigure(newline="")
             if os.name == "posix":
                 posix_wait_observer = self._create_posix_exit_observer(process)
                 if self.config.timeout is not None:
@@ -2407,6 +2421,10 @@ class ProcessSandbox:
                 cmd, worker_input, config_overrides, pass_fds=pass_fds
             )
 
+            limit_error = self._worker_limit_error(returncode, stdout)
+            if limit_error is not None:
+                return (None, stdout, limit_error)
+
             # Result JSON is written to stderr so program output cannot spoof it.
             stderr_lines = stderr.strip().split("\n") if stderr.strip() else []
             result_json = None
@@ -2472,7 +2490,11 @@ class ProcessSandbox:
                 )
 
             if returncode != 0:
-                error = stderr or "Execution failed"
+                error = stderr or (
+                    f"Sandbox worker was killed by signal {-returncode}"
+                    if returncode < 0
+                    else "Execution failed"
+                )
                 if stderr_truncated:
                     error = self._format_truncated_stderr(error)
                 return (None, stdout, error)
@@ -2498,6 +2520,26 @@ class ProcessSandbox:
                 f"Execution timed out after {self.config.timeout} seconds",
                 partial_output=exc.output if isinstance(exc.output, str) else "",
             ) from exc
+
+    def _worker_limit_error(self, returncode: int, stdout: str) -> str | None:
+        """The error for a worker the kernel ended at one of its own limits.
+
+        SIGXCPU is the soft CPU limit. SIGALRM is the worker's timer, which a
+        live parent's kill normally precedes, so it is the same timeout.
+        """
+        if os.name != "posix":
+            return None
+        if returncode == -signal.__dict__["SIGALRM"]:
+            raise TimeoutError(
+                f"Execution timed out after {self.config.timeout} seconds",
+                partial_output=stdout,
+            )
+        limit = self.config.max_cpu_time
+        if limit is not None and returncode == -signal.__dict__["SIGXCPU"]:
+            return (
+                f"resource_limit: CPU time limit exceeded ({math.ceil(limit)} seconds)"
+            )
+        return None
 
     def _keep_failure_trace(self, trace: Any) -> None:
         """Validate and keep the worker's mapped Geno stack (proposal 0018).
@@ -2556,7 +2598,7 @@ import time
 
 # The parent writes and reads these pipes as UTF-8, including on Windows.
 sys.stdin.reconfigure(encoding="utf-8")
-sys.stdout.reconfigure(encoding="utf-8")
+sys.stdout.reconfigure(encoding="utf-8", newline="\n")
 sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
 
 # A Windows venv uses a redirector executable that can escape a Job Object
@@ -2807,6 +2849,33 @@ def _worker_rlimit_as_ceiling(requested_bytes):
 
     return rlimit_as_ceiling(requested_bytes, resource_module)
 
+def _bind_lifetime_to_parent(parent_pid, wall_limit):
+    # The parent's watchdog enforces the timeout, but a parent that is killed
+    # cannot, and its signals never reach this worker's own session. On
+    # Windows the Job Object ends with the parent's handle instead.
+    if os.name != "posix":
+        return
+    import signal
+
+    # The kernel must act on these two even if the caller ignored or blocked
+    # them: SIGALRM is the timer below, SIGXCPU reports the CPU limit.
+    _fatal = (signal.SIGALRM, signal.SIGXCPU)
+    for _signum in _fatal:
+        signal.signal(_signum, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, _fatal)
+    if wall_limit > 0:
+        signal.setitimer(signal.ITIMER_REAL, wall_limit)
+    if sys.platform.startswith("linux"):
+        try:
+            import ctypes
+
+            _PR_SET_PDEATHSIG = 1
+            ctypes.CDLL(None).prctl(_PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0)
+        except (ImportError, OSError, AttributeError):
+            pass  # The timer still bounds the worker.
+    if os.getppid() != parent_pid:
+        os._exit(1)  # The parent was gone before the request above.
+
 def _fit_recursion_to_stack(frames):
     # Before Python 3.12 every Python frame may also spend C stack (up to
     # ~1 KiB), and this worker cannot start a thread with a larger one
@@ -2845,6 +2914,7 @@ def main():
     _worker_started_at = time.monotonic()
     # Load configuration from environment variable
     config = json.loads(os.environ["GENO_SANDBOX_CONFIG"])
+    _bind_lifetime_to_parent(config["parent_pid"], config["worker_wall_limit"])
     max_result_error = int(config.get("max_output_length", 100000))
 
     # Load only parent-selected, trusted worker support before freezing the
@@ -3017,12 +3087,22 @@ def main():
                 )
                 return False
 
-        # CPU time limit
+        # CPU time limit. The soft limit sends SIGXCPU, which the parent can
+        # tell from other kills, so the hard limit's SIGKILL must stay above
+        # it and above the time that startup has used.
         cpu_limit = config.get("max_cpu_time", 0)
-        if cpu_limit > 0 and not _try_setrlimit(
-            resource.RLIMIT_CPU, cpu_limit, cpu_limit, "RLIMIT_CPU"
-        ):
-            sys.exit(1)
+        if cpu_limit > 0:
+            cpu_hard = max(cpu_limit, int(time.process_time()) + 1) + 1
+            inherited_hard = resource.getrlimit(resource.RLIMIT_CPU)[1]
+            if inherited_hard != resource.RLIM_INFINITY:
+                cpu_hard = min(cpu_hard, inherited_hard)
+            # SIGXCPU dumps core by default, which SIGKILL never did.
+            if not _try_setrlimit(
+                resource.RLIMIT_CORE, 0, 0, "RLIMIT_CORE"
+            ) or not _try_setrlimit(
+                resource.RLIMIT_CPU, cpu_limit, cpu_hard, "RLIMIT_CPU"
+            ):
+                sys.exit(1)
 
         # File size limit (prevent file creation). In an isolated `geno run`
         # it is the resolved per-file write limit: 0 without an fs grant, the
@@ -3717,6 +3797,12 @@ def main():
         if top_level in _WORKER_SAFE_MODULES:
             mod = _REAL_IMPORT(name, globals, locals, fromlist, level)
             return _proxied_import_module(mod)
+        if name == '_pylong':
+            # CPython imports this in C, through this function, for the
+            # arithmetic and text of large ints. It then reads sys.modules,
+            # so a program that asks for the module gets None.
+            _REAL_IMPORT(name)
+            return None
         raise RuntimeError(f"Import of '{name}' is not allowed")
 
     # Block dangerous operations (but allow safe_import)
@@ -4044,6 +4130,15 @@ if __name__ == "__main__":
 
         # Pass sandbox configuration as JSON via environment variable
         worker_config: dict[str, Any] = {
+            "parent_pid": os.getpid(),
+            "worker_wall_limit": (
+                min(
+                    self.config.timeout + self._ORPHAN_GRACE_SECONDS,
+                    self._MAX_ORPHAN_SECONDS,
+                )
+                if self.config.timeout is not None
+                else 0
+            ),
             "max_memory_bytes": self.config.max_memory_bytes or 0,
             "max_cpu_time": (
                 math.ceil(self.config.max_cpu_time)

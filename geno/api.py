@@ -40,6 +40,7 @@ from .entrypoint import EntrypointResultKind, classify_entrypoint_result
 from .execution_limits import (
     DEFAULT_INTERPRETER_MAX_STEPS,
     DEFAULT_MAX_RECURSION_DEPTH,
+    deep_nesting_message,
 )
 from .lexer import LexerError
 from .manifest import module_example_policy
@@ -551,6 +552,13 @@ def _make_config_diagnostic(message: str) -> Diagnostic:
     )
 
 
+def _front_end_error_text(exc: Exception, filename: str) -> str:
+    """The message of a configuration error, or of a program nested too deeply."""
+    if isinstance(exc, RecursionError):
+        return deep_nesting_message(filename)
+    return str(exc)
+
+
 def _prefix_diagnostics_for_target(
     diagnostics: list[Diagnostic],
     target: str,
@@ -922,9 +930,13 @@ def run(
             cfg,
             RunResult(ok=False, diagnostics=diagnostics, timing=timing),
         )
-    except ParseError as e:
+    except (ParseError, RecursionError) as e:
         _finalize_timing(timing, "parse_ms", t_parse, t0)
-        diagnostics.append(_make_diagnostic(e, ErrorCode.PARSE_UNEXPECTED_TOKEN))
+        diagnostics.append(
+            _make_diagnostic(e, ErrorCode.PARSE_UNEXPECTED_TOKEN)
+            if isinstance(e, ParseError)
+            else _make_config_diagnostic(_front_end_error_text(e, resolved_filename))
+        )
         return _emit_monitoring_hook(
             cfg,
             RunResult(ok=False, diagnostics=diagnostics, timing=timing),
@@ -934,9 +946,11 @@ def run(
     module_sources = _with_stdlib_modules(program, cfg.modules)
     try:
         parsed_modules = _parse_modules(module_sources)
-    except ValueError as e:
+    except (ValueError, RecursionError) as e:
         _finalize_timing(timing, "parse_ms", t_parse, t0)
-        diagnostics.append(_make_config_diagnostic(str(e)))
+        diagnostics.append(
+            _make_config_diagnostic(_front_end_error_text(e, resolved_filename))
+        )
         return _emit_monitoring_hook(
             cfg,
             RunResult(ok=False, diagnostics=diagnostics, timing=timing),
@@ -971,7 +985,9 @@ def run(
         checker.check_program(program, modules=checked_modules)
     except (ValueError, RuntimeError) as e:
         _finalize_timing(timing, "typecheck_ms", t_tc, t0)
-        diagnostics.append(_make_config_diagnostic(str(e)))
+        diagnostics.append(
+            _make_config_diagnostic(_front_end_error_text(e, resolved_filename))
+        )
         return _emit_monitoring_hook(
             cfg,
             RunResult(ok=False, diagnostics=diagnostics, timing=timing),
@@ -1061,6 +1077,7 @@ def run(
                 output=_partial_output(interp),
                 diagnostics=diagnostics,
                 timing=timing,
+                steps_used=interp.steps if interp is not None else 0,
             ),
         )
 
@@ -1076,6 +1093,7 @@ def run(
                 output=_partial_output(interp),
                 diagnostics=diagnostics,
                 timing=timing,
+                steps_used=interp.steps if interp is not None else 0,
             ),
         )
 
@@ -1099,6 +1117,7 @@ def run(
                 output=_partial_output(interp),
                 diagnostics=diagnostics,
                 timing=timing,
+                steps_used=interp.steps if interp is not None else 0,
             ),
         )
 
@@ -1117,6 +1136,7 @@ def run(
                 output=_partial_output(interp),
                 diagnostics=diagnostics,
                 timing=timing,
+                steps_used=interp.steps if interp is not None else 0,
             ),
         )
 
@@ -1132,6 +1152,7 @@ def run(
                 output=_partial_output(interp),
                 diagnostics=diagnostics,
                 timing=timing,
+                steps_used=interp.steps if interp is not None else 0,
             ),
         )
 
@@ -1145,6 +1166,7 @@ def run(
                 output=_partial_output(interp),
                 diagnostics=diagnostics,
                 timing=timing,
+                steps_used=interp.steps if interp is not None else 0,
             ),
         )
 
@@ -1200,11 +1222,12 @@ def run_path(path: str, config: RunConfig | None = None) -> RunResult:
         ProjectGraphError,
         ProjectResolutionError,
         ValueError,
+        RecursionError,
     ) as exc:
         timing.total_ms = (time.perf_counter() - t0) * 1000
         message = (
-            str(exc)
-            if isinstance(exc, ValueError)
+            _front_end_error_text(exc, path)
+            if isinstance(exc, (ValueError, RecursionError))
             else describe_project_resolution_error(exc)
         )
         return _emit_monitoring_hook(
@@ -1349,9 +1372,13 @@ def check(
                     _make_diagnostic(err, ErrorCode.PARSE_UNEXPECTED_TOKEN)
                 )
             return CheckResult(ok=False, diagnostics=diagnostics, timing=timing)
-        except ParseError as e:
+        except (ParseError, RecursionError) as e:
             _finalize_timing(timing, "parse_ms", t_parse, t0)
-            diagnostics.append(_make_diagnostic(e, ErrorCode.PARSE_UNEXPECTED_TOKEN))
+            diagnostics.append(
+                _make_diagnostic(e, ErrorCode.PARSE_UNEXPECTED_TOKEN)
+                if isinstance(e, ParseError)
+                else _make_config_diagnostic(_front_end_error_text(e, filename))
+            )
             return CheckResult(ok=False, diagnostics=diagnostics, timing=timing)
 
     # Parse module sources (if any)
@@ -1370,9 +1397,9 @@ def check(
                 parsed_modules.update(_parse_modules(missing_sources))
         else:
             parsed_modules = _parse_modules(module_sources)
-    except ValueError as e:
+    except (ValueError, RecursionError) as e:
         _finalize_timing(timing, "parse_ms", t_parse, t0)
-        diagnostics.append(_make_config_diagnostic(str(e)))
+        diagnostics.append(_make_config_diagnostic(_front_end_error_text(e, filename)))
         return CheckResult(ok=False, diagnostics=diagnostics, timing=timing)
     except (ParseErrors, ParseError, LexerError) as e:
         _finalize_timing(timing, "parse_ms", t_parse, t0)
@@ -1418,7 +1445,7 @@ def check(
         return CheckResult(ok=False, diagnostics=diagnostics, timing=timing)
     except (ValueError, RuntimeError) as e:
         _finalize_timing(timing, "typecheck_ms", t_tc, t0)
-        diagnostics.append(_make_config_diagnostic(str(e)))
+        diagnostics.append(_make_config_diagnostic(_front_end_error_text(e, filename)))
         return CheckResult(ok=False, diagnostics=diagnostics, timing=timing)
     except TypeErrors as e:
         _finalize_timing(timing, "typecheck_ms", t_tc, t0)
@@ -1576,11 +1603,12 @@ def check_path(
         ProjectGraphError,
         ProjectResolutionError,
         ValueError,
+        RecursionError,
     ) as exc:
         timing.total_ms = (time.perf_counter() - t0) * 1000
         message = (
-            str(exc)
-            if isinstance(exc, ValueError)
+            _front_end_error_text(exc, path)
+            if isinstance(exc, (ValueError, RecursionError))
             else describe_project_resolution_error(exc)
         )
         return CheckResult(

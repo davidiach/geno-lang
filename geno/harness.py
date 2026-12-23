@@ -14,6 +14,7 @@ import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Dict, List
 
+from ._serve import install_clock_callbacks
 from .ast_nodes import (
     EnsuresClause,
     ExampleClause,
@@ -523,6 +524,7 @@ def run_harness_from_source(source: str, check_examples: bool = True) -> Harness
     # explicit, and the compiled runner uses the same ones, so an effectful
     # example behaves alike in both.
     interp = Interpreter(check_examples=False, capabilities=HARNESS_CAPABILITIES)
+    install_clock_callbacks(interp)
 
     # Load definitions without executing main; the harness drives the calls.
     interp.run(program, execute_main=False)

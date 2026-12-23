@@ -117,6 +117,50 @@ def test_the_process_wide_digit_limit_is_left_alone() -> None:
     assert after == before
 
 
+# From Python 3.12, `_pylong` does these for CPython, imported in C on first use.
+PYLONG_SOURCE = """
+func main() -> Unit
+    let x = 1 << 33000
+    print(length(to_string(x)))
+    print(length("{x}"))
+    print(x / ((1 << 10000) + 1) == (1 << 23000) - 1)
+    print(x % ((1 << 10000) + 1) > 0)
+    print(length(to_string(Some(x))))
+end func
+"""
+
+
+def test_big_int_text_and_division_work_in_the_isolated_lane(tmp_path: Path) -> None:
+    program = tmp_path / "big.geno"
+    program.write_text(PYLONG_SOURCE, encoding="utf-8")
+    outputs = [
+        subprocess.run(
+            [sys.executable, "-m", "geno", "run", *flags, str(program)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        for flags in ([], ["--unsafe"])
+    ]
+    assert outputs[0].stderr == ""
+    assert outputs[0].stdout == outputs[1].stdout != ""
+
+
+def test_the_isolated_lane_does_not_hand_out_pylong() -> None:
+    from geno.sandbox import (
+        ProcessSandboxConfig,
+        SandboxConfig,
+        create_safe_globals,
+        run_in_process,
+    )
+
+    source = "import _pylong\n__result__ = _pylong is None"
+    assert run_in_process(source, ProcessSandboxConfig(strict=False))[0] is True
+    namespace = create_safe_globals(SandboxConfig(), [])
+    exec(source, namespace)
+    assert namespace["__result__"] is True
+
+
 TESTS_SOURCE = """
 func big_text(n: Int) -> String
     example 15000 panics
