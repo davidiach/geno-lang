@@ -2221,6 +2221,7 @@ class TypeChecker(ExhaustivenessMixin):
         modules: Mapping[str, Union[Program, _ModuleImportSummary]] | None = None,
         *,
         is_entrypoint: bool = True,
+        declared_entrypoint: bool = True,
         module_name: str | None = None,
     ) -> None:
         """
@@ -2230,6 +2231,8 @@ class TypeChecker(ExhaustivenessMixin):
             program: The main program AST.
             modules: Optional map of module names to parsed Program ASTs or
                 precomputed import summaries.
+            declared_entrypoint: False for an entrypoint that no manifest names.
+                Its project may be a library, which needs no app lifecycle.
             module_name: Defining module of this program in a project graph.
 
         Raises:
@@ -2336,7 +2339,8 @@ class TypeChecker(ExhaustivenessMixin):
                 self._check_impl_def(defn)
 
         if is_entrypoint:
-            self._validate_browser_entrypoint_lifecycle(program)
+            if declared_entrypoint:
+                self._validate_browser_entrypoint_lifecycle(program)
             self._validate_entrypoint_main(program)
 
         # Collect function names tested by test blocks so they can be
@@ -2436,6 +2440,7 @@ class TypeChecker(ExhaustivenessMixin):
                     # Even empty: the first module's own imports must still resolve.
                     modules=module_summaries,
                     is_entrypoint=mod_name == dep_graph.entry_module,
+                    declared_entrypoint=dep_graph.project.entrypoint is not None,
                     module_name=mod_name,
                 )
             except TypeError as error:

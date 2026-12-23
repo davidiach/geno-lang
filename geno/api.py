@@ -866,6 +866,7 @@ def run(
     filename: Union[str, RunConfig] = "<api>",
     config: RunConfig | None = None,
     *,
+    _declared_entrypoint: bool = True,
     _module_policies: Mapping[str, str] | None = None,
 ) -> RunResult:
     """
@@ -996,7 +997,11 @@ def run(
         checked_modules = _check_modules(
             parsed_modules, target_profile, cfg.example_policy, _module_policies
         )
-        checker.check_program(program, modules=checked_modules)
+        checker.check_program(
+            program,
+            modules=checked_modules,
+            declared_entrypoint=_declared_entrypoint,
+        )
     except (ValueError, RuntimeError) as e:
         _finalize_timing(timing, "typecheck_ms", t_tc, t0)
         diagnostics.append(
@@ -1269,6 +1274,7 @@ def run_path(path: str, config: RunConfig | None = None) -> RunResult:
         for target_name in target_names:
             check_result = check(
                 resolved.source,
+                _declared_entrypoint=resolved.project.entrypoint is not None,
                 _module_policies=resolved.dependency_example_policies,
                 filename=resolved.filename,
                 modules=effective_modules,
@@ -1298,6 +1304,7 @@ def run_path(path: str, config: RunConfig | None = None) -> RunResult:
     effective_target = target_names[0] if target_names else None
     result = run(
         resolved.source,
+        _declared_entrypoint=resolved.project.entrypoint is not None,
         _module_policies=resolved.dependency_example_policies,
         filename=resolved.filename,
         config=replace(
@@ -1323,6 +1330,7 @@ def check(
     *,
     example_policy: str = "all",
     _module_name: str | None = None,
+    _declared_entrypoint: bool = True,
     _module_policies: Mapping[str, str] | None = None,
     _check_default_run: bool = False,
     _lint_modules: Collection[str] | None = None,
@@ -1438,7 +1446,11 @@ def check(
         checked_modules = _check_modules(
             parsed_modules, target_profile, example_policy, _module_policies
         )
-        checker.check_program(program, modules=checked_modules)
+        checker.check_program(
+            program,
+            modules=checked_modules,
+            declared_entrypoint=_declared_entrypoint,
+        )
         entrypoint_name = _module_name
         if entrypoint_name is None and filename and not filename.startswith("<"):
             entrypoint_name = Path(filename).stem or None
@@ -1655,6 +1667,7 @@ def check_path(
             target=target_name,
             example_policy=resolved.project.example_policy,
             _module_name=resolved.entrypoint,
+            _declared_entrypoint=resolved.project.entrypoint is not None,
             _module_policies=resolved.dependency_example_policies,
             _lint_modules=lint_modules,
             _parsed_program=parsed_program,

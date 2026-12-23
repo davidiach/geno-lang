@@ -2360,6 +2360,34 @@ def test_an_imported_main_with_parameters_is_an_ordinary_function(tmp_path, help
         assert _run_cli("run", *flags, str(tmp_path)).stdout == "10\n"
 
 
+@pytest.mark.parametrize(
+    "main",
+    [
+        "type State = State(x: Int)\n"
+        "func init() -> State\n    return State(x: 0)\nend func\n"
+        "func update(s: State) -> State\n    return State(x: s.x + 1)\nend func\n"
+        "func render(s: State) -> Unit\n"
+        '    draw_text(text: "hi", x: s.x, y: 1, size: 9, color: "red")\nend func\n',
+        "export func view(x: Int) -> Int\n    example 1 -> 1\n    return x\nend func\n",
+    ],
+    ids=["the app of spec 9.12", "a library"],
+)
+def test_a_browser_project_without_entrypoint_needs_no_lifecycle(tmp_path, main):
+    (tmp_path / "geno.toml").write_text('target = "browser"\n', encoding="utf-8")
+    (tmp_path / "Main.geno").write_text(main, encoding="utf-8")
+    page = str(tmp_path / "page.html")
+    for command in (["check"], ["test"], ["run"], ["build", "-o", page]):
+        result = _run_cli(*command, str(tmp_path))
+        assert (result.returncode, result.stderr) == (0, ""), command
+    assert check_path(str(tmp_path)).diagnostics == []
+    assert run_path(str(tmp_path)).diagnostics == []
+
+    (tmp_path / "geno.toml").write_text(
+        'target = "browser"\nentrypoint = "Main"\n', encoding="utf-8"
+    )
+    assert "Browser" in _run_cli("check", str(tmp_path)).stderr
+
+
 def test_a_project_check_chooses_the_entry_module_once(tmp_path, monkeypatch):
     from geno import dependency_graph
 
