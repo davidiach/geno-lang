@@ -1840,14 +1840,15 @@ class TypeChecker(ExhaustivenessMixin):
 
     def _open_type_error(
         self,
-        type_: Type,
+        type_: Type | None,
         message: str,
         location: SourceLocation,
         error_code: ErrorCode | None = ErrorCode.TYPE_MISMATCH,
     ) -> None:
         """Report, where a value of *type_* comes from, that nothing decides it."""
         variables: dict[str, TypeVar] = {}
-        self._freshen_type_vars(type_, "", variables)
+        if type_ is not None:
+            self._freshen_type_vars(type_, "", variables)
         self._reported_open_types.update(variables)
         self._error(message, location, error_code)
 
