@@ -22,19 +22,21 @@ PROGRAMS = Path(__file__).parents[2] / "conformance" / "v0.7" / "programs"
 MARK = re.compile(r"«(\w+)»")
 
 
+def _write(root: Path, files: dict[str, str], manifest: bool) -> None:
+    for name, source in files.items():
+        (root / f"{name}.geno").write_text(source, encoding="utf-8")
+    if manifest:
+        listed = ", ".join(f'"{name}"' for name in files)
+        (root / "geno.toml").write_text(f'entrypoint = "Main"\nfiles = [{listed}]\n')
+
+
 class _Project:
     """Files on disk, open in one editor."""
 
     def __init__(self, root: Path, files: dict[str, str], manifest: bool = False):
         self.root = root
         self.files = files
-        for name, source in files.items():
-            (root / f"{name}.geno").write_text(source, encoding="utf-8")
-        if manifest:
-            listed = ", ".join(f'"{name}"' for name in files)
-            (root / "geno.toml").write_text(
-                f'entrypoint = "Main"\nfiles = [{listed}]\n'
-            )
+        _write(root, files, manifest)
         self.server = create_server(diag_debounce_sec=0)
         self.server.publish_diagnostics = lambda *_: None
         self.server.lsp._workspace = workspace.Workspace(
@@ -479,6 +481,18 @@ def test_nothing_to_rename_is_no_error(tmp_path):
         )
 
 
+def test_references_survive_a_syntax_error(tmp_path):
+    source = (
+        "func f(n: Int) -> Int\n    example 1 -> 1\n    return n\nend func\n\n"
+        "func g() -> Int\n    return f(\nend func\n"
+    )
+    project = _Project(tmp_path, {"Main": source})
+    uses = {("Main", source.index("n: Int")), ("Main", source.index("n\nend"))}
+    for name, offset in uses:
+        assert project.references(name, offset) == uses
+        assert project.definition(name, offset) == ("Main", source.index("n: Int"))
+
+
 UTIL = """
 export type Shape = Circle(radius: Int) | Square(side: Int)
 export type Box = Box(width: Int)
@@ -586,11 +600,9 @@ def test_a_rename_reaches_every_module(tmp_path, manifest, at, new_name, expecte
     renamed = project.rename("Util", UTIL.index(at), new_name)
     for name, text in expected:
         assert text in renamed[name]
-    after = tmp_path / "after"
-    after.mkdir()
-    _Project(after, renamed, manifest)
+    _write(tmp_path, renamed, manifest)
     for name in files:
-        assert check_path(str(after / f"{name}.geno")).diagnostics == []
+        assert check_path(str(tmp_path / f"{name}.geno")).diagnostics == []
 
 
 @pytest.mark.parametrize(
@@ -657,7 +669,13 @@ def test_every_symbol_of_a_program_can_be_renamed(program):
         new_name = ("Zq" if symbol.name[0].isupper() else "zq_") + symbol.name
         try:
             edits = plan_rename(
-                project, load, symbol.written_at, symbol.name, new_name, ()
+                project,
+                load,
+                Path.read_text,
+                symbol.written_at,
+                symbol.name,
+                new_name,
+                (),
             )
         except RenameRefused:
             assert symbol.name == "self"

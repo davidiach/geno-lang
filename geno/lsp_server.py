@@ -3168,14 +3168,19 @@ class GenoLanguageServer:
 
         Unlike :meth:`_semantic_locations`, this knows fields and methods.
         """
+        path = _uri_to_path_or_none(uri)
+        if path is None:
+            return None
         project = self._project_symbols(uri, source)
-        filename = project.filename_of(_uri_to_path(uri)) if project else None
-        if project is None or filename is None:
+        filename = project.filename_of(path) if project is not None else None
+        # What can be read of a document with a syntax error still helps.
+        table = project.table if project else self._build_symbol_table(uri, source)
+        if table is None:
             return None
         defn = _symbol_named_at(
-            project.table, filename, source.splitlines()[line], line, char, word
+            table, filename or str(path), source.splitlines()[line], line, char, word
         )
-        return (defn, project.table.occurrences(defn)) if defn else None
+        return (defn, table.occurrences(defn)) if defn is not None else None
 
     def _semantic_location_target(
         self,
@@ -3249,12 +3254,14 @@ class GenoLanguageServer:
 
         # A buffer that is not a file yet is a program of its own.
         path = (_uri_to_path_or_none(uri) or Path("Untitled.geno")).resolve()
-        overrides = self._source_overrides_from_open_documents()
+        opened = {path: source, **self._source_overrides_from_open_documents()}
+
+        def read(file: Path) -> str:
+            return opened[file] if file in opened else _read_package_source(file)
 
         def load(focus: Path, edited: Mapping[Path, str]) -> ProjectSymbols:
-            current = {path: source, **overrides, **edited}
-            text = current[focus] if focus in current else _read_package_source(focus)
-            return _load_project_symbols(focus, text, current)
+            text = edited[focus] if focus in edited else read(focus)
+            return _load_project_symbols(focus, text, {**opened, **edited})
 
         def refuse(reason: str) -> JsonRpcException:
             return JsonRpcException(
@@ -3279,7 +3286,7 @@ class GenoLanguageServer:
             return None
         try:
             edits = plan_rename(
-                project, load, at, old_name, params.new_name, _get_builtin_names()
+                project, load, read, at, old_name, params.new_name, _get_builtin_names()
             )
         except RenameRefused as refusal:
             raise refuse(str(refusal)) from refusal

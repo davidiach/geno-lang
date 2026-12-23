@@ -165,6 +165,7 @@ def _check(graph: DependencyGraph, builder: SymbolTableBuilder) -> list[str]:
 def plan_rename(
     project: ProjectSymbols,
     load: Loader,
+    read: Callable[[Path], str],
     at: SourceLocation,
     old_name: str,
     new_name: str,
@@ -176,7 +177,7 @@ def plan_rename(
     edits = {path: set(file_edits) for path, file_edits in planned.items()}
     if symbol.kind not in ("variable", "type parameter"):
         definition = project.files[symbol.written_at.filename].path
-        for path in _importers_beside(project, old_name):
+        for path in _importers_beside(project, read, old_name):
             try:
                 other = load(path, {})
             except (LexerError, ParseError, ParseErrors) as error:
@@ -199,10 +200,12 @@ def plan_rename(
     }
 
 
-def _importers_beside(project: ProjectSymbols, name: str) -> list[Path]:
-    """Files that import this project's modules, mention *name* and are no part of it.
+def _importers_beside(
+    project: ProjectSymbols, read: Callable[[Path], str], name: str
+) -> list[Path]:
+    """Files that import the project's modules and mention *name*, but are no part of it.
 
-    Nothing but a manifest lists every file that belongs together.
+    Only a manifest lists every file that belongs together.
     """
     own = {file.path for file in project.files.values() if file.provider is None}
     modules = "|".join(re.escape(path.stem) for path in own)
@@ -215,7 +218,7 @@ def _importers_beside(project: ProjectSymbols, name: str) -> list[Path]:
             if path in own:
                 continue
             try:
-                text = path.read_text(encoding="utf-8")
+                text = read(path)
             except (OSError, UnicodeError):
                 continue
             if imports.search(text) and mention.search(text):
