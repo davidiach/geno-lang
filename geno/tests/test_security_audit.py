@@ -957,13 +957,13 @@ class TestToolingHardening:
         )
         assert "anthropics/claude-code-action@v1" not in workflow
 
-    def test_vscode_run_command_uses_shell_execution_args(self):
+    def test_vscode_run_command_passes_the_file_name_without_a_shell(self):
         root = Path(__file__).resolve().parents[2]
         extension = (root / "vscode-geno" / "src" / "extension.ts").read_text()
 
-        assert "buildRunFileInvocation(\n      genoPath,\n      filePath" in extension
-        assert 'geno run "${filePath}"' not in extension
-        assert "terminal.sendText(`geno run" not in extension
+        assert 'ProcessExecution(getGenoServerPath(), ["run", filePath]' in extension
+        assert "ShellExecution" not in extension
+        assert "sendText" not in extension
 
 
 class TestHTTPRequestSmuggling:

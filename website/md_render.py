@@ -4,7 +4,7 @@ It covers the subset the repository's docs use: ATX and setext headings,
 paragraphs, fenced code, GFM pipe tables, nested lists with task items, block
 quotes, thematic breaks, code spans, emphasis, strikethrough, and inline,
 reference, angle-bracket and bare links. Raw HTML in the source is escaped,
-never passed through. Like build.py it needs only the standard library.
+never passed through, and HTML comments are left out. Like build.py it needs only the standard library.
 
     doc = render(text, link=lambda url: url)
     doc.title, doc.description, doc.html, doc.headings
@@ -50,6 +50,7 @@ TABLE_DELIM = re.compile(
 REF_DEF = re.compile(
     r"^ {0,3}\[([^\]]+)\]:[ \t]*<?(\S+?)>?(?:[ \t]+[\"'(].*[\"')])?[ \t]*$"
 )
+COMMENT = re.compile(r"<!--.*?-->", re.S)
 TASK = re.compile(r"^\[([ xX])\][ \t]+")
 
 
@@ -111,6 +112,9 @@ class _Renderer:
             if QUOTE.match(line):
                 i = self.quote(lines, i, out)
                 continue
+            if end := self.comment_end(lines, i):
+                i = end
+                continue
             if self.table_starts(lines, i):
                 i = self.table(lines, i, out)
                 continue
@@ -131,7 +135,17 @@ class _Renderer:
         # a paragraph, so "2026. Something" stays text.
         if m and (m.group(4) or "").strip() and m.group(2)[:-1] in ("", "1"):
             return True
-        return self.table_starts(lines, i)
+        return bool(self.comment_end(lines, i)) or self.table_starts(lines, i)
+
+    @staticmethod
+    def comment_end(lines: list[str], i: int) -> int:
+        """The line after an HTML comment that fills whole lines from ``i``,
+        or 0. ``inline`` drops a comment that shares a line with text."""
+        if re.match(r" {0,3}<!--", lines[i]):
+            for j in range(i, len(lines)):
+                if "-->" in lines[j]:
+                    return j + 1 if lines[j].rstrip().endswith("-->") else 0
+        return 0
 
     def table_starts(self, lines: list[str], i: int) -> bool:
         return (
@@ -428,6 +442,7 @@ class _Renderer:
             text,
             flags=re.S,
         )
+        text = COMMENT.sub("", text)
         text = re.sub(
             r"<(https?://[^\s<>\x00]+)>",
             lambda m: keep(
@@ -485,7 +500,14 @@ class _Renderer:
 
         text = html.escape(text, quote=False)
         text = re.sub(
-            r"(\*\*|__)(?=\S)(.+?)(?<=\S)\1", r"<strong>\2</strong>", text, flags=re.S
+            r"\*\*(?=\S)(.+?)(?<=\S)\*\*", r"<strong>\1</strong>", text, flags=re.S
+        )
+        # Unlike "**", "__" inside a word is part of it.
+        text = re.sub(
+            r"(?<!\w)__(?=\S)(.+?)(?<=\S)__(?!\w)",
+            r"<strong>\1</strong>",
+            text,
+            flags=re.S,
         )
         text = re.sub(
             r"(?<![\w*])\*(?=[^\s*])(.+?)(?<=[^\s*])\*(?![\w*])",

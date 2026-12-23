@@ -25,7 +25,7 @@ type ClosureData = ClosureData(
 // Runtime value — every evaluated expression produces one of these.
 type Value
 = IntVal(v: Int)
-| FloatVal(fv: String)
+| FloatVal(fv: Float)
 | StringVal(sv: String)
 | BoolVal(bv: Bool)
 | ListVal(items: List[Value])
@@ -209,7 +209,7 @@ func value_to_str(val: Value) -> String
     example IntVal(42) -> "42"
     match val with
         | IntVal(n) -> return to_string(n)
-        | FloatVal(s) -> return s
+        | FloatVal(x) -> return to_string(x)
         | StringVal(s) -> return s
         | BoolVal(b) ->
             if b then
@@ -227,7 +227,7 @@ func value_to_str(val: Value) -> String
         | ClosureVal(cd) -> return "<function " + cd.cl_name + ">"
         | BuiltinVal(bn) -> return "<builtin " + bn + ">"
         | ArrayRef(ae) -> return "Array([" + format_vec_vals(ae, 0) + "])"
-        | MMapRef(md) -> return "MutableMap(...)"
+        | MMapRef(md) -> return "MutableMap({" + format_map_entries(md) + "})"
         | VecRef(ve) -> return "Vec([" + format_vec_vals(ve, 0) + "])"
     end match
 end func value_to_str
@@ -236,10 +236,52 @@ end func value_to_str
 func format_val(val: Value) -> String
     example IntVal(42) -> "42"
     match val with
-        | StringVal(s) -> return s
+        | StringVal(s) -> return quote_string(s)
         | _ -> return value_to_str(val)
     end match
 end func format_val
+
+// Write a string as a double-quoted literal.
+func quote_string(text: String) -> String
+    example "say \"hi\"" -> "\"say \\\"hi\\\"\""
+    let parts: Vec[String] = vec_new()
+    for ch: String in to_chars(text) do
+        vec_push(parts, escape_char(ch))
+    end for
+    return "\"" + join(vec_to_list(parts), "") + "\""
+end func quote_string
+
+func escape_char(ch: String) -> String
+    example "a" -> "a"
+    example "\n" -> "\\n"
+    if ch == "\\" or ch == "\"" then
+        return "\\" + ch
+    end if
+    let code: Int = char_code(ch)
+    if code >= 32 then
+        return ch
+    end if
+    match code with
+        | 8 -> return "\\b"
+        | 9 -> return "\\t"
+        | 10 -> return "\\n"
+        | 12 -> return "\\f"
+        | 13 -> return "\\r"
+        | _ ->
+            let hex: String = "0123456789abcdef"
+            return "\\u00" + hex[code / 16] + hex[code % 16]
+    end match
+end func escape_char
+
+// Format the entries of a mutable map separated by commas.
+func format_map_entries(entries: MutableMap[String, Value]) -> String
+    example mutable_map_new() -> ""
+    let parts: Vec[String] = vec_new()
+    for key: String in mutable_map_keys(entries) do
+        vec_push(parts, quote_string(key) + ": " + format_val(unwrap(mutable_map_get(entries, key))))
+    end for
+    return join(vec_to_list(parts), ", ")
+end func format_map_entries
 
 // Format a list of values separated by commas.
 func format_val_list(vals: List[Value]) -> String
@@ -248,9 +290,9 @@ func format_val_list(vals: List[Value]) -> String
         return ""
     end if
     if length(vals) == 1 then
-        return value_to_str(head(vals))
+        return format_val(head(vals))
     end if
-    return value_to_str(head(vals)) + ", " + format_val_list(tail(vals))
+    return format_val(head(vals)) + ", " + format_val_list(tail(vals))
 end func format_val_list
 
 // Format a list of ValueFields separated by commas.
@@ -260,7 +302,7 @@ func format_field_list(fields: List[ValueField]) -> String
         return ""
     end if
     let f: ValueField = head(fields)
-    let s: String = f.fname + ": " + value_to_str(f.fval)
+    let s: String = f.fname + ": " + format_val(f.fval)
     if length(fields) == 1 then
         return s
     end if
@@ -273,7 +315,7 @@ func format_vec_vals(v: Vec[Value], idx: Int) -> String
     if idx >= vec_length(v) then
         return ""
     end if
-    let s: String = value_to_str(vec_get(v, idx))
+    let s: String = format_val(vec_get(v, idx))
     if idx == vec_length(v) - 1 then
         return s
     end if
@@ -570,6 +612,7 @@ func init_builtins(st: InterpState) -> Unit
     // Predicates
     // Conversions
     reg_builtin(st: st, name: "parse_int", params: ["text"])
+    reg_builtin(st: st, name: "parse_float", params: ["text"])
     reg_builtin(st: st, name: "to_string", params: ["value"])
     reg_builtin(st: st, name: "float_to_int", params: ["value"])
     reg_builtin(st: st, name: "int_to_float", params: ["value"])
@@ -677,7 +720,7 @@ end func as_bool
 // Check whether a runtime Value is numeric.
 func is_numeric_value(val: Value) -> Bool
     example IntVal(1) -> true
-    example FloatVal("1.0") -> true
+    example FloatVal(1.0) -> true
     match val with
         | IntVal(n) -> return true
         | FloatVal(s) -> return true
@@ -701,13 +744,18 @@ end func both_int_values
 // Convert an IntVal or FloatVal into a Float.
 func value_to_float(val: Value) -> Option[Float]
     example IntVal(2) -> Some(2.0)
-    example FloatVal("2.5") -> Some(2.5)
+    example FloatVal(2.5) -> Some(2.5)
     match val with
         | IntVal(n) -> return Some(int_to_float(n))
-        | FloatVal(s) -> return parse_float(s)
+        | FloatVal(x) -> return Some(x)
         | _ -> return None
     end match
 end func value_to_float
+
+func float_literal(text: String) -> Float
+    example "1.50" -> 1.5
+    return unwrap(parse_float(text))
+end func float_literal
 
 // Extract list items from a Value, returning [] on type mismatch.
 func as_list(val: Value) -> List[Value]
@@ -913,6 +961,9 @@ func dispatch_builtin(st: InterpState, name: String, args: List[Value], env: Env
         let items: List[Value] = as_list(head(args))
         let idx: Int = as_int(head(tail(args)))
         let val: Value = head(tail(tail(args)))
+        if idx < 0 or idx >= length(items) then
+            return rt_error(st, "set_at index out of range")
+        end if
         return ListVal(list_set_at(items: items, idx: idx, val: val))
     end if
 
@@ -1107,49 +1158,54 @@ func dispatch_builtin(st: InterpState, name: String, args: List[Value], env: Env
 
     // ---- Math operations ----
     if name == "add" then
-        return IntVal(as_int(head(args)) + as_int(head(tail(args))))
+        return binop_numeric(st: st, op: "+", lv: head(args), rv: head(tail(args)))
     end if
 
     if name == "subtract" then
-        return IntVal(as_int(head(args)) - as_int(head(tail(args))))
+        return binop_numeric(st: st, op: "-", lv: head(args), rv: head(tail(args)))
     end if
 
     if name == "multiply" then
-        return IntVal(as_int(head(args)) * as_int(head(tail(args))))
+        return binop_numeric(st: st, op: "*", lv: head(args), rv: head(tail(args)))
     end if
 
     if name == "divide" then
-        let divisor: Int = as_int(head(tail(args)))
-        if divisor == 0 then
-            return rt_error(st, "divide: division by zero")
-        end if
-        return IntVal(as_int(head(args)) / divisor)
+        return binop_numeric(st: st, op: "/", lv: head(args), rv: head(tail(args)))
     end if
 
     if name == "sqrt" then
-        // Approximate integer sqrt
-        let n: Int = as_int(head(args))
-        return IntVal(int_sqrt(n))
+        let x: Float = unwrap(value_to_float(head(args)))
+        if x < 0.0 then
+            return rt_error(st, "sqrt of negative number")
+        end if
+        return FloatVal(sqrt(x))
     end if
 
     if name == "max" or name == "math_max" then
-        let a: Int = as_int(head(args))
-        let b: Int = as_int(head(tail(args)))
-        if a > b then
-            return IntVal(a)
+        let a: Value = head(args)
+        let b: Value = head(tail(args))
+        if as_bool(binop_numeric(st: st, op: "<", lv: a, rv: b)) then
+            return b
         end if
-        return IntVal(b)
+        return a
     end if
 
     if name == "abs" or name == "math_abs" then
-        let n: Int = as_int(head(args))
-        if n < 0 then
-            return IntVal(0 - n)
-        end if
-        return IntVal(n)
+        match head(args) with
+            | IntVal(n) -> return IntVal(abs(n))
+            | FloatVal(x) -> return FloatVal(abs(x))
+            | _ -> return rt_error(st, "abs: expected number")
+        end match
     end if
 
     // ---- Conversions ----
+    if name == "parse_float" then
+        match parse_float(as_str(head(args))) with
+            | Some(x) -> return CtorVal("Some", [ValueField("value", FloatVal(x))])
+            | None -> return CtorVal("None", [])
+        end match
+    end if
+
     if name == "parse_int" then
         let text: String = as_str(head(args))
         let result: Option[Int] = parse_int(text)
@@ -1165,31 +1221,19 @@ func dispatch_builtin(st: InterpState, name: String, args: List[Value], env: Env
     end if
 
     if name == "float_to_int" then
-        // Float stored as string — truncate towards zero like Python's int()
         match head(args) with
-            | FloatVal(s) ->
-                // Split on "." and parse the integer part
-                let parts: List[String] = split(text: s, delimiter: ".")
-                let int_part: String = head(parts)
-                // Handle "-0" or just "-" edge case
-                if int_part == "-" then
-                    return IntVal(0)
+            | FloatVal(x) ->
+                if abs(x) >= 9007199254740992.0 then
+                    return rt_error(st, "float_to_int result exceeds the safe integer range")
                 end if
-                if int_part == "-0" then
-                    return IntVal(0)
-                end if
-                let result: Option[Int] = parse_int(int_part)
-                if is_some(result) then
-                    return IntVal(unwrap(result))
-                end if
-                return IntVal(0)
+                return IntVal(float_to_int(x))
             | IntVal(n) -> return IntVal(n)
             | _ -> return IntVal(0)
         end match
     end if
 
     if name == "int_to_float" then
-        return FloatVal(to_string(as_int(head(args))) + ".0")
+        return FloatVal(int_to_float(as_int(head(args))))
     end if
 
     // ---- Char operations ----
@@ -1278,7 +1322,7 @@ func dispatch_builtin(st: InterpState, name: String, args: List[Value], env: Env
 
     // ---- IO ----
     if name == "print" then
-        let text: String = format_val(head(args))
+        let text: String = value_to_str(head(args))
         vec_push(st.out_buf, text + "\n")
         print(text)
         return UnitVal
@@ -1296,7 +1340,7 @@ func dispatch_builtin(st: InterpState, name: String, args: List[Value], env: Env
     end if
 
     if name == "random_float" or name == "math_random_float" then
-        return FloatVal("0.0")
+        return FloatVal(0.0)
     end if
 
     // ---- Array operations ----
@@ -1669,19 +1713,6 @@ func selfhost_pad_right(text: String, width: Int, fill_char: String) -> String
     return result
 end func selfhost_pad_right
 
-// Integer square root (floor).
-func int_sqrt(n: Int) -> Int
-    example 0 -> 0
-    if n <= 0 then
-        return 0
-    end if
-    var guess: Int = n
-    while guess * guess > n do
-        guess = (guess + n / guess) / 2
-    end while
-    return guess
-end func int_sqrt
-
 // Fill a Vec with a value at every index.
 func array_fill_vec(v: Vec[Value], val: Value, idx: Int) -> Unit
     example (vec_new(), UnitVal, 0) -> ()
@@ -1799,7 +1830,7 @@ func eval_expr(st: InterpState, expr: Expr, env: Env) -> Value
     end if
     match expr with
         | IntLit(v) -> return IntVal(v)
-        | FloatLit(fv) -> return FloatVal(fv)
+        | FloatLit(fv) -> return FloatVal(float_literal(fv))
         | StrLit(sv) -> return StringVal(sv)
         | BoolLit(bv) -> return BoolVal(bv)
         | Ident(name) -> return eval_ident(st: st, name: name, env: env)
@@ -1911,10 +1942,35 @@ func eval_binop(st: InterpState, op: String, left: Expr, right: Expr, env: Env) 
     return binop_numeric(st: st, op: op, lv: lv, rv: rv)
 end func eval_binop
 
+// Apply a relational operator to two strings, or return None.
+func compare_strings(op: String, left: Value, right: Value) -> Option[Bool]
+    example ("<", StringVal("a"), StringVal("b")) -> Some(true)
+    example ("<", StringVal("a"), IntVal(1)) -> None
+    match left with
+        | StringVal(a) ->
+            match right with
+                | StringVal(b) ->
+                    match op with
+                        | "<" -> return Some(a < b)
+                        | ">" -> return Some(a > b)
+                        | "<=" -> return Some(a <= b)
+                        | ">=" -> return Some(a >= b)
+                        | _ -> return None
+                    end match
+                | _ -> return None
+            end match
+        | _ -> return None
+    end match
+end func compare_strings
+
 // Numeric binary operations.
 func binop_numeric(st: InterpState, op: String, lv: Value, rv: Value) -> Value
     example (InterpState(Env(mutable_map_new(), None, mutable_map_new()), mutable_map_new(), mutable_map_new(), vec_new(), vec_new(), 100, mutable_map_new(), vec_new(), vec_new(), vec_new()), "+", IntVal(1), IntVal(2)) -> IntVal(3)
     if not is_numeric_value(lv) or not is_numeric_value(rv) then
+        let ordering: Option[Bool] = compare_strings(op: op, left: lv, right: rv)
+        if is_some(ordering) then
+            return BoolVal(unwrap(ordering))
+        end if
         return rt_error(st, "Operator '" + op + "' expects numeric operands")
     end if
 
@@ -1965,25 +2021,25 @@ func binop_numeric(st: InterpState, op: String, lv: Value, rv: Value) -> Value
     let fa: Float = unwrap(left_num)
     let fb: Float = unwrap(right_num)
     if op == "+" then
-        return FloatVal(to_string(fa + fb))
+        return FloatVal(fa + fb)
     end if
     if op == "-" then
-        return FloatVal(to_string(fa - fb))
+        return FloatVal(fa - fb)
     end if
     if op == "*" then
-        return FloatVal(to_string(fa * fb))
+        return FloatVal(fa * fb)
     end if
     if op == "/" then
         if fb == 0.0 then
             return rt_error(st, "Division by zero")
         end if
-        return FloatVal(to_string(fa / fb))
+        return FloatVal(fa / fb)
     end if
     if op == "%" then
         if fb == 0.0 then
             return rt_error(st, "Modulo by zero")
         end if
-        return FloatVal(to_string(fa % fb))
+        return FloatVal(fa % fb)
     end if
     if op == "<" then
         return BoolVal(fa < fb)
@@ -2007,12 +2063,7 @@ func eval_unary(st: InterpState, op: String, operand: Expr, env: Env) -> Value
     if op == "-" then
         match v with
             | IntVal(n) -> return IntVal(0 - n)
-            | FloatVal(s) ->
-                let parsed: Option[Float] = parse_float(s)
-                if is_some(parsed) then
-                    return FloatVal(to_string(0.0 - unwrap(parsed)))
-                end if
-                return rt_error(st, "Unary '-' received invalid numeric value")
+            | FloatVal(x) -> return FloatVal(-x)
             | _ -> return rt_error(st, "Unary '-' expects numeric operand")
         end match
     end if
@@ -2140,6 +2191,21 @@ func build_reordered(param_names: List[String], named_map: MutableMap[String, Va
     return concat([UnitVal], build_reordered(param_names: tail(param_names), named_map: named_map, positional: positional, pos_idx: pos_idx))
 end func build_reordered
 
+// Turn an index into a position. A negative index counts from the end; the
+// result is -1 when the index is out of bounds.
+func index_position(idx: Int, size: Int) -> Int
+    example (1, 2) -> 1
+    example (-1, 2) -> 1
+    example (-3, 2) -> -1
+    if idx >= size or idx < 0 - size then
+        return -1
+    end if
+    if idx < 0 then
+        return idx + size
+    end if
+    return idx
+end func index_position
+
 // Evaluate index access (list/string/array indexing).
 func eval_index(st: InterpState, target: Expr, idx: Expr, env: Env) -> Value
     example (InterpState(Env(mutable_map_new(), None, mutable_map_new()), mutable_map_new(), mutable_map_new(), vec_new(), vec_new(), 100, mutable_map_new(), vec_new(), vec_new(), vec_new()), ListLitExpr([]), IntLit(0), Env(mutable_map_new(), None, mutable_map_new())) -> UnitVal
@@ -2149,30 +2215,24 @@ func eval_index(st: InterpState, target: Expr, idx: Expr, env: Env) -> Value
 
     match target_val with
         | ListVal(items) ->
-            if i < 0 then
+            let pos: Int = index_position(i, length(items))
+            if pos < 0 then
                 return rt_error(st, "Index out of bounds: " + to_string(i))
             end if
-            if i >= length(items) then
-                return rt_error(st, "Index out of bounds: " + to_string(i))
-            end if
-            return list_get_at(items, i)
+            return list_get_at(items, pos)
         | StringVal(s) ->
-            if i < 0 then
-                return rt_error(st, "Index out of bounds: " + to_string(i))
-            end if
-            if i >= length(s) then
+            let pos: Int = index_position(i, length(s))
+            if pos < 0 then
                 return rt_error(st, "Index out of bounds: " + to_string(i))
             end if
             let chars: List[String] = to_chars(s)
-            return StringVal(list_str_get_at(chars, i))
+            return StringVal(list_str_get_at(chars, pos))
         | ArrayRef(v) ->
-            if i < 0 then
+            let pos: Int = index_position(i, vec_length(v))
+            if pos < 0 then
                 return rt_error(st, "Index out of bounds: " + to_string(i))
             end if
-            if i >= vec_length(v) then
-                return rt_error(st, "Index out of bounds: " + to_string(i))
-            end if
-            return vec_get(v, i)
+            return vec_get(v, pos)
         | _ -> return rt_error(st, "Cannot index into non-indexable value")
     end match
 end func eval_index
@@ -2434,7 +2494,7 @@ func eval_lit_pattern(expr: Expr) -> Value
     example IntLit(42) -> IntVal(42)
     match expr with
         | IntLit(v) -> return IntVal(v)
-        | FloatLit(fv) -> return FloatVal(fv)
+        | FloatLit(fv) -> return FloatVal(float_literal(fv))
         | StrLit(sv) -> return StringVal(sv)
         | BoolLit(bv) -> return BoolVal(bv)
         | _ -> return UnitVal
@@ -2500,6 +2560,7 @@ func exec_stmt(st: InterpState, stmt: Stmt, env: Env) -> ExecResult
     match stmt with
         | LetStmt(name, type_ann, value_expr) -> return exec_let(st: st, name: name, value_expr: value_expr, env: env)
         | VarStmt(name, type_ann, value_expr) -> return exec_var(st: st, name: name, value_expr: value_expr, env: env)
+        | TupleStmt(names, type_ann, value_expr, is_var) -> return exec_tuple_stmt(st: st, names: names, value_expr: value_expr, is_var: is_var, env: env)
         | AssignStmt(target, value_expr) -> return exec_assign(st: st, target: target, value_expr: value_expr, env: env)
         | IfStmt(cond, then_body, else_body) -> return exec_if(st: st, cond: cond, then_body: then_body, else_body: else_body, env: env)
         | WhileStmt(cond, body) -> return exec_while(st: st, cond: cond, body: body, env: env)
@@ -2537,6 +2598,39 @@ func exec_let(st: InterpState, name: String, value_expr: Expr, env: Env) -> Exec
     env_bind(env: env, name: name, val: final_val)
     return ExecNormal
 end func exec_let
+
+// Execute a tuple destructuring statement.
+func exec_tuple_stmt(st: InterpState, names: List[String], value_expr: Expr, is_var: Bool, env: Env) -> ExecResult
+    example (InterpState(Env(mutable_map_new(), None, mutable_map_new()), mutable_map_new(), mutable_map_new(), vec_new(), vec_new(), 100, mutable_map_new(), vec_new(), vec_new(), vec_new()), ["x", "y"], TupleE([IntLit(1), IntLit(2)]), false, Env(mutable_map_new(), None, mutable_map_new())) -> ExecNormal
+    let val: Value = eval_expr(st: st, expr: value_expr, env: env)
+    if interp_has_error(st) then
+        return ExecNormal
+    end if
+    match val with
+        | TupleVal(elems) ->
+            if length(elems) == length(names) then
+                bind_tuple_values(names: names, elems: elems, is_var: is_var, env: env)
+            else
+                let err_val: Value = rt_error(st, "Tuple has " + to_string(length(elems)) + " elements, but destructuring has " + to_string(length(names)) + " names")
+            end if
+        | _ -> let err_val: Value = rt_error(st, "Tuple destructuring requires a tuple value")
+    end match
+    return ExecNormal
+end func exec_tuple_stmt
+
+func bind_tuple_values(names: List[String], elems: List[Value], is_var: Bool, env: Env) -> Unit
+    example ([], [], false, Env(mutable_map_new(), None, mutable_map_new())) -> ()
+    if length(names) == 0 then
+        return ()
+    end if
+    let final_val: Value = copy_if_list(head(elems))
+    if is_var then
+        env_bind_mut(env: env, name: head(names), val: final_val)
+    else
+        env_bind(env: env, name: head(names), val: final_val)
+    end if
+    return bind_tuple_values(names: tail(names), elems: tail(elems), is_var: is_var, env: env)
+end func bind_tuple_values
 
 // Copy a ListVal to ensure value semantics for let bindings.
 func copy_if_list(val: Value) -> Value
@@ -2845,6 +2939,34 @@ func verify_func_examples(st: InterpState, fn_name: String, specs: SpecBlock) ->
     return ()
 end func verify_func_examples
 
+// The arguments an example passes. A tuple holds one argument per parameter,
+// but a function of one parameter takes the tuple itself, and ``()`` is no
+// argument for a function of none.
+func example_args(func_val: Value, input_val: Value) -> List[Value]
+    example (UnitVal, TupleVal([IntVal(1), IntVal(2)])) -> [IntVal(1), IntVal(2)]
+    let arity: Int = closure_arity(func_val)
+    match input_val with
+        | TupleVal(elems) ->
+            if arity != 1 then
+                return elems
+            end if
+        | UnitVal ->
+            if arity == 0 then
+                return []
+            end if
+        | _ -> return [input_val]
+    end match
+    return [input_val]
+end func example_args
+
+func closure_arity(func_val: Value) -> Int
+    example UnitVal -> -1
+    match func_val with
+        | ClosureVal(cd) -> return length(cd.cl_params)
+        | _ -> return -1
+    end match
+end func closure_arity
+
 func verify_example_list(st: InterpState, fn_name: String, examples: List[ExampleClause]) -> Unit
     example (InterpState(Env(mutable_map_new(), None, mutable_map_new()), mutable_map_new(), mutable_map_new(), vec_new(), vec_new(), 100, mutable_map_new(), vec_new(), vec_new(), vec_new()), "f", []) -> ()
     if interp_has_error(st) then
@@ -2862,13 +2984,7 @@ func verify_example_list(st: InterpState, fn_name: String, examples: List[Exampl
     let func_opt: Option[Value] = env_lookup(st.global_env, fn_name)
     if is_some(func_opt) then
         let func_val: Value = unwrap(func_opt)
-        // If input is a tuple, spread as args; otherwise wrap in list
-        var call_args: List[Value] = [input_val]
-        match input_val with
-            | TupleVal(elems) -> call_args = elems
-            | _ -> call_args = [input_val]
-        end match
-        let actual: Value = call_function(st: st, func_val: func_val, call_args: call_args, env: st.global_env)
+        let actual: Value = call_function(st: st, func_val: func_val, call_args: example_args(func_val, input_val), env: st.global_env)
         if interp_has_error(st) then
             return ()
         end if
