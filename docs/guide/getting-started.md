@@ -76,21 +76,12 @@ geno repl
 Try evaluating expressions:
 
 ```
->>> 2 + 3
+geno> 2 + 3
 => 5
->>> let x: Int = 10
-Defined.
->>> x * 2
+geno> let x: Int = 10
+geno> x * 2
 => 20
->>> import Math
-Imported.
->>> Math.sqrt(16.0)
-=> 4.0
 ```
-
-`import` finds a standard module, or one in the current directory.
-`:load Main.geno` loads a file with everything it imports, and `:help` lists
-the other commands.
 
 ## Type Checking
 
@@ -127,12 +118,11 @@ The layout is four-space indentation per block, with:
   inside brackets or before a call's `(`;
 - at most one blank line in a row.
 
-Line breaks, comments and string contents are kept as written; a comment over
-several lines moves as a whole with its first line. A file keeps its line
-endings, LF or CRLF. Formatting never changes what a file means: a file whose
-formatted text would parse to a different program is left unchanged and
-reported. Every Geno program in the Geno repository is kept in this form.
-Editors format through the language server (`geno lsp`).
+Line breaks, comments and string contents are kept as written. Formatting
+never changes what a file means: a file whose formatted text would parse to a
+different program is left unchanged and reported. Every Geno program in the
+Geno repository is kept in this form. Editors format through the language
+server (`geno lsp`).
 
 ## Compiling
 

@@ -606,7 +606,7 @@ end func
 
 # Section 2 of the proposal, one function per table row: (source, name,
 # effects under 0.7). Every one of these was `{mutation}` in 0.6, except the
-# mutating builtins, which carried nothing until #244 (proposal 0030).
+# mutating builtins, which carried nothing and still carry nothing.
 MASKING_TABLE = {
     "var never written": (
         """
@@ -856,6 +856,8 @@ end func
         "grid_set",
         frozenset({"mutation"}),
     ),
+    # Known limitation (0.7 draft): the reference checker does not charge
+    # mutating builtins on any receiver. Closing it flips these on purpose.
     "mutating builtins on a parameter": (
         """
 func push_param(v: Vec[Int], a: Array[Int]) -> Int
@@ -866,20 +868,6 @@ func push_param(v: Vec[Int], a: Array[Int]) -> Int
 end func
 """,
         "push_param",
-        frozenset({"mutation"}),
-    ),
-    "mutating builtins on an owned collection": (
-        """
-func squares(n: Int) -> List[Int]
-    example 3 -> [0, 1, 4]
-    let v: Vec[Int] = vec_new()
-    for i in range(0, n) do
-        vec_push(v, i * i)
-    end for
-    return vec_to_list(v)
-end func
-""",
-        "squares",
         frozenset(),
     ),
     "calling a still-charged function": (

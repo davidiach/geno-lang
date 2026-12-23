@@ -10,12 +10,10 @@ Convention:
     capability = None   →  always available (pure computation, no side effects)
     capability = "fs"   →  requires the ``fs`` capability grant
 
-``FRESH_COLLECTION_BUILTINS``, ``BORROWED_COLLECTION_PARAMS`` and
-``MUTATED_COLLECTION_PARAMS`` declare, once, which builtins allocate a
-collection, which parameters only borrow one and which one a builtin writes;
-the registry derives ``FRESH_COLLECTION_BUILTINS``, ``BORROWED_ARGUMENT_NAMES``,
-``BORROWED_ARGUMENT_POSITIONS`` and ``MUTATED_ARGUMENTS`` from them
-(proposal 0019).
+``FRESH_COLLECTION_BUILTINS`` and ``BORROWED_COLLECTION_PARAMS`` declare, once,
+which builtins allocate a collection and which parameters only borrow one; the
+registry derives ``FRESH_COLLECTION_BUILTINS``, ``BORROWED_ARGUMENT_NAMES`` and
+``BORROWED_ARGUMENT_POSITIONS`` from them (proposal 0019).
 """
 
 from __future__ import annotations
@@ -360,7 +358,7 @@ BUILTIN_MANIFEST: dict[str, tuple[list[str], str | None]] = {
 # ---------------------------------------------------------------------------
 # The effect checker does not charge `mutation` for writes into a collection
 # that a function allocated and never let escape (``geno.mutation_ownership``).
-# These tables are the builtin facts that analysis relies on.
+# These two tables are the builtin facts that analysis relies on.
 # ``geno/tests/test_builtin_metadata.py`` checks them against the signatures.
 # ---------------------------------------------------------------------------
 
@@ -420,24 +418,6 @@ BORROWED_COLLECTION_PARAMS: dict[str, tuple[str, ...]] = {
     "set_to_list": ("set",),
     "set_union": ("a", "b"),
     "set_intersection": ("a", "b"),
-}
-
-# For each builtin that changes a reference collection in place, the parameter
-# it writes. A call is a `mutation` unless that argument is a collection the
-# calling function owns (spec 3.5), and the builtin's own function type carries
-# the effect. ``geno/tests/test_builtin_metadata.py`` finds the writers by
-# running every builtin that borrows a collection, so a new one cannot be
-# left out.
-MUTATED_COLLECTION_PARAMS: dict[str, str] = {
-    "array_set": "array",
-    "array_fill": "array",
-    "mutable_map_set": "map",
-    "mutable_map_delete": "map",
-    "vec_push": "vec",
-    "vec_set": "vec",
-    "vec_pop": "vec",
-    "set_add": "set",
-    "set_remove": "set",
 }
 
 
@@ -521,19 +501,3 @@ def manifest_borrowed_collection_params(
         source_name = source_name_overrides.get(runtime_name, runtime_name)
         borrowed[source_name] = frozenset(param_names)
     return borrowed
-
-
-def manifest_mutated_collection_params(
-    source_name_overrides: dict[str, str],
-) -> dict[str, str]:
-    """Return ``{source_name: written_param_name}`` derived from the manifest."""
-    mutated: dict[str, str] = {}
-    for runtime_name, param_name in MUTATED_COLLECTION_PARAMS.items():
-        if param_name not in BORROWED_COLLECTION_PARAMS.get(runtime_name, ()):
-            raise ValueError(
-                f"MUTATED_COLLECTION_PARAMS['{runtime_name}'] names "
-                f"'{param_name}', which is not a borrowed collection parameter"
-            )
-        source_name = source_name_overrides.get(runtime_name, runtime_name)
-        mutated[source_name] = param_name
-    return mutated

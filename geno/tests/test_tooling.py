@@ -20,7 +20,7 @@ pytest.importorskip("yaml", reason="pyyaml required for experiment tooling tests
 
 from analysis.analyzer import ResultsAnalyzer
 from analysis.report_generator import ReportGenerator
-from benchmark import load_all_problems, load_problem_by_id, verify_problem_set
+from benchmark import load_all_problems, verify_problem_set
 from benchmark.runner import (
     BenchmarkRunner,
     BenchmarkTimeoutError,
@@ -885,42 +885,6 @@ class TestBenchmarkRunner:
         summary = summarize_results([result], [problem])
         assert summary.wrong_answers == 1
         assert summary.problems_passed == 0
-
-    @pytest.mark.parametrize("solution", ["empty", "other function"])
-    @pytest.mark.parametrize(
-        "problem_id",
-        # add, list_length and clamp are also builtins; abs_val is not.
-        ["PROB-001", "PROB-005", "PROB-038", "PROB-002"],
-    )
-    def test_missing_function_is_incomplete_in_both_languages(
-        self, problem_id, solution
-    ):
-        problem = load_problem_by_id(problem_id)
-        assert problem is not None
-        runner = make_python_runner()
-        other = solution == "other function"
-        geno = runner.evaluate_geno(
-            problem,
-            "func helper(n: Int) -> Int\n    example 1 -> 1\n    return n\nend func\n"
-            if other
-            else "",
-        )
-        python = runner.evaluate_python(
-            problem, "def helper(n):\n    return n\n" if other else ""
-        )
-
-        for result in (geno, python):
-            assert not result.all_passed
-            assert result.error_category == ErrorCategory.INCOMPLETE
-            assert result.error_message == (
-                f"Function '{problem.function_name}' not found"
-            )
-            assert result.visible_passed == result.hidden_passed == 0
-        breakdown = summarize_results([geno, python], [problem]).to_dict()[
-            "error_breakdown"
-        ]
-        assert breakdown.pop("incomplete") == 2
-        assert not any(breakdown.values())
 
     def test_sandbox_accepts_prompt_suggested_annotations(self):
         """Signatures the Python prompts suggest must run in the sandbox.

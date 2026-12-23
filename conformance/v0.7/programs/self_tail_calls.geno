@@ -45,7 +45,7 @@ func drain(n: Int, seen: Vec[Int]) -> Unit
     end if
 end func
 
-func main() -> Unit with io, mutation
+func main() -> Unit with io
     print(count(30000, 0))
     print(sum_to(2000))
     print(last_of(xs: [4, 5], n: 2000, fallback: 0))

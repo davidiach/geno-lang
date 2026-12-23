@@ -197,7 +197,7 @@ func load_module(base_dir: String, mod_name: String) -> Option[Program]
             if length(source) == 0 then
                 return None
             end if
-            return parse_entry_program(path, source)
+            return Some(parse_with_filename(source: source, filename: path))
         | Err(_) -> return None
     end match
 end func load_module

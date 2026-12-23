@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import collections
 import http.client
-import io
 import ipaddress
 import json
 import logging
@@ -22,7 +21,6 @@ import threading
 import time
 import traceback
 import uuid
-from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -34,15 +32,13 @@ from typing import AbstractSet, Any, Callable, Iterator, cast
 from urllib.parse import urlsplit
 
 from ._darwin_resource import rlimit_as_ceiling
-from ._serve import sleep_callback
-from .api import RunConfig, RunResult, Timing, constrain_prefix, run
+from .api import RunConfig, constrain_prefix, run
 from .builtin_registry import DEFAULT_ALLOWED_CAPABILITIES
 from .capabilities import (
     CapabilityParseError,
     hosted_ffi_refusal,
     normalize_capability_values,
 )
-from .diagnostics import Diagnostic, ErrorCode, Severity
 from .execution_limits import DEFAULT_PROCESS_MAX_MEMORY_BYTES
 from .json_encoding import GenoJSONEncoder, int_to_decimal
 from .monitoring import HealthCheck, RunMetrics, RunOutcome, RuntimeMetricsCollector
@@ -158,13 +154,11 @@ MAX_WALL_CLOCK_SECONDS: float = _env_positive_float("GENO_MAX_WALL_CLOCK_SECONDS
 CONSTRAIN_WALL_CLOCK_SECONDS: float = _env_positive_float(
     "GENO_CONSTRAIN_WALL_CLOCK_SECONDS", 5.0
 )
-# The timeout of a /run request that names none.
-DEFAULT_TIMEOUT_SECONDS: float = min(5.0, MAX_TIMEOUT_SECONDS)
-MAX_STEPS: int = _env_positive_int("GENO_MAX_STEPS", 10_000_000)
-DEFAULT_MAX_STEPS: int = _env_int("GENO_DEFAULT_MAX_STEPS", min(10_000, MAX_STEPS))
+DEFAULT_MAX_STEPS: int = _env_int("GENO_DEFAULT_MAX_STEPS", 10_000)
 # The hosted runtime keeps its own call-depth limit; local lanes default to
 # execution_limits.DEFAULT_MAX_RECURSION_DEPTH (proposal 0011).
 MAX_RECURSION_DEPTH: int = _env_int("GENO_MAX_RECURSION_DEPTH", 500)
+MAX_STEPS: int = _env_int("GENO_MAX_STEPS", 10_000_000)
 if DEFAULT_MAX_STEPS <= 0:
     raise ValueError("GENO_DEFAULT_MAX_STEPS must be positive")
 if MAX_RECURSION_DEPTH <= 0:
@@ -197,12 +191,6 @@ _REQUEST_TIMEOUT_SECONDS: int = _env_positive_int("GENO_REQUEST_TIMEOUT_SECONDS"
 # sockets took the whole server down -- /healthz and /metrics included --
 # for as long as the attacker kept reconnecting.
 _HEADER_TIMEOUT_SECONDS: float = _env_positive_float("GENO_HEADER_TIMEOUT_SECONDS", 5)
-# How much of a refused request's body is read and dropped, and for how long,
-# so that the client gets the refusal instead of a connection reset. The time
-# stays below the header timeout: refusals hold a connection slot no longer
-# than an idle connection can.
-_DISCARDED_BODY_MAX_BYTES: int = 64 * 1024 * 1024
-_DISCARDED_BODY_SECONDS: float = min(2.0, _HEADER_TIMEOUT_SECONDS)
 # Rate limit for the pool-exhaustion warning so a flood cannot spam the log.
 _REJECTION_WARNING_INTERVAL_SECONDS: float = 10.0
 
@@ -338,27 +326,17 @@ def _is_unspecified_host(host: str) -> bool:
     return ip is not None and ip.is_unspecified
 
 
-def _forwarded_ip_or_none(value: str) -> _IPAddress | None:
-    """Parse one X-Forwarded-For entry; some load balancers append ``ip:port``."""
-    with_port = re.fullmatch(r"([0-9.]+|\[[^\]]*\]):[0-9]+", value.strip())
-    return _ip_address_or_none(with_port.group(1) if with_port else value)
-
-
 def _client_ip_from_x_forwarded_for(
     forwarded_for: str, trusted_proxy: str | None
 ) -> str | None:
-    """Return the rightmost non-proxy X-Forwarded-For client IP.
-
-    ``None`` when that entry is not an address: the entries left of it came
-    from the client, which could otherwise choose its rate-limit bucket.
-    """
+    """Return the rightmost valid, non-proxy X-Forwarded-For client IP."""
     trusted_proxy_ip = (
         _ip_address_or_none(trusted_proxy) if trusted_proxy is not None else None
     )
     for raw_part in reversed(forwarded_for.split(",")):
-        candidate = _forwarded_ip_or_none(raw_part)
+        candidate = _ip_address_or_none(raw_part)
         if candidate is None:
-            return None
+            continue
         if trusted_proxy_ip is not None and candidate == trusted_proxy_ip:
             continue
         return str(candidate)
@@ -1408,7 +1386,7 @@ def _build_run_config(
             f"operator-controlled resource limits are fixed: {joined}"
         )
 
-    timeout = payload.get("timeout", DEFAULT_TIMEOUT_SECONDS)
+    timeout = payload.get("timeout", 5.0)
     max_steps = payload.get("max_steps", DEFAULT_MAX_STEPS)
     if max_steps is None:
         max_steps = DEFAULT_MAX_STEPS
@@ -1617,15 +1595,7 @@ def _apply_worker_resource_limits() -> tuple[str, ...]:
     applied: list[str] = []
     if WORKER_MAX_CPU_TIME > 0:
         cpu_limit = math.ceil(WORKER_MAX_CPU_TIME)
-        # The soft limit's SIGXCPU is what _worker_exit_error recognizes, so
-        # the hard limit's SIGKILL must stay above it and above the time that
-        # startup has used. SIGXCPU dumps core by default: rule that out first.
-        cpu_hard = max(cpu_limit, math.ceil(time.process_time())) + 1
-        inherited_hard = resource.getrlimit(resource.RLIMIT_CPU)[1]
-        if inherited_hard != resource.RLIM_INFINITY:
-            cpu_hard = min(cpu_hard, inherited_hard)
-        _try_set_worker_rlimit(resource, "RLIMIT_CORE", 0, 0)
-        name = _try_set_worker_rlimit(resource, "RLIMIT_CPU", cpu_limit, cpu_hard)
+        name = _try_set_worker_rlimit(resource, "RLIMIT_CPU", cpu_limit, cpu_limit)
         if name is not None:
             applied.append(name)
     if WORKER_MAX_FILE_SIZE_BYTES >= 0:
@@ -1683,17 +1653,6 @@ def _run_request_worker(
         sys.dont_write_bytecode = True
         _apply_worker_resource_limits()
         result_conn.send((_WORKER_READY, None))
-        if "clock" in (config.capabilities or ()):
-            # The grant is the operator's; `sleep_ms` stays inside the run's
-            # own time limit, and the parent still kills at the wall-clock one.
-            deadline = time.perf_counter() + config.timeout if config.timeout else None
-            config = replace(
-                config,
-                host_callbacks={
-                    "sleep_ms": sleep_callback(lambda: deadline, config.timeout),
-                    **(config.host_callbacks or {}),
-                },
-            )
         result = runner(source, config=config, filename=filename)
         # Validate while the result still lives inside the resource-limited
         # worker. Checking only in the HTTP handler lets an oversized result
@@ -1769,14 +1728,8 @@ def _stop_worker(worker: BaseProcess) -> None:
         worker.join(timeout=1.0)
 
 
-def _worker_exit_error(worker: BaseProcess) -> tuple[str, dict[str, str] | None]:
-    """Return a normalized error payload for a worker that exited unexpectedly.
-
-    A worker the kernel ended at its CPU limit is a limit the request ran
-    into, not a server failure.
-    """
-    if os.name != "nt" and worker.exitcode == -signal.__dict__["SIGXCPU"]:
-        return ("cpu_limit", None)
+def _worker_exit_error(worker: BaseProcess) -> tuple[str, dict[str, str]]:
+    """Return a normalized error payload for a worker that exited unexpectedly."""
     return (
         "error",
         {
@@ -1785,10 +1738,6 @@ def _worker_exit_error(worker: BaseProcess) -> tuple[str, dict[str, str] | None]
             "traceback": "",
         },
     )
-
-
-def _cpu_limit_message() -> str:
-    return f"CPU time limit exceeded ({math.ceil(WORKER_MAX_CPU_TIME)}s)"
 
 
 def _recv_worker_message(
@@ -1802,7 +1751,7 @@ def _recv_worker_message(
     try:
         return cast(tuple[str, Any], parent_conn.recv())
     except EOFError:
-        worker.join(timeout=1.0)
+        worker.join(timeout=0.1)
         return _worker_exit_error(worker)
 
 
@@ -1918,27 +1867,12 @@ def _execute_run_with_wall_timeout(
     worker_owner: _BoundedThreadingHTTPServer | None = None,
 ):
     """Run geno.run() in a killable child process with a hard wall-clock timeout."""
-    started_at = time.monotonic()
-    status, payload = _execute_worker_with_wall_timeout(
+    return _execute_worker_with_wall_timeout(
         _run_request_worker,
         (source, _subprocess_run_config(config), filename, runner),
         wall_timeout,
         worker_owner=worker_owner,
     )
-    if status == "cpu_limit":
-        # The kernel ended the worker, so report the limit in its place.
-        return "result", RunResult(
-            ok=False,
-            diagnostics=[
-                Diagnostic(
-                    code=ErrorCode.SANDBOX_RESOURCE_LIMIT,
-                    message=_cpu_limit_message(),
-                    severity=Severity.ERROR,
-                )
-            ],
-            timing=Timing(total_ms=(time.monotonic() - started_at) * 1000),
-        )
-    return status, payload
 
 
 def _execute_constrain_with_wall_timeout(
@@ -2014,12 +1948,11 @@ def create_handler(
     trusted_proxy:
         TCP peer address of a trusted reverse proxy (e.g. ``"127.0.0.1"``).
         When the connection comes from this address, the real client IP is
-        read from the rightmost non-proxy ``X-Forwarded-For`` entry
-        (``ip`` or ``ip:port``) and a single exact ``X-Forwarded-Proto``
+        read from the rightmost syntactically valid, non-proxy
+        ``X-Forwarded-For`` entry and a single exact ``X-Forwarded-Proto``
         value of ``http`` or ``https`` defines the public scheme for
-        same-origin checks. If that entry is not an address, the TCP peer
-        address is used; duplicate or malformed forwarded-scheme values fail
-        closed. When ``None``
+        same-origin checks. Invalid client-IP entries are ignored; duplicate
+        or malformed forwarded-scheme values fail closed. When ``None``
         (default), the TCP peer address and connection scheme are used
         directly. Only set this when you control the proxy and it overwrites
         both headers; forwarded headers can otherwise be spoofed by clients.
@@ -2094,8 +2027,8 @@ def create_handler(
 
         Uses the rightmost non-trusted entry instead of the leftmost, because
         the leftmost value can be spoofed by the client while the rightmost
-        value is the one actually appended by the trusted proxy. When that
-        entry is not an address, the peer is the rate-limit and log identity.
+        value is the one actually appended by the trusted proxy. Invalid XFF
+        entries are ignored instead of becoming rate-limit or log identities.
         """
         peer = handler.client_address[0]
         if trusted_proxy is not None and peer == trusted_proxy:
@@ -2115,11 +2048,10 @@ def create_handler(
             return True
         expected = api_key.encode()
         auth_values = _header_values(handler, "Authorization")
-        if len(auth_values) == 1:
-            scheme, _, credentials = auth_values[0].partition(" ")
-            if scheme.lower() == "bearer" and secrets.compare_digest(
-                credentials.encode(), expected
-            ):
+        if len(auth_values) == 1 and auth_values[0].startswith("Bearer "):
+            auth_header = auth_values[0]
+            provided = auth_header[len("Bearer ") :].encode()
+            if secrets.compare_digest(provided, expected):
                 return True
         key_values = _header_values(handler, "X-API-Key")
         if len(key_values) != 1:
@@ -2221,7 +2153,6 @@ def create_handler(
             self.request.settimeout(_HEADER_TIMEOUT_SECONDS)
             self._cors_allowed_origins = _CORS_ALLOWED_ORIGINS
             self._trusted_proxy = trusted_proxy
-            self._body_consumed = False
             self._request_deadline = threading.Timer(
                 _HEADER_TIMEOUT_SECONDS, self._expire_request_read
             )
@@ -2272,40 +2203,10 @@ def create_handler(
                 self._request_deadline.cancel()
 
         def _body_complete(self) -> None:
-            self._body_consumed = True
             self._request_deadline.cancel()
-
-        def _discard_unread_body(self) -> None:
-            """Take in the body of a request that was answered without reading it.
-
-            Closing with unread input resets the connection, and the client
-            can lose the response. The time and the bytes are both bounded.
-            """
-            headers = getattr(self, "headers", None)
-            if headers is None or self._body_consumed:
-                return
-            remaining = _DISCARDED_BODY_MAX_BYTES
-            if "Transfer-Encoding" not in headers:
-                declared = headers.get("Content-Length", "0").strip()
-                if declared.isdecimal() and len(declared) < 20:
-                    remaining = min(remaining, int(declared))
-            deadline = time.monotonic() + _DISCARDED_BODY_SECONDS
-            stream = cast(io.BufferedReader, self.rfile)
-            try:
-                if remaining and not isinstance(self.connection, ssl.SSLSocket):
-                    self.connection.shutdown(socket.SHUT_WR)
-                while remaining > 0:
-                    self.connection.settimeout(max(deadline - time.monotonic(), 0.001))
-                    chunk = stream.read1(min(remaining, 65_536))
-                    if not chunk:
-                        return
-                    remaining -= len(chunk)
-            except (OSError, ValueError):
-                return
 
         def finish(self) -> None:
             try:
-                self._discard_unread_body()
                 super().finish()
             finally:
                 deadline = getattr(self, "_request_deadline", None)
@@ -2562,7 +2463,7 @@ def create_handler(
                                 before_send=record_request,
                                 bounded=True,
                             )
-                        elif status in ("timeout", "cpu_limit"):
+                        elif status == "timeout":
                             collector.record_constrain_result(
                                 valid=None,
                                 wall_time_ms=constrain_elapsed_ms,
@@ -2576,8 +2477,6 @@ def create_handler(
                                     "error": (
                                         f"Constraint timeout "
                                         f"({constrain_wall_timeout:.1f}s)"
-                                        if status == "timeout"
-                                        else _cpu_limit_message()
                                     )
                                 },
                                 request_id=request_id,
@@ -2627,7 +2526,7 @@ def create_handler(
                         # type-checking, or blocked runtime work that
                         # cooperative timeouts cannot stop.
                         wall_timeout = min(
-                            (run_request.config.timeout or DEFAULT_TIMEOUT_SECONDS) * 3,
+                            (run_request.config.timeout or 5.0) * 3,
                             MAX_WALL_CLOCK_SECONDS,
                         )
                         status, payload = _execute_run_with_wall_timeout(
@@ -2779,7 +2678,6 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
 
     def __init__(
         self,
-        server_address: tuple[str, int],
         *args: Any,
         max_connections: int = MAX_CONNECTIONS,
         shutdown_grace: float = SHUTDOWN_GRACE_SECONDS,
@@ -2787,8 +2685,6 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
     ) -> None:
         if not math.isfinite(shutdown_grace) or shutdown_grace < 0:
             raise ValueError("shutdown_grace must be finite and non-negative")
-        if ":" in server_address[0]:
-            self.address_family = socket.AF_INET6
         self._connection_slots = _CONNECTION_SEMAPHORE_FACTORY(max_connections)
         self._max_connections = max_connections
         self.rejected_connections = 0
@@ -2800,7 +2696,7 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
         self._shutdown_grace = shutdown_grace
         self.draining = False
         self._cancel_workers = False
-        super().__init__(server_address, *args, **kwargs)
+        super().__init__(*args, **kwargs)
 
     def start_worker(self, worker: BaseProcess) -> bool:
         """Register a child atomically with shutdown's cancellation snapshot."""
@@ -2889,14 +2785,6 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
         self.server_name = str(bound_host)
         self.server_port = int(bound_port)
 
-    def get_request(self) -> tuple[socket.socket, Any]:
-        """Accept a connection, naming an IPv4 peer of an IPv6 socket as IPv4."""
-        request, client_address = super().get_request()
-        host = str(client_address[0])
-        if host.startswith("::ffff:") and "." in host:
-            client_address = (host.removeprefix("::ffff:"), *client_address[1:])
-        return request, client_address
-
     def process_request(self, request: Any, client_address: Any) -> None:
         if not self._connection_slots.acquire(blocking=False):
             # Dropping the connection silently made a full connection-pool
@@ -2928,11 +2816,6 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
                 self._active_requests.discard(request)
                 self._drain_condition.notify_all()
             self._connection_slots.release()
-
-
-def _startup_checks_skipped() -> bool:
-    """Whether the operator lets the server run despite failed startup checks."""
-    return os.environ.get("GENO_SKIP_STARTUP_CHECKS") == "1"
 
 
 def create_server(
@@ -2978,16 +2861,12 @@ def create_server(
     if startup_errors is None and bind_and_activate:
         startup_errors = _run_startup_checks()
     if startup_errors:
-        skipped = _startup_checks_skipped()
-        collector.record_startup_errors(startup_errors, skipped=skipped)
-        if not skipped:
-            collector.record_worker_health("hosted startup checks failed")
+        collector.record_startup_errors(startup_errors)
+        collector.record_worker_health("hosted startup checks failed")
     elif startup_errors is None:
         collector.record_worker_health("hosted startup checks have not run")
     else:
         collector.record_worker_health()
-    if host.startswith("[") and host.endswith("]"):
-        host = host[1:-1]
     server = _BoundedThreadingHTTPServer(
         (host, port),
         create_handler(
@@ -3081,7 +2960,7 @@ def serve_forever(
 
     errors = _run_startup_checks()
     if errors:
-        if _startup_checks_skipped():
+        if os.environ.get("GENO_SKIP_STARTUP_CHECKS") == "1":
             for err in errors:
                 logger.warning(
                     "Startup check failed but GENO_SKIP_STARTUP_CHECKS=1 "
@@ -3127,8 +3006,7 @@ def serve_forever(
         allow_insecure=allow_insecure,
         startup_errors=errors,
     )
-    url_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
-    logger.info("Serving Geno runtime on http://%s:%s", url_host, port)
+    logger.info("Serving Geno runtime on http://%s:%s", host, port)
 
     def _graceful_shutdown(signum: int, _frame: object) -> None:
         logger.info(
@@ -3158,18 +3036,6 @@ def serve_forever(
         if installed_sigterm:
             signal.signal(signal.SIGTERM, previous_sigterm)
         server.server_close()
-
-
-@contextmanager
-def startup_errors_exit(host: str, port: int) -> Iterator[None]:
-    """For a command line: a server that cannot start is one line, not a traceback."""
-    try:
-        yield
-    except (OSError, OverflowError) as exc:
-        reason = getattr(exc, "strerror", None) or exc
-        raise SystemExit(f"Error: cannot listen on {host}:{port}: {reason}") from exc
-    except ValueError as exc:
-        raise SystemExit(f"Error: {exc}") from exc
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -3225,17 +3091,16 @@ def main(argv: list[str] | None = None) -> None:
         api_key,
         allow_insecure=args.allow_insecure,
     )
-    with startup_errors_exit(args.host, args.port):
-        serve_forever(
-            args.host,
-            args.port,
-            service=args.service,
-            revision=args.revision,
-            allowed_capabilities=allowed_capabilities,
-            api_key=api_key,
-            trusted_proxy=trusted_proxy,
-            allow_insecure=args.allow_insecure,
-        )
+    serve_forever(
+        args.host,
+        args.port,
+        service=args.service,
+        revision=args.revision,
+        allowed_capabilities=allowed_capabilities,
+        api_key=api_key,
+        trusted_proxy=trusted_proxy,
+        allow_insecure=args.allow_insecure,
+    )
 
 
 __all__ = [

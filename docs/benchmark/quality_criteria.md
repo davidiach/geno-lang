@@ -194,11 +194,11 @@ For each problem during evaluation:
 
 Format: `PROB-XXX` where XXX is a 3-digit number
 
-Current problems span PROB-001 through PROB-078. There is no strict range-to-difficulty
+Current problems span PROB-001 through PROB-077. There is no strict range-to-difficulty
 mapping; IDs were assigned in order of creation. Current distribution:
 - 12 trivial
 - 32 easy
-- 24 medium
+- 23 medium
 - 7 hard
 - 3 expert
 

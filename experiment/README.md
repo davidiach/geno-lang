@@ -130,10 +130,8 @@ python3 scripts/run_experiment.py \
   --output results/my_experiment.json
 ```
 
-This calls the model provider's API and is billed: it needs the provider's SDK
-and API key. The dry run above prints the number of calls. To test the pipeline
-end-to-end without API calls, add `--canonical`, which evaluates the canonical
-solutions instead.
+Without a generator function wired up, the runner falls back to canonical
+solutions (useful for testing the pipeline end-to-end).
 
 ### Step 3b -- Run with the LLMClient (Anthropic Claude)
 
@@ -225,15 +223,14 @@ provider (e.g., `claude-sonnet-4-6` rather than `claude-3-sonnet`).
 
 ## Where Results Are Stored
 
-The CLI script writes one combined JSON payload to `--output` when that path
-ends in `.json`:
+The CLI script writes one combined JSON payload to `--output`:
 
 ```
 results/my_experiment.json
 ```
 
-The CLI and the Python API's `ExperimentRunner.save_results()` also write a
-directory tree under `output_dir` (`results/` in the Python API unless set):
+The Python API's `ExperimentRunner.save_results()` writes a directory tree
+under `output_dir`:
 
 ```
 results/<experiment_id>/
@@ -310,13 +307,13 @@ runner configuration used by the CLI:
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `experiment_id` | str | generated timestamp | Unique run identifier |
-| `models` | list[str] | `["claude-sonnet-4-6"]` | Model identifiers to evaluate |
+| `models` | list[str] | `["gpt-4"]` | Model identifiers to evaluate |
 | `languages` | list[str] | `["geno", "python"]` | Target languages |
-| `trials_per_condition` | int | `3` | Generations per problem/model/language |
+| `trials_per_condition` | int | `5` | Generations per problem/model/language |
 | `temperature` | float | `0.0` | Sampling temperature, for models that accept one |
 | `max_tokens` | int | `2048` | Max response tokens |
 | `timeout_seconds` | float | `5.0` | Per-evaluation execution timeout |
-| `output_dir` | str | `results/<experiment_id>` | Directory for the artifact files listed above |
+| `output_dir` | str | `"results"` | Artifact directory recorded in `ExperimentConfig` and used by `save_results()` in the Python API |
 | `few_shot_examples` | int | `0` | Number of few-shot examples in prompt |
 | `difficulties` | list[str] | all problems | CLI-side difficulty filter before building `ExperimentConfig` |
 

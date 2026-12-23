@@ -8,21 +8,9 @@ from pathlib import Path
 from ._util import (
     _format_source_snippet,
     _print_error,
-    refuse_to_overwrite_source,
     report_deep_nesting_error,
-    report_unreadable_source,
     write_text_output,
 )
-
-_DECLARATION_SUFFIXES = {".js": ".d.ts", ".mjs": ".d.mts", ".cjs": ".d.cts"}
-
-
-def _declaration_path(output: str) -> str:
-    """Where TypeScript looks for the declarations of the JS file *output*."""
-    for suffix, declaration_suffix in _DECLARATION_SUFFIXES.items():
-        if output.endswith(suffix):
-            return output.removesuffix(suffix) + declaration_suffix
-    return output + ".d.ts"
 
 
 def compile_file(
@@ -34,9 +22,6 @@ def compile_file(
     profile: str | None = None,
 ):
     """Compile a Geno source file or project to Python or JavaScript."""
-    if output:
-        refuse_to_overwrite_source(output, filename)
-
     BackendCompileError: type[Exception]
     if target == "js":
         from ..js_compiler import JSCompileError
@@ -121,7 +106,6 @@ def compile_file(
                     code,
                     dg.parsed[entrypoint_mod],
                     include_node_preamble=include_node_preamble,
-                    entry_module=compiler.entry_module if is_multi else None,
                 )
 
             if output:
@@ -142,7 +126,10 @@ def compile_file(
                 entrypoint_mod = resolved.entrypoint
                 dts = generate_dts(dg.parsed[entrypoint_mod])
                 if dts:
-                    write_text_output(_declaration_path(output), dts)
+                    dts_file = output.replace(".js", ".d.ts")
+                    if dts_file == output:
+                        dts_file = output + ".d.ts"
+                    write_text_output(dts_file, dts)
         else:
             from ..compiler import Compiler
 
@@ -162,8 +149,6 @@ def compile_file(
     except FileNotFoundError:
         print(f"Error: File not found: {filename}", file=sys.stderr)
         sys.exit(1)
-    except OSError as e:
-        report_unreadable_source(e)
     except ProjectResolutionError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)

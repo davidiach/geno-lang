@@ -209,6 +209,7 @@ SELFHOST_BUILTIN_GAP_GROUPS = {
         "math_round",
         "math_sin",
         "math_sqrt",
+        "parse_float",
         "round",
     },
     "pure_option_result_next": {

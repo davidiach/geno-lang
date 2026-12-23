@@ -33,7 +33,7 @@ never drift from the toolchain it claims to be.
 ## Build and preview
 
 ```bash
-python3 website/build.py --verify   # bundle + examples + blog + docs; checks/tests every program shown
+python3 website/build.py --verify   # bundle + examples + blog + docs; checks/tests every example
 python3 -m http.server -d website 8000
 # open http://localhost:8000/
 ```
@@ -42,8 +42,7 @@ python3 -m http.server -d website 8000
 
 1. Zips `geno/` (without tests) into `shared/playground/geno.zip`.
 2. Generates `shared/js/examples.js` from `shared/examples/*.geno`. With
-   `--verify` each example, and each program in `index.html` and `demos.js`,
-   must pass `geno check` and `geno test`.
+   `--verify` each example must pass `geno check` and `geno test`.
 3. Renders `shared/posts/*.html` into `blog/` through `_templates/`, writes an
    RSS feed, and refreshes the "latest posts" block between
    `<!-- blog:latest -->` markers on the landing page.
@@ -60,7 +59,7 @@ deploy, so they cannot drift from `docs/`.
 
 `md_render.py` covers the Markdown the docs use: headings, paragraphs, fenced
 code, pipe tables, nested and task lists, block quotes, emphasis and links.
-Raw HTML is escaped and HTML comments are left out. `geno/tests/test_website_build_script.py` renders the
+Raw HTML is escaped. `geno/tests/test_website_build_script.py` renders the
 whole docs tree and fails on unrendered Markdown or a broken link or anchor
 between docs pages.
 

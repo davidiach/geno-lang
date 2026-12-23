@@ -252,7 +252,6 @@ func init_builtin_funcs(cs: CheckerState) -> Unit
 
     // Conversions
     register_builtin(cs: cs, name: "parse_int", ft: TFunc([TString], TOption(TInt), []), params: ["text"])
-    register_builtin(cs: cs, name: "parse_float", ft: TFunc([TString], TOption(TFloat), []), params: ["text"])
     register_builtin(cs: cs, name: "to_string", ft: TFunc([TVar("T")], TString, []), params: ["value"])
     register_builtin(cs: cs, name: "float_to_int", ft: TFunc([TFloat], TInt, []), params: ["value"])
     register_builtin(cs: cs, name: "int_to_float", ft: TFunc([TInt], TFloat, []), params: ["value"])
@@ -1583,7 +1582,7 @@ func check_field(cs: CheckerState, target: Expr, field_name: String, env: TypeEn
                     | TAny ->
                         tc_error(cs, "Unknown field '" + field_name + "' on type " + tname)
                         return TAny
-                    | _ -> return apply_subs(found, type_arg_subs(tdef.type_params, targs))
+                    | _ -> return found
                 end match
             else
                 tc_error(cs, "Unknown type in field access: " + tname)
@@ -1644,8 +1643,7 @@ func check_with(cs: CheckerState, target: Expr, updates: List[FieldUpdate], env:
                     tc_error(cs, "'with' expression requires a single-variant type")
                     return TAny
                 end if
-                let subs: MutableMap[String, GType] = type_arg_subs(tdef.type_params, targs)
-                check_with_updates(cs: cs, updates: updates, tdef: tdef, subs: subs, env: env)
+                check_with_updates(cs: cs, updates: updates, tdef: tdef, env: env)
                 return target_type
             else
                 tc_error(cs, "Unknown type in 'with' expression")
@@ -1657,8 +1655,8 @@ func check_with(cs: CheckerState, target: Expr, updates: List[FieldUpdate], env:
     end match
 end func check_with
 
-func check_with_updates(cs: CheckerState, updates: List[FieldUpdate], tdef: TypeDefEntry, subs: MutableMap[String, GType], env: TypeEnv) -> Unit
-    example (CheckerState(new_type_env(None), mutable_map_new(), mutable_map_new(), vec_new(), vec_new(), mutable_map_new(), vec_new(), vec_new(), mutable_map_new(), vec_new(), mutable_map_new(), mutable_map_new()), [], TypeDefEntry("T", [], [], mutable_map_new()), mutable_map_new(), new_type_env(None)) -> ()
+func check_with_updates(cs: CheckerState, updates: List[FieldUpdate], tdef: TypeDefEntry, env: TypeEnv) -> Unit
+    example (CheckerState(new_type_env(None), mutable_map_new(), mutable_map_new(), vec_new(), vec_new(), mutable_map_new(), vec_new(), vec_new(), mutable_map_new(), vec_new(), mutable_map_new(), mutable_map_new()), [], TypeDefEntry("T", [], [], mutable_map_new()), new_type_env(None)) -> ()
     if length(updates) == 0 then
         return ()
     end if
@@ -1668,11 +1666,11 @@ func check_with_updates(cs: CheckerState, updates: List[FieldUpdate], tdef: Type
         | TAny -> tc_error(cs, "Unknown field '" + upd.name + "' in with expression")
         | _ ->
             let val_type: GType = check_expr(cs: cs, expr: upd.value, env: env)
-            if not types_compatible(apply_subs(expected_field, subs), val_type) then
+            if not types_compatible(expected_field, val_type) then
                 tc_error(cs, "Field '" + upd.name + "' type mismatch in with expression")
             end if
     end match
-    check_with_updates(cs: cs, updates: tail(updates), tdef: tdef, subs: subs, env: env)
+    check_with_updates(cs: cs, updates: tail(updates), tdef: tdef, env: env)
     return ()
 end func check_with_updates
 
@@ -1696,7 +1694,6 @@ func check_pipeline_stages(cs: CheckerState, stages: List[PipeStage], cur_type: 
                 tc_error(cs, "Pipeline function must take at least one argument")
                 return check_pipeline_stages(cs: cs, stages: tail(stages), cur_type: cur_type, env: env)
             end if
-            let subs: MutableMap[String, GType] = mutable_map_new()
             // Check placeholder positions
             let has_placeholder: Bool = has_placeholder_in_list(stage.args)
             if has_placeholder then
@@ -1710,14 +1707,13 @@ func check_pipeline_stages(cs: CheckerState, stages: List[PipeStage], cur_type: 
                     tc_error(cs, "Pipeline stage argument count mismatch")
                 end if
                 // Check piped value against first param
-                if not types_compatible_with_subs(expected: head(param_types), actual: cur_type, subs: subs) then
+                if not types_compatible(head(param_types), cur_type) then
                     tc_error(cs, "Pipeline type mismatch")
                 end if
             end if
             // Check stage extra arguments
-            let arg_types: List[GType] = stage_arg_types(param_types, has_placeholder)
-            check_pipeline_args(cs: cs, args: stage.args, param_types: arg_types, cur_type: cur_type, subs: subs, env: env)
-            return check_pipeline_stages(cs: cs, stages: tail(stages), cur_type: apply_subs(ret_type, subs), env: env)
+            check_pipeline_args(cs: cs, args: stage.args, param_types: param_types, env: env, has_placeholder: has_placeholder)
+            return check_pipeline_stages(cs: cs, stages: tail(stages), cur_type: ret_type, env: env)
         | _ ->
             tc_error(cs, "Pipeline stage must be a function")
             return check_pipeline_stages(cs: cs, stages: tail(stages), cur_type: cur_type, env: env)
@@ -1735,36 +1731,41 @@ func has_placeholder_in_list(exprs: List[Expr]) -> Bool
     end match
 end func has_placeholder_in_list
 
-// The parameters that a stage's written arguments fill. Without a
-// placeholder, the piped value takes the first one.
-func stage_arg_types(param_types: List[GType], has_placeholder: Bool) -> List[GType]
-    example ([TInt, TString], false) -> [TString]
-    example ([TInt, TString], true) -> [TInt, TString]
-    if has_placeholder then
-        return param_types
-    end if
-    return tail(param_types)
-end func stage_arg_types
-
-func check_pipeline_args(cs: CheckerState, args: List[Expr], param_types: List[GType], cur_type: GType, subs: MutableMap[String, GType], env: TypeEnv) -> Unit
-    example (CheckerState(new_type_env(None), mutable_map_new(), mutable_map_new(), vec_new(), vec_new(), mutable_map_new(), vec_new(), vec_new(), mutable_map_new(), vec_new(), mutable_map_new(), mutable_map_new()), [], [], TInt, mutable_map_new(), new_type_env(None)) -> ()
-    if length(args) == 0 or length(param_types) == 0 then
+func check_pipeline_args(cs: CheckerState, args: List[Expr], param_types: List[GType], env: TypeEnv, has_placeholder: Bool) -> Unit
+    example (CheckerState(new_type_env(None), mutable_map_new(), mutable_map_new(), vec_new(), vec_new(), mutable_map_new(), vec_new(), vec_new(), mutable_map_new(), vec_new(), mutable_map_new(), mutable_map_new()), [], [], new_type_env(None), false) -> ()
+    if length(args) == 0 then
         return ()
     end if
-    let expected: GType = head(param_types)
-    match head(args) with
+    let arg: Expr = head(args)
+    match arg with
         | PlaceholderE ->
-            if not types_compatible_with_subs(expected: expected, actual: cur_type, subs: subs) then
-                tc_error(cs, "Pipeline type mismatch")
-            end if
+            check_pipeline_args(cs: cs, args: tail(args), param_types: tail(param_types), env: env, has_placeholder: has_placeholder)
+            return ()
         | _ ->
-            let arg_type: GType = check_expr(cs: cs, expr: head(args), env: env)
-            if not types_compatible_with_subs(expected: expected, actual: arg_type, subs: subs) then
-                tc_error(cs, "Pipeline argument type mismatch")
+            // Determine which param type to check against
+            let pt: List[GType] = param_types
+            if not has_placeholder then
+                if length(pt) > 0 then
+                    // Skip first param (piped value)
+                    let remaining_pt: List[GType] = tail(pt)
+                    if length(remaining_pt) > 0 then
+                        let arg_type: GType = check_expr(cs: cs, expr: arg, env: env)
+                        if not types_compatible(head(remaining_pt), arg_type) then
+                            tc_error(cs, "Pipeline argument type mismatch")
+                        end if
+                    end if
+                end if
+            else
+                if length(pt) > 0 then
+                    let arg_type: GType = check_expr(cs: cs, expr: arg, env: env)
+                    if not types_compatible(head(pt), arg_type) then
+                        tc_error(cs, "Pipeline argument type mismatch")
+                    end if
+                end if
             end if
+            check_pipeline_args(cs: cs, args: tail(args), param_types: tail(param_types), env: env, has_placeholder: has_placeholder)
+            return ()
     end match
-    check_pipeline_args(cs: cs, args: tail(args), param_types: tail(param_types), cur_type: cur_type, subs: subs, env: env)
-    return ()
 end func check_pipeline_args
 
 // Check a lambda expression.
@@ -1950,7 +1951,6 @@ func check_stmt(cs: CheckerState, stmt: Stmt, env: TypeEnv) -> Unit
     match stmt with
         | LetStmt(name, type_ann, value) -> check_let_stmt(cs: cs, name: name, type_ann: type_ann, value: value, env: env)
         | VarStmt(name, type_ann, value) -> check_var_stmt(cs: cs, name: name, type_ann: type_ann, value: value, env: env)
-        | TupleStmt(names, type_ann, value, is_var) -> check_tuple_stmt(cs: cs, names: names, type_ann: type_ann, value: value, is_var: is_var, env: env)
         | AssignStmt(target, value) -> check_assign_stmt(cs: cs, target: target, value: value, env: env)
         | IfStmt(cond, then_body, else_body) -> check_if_stmt(cs: cs, cond: cond, then_body: then_body, else_body: else_body, env: env)
         | WhileStmt(cond, body) -> check_while_stmt(cs: cs, cond: cond, body: body, env: env)
@@ -1986,39 +1986,6 @@ func check_var_stmt(cs: CheckerState, name: String, type_ann: TypeAnnot, value: 
     type_env_bind_mut(env: env, name: name, t: declared)
     return ()
 end func check_var_stmt
-
-// Check a tuple destructuring statement.
-func check_tuple_stmt(cs: CheckerState, names: List[String], type_ann: TypeAnnot, value: Expr, is_var: Bool, env: TypeEnv) -> Unit
-    example (CheckerState(new_type_env(None), mutable_map_new(), mutable_map_new(), vec_new(), vec_new(), mutable_map_new(), vec_new(), vec_new(), mutable_map_new(), vec_new(), mutable_map_new(), mutable_map_new()), ["x", "y"], SimpleTypeAnnot("Tuple", [SimpleTypeAnnot("Int", []), SimpleTypeAnnot("Int", [])]), TupleE([IntLit(1), IntLit(2)]), false, new_type_env(None)) -> ()
-    let declared: GType = resolve_type(cs: cs, annot: type_ann, tparams: [])
-    let actual: GType = check_expr(cs: cs, expr: value, env: env)
-    if not types_compatible(declared, actual) then
-        tc_error(cs, "Type mismatch in tuple destructuring: declared vs actual")
-    end if
-    match declared with
-        | TTuple(elem_types) ->
-            if length(elem_types) != length(names) then
-                tc_error(cs, "Tuple has " + to_string(length(elem_types)) + " elements, but destructuring has " + to_string(length(names)) + " names")
-                return ()
-            end if
-            bind_tuple_names(names: names, elem_types: elem_types, is_var: is_var, env: env)
-        | _ -> tc_error(cs, "Tuple destructuring requires a tuple type")
-    end match
-    return ()
-end func check_tuple_stmt
-
-func bind_tuple_names(names: List[String], elem_types: List[GType], is_var: Bool, env: TypeEnv) -> Unit
-    example ([], [], false, new_type_env(None)) -> ()
-    if length(names) == 0 then
-        return ()
-    end if
-    if is_var then
-        type_env_bind_mut(env: env, name: head(names), t: head(elem_types))
-    else
-        type_env_bind(env: env, name: head(names), t: head(elem_types))
-    end if
-    return bind_tuple_names(names: tail(names), elem_types: tail(elem_types), is_var: is_var, env: env)
-end func bind_tuple_names
 
 // Check an assignment statement.
 func check_assign_stmt(cs: CheckerState, target: String, value: Expr, env: TypeEnv) -> Unit
@@ -2195,34 +2162,9 @@ func check_ctor_pattern(cs: CheckerState, ctor_name: String, sub_pats: List[Patt
         tc_error(cs, "Constructor " + ctor_name + " expects " + to_string(length(fields)) + " fields, got " + to_string(length(sub_pats)))
         return ()
     end if
-    let subs: MutableMap[String, GType] = type_arg_subs(tdef.type_params, type_args_of(expected))
-    check_sub_patterns(cs: cs, pats: sub_pats, fields: fields, subs: subs, env: env)
+    check_sub_patterns(cs: cs, pats: sub_pats, fields: fields, env: env)
     return ()
 end func check_ctor_pattern
-
-// Get the type arguments of a type that has a type definition.
-func type_args_of(t: GType) -> List[GType]
-    example TOption(TInt) -> [TInt]
-    example TUser("Box", [TString]) -> [TString]
-    match t with
-        | TUser(n, args) -> return args
-        | TOption(v) -> return [v]
-        | TResult(o, e) -> return [o, e]
-        | _ -> return []
-    end match
-end func type_args_of
-
-// Map the type parameters of a definition to type arguments.
-func type_arg_subs(type_params: List[String], type_args: List[GType]) -> MutableMap[String, GType]
-    example (["T"], []) -> mutable_map_new()
-    let subs: MutableMap[String, GType] = mutable_map_new()
-    var idx: Int = 0
-    while idx < length(type_params) and idx < length(type_args) do
-        mutable_map_set(map: subs, key: type_params[idx], value: type_args[idx])
-        idx = idx + 1
-    end while
-    return subs
-end func type_arg_subs
 
 // Get the type name for pattern matching from an expected type.
 func get_type_name_for_pattern(expected: GType) -> String
@@ -2238,8 +2180,8 @@ func get_type_name_for_pattern(expected: GType) -> String
 end func get_type_name_for_pattern
 
 // Check sub-patterns against constructor fields.
-func check_sub_patterns(cs: CheckerState, pats: List[Pattern], fields: List[FieldInfo], subs: MutableMap[String, GType], env: TypeEnv) -> Unit
-    example (CheckerState(new_type_env(None), mutable_map_new(), mutable_map_new(), vec_new(), vec_new(), mutable_map_new(), vec_new(), vec_new(), mutable_map_new(), vec_new(), mutable_map_new(), mutable_map_new()), [], [], mutable_map_new(), new_type_env(None)) -> ()
+func check_sub_patterns(cs: CheckerState, pats: List[Pattern], fields: List[FieldInfo], env: TypeEnv) -> Unit
+    example (CheckerState(new_type_env(None), mutable_map_new(), mutable_map_new(), vec_new(), vec_new(), mutable_map_new(), vec_new(), vec_new(), mutable_map_new(), vec_new(), mutable_map_new(), mutable_map_new()), [], [], new_type_env(None)) -> ()
     if length(pats) == 0 then
         return ()
     end if
@@ -2247,8 +2189,8 @@ func check_sub_patterns(cs: CheckerState, pats: List[Pattern], fields: List[Fiel
         return ()
     end if
     let fi: FieldInfo = head(fields)
-    check_pattern(cs: cs, pat: head(pats), expected: apply_subs(fi.field_type, subs), env: env)
-    check_sub_patterns(cs: cs, pats: tail(pats), fields: tail(fields), subs: subs, env: env)
+    check_pattern(cs: cs, pat: head(pats), expected: fi.field_type, env: env)
+    check_sub_patterns(cs: cs, pats: tail(pats), fields: tail(fields), env: env)
     return ()
 end func check_sub_patterns
 

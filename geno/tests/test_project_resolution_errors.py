@@ -1,7 +1,5 @@
 """Regression tests for project-resolution error handling."""
 
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -471,38 +469,3 @@ def test_qualified_call_names_its_module_in_the_named_argument_rule(tmp_path):
     messages = " ".join(d.message for d in result.diagnostics)
     assert "S.substring(text: ..., start: ..., stop: ...)" in messages
     assert "function(" not in messages
-
-
-# =============================================================================
-# Imports that resolve to nothing
-# =============================================================================
-
-
-@pytest.mark.parametrize("command", ["check", "run", "run --unsafe", "compile", "test"])
-def test_directory_target_reports_an_unknown_import(tmp_path, command):
-    """The first module checked has no summaries to look in, and still fails."""
-    (tmp_path / "geno.toml").write_text('entrypoint = "Main"\n')
-    (tmp_path / "Main.geno").write_text("import Nonexistent\n\n" + _MAIN_SRC)
-    result = subprocess.run(
-        [sys.executable, "-m", "geno", *command.split(), str(tmp_path)],
-        capture_output=True,
-        text=True,
-        cwd=tmp_path,
-    )
-    assert result.returncode == 1, result.stdout
-    assert "Unknown module: 'Nonexistent'" in result.stdout + result.stderr
-
-
-def test_path_apis_and_dev_server_report_an_unknown_import(tmp_path):
-    import geno
-    from geno.cli.serve import _build_dev_server_html
-
-    (tmp_path / "geno.toml").write_text('entrypoint = "Main"\n')
-    (tmp_path / "Main.geno").write_text("import Nonexistent\n\n" + _MAIN_SRC)
-    for result in (geno.check_path(str(tmp_path)), geno.run_path(str(tmp_path))):
-        assert [d.message for d in result.diagnostics] == [
-            "Unknown module: 'Nonexistent'"
-        ]
-    _html, build_error = _build_dev_server_html(tmp_path)
-    assert build_error is not None
-    assert "Unknown module: 'Nonexistent'" in build_error

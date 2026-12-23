@@ -156,28 +156,81 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed (breaking)
 
-- A builtin that changes a collection the caller can reach is now charged
-  `mutation`, as an index write is: `vec_push`, `vec_set`, `vec_pop`,
-  `array_set`, `array_fill`, `set_add`, `set_remove`, `mutable_map_set` and
-  `mutable_map_delete`, called directly, as methods or as pipeline stages
-  ([#244](https://github.com/davidiach/geno-lang/issues/244),
-  [proposal 0030](docs/proposals/0030-charge-mutating-builtins.md)). A function
-  that pushed onto its caller's `Vec` was inferred pure and accepted as a pure
-  callback. Filling a collection the function allocated itself stays pure,
-  now also when a `let` holds it and when it is printed, rendered or compared.
+The entries below correct the checker and the runtime
+where they accepted programs that the specification excludes. The
+[compatibility policy](docs/operations/compatibility-policy.md#after-070-programs-the-07-specification-already-excluded)
+lists the ones that could still run on 0.7.0 and what to write instead.
 
-  A caller that declares its effects adds the new one, which
-  `geno check --fix` does:
-
-  ```geno
-  // before
-  func main() -> Unit with io
-  // after
-  func main() -> Unit with io, mutation
-  ```
-
-  A callback parameter that should accept such a function says so:
-  `f: (Vec[Int]) -> Unit with mutation`.
+- A generic alias whose arguments swap its own parameter names, such as
+  `Pair[B, A]` in a function generic in `A` and `B`, resolved to the wrong
+  type: the correct annotation was rejected and a wrong one accepted. Its
+  arguments are now substituted at once.
+- An `impl` method's parameters must have the types its trait declares. An
+  `impl` could take `Int` where the trait promised `Float`, and a checked call
+  then failed at run time.
+- A trait method must take a value of the implementing type first. One without
+  a receiver was accepted, but no backend could call it.
+- A `match` whose arms all have guards is non-exhaustive for every type. On a
+  `Map`, `MutableMap`, `Vec`, `Array`, `Set`, `Unit`, function or type
+  parameter it passed the check and could fail at run time.
+- Whether a generic type's argument may widen from `Int` to `Float` no longer
+  depends on a local type that shares an imported type's name.
+- `with` rejects a field named twice. It passed the check and then compiled to
+  invalid Python.
+- A `Map` key or `Set` element type that holds itself at other arguments, such
+  as an `N[A]` holding an `N[List[A]]`, is checked at those arguments too. It
+  was accepted and then failed at run time as unhashable.
+- A numeric builtin passed as a function value still takes only numbers:
+  `ap("a", max)` and `let f: (String, String) -> String = subtract` are
+  rejected, as the direct calls are.
+- A module's private imports no longer leak their types, constructors and type
+  aliases into the programs that import it. Those names are free for the
+  program's own types, and using one without importing its module is now an
+  unknown type or constructor error that suggests the missing import.
+- Two imports that give one constructor name to different types are now
+  reported with E309, also when the types share a name or a selective import
+  renames a constructor. The last import used to win silently.
+- Using a function that a module re-exports from two modules with different
+  definitions is now a type error naming both. The last `export import` used to
+  win silently.
+- A function that replaces an imported one of the same name no longer keeps the
+  import's default arguments in the type checker, so a call that omits a
+  required argument is rejected instead of failing at run time. A constant that
+  replaces an imported generic function can be used without a type argument
+  error.
+- A statement that starts on the line where the previous one ended is an error
+  in a test block, as in a function: `print x` and `assert f(1) == 1 print(2)`
+  checked there. A test block written on one line may still hold several
+  statements.
+- A parse error recorded inside an f-string's interpolation is reported.
+  `f"{(fn(x: Int = 1, y: Int) -> x + y)(1, 2)}"` checked, while the same lambda
+  outside an f-string was an error.
+- The Python backend rejects every record field whose name starts with `__`, at
+  compile time. Most such fields passed `geno check` and then failed or printed
+  under a changed name.
+- A regex with a second quantifier after a counted one, such as `a{2}+`, is
+  refused at run time on every backend. It matched under Python 3.11 and later
+  and failed in JavaScript and under older Python versions. The checker's
+  verdict does not change.
+- Testing an empty collection written in place for a value that cannot be a
+  key, as in `set_contains(set_from_list([]), [1])`, `[1] in {}` or
+  `map_get({}, [1])`, is a type error, as `Set[List[Int]]` already was. Such
+  calls failed at run time in Python and answered `false` in JavaScript.
+- Using a name that imports bind to two functions of one module is reported as
+  ambiguous, as it already was for two modules. For `import A` with `import A
+  (f as h)`, where `A` also exports `h`, the check passed and the compiled
+  program stopped with a `NameError`.
+- An `import` that resolves to nothing is reported as `Unknown module: 'X'`
+  when the target is a project directory. `check`, `run`, `compile`, `build`
+  and `serve` accepted it when the importing module was the first one checked.
+  `geno.check()` and `geno.run()` report it too when called without `modules`;
+  standard modules still resolve.
+- A function that hides an imported one of the same name no longer takes over
+  its default values. `f()` passed `geno check` and failed at run time when
+  only the imported `f` had a default.
+- `geno run`, the embedding API and `geno serve` now verify the examples of
+  `impl` methods, as `geno test` already did. A program with a false one stops
+  with E409 before `main` runs.
 
 ### Fixed
 
@@ -196,6 +249,405 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The embedding API reports an unknown import in a supplied module that is
   checked before any other, such as the only one supplied. `geno.check` and
   `geno.run` used to accept `modules={"Alpha": "import Missing"}`.
+
+#### Language and type checker
+
+- A generic alias can be used inside its own arguments: `Pair[Pair[Int]]` was
+  reported as a recursive alias.
+- A type parameter named `Num` accepts any type. It was restricted to numbers.
+- A generic function can be passed before the argument that fixes its type, as
+  in `ap(id, 3)`.
+- A block lambda that returns no value can leave early with `return`, and one
+  that only panics fits the result type its context expects.
+- `panic(...)` can be an operand of `and`, `or`, `not`, arithmetic, comparison
+  and `in`, a condition, and an index.
+- `geno constrain` no longer reports a mismatched `end` for a `for` loop in or
+  after an `impl` block.
+- Printing or comparing a value of a type that holds itself at ever larger
+  arguments no longer stops JavaScript compilation with a recursion error.
+- Checking a `match` on a wide tuple no longer takes exponential time when an
+  arm covers every remaining case.
+- A local variable named like a function, builtin or trait method no longer
+  crashes compiled code that calls that function in the local's own
+  initializer, before the local, or in a parameter default, as in `let sum =
+  xs.sum()` or `let area = area(3)`. Compiled Python raised `UnboundLocalError`
+  or `TypeError`, and JavaScript a `ReferenceError`.
+- A method call no longer picks, or is blocked by, a local variable of the
+  method's name: `x.size()` calls the function or trait method `size` whatever
+  a local `size` holds, as the specification says.
+- An `ensures` clause can call a function whose name the function's body also
+  gives to a local. The interpreter called the local's value.
+- A trait method call runs the implementation of the trait it was checked with.
+  When a type implemented two traits with a method of the same name, a call
+  through `T: B` could run trait `A`'s method.
+- The interpreter calls a parameter or local that has a trait method's name
+  instead of the trait method, and reads named arguments of a trait method by
+  the parameter names of the trait's signature, not of an implementation.
+- Modules of a project can each declare a private trait, type or implementation
+  of the same name. Calls could run another module's implementation or fail
+  with `Undefined variable`, and the compiled JavaScript did not load.
+- A type may share its name with another type's constructor. Compiled Python
+  replaced the constructor (`TypeError` when it was called), and trait methods
+  implemented for such a type were not found.
+- `await` works in the arguments of a pipeline stage, as in `3 |> h(_, await
+  g(2))`. Compiled Python and JavaScript did not load.
+- Compiled JavaScript accepts `await` in the element or condition of a list
+  comprehension, in a `with` update, and in the list or map given to
+  `list_group_by` or `map_map_values`. The output was a syntax error.
+- An `Int` is widened wherever its type becomes `Float`: comprehension and
+  `for` variables declared `Float`, the result of a function used as `(Int) ->
+  Float`, the contents of a generic type (`W[Int]` as `W[Float]`), an awaited
+  `Async[Float]`, an error returned by `?`, constructor fields, `with` updates,
+  tuples, the inputs of an `example`, and an implementation's `Int` result for
+  a trait method declared `Float`. The interpreter could divide such values as
+  integers, and compiled Python printed `3` for `3.0`.
+- Compiled Python passes a `Float` to a function that takes one when the
+  function is a callback or a pipeline stage: `[1, 2].map(show)` and `5 |>
+  show(_)` printed `1` for `1.0`.
+- `clamp` with `Int` and `Float` arguments returns a `Float` in the interpreter
+  and compiled Python, as in JavaScript.
+- A pipeline stage can call a trait method and leave out arguments that have
+  defaults, as the call it stands for can. Both were type errors.
+- Compiled Python no longer fails with a name error, or takes the wrong arm,
+  when a pattern names a constructor that is not in unqualified scope, such as
+  a value from `import Shapes as S` or `import Shapes (mk)`. A pattern's
+  constructor is looked up in the type of the matched value on every backend,
+  also when an import renamed another constructor to the same name.
+- The type checker no longer crashes with a `KeyError` when a re-exported or
+  selectively imported constructor belongs to a type whose name a local type
+  also uses.
+- A program's own type now wins over an imported type alias of the same name.
+  The alias used to replace the type in annotations and constructor fields.
+- A module's own function or type now wins over a re-exported one of the same
+  name wherever the `export import` is written. The interpreter could call the
+  re-exported function where compiled programs called the module's own.
+- A trait can again be implemented for a generic type whose first method
+  parameter names an instance of it, such as `func d(b: Box[Int])` in `impl D
+  for Box`.
+- `panic(...)` can also be the condition of an `if` expression, the expression
+  of an `assert`, and the argument of `length` and `sort`.
+- A block lambda that uses `?` and then only panics fits the result type its
+  context expects.
+
+#### Syntax, fixes and formatter
+
+- `geno check --fix` no longer renames correct `end` lines after a forgotten
+  one. When the indentation shows that a block has no `end`, the error names
+  the block and its line, and the fix adds the missing `end if`, `end for` and
+  so on. There is no fix when the layout leaves two readings.
+- The `a..=b` fix keeps the bound's grouping: `0..=mask & 3` becomes `range(0,
+  (mask & 3) + 1)` instead of `range(0, mask & 3 + 1)`, which counted to a
+  different number. `0..n step 2` gets no fix.
+- A variable or function named `case`, `elif`, `elsif` or `elseif` can start a
+  statement again (`case += 1`, `case |> print`). `--fix` used to turn such a
+  line into a syntax error. The `case` fix also covers tuple patterns and
+  Python's `case 1:`, and the `elif` fix covers `elif (c) then`.
+- Braced blocks convert when `else` or its `{` is on a line of its own, and
+  comments between `}`, `else` and `{` are kept.
+- The `raise` fix puts the whole message inside `panic(...)`, so `raise
+  "negative: " + to_string(x)` checks. It is offered only for a string or
+  strings joined with `+`.
+- The fix for a missing `then`, `do` or `with` goes right after the last token.
+  It was written inside a block comment or a multi-line string, once per round.
+- The `&&`, `||` and `!` fixes read the code around them: `a == !b` becomes `a
+  == (not b)`, `a&&b` becomes `a and b` (it became `aandb`), `|| x` where a
+  value is expected becomes `fn() -> x`, and `println!(x)` drops the `!`.
+- The missing-parentheses fix keeps a signed exponent: `print 1e-5` becomes
+  `print(1e-5)`.
+- `from Math import sqrt as root` is fixed to `import Math (sqrt as root)`, not
+  `import Math (sqrt, as, root)`, and is reported once.
+- The `;` fix starts a new line when a statement follows on the same line (`let
+  a = 1; let b = 2`). There is no fix before `(`, `[` or `-`, where removing
+  the `;` joined the two statements: `x; -1` became `x - 1`.
+- Two statements such as `f(x)? f(x)?` in a one-line lambda are accepted again;
+  they were reported as a `? :` ternary.
+- "Name the arguments" and "Add 'return'" insert before the whole expression.
+  When it began with `-`, `~`, `not`, `(` or was an f-string, `geno check
+  --fix` wrote inside it (`mk(-x: 1, ...)`, `freturn("n {k}")`) and left a file
+  that did not parse. The fixes for `P { name: f"..." }` and `{ p with name =
+  f"..." }` no longer drop the `f`.
+- `geno check --fix` converts `if s == Done {` followed by an assignment, as it
+  does `if x > 0 {`. It read the block as record fields, wrote `Done(count: 1)`
+  into the condition and lost the statement. `None {`, `while`, `for` and
+  `match` are fixed too.
+- The fix for `i++` is `i += 1`. It was `i+`, which took the next line as its
+  right operand, so the program could check and never increment. `"a" ++ "b"`
+  still becomes `"a" + "b"`; `++` anywhere else is an error without a fix.
+- An undefined name such as `path` or `list` is no longer rewritten to a
+  standard module (`Path`, plus `import Path`), which made a broken program
+  check. The fix is offered only for a function of that module, as in
+  `math.sqrt(x)`, and "add 'import String'" only when the name is written
+  before a `.`.
+- The fix for `f'v {m["a"]}'` and for a backtick template copies the
+  expressions it interpolates; it escaped the quotes inside them. A `{` that is
+  text in the original stays text: `` `{name} is ${name}` `` becomes
+  `f"{"{"}name} is {name}"`. A template that cannot be converted for certain
+  has no fix. The fix for a foreign operator or quote inside an f-string's
+  interpolation is now offered too.
+- A misspelled shorthand argument is fixed after its label: `area(width:)` with
+  a local `widths` becomes `area(width: widths)`. It became `area(widths:)`, an
+  unknown parameter.
+- W302 no longer warns about a comment after a type, an import, a signature, an
+  annotation or an example, where its fix gave a syntax error or changed the
+  example.
+- W301 offers no fix for a triple-quoted string or when another `{` in the
+  string may be text, where adding `f` gave a syntax error.
+- A W300, W301 or W303 warning in the body of an or-pattern arm (`| A(n) | B(n)
+  -> ...`) is reported once instead of once per alternative.
+- "'max' is a method: call it with ()" is no longer suggested for a pipeline
+  stage or for a receiver whose type is unknown. `5 |> Math.max(9)` without the
+  import became `Math.max()(9)`; it now only gains `import Math`.
+- `geno fmt` tells code from comments and strings on every line. A `/*` inside
+  a `//` comment stripped the indentation of the rest of the file, code after
+  an inline `/* */` comment was ignored, a later comment's `*/` could become `*
+  /`, and a continuation line holding only a string lost its indentation to the
+  line below it. All of these now keep the documented layout.
+- `geno fmt` keeps the layout of text inside a block comment. Every line of a
+  comment was moved to the comment's own indentation; the lines now move
+  together with the first one.
+- `geno fmt` keeps the indentation of the variants after one whose fields span
+  lines, of variants after an `@json(...)` written on the line of `type`, of a
+  match arm whose pattern spans lines, and of the code after a lambda whose
+  `do` starts a line. A comment before a variant written `|Name` is laid out in
+  one run instead of two, and an f-string interpolation over several lines is
+  kept as written.
+- `geno fmt` and `geno check --fix` no longer end in a Python traceback on a
+  very long operator chain. `fmt` formats the file and `check --fix` reports
+  the nesting as `geno check` does.
+- `geno fmt`, `geno check --fix`, `geno migrate` and the MCP tools `geno_fmt`
+  and `geno_fix` keep a file's CRLF line endings. Any change used to convert
+  the whole file to LF. A file that mixes both gets the one most of its lines
+  have.
+- `geno migrate` puts only the thrown message into `panic(...)`. It wrapped
+  everything to the end of the line, so `if x < 0 then throw "neg" end if` and
+  a message continued on the next line became syntax errors. A message it
+  cannot read is reported for a manual rewrite.
+- `geno migrate` rewrites calls inside f-string interpolations, and reports the
+  ones it cannot rewrite. It skipped them without a word.
+- The interpreter accepts `sort(list: xs)`. It failed with "Cannot call
+  non-function: object" when the optional comparator was left out of a call
+  with named arguments; compiled programs were right.
+- A source file that is not UTF-8 is reported by name in every command, as
+  `Error: cannot read File.geno: ...`. `geno check` and `geno run` printed a
+  "Manifest Error" that did not say which file was at fault.
+- An import whose name is too long for the file system is reported as a module
+  that was not found, instead of ending `geno check` and `geno.fix` in an
+  `OSError`.
+- The `elif` fix also covers `elif let Some(x) = o then` (and `elsif`,
+  `elseif`), which becomes `else if let Some(x) = o then`.
+
+#### Compilers and runtimes
+
+- The interpreter compares every record of two lists, maps or tuples. It could
+  report values as equal when they differed only in a later record, so `geno
+  test` and example verification accepted wrong results.
+- In the interpreter, a closure created in a nested block keeps the outer
+  variable it uses when the block later declares another variable of that name.
+  It read the later one, unlike compiled Python and JavaScript.
+- Compiled Python keeps the variables of `match` arms, `if let` expressions and
+  tuple comprehensions inside lambdas. A lambda there could read another
+  variable of the same name or fail with a `NameError` or a `SyntaxError`.
+- Compiled Python runs a comprehension whose variable shadows an outer name
+  that a lambda beside it uses. It failed on Python 3.12 and later.
+- Compiled Python accepts a call such as `append(...)` as an element of a
+  `List[Float]` literal or a `Map` value. It emitted a `SyntaxError`.
+- Record fields and imported functions may be named `format`, `format_map`,
+  `f_code` and similar. They passed `geno check` and failed at run time in
+  compiled Python.
+- Compiled Python runs long operator chains such as `a + b + ...`. From about
+  70 `Int` terms it failed with "too many nested parentheses".
+- In compiled JavaScript, a record appended to a list with `append` was the
+  same object as the original, so a later change to one showed in the other. It
+  is now a copy, as on the other backends.
+- Compiled JavaScript prints, stringifies and writes as JSON every value by its
+  static type. A tuple passed through a type parameter printed as a list; a
+  whole `Float` lost its `.0` when it was deep inside a recursive type, passed
+  to `to_string`, `print` or `json_to_string` used as a value or a pipeline
+  stage, or written as JSON from a recursive type.
+- `json_to_string` writes a `Map` key that is a tuple, list, record or `()` as
+  its Geno text on every backend, for example `{"(1, \"a\")":2}`. The
+  interpreter and compiled Python used Python's notation, and compiled
+  JavaScript a third one.
+- A function value is written `<function>` on every backend. The interpreter
+  wrote its name, compiled Python a memory address and compiled JavaScript its
+  generated source code.
+- Compiled JavaScript accepts `null`, `exports`, `__filename`, `__dirname`,
+  `window`, `Infinity` and `XMLHttpRequest` as names of functions, constants,
+  parameters or constructors. Some of these made the output fail to load.
+- A single-file HTML page can define names that the page itself owns, such as
+  `top` and `location`. The browser used to refuse the script.
+- The `.d.ts` file that `geno compile --target js` writes now type-checks and
+  describes the emitted functions: it declares type parameters and aliases,
+  names each type once, marks parameters with a default as optional, and gives
+  an async function a `Promise` result.
+- `add`, `subtract`, `multiply` and `divide` compute `Float` operands as
+  `Float` in compiled JavaScript, whether they are called, piped into or passed
+  as functions. Large whole-number Floats such as `add(1.0e16, 1.0)` failed
+  with "exceeds JavaScript safe integer range", and `multiply(-3.0, 0.0)` lost
+  its sign.
+- `x |> divide(y)`, `divide` with named arguments and a generic function that
+  passes `divide` to `fold` compile to JavaScript. They were refused with
+  "First-class divide requires a concrete Int or Float function type".
+- A `Set` in compiled JavaScript keeps `inf`, `-inf` and `nan` as different
+  elements, alone or inside another value. It treated them as one, so
+  `set_size` and `set_contains` were wrong. Of two equal elements it now keeps
+  the first, as the other backends do.
+- `fs_read_text` returns `Err` for a file that is not valid UTF-8 in compiled
+  JavaScript too. It replaced the invalid bytes with U+FFFD, so a program that
+  wrote the text back damaged the file.
+- `csv_parse` and `csv_parse_with_headers` take linear time in the length of a
+  field in compiled JavaScript. A field of 40,000 characters took over ten
+  seconds.
+- `json_stringify` writes a key that occurs twice in a `JsonObject` once in
+  compiled JavaScript, with the last value, as the other backends do.
+- JSON text escapes U+007F as `\u007f` in compiled JavaScript, as the other
+  backends do.
+- `regex_find_all` and `regex_replace` find the same matches in compiled
+  JavaScript as elsewhere for a lazy pattern that can match empty text, such as
+  `a??`. The non-empty matches were missed.
+- A regex class such as `[[a]` or `[a&&b]` no longer writes a Python
+  `FutureWarning` to stderr.
+- `nan` sorts after every other number on every backend. The position used to
+  depend on the order of the list, and on the backend.
+- `math_min`, `math_max`, `math_clamp` and `clamp` give the same result in
+  compiled JavaScript as elsewhere for `nan` and `-0.0`. `math_sin` and
+  `math_cos` of an infinity stop with "argument must be finite" on every
+  backend; JavaScript returned `nan`.
+- `Float ** Float` with an infinite or `nan` operand gives the IEEE result in
+  compiled JavaScript. It stopped with an error such as "Exponentiation result
+  too large".
+- The `Err` text of `json_parse`, and of `json_decode` for text that is not
+  JSON, is the same on every backend and Python version. JavaScript used its
+  own wording and counted positions in UTF-16 units.
+- Runtime errors show a Map key or an `Err` payload as `print` shows it on
+  every backend, as in `Key not found: P(x: 3.0)`. JavaScript wrote `[object
+  Object]` for a record and `2` for `2.0`, and the interpreter and compiled
+  Python wrote `True` for `true`.
+- `toml_parse` returns `Err` for TOML dates and times, `nan`, `inf` and very
+  deep nesting. Dates stopped the program on the interpreter and in compiled
+  Python, and `nan` and `inf` did in compiled Python.
+- `csv_parse` and `csv_parse_with_headers` accept a field of any length up to
+  the collection limit on the interpreter and in compiled Python, which stopped
+  at 131,072 characters, a limit of Python's `csv` module.
+- `clock_format` and `datetime_format` give the same date on every backend:
+  fractions of a second are dropped, and a timestamp that is not finite or lies
+  after the year 9999 is a runtime error. Compiled Python could hang on one and
+  JavaScript returned text such as `0NaN`.
+- `clock_parse` and `datetime_parse` return `None` for text with a trailing
+  newline or non-ASCII digits on every backend. A format that repeats a
+  directive (`"%Y %Y"`) is a runtime error naming it; it was a Python regex
+  error on the interpreter and in compiled Python, and `None` in JavaScript.
+- `float_sum` and `xs.sum()` on a `List[Float]` add from left to right on every
+  backend. The Python backends gave a different result from Python 3.12 on,
+  `0.6` instead of `0.6000000000000001` for `[0.1, 0.2, 0.3]`.
+- `json_to_string(())` is `null` on the interpreter too, which wrote `[]`.
+- `datetime_elapsed` is exact for large timestamps on the interpreter and in
+  compiled Python; compiled Python rejected results outside JavaScript's
+  integer range.
+- `cli_args()` under `geno run` returns everything after the first `--`, as the
+  compiled targets do. A second `--` in the program's own arguments dropped it
+  and everything before it.
+- `print` and `bytes_from_utf8` of a String holding an unpaired surrogate are a
+  located runtime error naming the code point on every backend. The Python
+  backends stopped with a `UnicodeEncodeError`, which `geno run --unsafe`
+  called a `Manifest Error`, and JavaScript wrote U+FFFD. A quoted String
+  (`print([s])`) shows it as an escape, as JavaScript did, and `http_post`
+  returns `Err` for such a body on the Python backends.
+- `geno run` reports output its terminal's encoding cannot represent as `Error:
+  cannot write the program's output`, not as a `Manifest Error`.
+- `fs_write_text` returns `Err` in compiled JavaScript for text that UTF-8
+  cannot encode, as on the other backends. It wrote U+FFFD and returned `Ok`.
+- `fs_list_dir` returns `Err` and `fs_exists` returns `false` for a path that
+  no file can have, such as one with a NUL character. They stopped the program
+  on the interpreter and in compiled Python.
+- `Url.parse_url` returns `Err` for a host with a character RFC 3986 does not
+  allow in one (`http://h:80:90`, `http://::1/`, a space), for an empty
+  bracketed host and for a very long port, which stopped the program. An empty
+  port (`http://host:`) is accepted as no port. A URL with user information
+  (`http://user@host/`) is an `Err` that says so; the name used to become part
+  of the host.
+- `nan` equals nothing at any depth, on every backend: `[nan] == [nan]`,
+  `contains([nan], nan)` and the like are `false`. Compiled Python, `contains`
+  on the interpreter and `xs == xs` in JavaScript answered `true` when both
+  sides held the same object.
+- Comparing, hashing or printing a value nested too deeply for the interpreter
+  is a located recursion limit error. `==` reported it as "expression nesting
+  is too deep", with no location, and builtins also printed a Python traceback.
+- Compiled code binds each imported name to the definition the checker
+  resolved. In `geno run` and in Python and JavaScript output, a module's
+  private functions and constructors counted as exports, so they could replace
+  or drop another module's public name, a re-export or a builtin: a program
+  that passed the check called the wrong function or stopped with a
+  `NameError`.
+- An import alias belongs to the module that declares it. In compiled code
+  `import B as C` stayed in force in later modules, so named arguments of a
+  call through a real module `C` could be passed in the wrong order.
+- A constructor imported both directly and through a module that re-exports it
+  works in compiled code, which failed with a `NameError`.
+- Compiled JavaScript keeps types with the same name in different modules
+  apart. A value could print with the other type's field names, print `1.0` as
+  `1`, or crash.
+- Compiled JavaScript keeps the `Float` versions of generic functions with the
+  same name in different modules apart. The program did not load, or called the
+  other module's function.
+- `geno compile --target js --esm` works for a project with several modules.
+  The output failed to load; it now exports the entry module's definitions and
+  re-exports.
+- A function imported both directly and through a module that re-exports it is
+  no longer reported as ambiguous.
+- An `Int` assigned to a `Float` place is stored as a `Float`: `a[0] = i` on an
+  `Array[Float]` or `Vec[Float]`, a key or value of a `MutableMap`, and
+  `order.total = i`. The interpreter divided such a value as an integer, and
+  compiled Python printed `7` for `7.0`.
+- In compiled Python, a lambda made in a `match` arm, an `if` branch or another
+  block keeps that block's variables. It read a variable of the same name that
+  a later block or the rest of the function declared.
+- An `Int` too large for a `Float` is a located runtime error wherever it is
+  used as a `Float`. On the interpreter, `let x: Float = 10 ** 400` stopped
+  `geno run --unsafe` and the embedding API with a Python traceback.
+- Comparing two equal records or enum values with `==` is fast again on the
+  compiled backends when their type holds no `Float`.
+- JavaScript: a generic function called with tuples or Floats that contain
+  different other types, such as `(1, "a")` and then `(1, [2])` in one place,
+  no longer stops with a `TypeError` or shows a value by the wrong type.
+
+#### Examples, tests and documentation
+
+- The interpreter awaits the call of an `example` on an `async` function, as
+  compiled Python and JavaScript do. `geno test`, `geno run` and the embedding
+  API compared the un-awaited value (`expected 2, got <async f>`), so such a
+  program could not run.
+- Timeout and step-limit messages no longer repeat the source location
+  (`Execution timed out after 1.0 seconds at m.geno:4:9`). It is in the
+  diagnostic's `location` and `stack`, as for every other runtime error.
+- A builtin the target lacks, or an undefined name, is reported once. Calling
+  it, piping to it, indexing, looping over or matching its result added a
+  second error about the type `Any` (`Cannot call non-function type: Any`).
+- "Did you mean" hints no longer change from run to run: of two equally near
+  names, the first in the alphabet is suggested.
+- A list literal or an assignment accepts a builtin that takes a callback, such
+  as `[fs_each_line]`. The checker reported `expected X, got X`.
+- `geno test --properties` checks functions whose `requires` excludes the
+  smallest inputs, such as `length(l) > 1` or `n > 10`. It gave up on them
+  because every replacement for a discarded input was as small as the first;
+  now discards make the following inputs larger.
+- `geno test --properties` generates every variant of an imported type, also
+  when the module does not import the type of a field. It left such variants
+  out without saying so and could report `PASS` for a function they break. A
+  variant that has no generator is now named in the result's note.
+- `geno test` on a project with a syntax error or a malformed `geno.toml`
+  prints an `ERROR` row and counts it (`0 passed, 0 failed, 1 error`) on every
+  backend. On the interpreter it printed only the error, and `--backend all`
+  stopped without a result. A lexer error is labelled `Lexer Error` on the
+  compiled backends too.
+- Documentation: the commands in `SUPPORTED_TARGETS.md` and `targets.toml`, the
+  Array, JSON and `exec` samples of the language tour, the named-argument fix
+  in common pitfalls, and the LLM prompts no longer show code or options that
+  Geno rejects. Spec v0.7 gives the real parameter names of `substring`,
+  `replace` and `regex_replace`.
+
+#### Benchmark reports
+
 - The LLM benchmark's Claude routes run on the current `anthropic` SDK. No
   Claude request carries `temperature`, which the SDK and current models
   reject. A reply is read by block type, so one that opens with a thinking

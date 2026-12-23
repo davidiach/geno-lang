@@ -5,9 +5,8 @@ Shared builtin metadata for capabilities, completion, and named arguments.
 are **derived** from the canonical manifest in ``builtin_manifest``.  Do not
 edit them directly — update ``builtin_manifest.BUILTIN_MANIFEST`` instead.
 The collection-ownership views (``FRESH_COLLECTION_BUILTINS``,
-``BORROWED_ARGUMENT_NAMES``, ``BORROWED_ARGUMENT_POSITIONS`` and
-``MUTATED_ARGUMENTS``) are derived the same way from the manifest's ownership
-tables.
+``BORROWED_ARGUMENT_NAMES`` and ``BORROWED_ARGUMENT_POSITIONS``) are derived
+the same way from the manifest's ownership tables.
 """
 
 from __future__ import annotations
@@ -20,7 +19,6 @@ from .builtin_manifest import (
     manifest_borrowed_collection_params,
     manifest_capability_map,
     manifest_fresh_collection_builtins,
-    manifest_mutated_collection_params,
     manifest_param_names,
 )
 from .capabilities import (
@@ -85,19 +83,6 @@ FRESH_COLLECTION_BUILTINS: frozenset[str] = manifest_fresh_collection_builtins(
 BORROWED_ARGUMENT_NAMES: dict[str, frozenset[str]] = (
     manifest_borrowed_collection_params(SOURCE_BUILTIN_NAME_OVERRIDES)
 )
-
-# The parameter each mutating builtin writes, as (name, position).
-MUTATED_ARGUMENTS: dict[str, tuple[str, int]] = {
-    source_name: (
-        param_name,
-        SOURCE_BUILTIN_PARAM_OVERRIDES.get(
-            source_name, BUILTIN_PARAM_NAMES.get(source_name, [])
-        ).index(param_name),
-    )
-    for source_name, param_name in manifest_mutated_collection_params(
-        SOURCE_BUILTIN_NAME_OVERRIDES
-    ).items()
-}
 
 # DEFAULT_ALLOWED_CAPABILITIES now lives in geno.capabilities (kept light
 # for CLI startup) and is re-exported above for existing importers.
@@ -749,14 +734,7 @@ _BUILTIN_SIGNATURES: dict[str, FuncType] = {
 
 
 def _effect_for_source_builtin(source_name: str) -> frozenset[str]:
-    """Look up the effect set for a builtin by its source name.
-
-    A builtin that writes its collection argument carries ``mutation`` (spec
-    3.5). The checker drops it from a call that writes a collection the
-    calling function owns.
-    """
-    if source_name in MUTATED_ARGUMENTS:
-        return frozenset({"mutation"})
+    """Look up the effect set for a builtin by its source name."""
     cap_by_builtin = _build_capability_by_builtin()
     cap = cap_by_builtin.get(source_name)
     if cap is None:
@@ -960,7 +938,6 @@ __all__ = [
     "DEFAULT_ALLOWED_CAPABILITIES",
     "FRESH_COLLECTION_BUILTINS",
     "JS_BACKEND_BUILTIN_NAME_OVERRIDES",
-    "MUTATED_ARGUMENTS",
     "PYTHON_BACKEND_BUILTIN_NAME_OVERRIDES",
     "SOURCE_BUILTIN_NAME_OVERRIDES",
     "SOURCE_BUILTIN_PARAM_OVERRIDES",

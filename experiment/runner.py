@@ -18,7 +18,6 @@ from typing import Callable, cast
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from analysis.statistics import format_relative_change
 from benchmark.runner import BenchmarkRunner, EvaluationResult
 from benchmark.schema import Problem, load_problems
 from experiment.llm_client import Generation
@@ -763,8 +762,7 @@ class ExperimentRunner:
                 lines.append("\nComparison:")
                 lines.append(f"  Pass rate difference: {comp['pass_rate_diff']:+.1%}")
                 lines.append(
-                    "  Relative improvement: "
-                    + format_relative_change(comp["relative_improvement"])
+                    f"  Relative improvement: {comp['relative_improvement']:+.1%}"
                 )
                 lines.append(f"  McNemar's χ²: {comp['mcnemar_statistic']:.3f}")
 

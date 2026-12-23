@@ -85,15 +85,36 @@
     return stack.reverse();
   }
 
-  // Both backends write this marker, and a rule under it, after the runtime.
-  // The table for runtime error locations comes next, before the program.
-  function userCode(full) {
+  function userCode(full, target, src) {
     var lines = full.split("\n");
-    var start = 2 + lines.findIndex(function (l) {
-      return /Generated Code Follows/.test(l);
-    });
-    while (/^(?:\s*|(?:def|function) _geno_?trace_?anchor\(.*|(?:const )?_GENO_TRACE = .*)$/i.test(lines[start])) start++;
-    var body = lines.slice(start).join("\n").replace(/\/work\//g, "");
+    var start = -1;
+    if (target === "py") {
+      start = lines.findIndex(function (l) {
+        return /Generated Code Follows/.test(l);
+      });
+      if (start >= 0) start += 2;
+    } else {
+      var names = [];
+      src.replace(/^\s*(?:export\s+)?(?:async\s+)?func\s+(\w+)/gm, function (_, n) {
+        names.push(n);
+      });
+      src.replace(/^\s*type\s+(\w+)/gm, function (_, n) {
+        names.push(n);
+      });
+      names.forEach(function (n) {
+        var re = new RegExp("^(?:async\\s+)?(?:function\\*?|class|const|let)\\s+" + n + "\\b");
+        var idx = lines.findIndex(function (l) {
+          return re.test(l);
+        });
+        if (idx >= 0 && (start < 0 || idx < start)) start = idx;
+      });
+    }
+    if (start < 0) start = Math.max(0, lines.length - 120);
+    var body = lines
+      .slice(start)
+      .join("\n")
+      .replace(/^\s*\n/, "")
+      .replace(/\/work\//g, "");
     return { body: body, hidden: start, total: lines.length };
   }
 
@@ -331,7 +352,7 @@
           var text = (res.output || "").replace(/\/work\//g, "").replace(/\s+$/, "");
           var body;
           if (kind === "compile" && res.code === 0 && res.file) {
-            var uc = userCode(res.file);
+            var uc = userCode(res.file, target, ta.value);
             body =
               '<span class="pg-hint">// ' + (target === "py" ? "out.py" : "out.js") + ": " + uc.total.toLocaleString() + " lines. Showing the code generated for " + FILE + "; the " + uc.hidden.toLocaleString() + "-line runtime prelude above it holds the safety checks and builtins.</span>\n\n" +
               H.highlight(uc.body, target === "py" ? "py" : "js");
@@ -465,7 +486,6 @@
 
   global.GenoPlayground = {
     mount: mount,
-    userCode: userCode,
     init: function () {
       document.querySelectorAll("[data-playground]").forEach(function (el) {
         if (!el.dataset.pgBound) {

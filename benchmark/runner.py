@@ -568,7 +568,6 @@ class BenchmarkRunner:
 
     def evaluate_geno(self, problem: Problem, solution_code: str) -> EvaluationResult:
         """Evaluate a Geno solution."""
-        from geno.ast_nodes import FunctionDef
         from geno.interpreter import Interpreter
         from geno.interpreter import RuntimeError as GenoRuntimeError
         from geno.lexer import Lexer, LexerError
@@ -624,16 +623,11 @@ class BenchmarkRunner:
                 sandbox_config=SandboxConfig(timeout=self.timeout_seconds),
             )
             interpreter.run(program, execute_main=False)
-            # The environment also holds the builtins, and several problems ask
-            # for a function that shares a builtin's name.
-            if not any(
-                isinstance(defn, FunctionDef) and defn.name == problem.function_name
-                for defn in program.definitions
-            ):
+            func = interpreter.global_env.lookup(problem.function_name)
+            if func is None:
                 result.error_category = ErrorCategory.INCOMPLETE
                 result.error_message = f"Function '{problem.function_name}' not found"
                 return result
-            func = interpreter.global_env.lookup(problem.function_name)
         except GenoTimeoutError as e:
             result.error_category = ErrorCategory.TIMEOUT
             result.error_message = str(e)
@@ -1266,7 +1260,6 @@ class BenchmarkSummary:
     runtime_errors: int = 0
     wrong_answers: int = 0
     timeouts: int = 0
-    incomplete: int = 0
 
     total_tests: int = 0
     tests_passed: int = 0
@@ -1290,7 +1283,6 @@ class BenchmarkSummary:
                 "runtime": self.runtime_errors,
                 "wrong_answer": self.wrong_answers,
                 "timeout": self.timeouts,
-                "incomplete": self.incomplete,
             },
             "tests": {
                 "total": self.total_tests,
@@ -1333,8 +1325,6 @@ def summarize_results(
             summary.wrong_answers += 1
         elif result.error_category == ErrorCategory.TIMEOUT:
             summary.timeouts += 1
-        elif result.error_category == ErrorCategory.INCOMPLETE:
-            summary.incomplete += 1
 
         # Test counts
         summary.total_tests += result.visible_total + result.hidden_total

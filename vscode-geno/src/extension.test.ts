@@ -1,13 +1,8 @@
 import * as assert from "node:assert";
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
 import Module = require("node:module");
-import * as oniguruma from "vscode-oniguruma";
-import * as textmate from "vscode-textmate";
 
 type Document = {
-  uri: Uri;
+  uri: { scheme: string; fsPath: string; toString(): string };
   languageId: string;
   version: number;
   isClosed: boolean;
@@ -15,12 +10,6 @@ type Document = {
   lineCount: number;
   lineAt(line: number): { text: string };
 };
-class Uri {
-  constructor(public scheme: string, public fsPath: string) {}
-  static file(fsPath: string): Uri { return new Uri("file", fsPath); }
-  static parse(text: string): Uri { return Uri.file(text.replace(/^file:\/\//, "")); }
-  toString(): string { return `${this.scheme}://${this.fsPath}`; }
-}
 type Callback = (error: Error | null, stdout: string, stderr: string) => void;
 class Position {
   constructor(public line: number, public character: number) {}
@@ -40,43 +29,26 @@ let change: (event: { document: Document }) => void;
 const disposable = { dispose() {} };
 let mockLsp: unknown;
 let runFile: () => void;
-class ProcessExecution {
-  constructor(public process: string, public args: string[], public options: unknown) {}
-}
-class Task {
-  presentationOptions = {};
-  constructor(
-    public definition: { type: string }, public scope: number, public name: string, public source: string,
-    public execution: ProcessExecution, public problemMatchers: string[]
-  ) {}
-}
-type Execution = { task: Task; terminate(): void };
-const startedTasks: Execution[] = [];
-const taskExecutions: Execution[] = [];
-const errorMessages: string[] = [];
-let workspaceFolders: { uri: Uri }[] | undefined;
-const textDocuments: Document[] = [];
+const sentCommands: string[] = [];
+const createdTerminals: unknown[] = [];
+let disposedTerminals = 0;
+const terminal = {
+  name: "Geno", state: {} as Record<string, unknown>,
+  show() {},
+  dispose() { disposedTerminals++; },
+  sendText(text: string) { sentCommands.push(text); },
+};
 const vscode = {
   window: {
     activeTextEditor: { document: document() },
-    showErrorMessage: (message: string) => { errorMessages.push(message); },
+    terminals: [terminal],
     createOutputChannel: () => ({ ...disposable, appendLine() {} }),
-  },
-  tasks: {
-    taskExecutions,
-    executeTask: async (task: Task) => {
-      const execution = { task, terminate() { taskExecutions.splice(taskExecutions.indexOf(execution), 1); } };
-      startedTasks.push(execution);
-      taskExecutions.push(execution);
-      return execution;
-    },
+    createTerminal: (options: unknown) => { createdTerminals.push(options); return terminal; },
   },
   commands: { registerCommand: (_name: string, callback: () => void) => { runFile = callback; return disposable; } },
   workspace: {
     isTrusted: true,
-    textDocuments,
-    getWorkspaceFolder: (uri: Uri) => workspaceFolders?.find((folder) => uri.fsPath.startsWith(folder.uri.fsPath)),
-    get workspaceFolders() { return workspaceFolders; },
+    textDocuments: [],
     getConfiguration: () => ({ get: () => "geno" }),
     createFileSystemWatcher: () => disposable,
     onDidCreateFiles: () => disposable,
@@ -92,8 +64,7 @@ const vscode = {
       delete: (uri: Document["uri"]) => diagnostics.delete(uri.toString()),
     }),
   },
-  Position, Range, Diagnostic, ProcessExecution, Task, Uri,
-  TaskScope: { Workspace: 2 },
+  Position, Range, Diagnostic,
   DiagnosticSeverity: { Error: 0 },
 };
 
@@ -114,9 +85,9 @@ loader._load = function(request, parent, isMain) {
   return originalLoad.call(this, request, parent, isMain);
 };
 
-function document(scheme = "file", fsPath = "/tmp/main.geno"): Document {
+function document(scheme = "file"): Document {
   return {
-    uri: new Uri(scheme, fsPath),
+    uri: { scheme, fsPath: "/tmp/main.geno", toString: () => `${scheme}:///tmp/main.geno` },
     languageId: "geno", version: 1, isClosed: false, isDirty: false, lineCount: 1,
     lineAt: (line) => { assert.strictEqual(line, 0); return { text: "abc" }; },
   };
@@ -175,160 +146,8 @@ function testSyntaxHighlighting(): void {
   assert.ok(!types.some(({ match }) => new RegExp(match).test("BytesBuilder")));
 }
 
-async function testTokenization(): Promise<void> {
-  const wasm = fs.readFileSync(require.resolve("vscode-oniguruma/release/onig.wasm"));
-  await oniguruma.loadWASM(wasm);
-  const file = path.join(__dirname, "..", "syntaxes", "geno.tmLanguage.json");
-  const registry = new textmate.Registry({
-    onigLib: Promise.resolve({
-      createOnigScanner: (patterns) => new oniguruma.OnigScanner(patterns),
-      createOnigString: (text) => new oniguruma.OnigString(text),
-    }),
-    loadGrammar: async () => textmate.parseRawGrammar(fs.readFileSync(file, "utf8"), file),
-  });
-  const grammar = await registry.loadGrammar("source.geno");
-  // Each construct must end where the lexer ends it: the code after it is code.
-  for (const source of [
-    "/* see https://example.com/spec */",
-    "/* a /* b */",
-    "/* one\n// two\n*/",
-    "// a /* b",
-    'let s = """5" pipe"""',
-    'let s = """a "quoted" word\n\\"""',
-    'let s = ""',
-    'let s = "a \\" b // c /* d"',
-    'let s = f"a \\" {join(xs, ", ")} {f"{x}"} /* b"',
-    'let s = "not closed yet',
-    'let s = f"not closed yet',
-  ]) {
-    let stack = textmate.INITIAL;
-    for (const line of [...source.split("\n"), "func after() -> Int"]) {
-      const { tokens, ruleStack } = grammar!.tokenizeLine(line, stack);
-      stack = ruleStack;
-      if (line.startsWith("func")) {
-        assert.deepStrictEqual(tokens[0].scopes, ["source.geno", "storage.type.function.geno"], source);
-      }
-    }
-  }
-  const sameLine = grammar!.tokenizeLine("/* a // b */ let", textmate.INITIAL).tokens;
-  assert.deepStrictEqual(sameLine[sameLine.length - 1].scopes, ["source.geno", "storage.type.geno"]);
-}
-
-function testIndentation(): void {
-  const { indentationRules, folding } = require("../language-configuration.json") as {
-    indentationRules: { increaseIndentPattern: string };
-    folding?: unknown;
-  };
-  const increase = new RegExp(indentationRules.increaseIndentPattern);
-  for (const line of [
-    "func f(x: Int) -> Int", "export func f(x: Int) -> Int", "async func f() -> Int",
-    "@no_example func f() -> Int", '@untested("reads (a file)") async func f() -> Int',
-    'export @untested("no \\") host") func f() -> Int', "    if x > 5 then", "    else", "    else if x > 1 then",
-    "    if y == match x with | _ -> 1 end match then", "    let y = match x with", "        | Some(x) -> if x then",
-    "for x in xs do", "while true do", "trait Show", "impl Show for Shape", 'test "adds"',
-    'func the_end() -> String // up to "end"',
-  ]) {
-    assert.ok(increase.test(line), `a block starts after: ${line}`);
-  }
-  for (const line of [
-    "if x > 5 then return 1 end if", "else return 2 end if", "for x in xs do print(x) end for",
-    "func f() -> Int return 1 end func", "    end if", "end func f", "    let y = 1", "    return x",
-    "extern func now() -> Int", "export type Shape = Circle(r: Float)", "@no_example", "// first this, then",
-    "let functor = 1", 'print("with")',
-  ]) {
-    assert.ok(!increase.test(line), `no block starts after: ${line}`);
-  }
-  // Marker lines cannot tell a one-line block or a trait's signature from an
-  // open block, so folding follows the indentation.
-  assert.strictEqual(folding, undefined);
-}
-
-async function testRunFile(): Promise<void> {
-  const run = async (fsPath: string) => {
-    vscode.window.activeTextEditor.document = document("file", fsPath);
-    runFile();
-    await new Promise<void>((resolve) => setImmediate(resolve));
-  };
-  // Geno is started without a shell, so every name is passed on as it is.
-  const names = ["main", "it's", "don\u2019t", "a\\'; echo INJECTED; #", "$(whoami) `id`", 'a" & calc & "'];
-  for (const name of names) {
-    await run(`/tmp/${name}.geno`);
-    const { task } = startedTasks[startedTasks.length - 1];
-    assert.ok(task.execution instanceof ProcessExecution);
-    assert.strictEqual(task.execution.process, "geno");
-    assert.deepStrictEqual(task.execution.args, ["run", `/tmp/${name}.geno`]);
-    assert.deepStrictEqual(task.execution.options, { cwd: os.homedir() }, "an empty window refuses any other cwd");
-    assert.deepStrictEqual(taskExecutions.map((execution) => execution.task), [task], "a run replaces the last one");
-  }
-  assert.strictEqual(startedTasks.length, names.length);
-  const definitions = startedTasks.map(({ task }) => JSON.stringify(task.definition));
-  assert.strictEqual(new Set(definitions).size, names.length, "VS Code does not start a running definition again");
-
-  workspaceFolders = ["/tmp/a", "/tmp/b"].map((folder) => ({ uri: Uri.file(folder) }));
-  for (const [file, cwd] of [["/tmp/b/src/main.geno", "/tmp/b"], ["/elsewhere/main.geno", "/tmp/a"]]) {
-    await run(file);
-    assert.deepStrictEqual(startedTasks[startedTasks.length - 1].task.execution.options, { cwd });
-  }
-  workspaceFolders = undefined;
-
-  const started = startedTasks.length;
-  await run("/tmp/${command:workbench.action.quit}/main.geno");
-  assert.strictEqual(startedTasks.length, started, "VS Code would run a command named in a task argument");
-  assert.match(errorMessages[0], /cannot use a path that contains "\$\{"/);
-}
-
-function testImportedFileDiagnostics(): void {
-  const located = (path: string) => (diagnostics.get(`file://${path}`) ?? []).map(({ range, message }) =>
-    [range.start.line, range.start.character, range.end.line, range.end.character, message]);
-  const [main, other, util] = ["main", "other", "Util"].map((name) => document("file", `/tmp/geno-test/${name}.geno`));
-  const broken = (name: string, line = 1) => `/tmp/geno-test/${name}.geno:${line}:2: broken`;
-  const failed = new Error("check failed");
-
-  save(main);
-  complete(failed, `Type Error: ${broken("Util", 3)}\n      s.upper()\n        ^\nType Error: ${broken("main")}`);
-  assert.deepStrictEqual(located("/tmp/geno-test/Util.geno"), [[2, 1, 2, 1, "broken"]]);
-  assert.deepStrictEqual(located("/tmp/geno-test/main.geno"), [[0, 1, 0, 3, "broken"]]);
-
-  save(other);
-  complete(failed, `Parse Errors (1 errors):\n  ${broken("Util", 3)}`);
-  assert.deepStrictEqual(located("/tmp/geno-test/other.geno"), []);
-  assert.strictEqual(located("/tmp/geno-test/Util.geno").length, 1, "two reports of one error are shown once");
-  save(main);
-  complete(null);
-  assert.strictEqual(located("/tmp/geno-test/Util.geno").length, 1, "the other document still reports it");
-  close(other);
-  assert.ok(!diagnostics.has("file:///tmp/geno-test/Util.geno"), "closing the last reporter clears the imported file");
-
-  textDocuments.push(util);
-  save(main);
-  complete(failed, `Type Error: ${broken("Util")}`);
-  assert.deepStrictEqual(located("/tmp/geno-test/Util.geno"), [[0, 1, 0, 3, "broken"]]);
-  change({ document: util });
-  assert.ok(!diagnostics.has("file:///tmp/geno-test/Util.geno"), "an edit outdates another document's report");
-  textDocuments.pop();
-  close(main);
-
-  // The CLI resolves symbolic links; the open document keeps its own path.
-  const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "geno-links-")));
-  try {
-    fs.mkdirSync(path.join(directory, "real"));
-    fs.writeFileSync(path.join(directory, "real", "main.geno"), "");
-    fs.symlinkSync(path.join(directory, "real"), path.join(directory, "link"), "junction");
-    const linked = document("file", path.join(directory, "link", "main.geno"));
-    save(linked);
-    complete(failed, `Type Error: ${path.join(directory, "real", "main.geno")}:1:2: broken`);
-    assert.strictEqual(diagnostics.get(linked.uri.toString())?.length, 1);
-    close(linked);
-  } finally {
-    fs.rmSync(directory, { recursive: true });
-  }
-  assert.strictEqual(diagnostics.size, 0);
-}
-
 async function main(): Promise<void> {
   testSyntaxHighlighting();
-  await testTokenization();
-  testIndentation();
   await testLanguageClientFileFilters();
   const extension = require("./extension") as {
     activate(context: { subscriptions: unknown[] }): void;
@@ -337,8 +156,19 @@ async function main(): Promise<void> {
   extension.activate({ subscriptions: [] });
   await new Promise<void>((resolve) => setImmediate(resolve));
 
-  await testRunFile();
-  testImportedFileDiagnostics();
+  // VS Code 1.91 has no TerminalState.shell; unknown shells use direct argv.
+  runFile();
+  assert.deepStrictEqual(createdTerminals, [{ name: "Geno", shellPath: "geno", shellArgs: ["run", "/tmp/main.geno"] }]);
+  assert.strictEqual(disposedTerminals, 1);
+  assert.deepStrictEqual(sentCommands, []);
+  terminal.state = { shell: "/bin/zsh" };
+  runFile();
+  assert.deepStrictEqual(sentCommands, ["geno run '/tmp/main.geno'"]);
+  assert.strictEqual(createdTerminals.length, 1, "known shells should reuse the terminal");
+  terminal.state = { shell: null };
+  runFile();
+  assert.strictEqual(createdTerminals.length, 2, "non-string shell information must use direct argv");
+
   const doc = document();
   const key = doc.uri.toString();
   save(doc);

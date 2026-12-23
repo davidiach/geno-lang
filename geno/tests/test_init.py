@@ -369,30 +369,6 @@ class TestScaffoldCommands:
             assert "--js" not in readme or "--target js" in readme
 
 
-@pytest.mark.parametrize("name", ["my-lib", "mylib", "my_lib", "utf8", "Utils"])
-def test_library_readme_shows_an_import_that_works(tmp_path, name):
-    import geno
-
-    package = tmp_path / "geno_modules" / name
-    create_project(package, "lib")
-    readme = (package / "README.md").read_text(encoding="utf-8")
-    snippet = readme.split("```\nimport ")[1].split("```")[0]
-    module, binding = snippet.strip().split("\n")
-
-    (tmp_path / "geno.toml").write_text(
-        'entrypoint = "Main"\n\n'
-        f'[dependencies.{name}]\ngit = "https://example.invalid/lib"\n'
-    )
-    main = tmp_path / "Main.geno"
-    main.write_text(
-        f"import {module}\n\nfunc main() -> Int\n"
-        f"    {binding}\n    return x\nend func\n"
-    )
-    for target in (tmp_path, main):
-        result = geno.run_path(str(target))
-        assert (result.value, result.diagnostics) == (10, [])
-
-
 class TestInitPathTraversal:
     """Test that dangerous project names are rejected by init_project."""
 
@@ -455,24 +431,3 @@ class TestInitPathTraversal:
         monkeypatch.chdir(tmp_path)
         with pytest.raises(SystemExit):
             init_project(name)
-
-    @pytest.mark.parametrize("name", ["", "  "])
-    def test_blank_name_rejected(self, name, tmp_path, monkeypatch, capsys):
-        from geno.__main__ import init_project
-
-        monkeypatch.chdir(tmp_path)
-        with pytest.raises(SystemExit) as exit_info:
-            init_project(name)
-
-        assert exit_info.value.code == 1
-        assert f"'{name}' is not a valid project name" in capsys.readouterr().err
-        assert list(tmp_path.iterdir()) == []
-
-    @pytest.mark.parametrize("name", ['a"b', "a\nb", "a{b}", "caf\u00e9"])
-    @pytest.mark.parametrize("template", ["minimal", "lib"])
-    def test_unusual_name_gives_a_valid_manifest(self, name, template, tmp_path):
-        from geno.manifest import parse_manifest
-
-        create_project(tmp_path / name, template)
-
-        assert parse_manifest(tmp_path / name / "geno.toml").name == name

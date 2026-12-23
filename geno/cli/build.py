@@ -5,12 +5,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from ._util import (
-    refuse_to_overwrite_source,
-    report_deep_nesting_error,
-    report_unreadable_source,
-    write_text_output,
-)
+from ._util import report_deep_nesting_error, write_text_output
 
 
 def build_app(
@@ -56,8 +51,6 @@ def build_app(
     # Infer single-file mode when output path ends in .html
     if not single_file and output and output.endswith(".html"):
         single_file = True
-    if single_file and output:
-        refuse_to_overwrite_source(output, filename)
 
     # Validate caller-supplied dimensions BEFORE the CLI error boundary: this
     # is a programmatic-input contract (embedding callers rely on the raised
@@ -105,14 +98,7 @@ def build_app(
             # artifact has no process exit status: an `Int` result keeps being
             # displayed.
             js_code = compiler.compile_project(dg, node_host=False)
-            try:
-                dist_dir.mkdir(parents=True, exist_ok=True)
-            except OSError as e:
-                print(
-                    f"Error: cannot create output directory {dist_dir}: {e}",
-                    file=sys.stderr,
-                )
-                sys.exit(1)
+            dist_dir.mkdir(parents=True, exist_ok=True)
 
             sources_content: dict[str, str] = {}
             if source_map:
@@ -182,8 +168,6 @@ def build_app(
     except FileNotFoundError:
         print(f"Error: File not found: {filename}", file=sys.stderr)
         sys.exit(1)
-    except OSError as e:
-        report_unreadable_source(e)
     except JSCompileError as e:
         print(f"Build Error: {e}", file=sys.stderr)
         sys.exit(1)
@@ -215,9 +199,6 @@ def bundle_project(config_path: str, output: str | None = None):
     """Bundle a Geno project into a JSON artifact using geno.toml."""
     import json as json_mod
 
-    if output:
-        refuse_to_overwrite_source(output, config_path)
-
     try:
         config_file = Path(config_path)
         if not config_file.exists():
@@ -248,7 +229,8 @@ def bundle_project(config_path: str, output: str | None = None):
 
         json_str = json_mod.dumps(artifact, indent=2)
         if output:
-            write_text_output(output, json_str)
+            with open(output, "w", encoding="utf-8") as f:
+                f.write(json_str)
             print(f"Bundled to {output}")
         else:
             print(json_str)

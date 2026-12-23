@@ -134,17 +134,6 @@ def _non_negative_int_arg(value: str) -> int:
     return parsed
 
 
-def _port_arg(value: str) -> int:
-    message = "must be a port number from 0 to 65535"
-    try:
-        parsed = int(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(message) from exc
-    if not 0 <= parsed <= 65535:
-        raise argparse.ArgumentTypeError(message)
-    return parsed
-
-
 def _allow_env_name_arg(value: str) -> str:
     problem = isolated_env_name_error(value)
     if problem is not None:
@@ -216,11 +205,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-recursion-depth",
         type=_positive_int_arg,
         default=DEFAULT_MAX_RECURSION_DEPTH,
-        help=(
-            f"Maximum Geno call depth (default: {DEFAULT_MAX_RECURSION_DEPTH}). "
-            "Exact with --unsafe and --json; the default lane stops several "
-            "times deeper"
-        ),
+        help=f"Maximum Geno call depth (default: {DEFAULT_MAX_RECURSION_DEPTH})",
     )
     run_parser.add_argument(
         "--max-output-length",
@@ -494,7 +479,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--watch",
         "-w",
         action="store_true",
-        help="Re-run tests on file changes (not with --json)",
+        help="Re-run tests on file changes",
     )
     test_parser.add_argument(
         "--properties",
@@ -600,7 +585,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--tcp", action="store_true", help="Use TCP instead of stdio"
     )
     lsp_parser.add_argument(
-        "--port", type=_port_arg, default=2087, help="TCP port (default: 2087)"
+        "--port", type=int, default=2087, help="TCP port (default: 2087)"
     )
 
     # MCP server command
@@ -658,11 +643,7 @@ def build_parser() -> argparse.ArgumentParser:
         "path", nargs="?", default=".", help="File or directory (default: .)"
     )
     dev_parser.add_argument(
-        "--port",
-        "-p",
-        type=_port_arg,
-        default=3000,
-        help="Server port (default: 3000)",
+        "--port", "-p", type=int, default=3000, help="Server port (default: 3000)"
     )
     dev_parser.add_argument(
         "--width", type=int, default=800, help="Canvas width (default: 800)"
@@ -701,7 +682,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     serve_parser.add_argument("--host", default="127.0.0.1")
-    serve_parser.add_argument("--port", type=_port_arg, default=8000)
+    serve_parser.add_argument("--port", type=int, default=8000)
     serve_parser.add_argument(
         "--service", default=os.getenv("GENO_SERVICE", "geno-api")
     )
@@ -738,7 +719,7 @@ def dispatch_args(
         path=getattr(args, "path", None),
     )
 
-    # Only the 'run' command takes extra args: they are the program's own.
+    # Only the 'run' command tolerates extra args (passed via cli_args()).
     if extra and args.command != "run":
         parser.error(f"unrecognized arguments: {' '.join(extra)}")
 
@@ -753,6 +734,14 @@ def dispatch_args(
                 )
             except CapabilityParseError as exc:
                 parser.error(str(exc))
+        # Extract program args (everything after '--')
+        program_args: list[str] = []
+        if extra:
+            try:
+                idx = extra.index("--")
+                program_args = extra[idx + 1 :]
+            except ValueError:
+                program_args = extra  # argparse may strip '--'
         run_file = _command("run_file")
         run_status = run_file(
             args.file,
@@ -774,7 +763,7 @@ def dispatch_args(
             capabilities=caps,
             target=getattr(args, "target", None),
             json_output=args.json_output,
-            program_args=extra,
+            program_args=program_args,
             allow_env=args.allow_env,
         )
         # `_command` resolves lazily, so the return type is not visible here.
@@ -919,10 +908,7 @@ def main(argv: list[str] | None = None) -> int | None:
     a normal nonzero result exits without a traceback.
     """
     parser = build_parser()
-    argv = sys.argv[1:] if argv is None else argv
     args, extra = parser.parse_known_args(argv)
-    if args.command == "run":
-        extra = _program_args(argv, args.file, extra)
     try:
         try:
             status = dispatch_args(parser, args, extra)
@@ -936,19 +922,6 @@ def main(argv: list[str] | None = None) -> int | None:
         _discard_stdout()
         return 1
     return status
-
-
-def _program_args(argv: list[str], file: str, extra: list[str]) -> list[str]:
-    """The arguments ``cli_args()`` returns: all after the first ``--``.
-
-    argparse drops that ``--`` but keeps a later one, which belongs to the
-    program, so *argv* is what tells them apart. Without a ``--`` they are the
-    arguments Geno does not recognize, *extra*.
-    """
-    after_file = argv[argv.index(file) + 1 :]
-    if "--" in after_file:
-        return after_file[after_file.index("--") + 1 :]
-    return extra
 
 
 def _flush_stdout() -> None:

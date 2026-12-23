@@ -170,7 +170,7 @@ func generic[T](n: Int, value: T) -> T
     return generic(n - 1, value)
 end func
 
-func main() -> Unit with io, mutation
+func main() -> Unit with io
     print(by_return({DEEP}, 0))
     print(by_else({DEEP}, 0))
     print(by_match(xs: [7, 8], n: {DEEP}, acc: 0))

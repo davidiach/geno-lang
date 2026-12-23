@@ -9,7 +9,6 @@ argument parsing and dispatch.
 """
 
 import os
-import re
 import sys
 from pathlib import Path
 
@@ -55,39 +54,9 @@ def dim(text: str) -> str:
 # =============================================================================
 
 
-# The lines `patch` counts: str.splitlines also breaks at form feeds and U+2028.
-_LINE_RE = re.compile(r"[^\n]*\n|[^\n]+")
-
-
-def print_rewrite_diff(path: Path, rewritten: str) -> None:
-    """Print the change from the file at *path* to *rewritten* as a patch.
-
-    The patch applies to the file's exact bytes: it keeps CRLF line endings,
-    which a rewrite keeps too, and marks a last line without a newline.
-    """
-    import difflib
-
-    with path.open(encoding="utf-8", newline="") as handle:
-        original = handle.read()
-    if original.count("\r\n") * 2 > original.count("\n"):
-        rewritten = rewritten.replace("\n", "\r\n")
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(newline="\n")  # Windows would write \r\r\n
-    for line in difflib.unified_diff(
-        _LINE_RE.findall(original),
-        _LINE_RE.findall(rewritten),
-        fromfile=str(path),
-        tofile=str(path),
-    ):
-        print(
-            line, end="" if line.endswith("\n") else "\n\\ No newline at end of file\n"
-        )
-
-
 def format_files(path: str, check: bool = False, diff: bool = False):
     """Format Geno source files."""
     from .formatter import FormatError, format_source
-    from .source_files import rewrite_source
     from .test_runner import discover_files
 
     target = Path(path)
@@ -132,10 +101,18 @@ def format_files(path: str, check: bool = False, diff: bool = False):
         if check:
             print(f"Would reformat: {filepath}")
         elif diff:
-            print_rewrite_diff(filepath, formatted)
+            import difflib
+
+            diff_lines = difflib.unified_diff(
+                source.splitlines(keepends=True),
+                formatted.splitlines(keepends=True),
+                fromfile=str(filepath),
+                tofile=str(filepath),
+            )
+            print("".join(diff_lines), end="")
         else:
             try:
-                rewrite_source(filepath, formatted)
+                filepath.write_text(formatted, encoding="utf-8")
             except OSError as exc:
                 print(f"Error: cannot write {filepath}: {exc}", file=sys.stderr)
                 had_error = True

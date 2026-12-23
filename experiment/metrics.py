@@ -8,7 +8,7 @@ Defines metrics for analyzing benchmark results.
 import math
 from dataclasses import dataclass, field
 
-from analysis.statistics import mcnemar_statistic_pvalue, relative_change
+from analysis.statistics import mcnemar_statistic_pvalue
 from benchmark.runner import ErrorCategory, EvaluationResult
 
 
@@ -131,7 +131,7 @@ class ComparisonMetrics:
     pass_rate_a: float = 0.0
     pass_rate_b: float = 0.0
     pass_rate_diff: float = 0.0  # A - B
-    relative_improvement: float | None = 0.0  # (A - B) / B; None if only B is 0
+    relative_improvement: float = 0.0  # (A - B) / B
 
     # Paired statistics
     n_both_pass: int = 0
@@ -203,9 +203,14 @@ def compare_results(
     comparison.pass_rate_b = passed_b / n
     comparison.pass_rate_diff = comparison.pass_rate_a - comparison.pass_rate_b
 
-    comparison.relative_improvement = relative_change(
-        comparison.pass_rate_a, comparison.pass_rate_b
-    )
+    if comparison.pass_rate_b > 0:
+        comparison.relative_improvement = (
+            comparison.pass_rate_diff / comparison.pass_rate_b
+        )
+    else:
+        comparison.relative_improvement = (
+            float("inf") if comparison.pass_rate_a > 0 else 0.0
+        )
 
     # Contingency table for McNemar's test
     for ra, rb in zip(results_a, results_b):
@@ -327,19 +332,21 @@ def format_metrics_report(
     lines.append(f"{'Metric':<30} {'Geno':>15} {'Python':>15} {'Diff':>10}")
     lines.append("-" * 70)
 
-    for label, name in (
-        ("Parse Success Rate", "parse_success_rate"),
-        ("Type Check Success Rate", "typecheck_success_rate"),
-        ("Visible Test Pass Rate", "visible_pass_rate"),
-        ("Hidden Test Pass Rate", "hidden_pass_rate"),
-        ("Overall Pass Rate", "overall_pass_rate"),
-    ):
-        geno_rate = getattr(geno_metrics, name)
-        python_rate = getattr(python_metrics, name)
-        lines.append(
-            f"{label:<30} {geno_rate:>15.1%} {python_rate:>15.1%}"
-            f" {geno_rate - python_rate:>+10.1%}"
-        )
+    lines.append(
+        f"{'Parse Success Rate':<30} {geno_metrics.parse_success_rate:>14.1%} {python_metrics.parse_success_rate:>14.1%} {comparison.pass_rate_diff:>+9.1%}"
+    )
+    lines.append(
+        f"{'Type Check Success Rate':<30} {geno_metrics.typecheck_success_rate:>14.1%} {python_metrics.typecheck_success_rate:>14.1%}"
+    )
+    lines.append(
+        f"{'Visible Test Pass Rate':<30} {geno_metrics.visible_pass_rate:>14.1%} {python_metrics.visible_pass_rate:>14.1%}"
+    )
+    lines.append(
+        f"{'Hidden Test Pass Rate':<30} {geno_metrics.hidden_pass_rate:>14.1%} {python_metrics.hidden_pass_rate:>14.1%}"
+    )
+    lines.append(
+        f"{'Overall Pass Rate':<30} {geno_metrics.overall_pass_rate:>14.1%} {python_metrics.overall_pass_rate:>14.1%} {comparison.pass_rate_diff:>+9.1%}"
+    )
 
     lines.append("\n## Contingency Table (Paired Results)\n")
     lines.append(f"{'':20} {'Python Pass':>15} {'Python Fail':>15}")

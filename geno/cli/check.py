@@ -14,7 +14,6 @@ from ._util import (
     _print_error,
     _print_warning,
     report_deep_nesting_error,
-    report_unreadable_source,
 )
 
 
@@ -112,8 +111,6 @@ def check_file(filename: str, target: str | None = None):
     except FileNotFoundError:
         print(f"Error: File not found: {filename}", file=sys.stderr)
         sys.exit(1)
-    except OSError as e:
-        report_unreadable_source(e)
     except ProjectResolutionError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
@@ -166,7 +163,6 @@ def fix_file(filename: str, target: str | None = None) -> None:
     Then report what remains exactly as ``geno check`` does.
     """
     from ..diagnostics import apply_fixes
-    from ..source_files import rewrite_source
 
     path = Path(filename)
     applied = 0
@@ -178,7 +174,7 @@ def fix_file(filename: str, target: str | None = None) -> None:
         fixed, count = apply_fixes(source, fixes)
         if count == 0 or fixed == source:
             break
-        rewrite_source(path, fixed)
+        path.write_text(fixed, encoding="utf-8")
         applied += count
     noun = "fix" if applied == 1 else "fixes"
     print(f"Applied {applied} {noun} to {filename}")
@@ -208,7 +204,6 @@ def _available_fixes(path: Path) -> list[Fix]:
         ProjectResolutionError,
         OSError,
         ValueError,
-        RecursionError,
     ):
         return []
 

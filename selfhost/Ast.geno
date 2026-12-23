@@ -58,7 +58,6 @@ type MatchArm = MatchArm(pat: Pattern, body: List[Stmt], line: Int, col: Int)
 type Stmt
 = LetStmt(name: String, type_ann: TypeAnnot, value: Expr)
 | VarStmt(name: String, type_ann: TypeAnnot, value: Expr)
-| TupleStmt(names: List[String], type_ann: TypeAnnot, value: Expr, is_var: Bool)
 | AssignStmt(target: String, value: Expr)
 | IfStmt(cond: Expr, then_body: List[Stmt], else_body: List[Stmt])
 | WhileStmt(cond: Expr, body: List[Stmt])

@@ -14,11 +14,12 @@ same output.
   charged shapes are only conservative (the write is private, but the rule
   does not prove it); they say so.
 
-``BUILTIN_WRITES`` covers writes through mutating builtins such as
-``vec_push``, which proposal 0030 (#244) charges like an index write: the shapes
-a caller can observe carry ``mutation``, including the ways masking widened the
-gap while they were uncharged (proposal 0019, section 6), and a collection the
-function owns stays masked.
+``KNOWN_GAPS`` pins, as current behaviour, the places where a caller can
+observe a write the checker does not charge: the mutating-builtin known
+limitation and the ways masking widens it (proposal 0019, section 6 and
+Unresolved Question 1). Closing any of them must change these tests deliberately. The
+repository's own functions of the builtin-writer shape declare
+``with mutation``, which is pinned too.
 
 Two cases cover shapes on which compiled JavaScript used to differ (#241,
 #242): a ``for`` loop over an ``Array`` the body writes, and an element or
@@ -248,7 +249,7 @@ func wrap_option(n: Int, c: Bool) -> Option[Array[Int]]
     return if c then Some(a) else None end if
 end func
 
-func main() -> Unit with io, mutation
+func main() -> Unit with io
     let (t1, n1) = wrap_tuple(1)
     let (t2, n2) = wrap_tuple(1)
     array_set(array: t1, index: 0, value: 100)
@@ -272,7 +273,7 @@ end func
             "wrap_record": PURE,
             "wrap_list": PURE,
             "wrap_option": PURE,
-            "main": IO_MUTATION,
+            "main": IO,
         },
         _lines(2, 2, 2, 2),
     ),
@@ -1444,24 +1445,24 @@ func keep(q: P) -> () -> Int
 end func
 
 @untested("calls back")
-func record(start: Int, cb: (() -> Int) -> Unit with mutation) -> Int
+func record(cb: (() -> Int) -> Unit, start: Int) -> Int
     var s = P(x: start)
     cb(keep(s))
     s.x = 7
     return s.x
 end func
 
-func main() -> Unit with io, mutation
+func main() -> Unit with io
     let store: Vec[() -> Int] = vec_new()
-    let r = record(1, fn(g: () -> Int) do
+    let r = record(fn(g: () -> Int) do
         vec_push(store, g)
-    end fn)
+    end fn, 1)
     let peek = vec_get(store, 0)
     print(r)
     print(peek())
 end func
 """,
-        {"keep": PURE, "record": MUTATION, "main": IO_MUTATION},
+        {"keep": PURE, "record": PURE, "main": IO},
         _lines(7, 1),
     ),
     # A direct record and a record inside a List are both value types.
@@ -1582,9 +1583,12 @@ end func
 }
 
 
-# Writes through a mutating builtin (#244). The caller observes the writes of
-# every function pinned here with `mutation`, and no write of the others.
-BUILTIN_WRITES: dict[str, Case] = {
+# Writes a caller can observe although the checker infers no `mutation` for
+# the writing function, and runtime aliases that change what a masked function
+# computes. Each is current behaviour, and all three backends agree on it.
+KNOWN_GAPS: dict[str, Case] = {
+    # Spec 3.5 known limitation: mutating builtins are not charged on any
+    # receiver (Unresolved Question 1).
     "mutating-builtin-on-a-parameter": Case(
         """
 @untested("writes its argument")
@@ -1593,18 +1597,21 @@ func push_param(v: Vec[Int]) -> Int
     return 0
 end func
 
-func main() -> Unit with io, mutation
+func main() -> Unit with io
     let v: Vec[Int] = vec_new()
     let r = push_param(v)
     print(vec_length(v))
 end func
 """,
-        {"push_param": MUTATION, "main": IO_MUTATION},
+        {"push_param": PURE, "main": IO},
         _lines(1),
     ),
-    # The shape of tetris `lock_piece`/`clear_lines` and notetaker `update`: a
-    # function that writes its caller's array only through a mutating builtin,
-    # and counts with a local `var`, which is masked.
+    # The same limitation, in the shape of tetris `lock_piece`/`clear_lines`
+    # and notetaker `update`: a function that writes its caller's array only
+    # through a mutating builtin. 0.6 charged it, but only because its loop
+    # counter is a local `var`; 0.7 masks the counter, so it is inferred pure
+    # and is accepted as a pure callback. The repository's own functions of
+    # this shape declare `with mutation`. Closing the limitation flips this.
     "builtin-writer-with-a-local-counter": Case(
         """
 @untested("writes its argument")
@@ -1617,17 +1624,17 @@ func fill(grid: Array[Int]) -> Unit
 end func
 
 @untested("calls back")
-func run_writer(a: Array[Int], f: (Array[Int]) -> Unit with mutation) -> Unit
+func run_pure(f: (Array[Int]) -> Unit, a: Array[Int]) -> Unit
     f(a)
 end func
 
-func main() -> Unit with io, mutation
+func main() -> Unit with io
     let a: Array[Int] = array_new(2, 0)
-    run_writer(a, fill)
+    run_pure(fill, a)
     print(a[0])
 end func
 """,
-        {"fill": MUTATION, "run_writer": MUTATION, "main": IO_MUTATION},
+        {"fill": PURE, "run_pure": PURE, "main": IO},
         _lines(9),
     ),
     # Section 6, widening 1: a builtin stores a closure over one of the
@@ -1650,7 +1657,7 @@ func stash_field(store: Vec[() -> Int]) -> Int
     return 0
 end func
 
-func main() -> Unit with io, mutation
+func main() -> Unit with io
     let store: Vec[() -> Int] = vec_new()
     let r = stash(store)
     let s = stash_field(store)
@@ -1660,159 +1667,13 @@ func main() -> Unit with io, mutation
     print(second())
 end func
 """,
-        {"stash": MUTATION, "stash_field": MUTATION, "main": IO_MUTATION},
+        {"stash": PURE, "stash_field": PURE, "main": IO},
         _lines(5, 6),
-    ),
-    # Every spelling of a write into a collection the function owns is masked:
-    # a free call, a method call, named arguments and a pipeline stage. So is
-    # one that only prints, compares or renders the collection.
-    "owned-builtin-writes-are-masked": Case(
-        """
-func collect(n: Int) -> List[Int]
-    example 2 -> [0, 1, 7, 8, 9]
-    let v: Vec[Int] = vec_new()
-    for i in range(0, n) do
-        vec_push(v, i)
-    end for
-    v.push(7)
-    v |> vec_push(8)
-    10 |> vec_push(v, _)
-    vec_set(value: 9, index: vec_length(v) - 1, vec: v)
-    return vec_to_list(v)
-end func
-
-func shown(n: Int) -> String
-    example 1 -> "2 true"
-    let a = vec_from_list([n])
-    let b = vec_from_list([n, n])
-    vec_push(a, n)
-    let same = a == b
-    return f"{a.length()} {same}"
-end func
-
-@untested("counts distinct values")
-func distinct(xs: List[Int]) -> Int
-    let seen: Set[Int] = set_new()
-    let counts: MutableMap[Int, Int] = mutable_map_new()
-    for x in xs do
-        set_add(seen, x)
-        mutable_map_set(map: counts, key: x, value: 1)
-    end for
-    set_remove(seen, 99)
-    mutable_map_delete(counts, 99)
-    return set_size(seen) + mutable_map_size(counts)
-end func
-
-@untested("builds with a lambda's own collection")
-func in_a_lambda(xs: List[Int]) -> List[Int]
-    return map(xs, fn(x: Int) do
-        let own: Vec[Int] = vec_new()
-        vec_push(own, x)
-        vec_push(own, x)
-        return vec_length(own) * x
-    end fn)
-end func
-
-func main() -> Unit with io
-    print(collect(2))
-    print(shown(1))
-    print(distinct([1, 1, 2]))
-    print(in_a_lambda([1, 2]))
-    let log: Vec[Int] = vec_new()
-    vec_push(log, 1)
-    print(vec_to_list(log))
-end func
-""",
-        {
-            "collect": PURE,
-            "shown": PURE,
-            "distinct": PURE,
-            "in_a_lambda": PURE,
-            "main": IO,
-        },
-        _lines("[0, 1, 7, 8, 9]", "2 true", 4, "[2, 4]", "[1]"),
-    ),
-    # A collection the function can reach but does not own: another function's
-    # result, one it captured, one below a record field or an element, one it
-    # aliased, and one it stored where the caller can find it.
-    "builtin-writes-below-or-beside-ownership-are-charged": Case(
-        """
-@untested("returns its argument")
-func same(v: Vec[Int]) -> Vec[Int]
-    return v
-end func
-
-@untested("writes through a call's result")
-func through_result(v: Vec[Int]) -> Unit
-    let w = same(v)
-    vec_push(w, 1)
-end func
-
-@untested("writes through a captured name")
-func through_capture(xs: List[Int]) -> Int
-    let v: Vec[Int] = vec_new()
-    let add = fn(x: Int) -> vec_push(v, x)
-    for x in xs do
-        add(x)
-    end for
-    return vec_length(v)
-end func
-
-@untested("writes below a field")
-func through_field(b: Holder) -> Unit
-    array_set(array: b.cells, index: 0, value: 5)
-end func
-
-@untested("writes below an element")
-func through_element(rows: List[Vec[Int]]) -> Unit
-    rows[0].push(6)
-end func
-
-@untested("aliases an owned vec, then writes it")
-func through_alias(out: Vec[Vec[Int]]) -> Unit
-    let v: Vec[Int] = vec_new()
-    vec_push(out, v)
-    vec_push(v, 7)
-end func
-
-@untested("pipes its argument")
-func through_pipeline(v: Vec[Int]) -> Unit
-    v |> vec_push(8)
-end func
-
-func main() -> Unit with io, mutation
-    let v: Vec[Int] = vec_new()
-    through_result(v)
-    through_pipeline(v)
-    print(vec_to_list(v))
-    print(through_capture([1, 2, 3]))
-    let holder = Holder(cells: array_new(1, 0))
-    through_field(holder)
-    print(holder.cells[0])
-    let row: Vec[Int] = vec_new()
-    through_element([row])
-    print(vec_to_list(row))
-    let out: Vec[Vec[Int]] = vec_new()
-    through_alias(out)
-    print(vec_to_list(vec_get(out, 0)))
-end func
-""",
-        {
-            "same": PURE,
-            "through_result": MUTATION,
-            "through_capture": MUTATION,
-            "through_field": MUTATION,
-            "through_element": MUTATION,
-            "through_alias": MUTATION,
-            "through_pipeline": MUTATION,
-            "main": IO_MUTATION,
-        },
-        _lines("[1, 8]", 3, 5, "[6]", "[7]"),
     ),
 }
 
 
-ALL_CASES = {**CASES, **BUILTIN_WRITES}
+ALL_CASES = {**CASES, **KNOWN_GAPS}
 
 
 def _checked(source: str) -> TypeChecker:
@@ -1854,8 +1715,10 @@ def test_the_impl_method_with_a_record_copy_is_pure() -> None:
 
 
 # The repository's functions that write their caller's array only through a
-# mutating builtin (`builtin-writer-with-a-local-counter` above). They declare
-# `with mutation`, and tetris `update`, which calls two of them, infers it.
+# mutating builtin (`builtin-writer-with-a-local-counter` above). 0.6 charged
+# each one because it also updates a local `var`; under 0.7 that alone would
+# leave them pure, so they declare `with mutation`, which restores their 0.6
+# types (and `mutation` on tetris `update`, which calls two of them).
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _BUILTIN_WRITERS = {
     "examples/apps/tetris.geno": {
@@ -1881,14 +1744,16 @@ def test_repository_builtin_writers_declare_mutation(path: str) -> None:
 
 
 @pytest.mark.parametrize("path", sorted(_BUILTIN_WRITERS))
-def test_without_the_declaration_a_builtin_writer_infers_mutation(path: str) -> None:
-    # The declarations only state what the checker infers.
+def test_without_the_declaration_a_builtin_writer_infers_pure(path: str) -> None:
+    # The known limitation on real code: drop the declarations and the
+    # checker accepts these functions as pure. Closing the limitation flips
+    # this test deliberately; until then the declarations carry the effect.
     source = (_REPO_ROOT / path).read_text(encoding="utf-8")
     for header in _BUILTIN_WRITERS[path].values():
         source = source.replace(header, header.replace(" with mutation", ""), 1)
     checker = _checked(source)
     for name in _BUILTIN_WRITERS[path]:
-        assert _effects(checker, name) == MUTATION, name
+        assert _effects(checker, name) == PURE, name
 
 
 # ---------------------------------------------------------------------------

@@ -2,7 +2,6 @@
 
 from geno.builtin_registry import (
     CAPABILITY_TO_EFFECT,
-    MUTATED_ARGUMENTS,
     VALID_EFFECTS,
     build_builtin_signatures,
     source_builtin_specs,
@@ -132,13 +131,12 @@ class TestBuiltinEffects:
                 )
 
     def test_all_pure_builtins_have_no_effects(self):
-        """Without a capability, only changing a collection is an effect."""
+        """Every builtin without a capability should have empty effects."""
         specs = source_builtin_specs()
         for name, spec in specs.items():
             if spec.capability is None and spec.signature is not None:
-                expected = {"mutation"} if name in MUTATED_ARGUMENTS else set()
-                assert spec.signature.effects == expected, (
-                    f"Builtin '{name}' should have effects {expected} "
+                assert not spec.signature.effects, (
+                    f"Pure builtin '{name}' should have no effects "
                     f"but has {spec.signature.effects}"
                 )
 

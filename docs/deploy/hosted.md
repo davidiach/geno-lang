@@ -33,7 +33,6 @@ Pass `--allow-insecure` to explicitly opt in to unauthenticated access
 | `--service`        | `geno-api`  | Service name (for metrics)              |
 | `--revision`       | (none)      | Deployment revision identifier           |
 | `--allow-insecure` | (off)       | Allow non-loopback without API key auth  |
-| `--allow-capability` | `clock`, `print`, `random` | Capability `POST /run` may grant; repeatable, and replaces the default |
 
 Environment variables: `GENO_SERVICE`, `GENO_REVISION`, `GENO_API_KEY`,
 `GENO_ALLOWED_HOSTS`, `GENO_CORS_ALLOWED_ORIGINS`,
@@ -75,9 +74,8 @@ resource limit reached after worker startup does not make a healthy server
 unready. A successful later request clears a transient worker failure; recorded
 startup-check failures require a restart after correcting the cause. Use
 `/readyz` for traffic admission and `/livez` to determine whether the HTTP server
-is alive. Normal startup refuses failed checks. `GENO_SKIP_STARTUP_CHECKS=1` is an
-explicit operator override: the server starts, and readiness reports failed
-checks as `skipped` with overall status `degraded` and HTTP 200.
+is alive. Normal startup refuses failed checks; `GENO_SKIP_STARTUP_CHECKS` is an
+explicit operator override.
 
 ### Graceful shutdown
 
@@ -376,8 +374,6 @@ the `X-Forwarded-For` header for rate-limiting and logging. Without it, per-IP
 rate limiting keys on the proxy IP (one shared bucket for all clients). Only
 set it when a trusted proxy actually fronts the server — trusting
 `X-Forwarded-For` from an untrusted peer lets clients spoof their IP.
-The client is the rightmost entry that is not the proxy itself, as `ip` or
-`ip:port`. If that entry is not an address, the proxy's IP is used.
 
 `GENO_TRUSTED_PROXY` also enables the public scheme from
 `X-Forwarded-Proto` for same-origin browser checks. The immediate proxy must
@@ -401,7 +397,7 @@ server reads these operator knobs (all optional; defaults in parentheses):
 | `GENO_MAX_JSON_NESTING_DEPTH` | Maximum object/array nesting depth accepted in JSON request bodies (128) |
 | `GENO_REQUEST_TIMEOUT_SECONDS` | Per-request wall-clock ceiling |
 | `GENO_SHUTDOWN_GRACE_SECONDS` | Time allowed for active requests to finish before forced cleanup (5 seconds) |
-| `GENO_DEFAULT_MAX_STEPS` / `GENO_MAX_STEPS` | Default and hard cap for interpreter steps; the default is lowered to the cap when only the cap is set |
+| `GENO_DEFAULT_MAX_STEPS` / `GENO_MAX_STEPS` | Default and hard cap for interpreter steps |
 | `GENO_MAX_RECURSION_DEPTH` | Geno call depth for hosted runs (default 500; local lanes default to 10,000) |
 | `GENO_MAX_MODULES` / `GENO_MAX_MODULE_SOURCE_BYTES` | Multi-module submission limits |
 | `GENO_CONSTRAIN_WALL_CLOCK_SECONDS` | Wall-clock ceiling for `/constrain` |
@@ -419,8 +415,7 @@ The repeatable `--allow-capability` CLI flag controls which capabilities
   elsewhere), `GENO_WORKER_MAX_CPU_TIME` (default:
   `GENO_MAX_WALL_CLOCK_SECONDS`), `GENO_WORKER_MAX_FILE_SIZE_BYTES` (default:
   0, meaning no file writes), and `GENO_WORKER_MAX_PROCESSES` (default: 1).
-  Set memory or CPU limits to 0 to disable that specific cap. A run that
-  reaches the CPU limit is answered with an E504 diagnostic. On Darwin, the
+  Set memory or CPU limits to 0 to disable that specific cap. On Darwin, the
   memory value is a VM address-space growth budget above the already-spawned
   trusted worker's raw VM-map size. Before reading untrusted input, Geno probes
   XNU's actual soft-limit acceptance boundary to account for native, exotic,
@@ -431,8 +426,7 @@ The repeatable `--allow-capability` CLI flag controls which capabilities
 
 Hosted `/run` clients may set only these resource controls:
 
-- `timeout`: positive seconds, capped by `GENO_MAX_TIMEOUT_SECONDS` (default: 5,
-  or the cap if that is lower)
+- `timeout`: positive seconds, capped by `GENO_MAX_TIMEOUT_SECONDS`
 - `max_steps`: positive interpreter steps, capped by `GENO_MAX_STEPS`
 
 Other sandbox resource limits are operator-controlled and fixed for the hosted

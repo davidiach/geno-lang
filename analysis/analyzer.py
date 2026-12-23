@@ -8,7 +8,6 @@ Core analysis functionality for benchmark experiment results.
 import json
 import os
 import sys
-from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -17,14 +16,7 @@ from typing import Any
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from analysis.statistics import (
-    cohens_g_effect,
-    format_relative_change,
-    mcnemar_statistic_pvalue,
-    relative_change,
-)
 from benchmark.runner import ErrorCategory
-from benchmark.schema import Difficulty
 
 JsonDict = dict[str, Any]
 JsonList = list[JsonDict]
@@ -61,13 +53,6 @@ class AnalysisResults:
             "statistical_tests": self.statistical_tests,
             "problem_results": self.problem_results,
         }
-
-
-def ordered_difficulties(difficulties: Iterable[str]) -> list[str]:
-    """Known tiers from trivial to expert, then any other label by name."""
-    tiers = [difficulty.value for difficulty in Difficulty]
-    present = set(difficulties)
-    return [tier for tier in tiers if tier in present] + sorted(present - {*tiers})
 
 
 class ResultsAnalyzer:
@@ -259,7 +244,19 @@ class ResultsAnalyzer:
             g_pass_rate = (both_pass + geno_only) / n if n > 0 else 0
             p_pass_rate = (both_pass + python_only) / n if n > 0 else 0
 
-            mcnemar_stat, _ = mcnemar_statistic_pvalue(geno_only, python_only)
+            # McNemar's test statistic
+            b = geno_only
+            c = python_only
+            if b + c > 0:
+                mcnemar_stat = (abs(b - c) - 1) ** 2 / (b + c)
+            else:
+                mcnemar_stat = 0
+
+            # Cohen's g effect size
+            if b + c > 0:
+                cohens_g = (b - c) / (b + c)
+            else:
+                cohens_g = 0
 
             comparisons[model] = {
                 "n_problems": n,
@@ -270,7 +267,9 @@ class ResultsAnalyzer:
                 "geno_pass_rate": g_pass_rate,
                 "python_pass_rate": p_pass_rate,
                 "difference": g_pass_rate - p_pass_rate,
-                "relative_improvement": relative_change(g_pass_rate, p_pass_rate),
+                "relative_improvement": (g_pass_rate - p_pass_rate) / p_pass_rate
+                if p_pass_rate > 0
+                else 0,
                 "contingency": {
                     "both_pass": both_pass,
                     "geno_only": geno_only,
@@ -278,7 +277,7 @@ class ResultsAnalyzer:
                     "both_fail": both_fail,
                 },
                 "mcnemar_statistic": mcnemar_stat,
-                "cohens_g": cohens_g_effect(geno_only, python_only),
+                "cohens_g": cohens_g,
             }
 
         self.analysis_results.primary_comparison = comparisons
@@ -314,9 +313,7 @@ class ResultsAnalyzer:
 
             if g_key in error_rates and p_key in error_rates:
                 reductions[model] = {}
-                for cat in (c.value for c in ErrorCategory):
-                    if cat == ErrorCategory.NONE.value:
-                        continue
+                for cat in ["syntax", "type", "runtime", "wrong_answer"]:
                     g_rate = error_rates[g_key].get(cat, 0)
                     p_rate = error_rates[p_key].get(cat, 0)
                     if p_rate > 0:
@@ -387,7 +384,7 @@ class ResultsAnalyzer:
 
                 self._difficulty_by_problem_id = {
                     problem.id: problem.difficulty.value
-                    for problem in load_all_problems("all")
+                    for problem in load_all_problems()
                 }
             except Exception:
                 self._difficulty_by_problem_id = {}
@@ -447,8 +444,7 @@ class ResultsAnalyzer:
                 from benchmark.loader import load_all_problems
 
                 self._domain_by_problem_id = {
-                    problem.id: problem.domain.value
-                    for problem in load_all_problems("all")
+                    problem.id: problem.domain.value for problem in load_all_problems()
                 }
             except Exception:
                 self._domain_by_problem_id = {}
@@ -516,10 +512,7 @@ class ResultsAnalyzer:
             lines.append(f"  Geno pass rate: {comp['geno_pass_rate']:.1%}")
             lines.append(f"  Python pass rate: {comp['python_pass_rate']:.1%}")
             lines.append(f"  Difference: {comp['difference']:+.1%}")
-            lines.append(
-                "  Relative improvement: "
-                + format_relative_change(comp["relative_improvement"])
-            )
+            lines.append(f"  Relative improvement: {comp['relative_improvement']:+.1%}")
             lines.append(f"  McNemar χ²: {comp['mcnemar_statistic']:.3f}")
             lines.append(f"  Cohen's g: {comp['cohens_g']:.3f}")
 
@@ -544,15 +537,14 @@ class ResultsAnalyzer:
         # Difficulty analysis
         if self.analysis_results.difficulty_analysis:
             lines.append("\n## By Difficulty\n")
-            for difficulty in ordered_difficulties(
-                self.analysis_results.difficulty_analysis
-            ):
-                stats = self.analysis_results.difficulty_analysis[difficulty]
-                lines.append(f"\n{difficulty.upper()}")
-                for condition, data in stats.items():
-                    lines.append(
-                        f"  {condition}: {data['pass_rate']:.1%} (n={data['n']})"
-                    )
+            for difficulty in ["trivial", "easy", "medium", "hard", "expert"]:
+                if difficulty in self.analysis_results.difficulty_analysis:
+                    stats = self.analysis_results.difficulty_analysis[difficulty]
+                    lines.append(f"\n{difficulty.upper()}")
+                    for condition, data in stats.items():
+                        lines.append(
+                            f"  {condition}: {data['pass_rate']:.1%} (n={data['n']})"
+                        )
 
         # Domain analysis
         if self.analysis_results.domain_analysis:

@@ -52,27 +52,6 @@ def mcnemar_statistic_pvalue(
     return statistic, chi_square_survival(statistic, 1)
 
 
-def cohens_g_effect(a_only: int, b_only: int) -> float:
-    """Signed Cohen's g: A's share of the discordant pairs minus one half.
-
-    Ranges from -0.5 to 0.5; .05, .15 and .25 are the conventional thresholds
-    for a small, medium and large effect.
-    """
-    discordant = a_only + b_only
-    return (a_only - b_only) / (2 * discordant) if discordant else 0.0
-
-
-def relative_change(rate: float, baseline: float) -> float | None:
-    """(rate - baseline) / baseline, or None when a zero baseline has no ratio."""
-    if baseline > 0:
-        return (rate - baseline) / baseline
-    return None if rate > 0 else 0.0
-
-
-def format_relative_change(value: float | None) -> str:
-    return "n/a (baseline is 0%)" if value is None else f"{value:+.1%}"
-
-
 def _beta_fraction(a: float, b: float, x: float) -> float:
     """Evaluate the incomplete beta continued fraction using Lentz's method."""
     tiny = 1e-300
@@ -201,7 +180,7 @@ class StatisticalTests:
         chi2, p_value = mcnemar_statistic_pvalue(b, c, continuity_correction)
 
         # Effect size: Cohen's g
-        cohens_g = cohens_g_effect(b, c)
+        cohens_g = (b - c) / (b + c)
 
         # Interpretation
         if abs(cohens_g) < 0.05:
@@ -237,9 +216,7 @@ class StatisticalTests:
         """
         Chi-square test of independence.
 
-        Tests whether two categorical variables are independent. Rows and
-        columns without observations are ignored: they hold no information and
-        must not count towards the degrees of freedom.
+        Tests whether two categorical variables are independent.
 
         Args:
             observed: 2D list of observed frequencies
@@ -247,11 +224,8 @@ class StatisticalTests:
         Returns:
             TestResult with chi-square statistic and p-value
         """
-        observed = [list(row) for row in observed if any(row)]
-        observed = [list(col) for col in zip(*observed) if any(col)]
-        observed = [list(row) for row in zip(*observed)]
         rows = len(observed)
-        cols = len(observed[0]) if observed else 0
+        cols = len(observed[0])
 
         # Calculate row and column totals
         row_totals = [sum(row) for row in observed]
@@ -267,17 +241,6 @@ class StatisticalTests:
                 effect_size_name="Cramér's V",
                 significant=False,
                 interpretation="No observations",
-            )
-
-        if rows < 2 or cols < 2:
-            return TestResult(
-                test_name="Chi-Square Test",
-                statistic=0.0,
-                p_value=1.0,
-                effect_size=0.0,
-                effect_size_name="Cramér's V",
-                significant=False,
-                interpretation="Only one row or column has observations",
             )
 
         # Calculate expected frequencies

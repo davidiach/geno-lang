@@ -327,9 +327,8 @@ func main() -> Unit with io
 end func
 ```
 
-`main` declares only `io`, although it updates a local `var`. Writes that a
-caller could observe keep `mutation`, whether they are an index or field
-write or a mutating builtin such as `vec_push` or `array_set`:
+`main` declares only `io`, although it updates a local `var`. Index and
+field writes that a caller could observe keep `mutation`:
 
 - writing through a parameter's `Array`, `Vec` or `MutableMap`, or through a
   `var` copied from one, which copies the reference rather than the
@@ -345,9 +344,13 @@ write or a mutating builtin such as `vec_push` or `array_set`:
   carries `mutation`, because each call of the closure sees the last one's
   change; creating the lambda is not an effect.
 
-Filling a `Vec`, `Set`, `Array` or `MutableMap` the function allocated itself
-is not an effect. A declared `with mutation` is always allowed, even where it
-is not needed.
+Mutating builtins such as `vec_push` and `array_set` add no effect in the
+current checker, even on a parameter; the spec records that as a known
+limitation, so declare `with mutation` on a function that changes its
+caller's collections with them. That includes one that also updates a local
+loop counter: 0.6 charged such a function for the counter, and 0.7 does not.
+A declared `with mutation` is always allowed, even where it is no longer
+needed.
 
 ## Type Definitions (ADTs)
 

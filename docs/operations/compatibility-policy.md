@@ -303,9 +303,8 @@ Effect inference alone does not change runtime behavior. Effects are static
 and no backend reads them, and `geno test --properties`
 ("no effects but mutation") selects the same functions. Section 3.5 states
 that a mutating builtin applied to a reachable collection is a `mutation`,
-which restates the 0.6 text; the 0.7.0 checker does not enforce it, so that
-sentence rejects nothing in 0.7.0 (a later checker does, see
-[below](#after-070-mutating-builtins-are-charged-mutation)). Programs that stay
+which restates the 0.6 text; the reference checker still does not enforce it
+(a known limitation), so that sentence rejects nothing. Programs that stay
 rejected keep their diagnostic codes. Only messages that print an inferred
 function type change, by leaving out a `mutation` that is now masked, and so
 do the local-binding hover, function hover (which now names the inferred
@@ -321,14 +320,17 @@ One class of function loses `mutation` although its caller can observe its
 writes. A function that changes its caller's collection only through
 mutating builtins, such as `array_set(array: grid, ...)` on a parameter
 `grid`, was charged in 0.6 only because it also declares or assigns a local
-`var`, typically a loop counter. 0.7.0 masks the counter and does not charge
-the builtin, so it infers the function to be pure and accepts it where a pure
-function type is expected. It runs exactly
+`var`, typically a loop counter. 0.7 masks the counter and, by the known
+limitation, does not charge the builtin, so the function is now inferred
+pure and is accepted where a pure function type is expected. It runs exactly
 as before; only its type is weaker. Declaring `with mutation` on it restores
 the 0.6 type. Three repository functions had this shape, `lock_piece` and
 `clear_lines` in `examples/apps/tetris.geno` and `update` in
 `examples/apps/notetaker.geno`, and now declare `with mutation` (which also
-gives tetris `update`, their caller, `mutation` again).
+gives tetris `update`, their caller, `mutation` again). The shape is pinned
+on all three backends as `builtin-writer-with-a-local-counter` in
+`geno/tests/test_local_mutation_soundness.py`, which also pins the three
+declarations and that removing them leaves the functions inferred pure.
 
 One class of program 0.6 accepted is rejected. Geno requires equal function
 types where a `var` is assigned, where a name is redeclared in the same block,
@@ -421,37 +423,6 @@ result or its output. Two observable things change:
 
 A tail-recursive program that reached the recursion limit on a large input now
 runs to completion.
-
-### After 0.7.0: mutating builtins are charged `mutation`
-
-Spec 3.5 says that changing a collection reachable from outside the function is
-a `mutation`, by index assignment or by a mutating builtin. The 0.7.0 checker
-enforced the first half only, so a function that pushed onto its caller's `Vec`
-was inferred pure. The checker now charges `vec_push`, `vec_set`, `vec_pop`,
-`array_set`, `array_fill`, `set_add`, `set_remove`, `mutable_map_set` and
-`mutable_map_delete` unless they write a collection the function owns. A program
-that relied on the gap is rejected with E310 or E300.
-
-1. [Proposal 0030](../proposals/0030-charge-mutating-builtins.md) (Draft; the
-   lead's acceptance is still to be recorded) describes the rule and the
-   alternatives. The change needs a minor release;
-2. the impact is stated in `docs/spec/v0.7.md` section 3.5 and
-   `docs/reference/runtime-semantics.md`;
-3. `CHANGELOG.md` carries the migration, which `geno check --fix` applies to a
-   declared effect list:
-
-   ```geno
-   // before
-   func main() -> Unit with io
-   // after
-   func main() -> Unit with io, mutation
-   ```
-
-4. one frozen case was internally inconsistent with section 3.5:
-   `self-tail-calls` in `conformance/v0.7` passed `main`'s `Vec` to a function
-   that pushes onto it, and declared only `io`. It now declares `io, mutation`.
-   Its expected output is unchanged and 0.7.0 accepts the corrected source; and
-5. the release owner records it in release evidence.
 
 ### After 0.7.0: `geno run` checks the examples of `impl` methods
 

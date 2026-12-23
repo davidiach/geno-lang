@@ -97,9 +97,8 @@ print(result.unclosed_blocks)  # ("func",)
 | `max_integer_bits` | `int` | `33_219` | Maximum bit length for integer arithmetic results. |
 | `capabilities` | `set[str] \| None` | `None` | Capability grants. Omitted/`None` = deny all gated builtins. |
 | `host_callbacks` | `dict[str, Callable] \| None` | `None` | Host-provided builtin implementations. |
-| `modules` | `dict[str, str] \| None` | `None` | In-memory module sources for `import` resolution. Standard modules resolve without an entry; an import found in neither place is an error. |
+| `modules` | `dict[str, str] \| None` | `None` | In-memory module sources for `import` resolution. |
 | `check_examples` | `bool` | `True` | Verify example clauses at runtime. |
-| `example_policy` | `str \| None` | `None` | Which functions need an example clause: `"all"`, `"exported"` or `"off"`. `None` means the project's `[checks] examples` in `geno.run_path()` and `"all"` in `geno.run()`. |
 | `monitoring_hook` | `Callable \| None` | `None` | Receives `RunMetrics` after every run. |
 
 The JavaScript backend has the tighter portable `Int` range

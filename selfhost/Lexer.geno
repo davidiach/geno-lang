@@ -230,10 +230,9 @@ func lex_string(ls: LexerState, start_line: Int, start_col: Int) -> Token
             return make_token(tt: TkError, value: "Unterminated multi-line string literal", line: start_line, col: start_col)
         end if
     end if
-    // Regular string: it ends on its line
+    // Regular string
     let buf: Vec[String] = vec_new()
-    var bad_escape: Option[Token] = None
-    while not lex_at_end(ls) and lex_peek(ls) != "\"" and lex_peek(ls) != from_char_code(10) do
+    while not lex_at_end(ls) and lex_peek(ls) != "\"" do
         let c: String = lex_advance(ls)
         if c == "\\" then
             if lex_at_end(ls) then
@@ -255,9 +254,8 @@ func lex_string(ls: LexerState, start_line: Int, start_col: Int) -> Token
                                 if esc == "\"" then
                                     vec_push(buf, "\"")
                                 else
-                                    if not is_some(bad_escape) then
-                                        bad_escape = Some(make_token(tt: TkError, value: "Invalid escape sequence: \\" + esc, line: lex_line(ls), col: lex_col(ls)))
-                                    end if
+                                    vec_push(buf, "\\")
+                                    vec_push(buf, esc)
                                 end if
                             end if
                         end if
@@ -269,17 +267,14 @@ func lex_string(ls: LexerState, start_line: Int, start_col: Int) -> Token
         end if
     end while
     // Consume closing quote if one is actually present.  If the loop
-    // exited at the end of the line or file instead of a closing ``"``,
-    // the string was unterminated (F-0030 in #664) — emit a TkError so
-    // the parser surfaces a diagnostic rather than silently accepting a
+    // exited because we hit EOF instead of a closing ``"``, the string
+    // was unterminated (F-0030 in #664) — emit a TkError so the
+    // parser surfaces a diagnostic rather than silently accepting a
     // truncated token.
-    if lex_at_end(ls) or lex_peek(ls) != "\"" then
+    if lex_at_end(ls) then
         return make_token(tt: TkError, value: "Unterminated string literal", line: start_line, col: start_col)
     end if
     let close: String = lex_advance(ls)
-    if is_some(bad_escape) then
-        return unwrap(bad_escape)
-    end if
     return make_token(tt: TkString, value: join(vec_to_list(buf), ""), line: start_line, col: start_col)
 end func lex_string
 
@@ -332,15 +327,6 @@ func lex_token(ls: LexerState) -> Token
     // Strings
     if c == "\"" then
         return lex_string(ls: ls, start_line: start_line, start_col: start_col)
-    end if
-
-    // A lone underscore is a wildcard or a pipeline placeholder, not a name
-    if c == "_" then
-        let after: String = lex_peek_at(ls, 1)
-        if after == "" or not is_alnum(after) then
-            let d: String = lex_advance(ls)
-            return make_token(tt: TkUnderscore, value: "_", line: start_line, col: start_col)
-        end if
     end if
 
     // Identifiers and keywords
@@ -442,6 +428,9 @@ func lex_token(ls: LexerState) -> Token
     if c == "." then
         return make_token(tt: TkDot, value: ".", line: start_line, col: start_col)
     end if
+    if c == "_" then
+        return make_token(tt: TkUnderscore, value: "_", line: start_line, col: start_col)
+    end if
     if c == "?" then
         return make_token(tt: TkQuestion, value: "?", line: start_line, col: start_col)
     end if
@@ -449,7 +438,8 @@ func lex_token(ls: LexerState) -> Token
         return make_token(tt: TkAt, value: "@", line: start_line, col: start_col)
     end if
 
-    return make_token(tt: TkError, value: "Unexpected character: '" + c + "'", line: start_line, col: start_col)
+    // Unknown character — return as identifier with the character
+    return make_token(tt: TkIdentifier, value: c, line: start_line, col: start_col)
 end func lex_token
 
 // ---- Main tokenize function ----

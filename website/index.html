@@ -640,7 +640,7 @@ end impl</code></pre>
       <article class="fcard">
         <h3 class="h-feat"><span class="no">9.6</span>Async, data, modules</h3>
 <pre class="code code-sm"><code data-lang="geno">async func page_size(url: String) -> Int
-  return length(http_fetch(url).unwrap_or(""))
+  return length(http_fetch(url))
 end func
 
 func main() -> Int

@@ -5,11 +5,8 @@ from __future__ import annotations
 import os
 import re
 import shlex
-import signal
 import sys
-import threading
-from collections.abc import Collection, Iterator
-from contextlib import contextmanager
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -43,7 +40,6 @@ from ..capabilities import (
 from ..execution_limits import (
     DEFAULT_MAX_RECURSION_DEPTH,
     DEFAULT_PROCESS_MAX_MEMORY_BYTES,
-    deep_nesting_message,
 )
 
 # A leaf module by design: the parent side of the process-isolated lane needs
@@ -56,10 +52,8 @@ from ._util import (
     _format_source_snippet,
     _print_error,
     _print_runtime_error,
-    format_unreadable_source,
     host_traceback_requested,
     report_deep_nesting_error,
-    report_unreadable_source,
     runtime_report_lines,
 )
 
@@ -78,19 +72,6 @@ class ResolvedRunProgram:
     parsed_modules: dict[str, Any] | None
     check_targets: list[str | None]
     project_root: Any
-
-
-def _write_program_output(text: str) -> None:
-    """Write what an `--unsafe` program prints, as it prints it."""
-    if sys.stdout is None:
-        return  # Python's value for a closed stdout, which print() accepts too.
-    try:
-        sys.stdout.write(text)
-        sys.stdout.flush()
-    except BrokenPipeError:
-        # The reader left (`geno run app | head`), which is not an error of the
-        # program's: end the command as `main` in __main__.py does.
-        sys.exit(1)
 
 
 def _select_run_mode(*, unsafe: bool, json_output: bool) -> RunMode:
@@ -755,8 +736,6 @@ def _format_process_frontend_error(
 
     if isinstance(error, FileNotFoundError):
         return f"Error: File not found: {filename}"
-    if isinstance(error, OSError) and error.filename is not None:
-        return format_unreadable_source(error)
     if isinstance(error, ProjectResolutionError):
         return f"Error: {error}"
     if isinstance(error, ProjectGraphError):
@@ -790,7 +769,11 @@ def _format_process_frontend_error(
     if isinstance(error, SecurityViolation):
         return f"Security Error: {error}"
     if isinstance(error, RecursionError):
-        return f"Error: {deep_nesting_message(filename)}"
+        return (
+            f"Error: expression nesting is too deep to process in {filename} "
+            "(exceeded the interpreter's recursion limit). Simplify deeply "
+            "nested expressions such as very long operator chains."
+        )
     if isinstance(error, (TimeoutError, StepLimitExceeded)):
         label = "Limit Error"
     elif isinstance(error, SandboxError):
@@ -808,49 +791,6 @@ def _format_process_frontend_error(
     from ..runtime_report import fit_report_text
 
     return fit_report_text(lines, limit)
-
-
-class _TerminationSignal(BaseException):
-    """SIGTERM or SIGHUP, raised so that the sandbox ends its worker first."""
-
-    def __init__(self, signum: int) -> None:
-        super().__init__(signum)
-        self.signum = signum
-
-
-@contextmanager
-def _worker_ends_with_termination() -> Iterator[None]:
-    """End a sandbox worker before SIGTERM or SIGHUP ends this process.
-
-    The worker has its own session, so the signals never reach it. The process
-    still ends by the signal it got. A caller's own disposition is kept: one
-    that ignores SIGHUP (``nohup``) keeps the run going.
-    """
-    if threading.current_thread() is not threading.main_thread():
-        yield
-        return
-
-    def stop(signum: int, _frame: Any) -> None:
-        raise _TerminationSignal(signum)
-
-    replaced: list[int] = []
-    received: int | None = None
-    try:
-        for name in ("SIGTERM", "SIGHUP"):
-            signum = getattr(signal, name, None)
-            if signum is not None and signal.getsignal(signum) == signal.SIG_DFL:
-                replaced.append(signum)
-                signal.signal(signum, stop)
-        yield
-    except _TerminationSignal as exc:
-        received = exc.signum
-    finally:
-        for signum in replaced:
-            signal.signal(signum, signal.SIG_DFL)
-    if received is not None:
-        os.kill(os.getpid(), received)
-        # A container's PID 1 survives a default-action signal.
-        sys.exit(128 + received)
 
 
 def run_file(
@@ -1132,10 +1072,9 @@ def run_file(
                 host_traceback = host_traceback_requested()
                 # Asked for only under GENO_TRACEBACK=host (proposal 0018).
                 debug_options = {"host_traceback": True} if host_traceback else {}
-                with _worker_ends_with_termination():
-                    result, run_output, error = process_sandbox.execute_geno_request(
-                        request, with_program_stdin(run_policy), **debug_options
-                    )
+                result, run_output, error = process_sandbox.execute_geno_request(
+                    request, with_program_stdin(run_policy), **debug_options
+                )
             finally:
                 _restore_cli_args_env()
 
@@ -1185,12 +1124,8 @@ def run_file(
         except FileNotFoundError:
             print(f"Error: File not found: {filename}", file=sys.stderr)
             sys.exit(1)
-        except UnicodeEncodeError as e:
-            print(f"Error: cannot write the program's output: {e}", file=sys.stderr)
-            sys.exit(1)
         except ValueError as e:
-            # Not a manifest error: the worker reports those behind the prefix.
-            print(f"Error: {e}", file=sys.stderr)
+            print(f"Manifest Error: {e}", file=sys.stderr)
             sys.exit(1)
         except SecurityViolation as e:
             print(f"Security Error: {e}", file=sys.stderr)
@@ -1235,14 +1170,8 @@ def run_file(
     from ..typechecker import TypeError
     from ..values import RuntimeError as GenoRuntimeError
 
-    resolved_run = None
     try:
-        try:
-            resolved_run = _resolve_run_program(filename, target)
-        except FileNotFoundError:
-            raise
-        except OSError as e:
-            report_unreadable_source(e)
+        resolved_run = _resolve_run_program(filename, target)
         dg = resolved_run.dependency_graph
         program = resolved_run.program
         parsed_modules = resolved_run.parsed_modules
@@ -1302,23 +1231,32 @@ def run_file(
                 )
             if capabilities is not None and "serve" in capabilities:
                 _install_serve_callbacks(interpreter)
-            if capabilities is None or "clock" in capabilities:
-                # Without --cap the interpreter's default grant includes it.
+            if capabilities is not None and "clock" in capabilities:
                 _install_clock_callbacks(interpreter)
             if capabilities is not None and "stdin" in capabilities:
                 _install_stdin_callbacks(interpreter)
 
-            interpreter.output_sink = _write_program_output
             _set_cli_args_env()
             try:
                 result = interpreter.run(program, modules=parsed_modules)
+            except BaseException:
+                # Keep what the program printed before it failed (#130); the
+                # handlers below then report the error itself.
+                partial_output = interpreter.get_output()
+                if partial_output:
+                    print(partial_output, end="", flush=True)
+                raise
             finally:
                 _restore_cli_args_env()
             kind = classify_entrypoint_result(program, parsed_modules)
             status = _main_result_exit_status(result, kind)
+            run_output = interpreter.get_output()
+            if run_output:
+                print(run_output, end="")
             if kind.is_result:
                 main_error = _main_err_value(result)
                 if main_error is not _NO_MAIN_ERR:
+                    sys.stdout.flush()
                     error_text = interpreter.format_display_value(main_error)
                     print(f"Error: {error_text}", file=sys.stderr)
                     return status
@@ -1347,13 +1285,8 @@ def run_file(
     except DependencyGraphError as e:
         print(f"Dependency Error: {e}", file=sys.stderr)
         sys.exit(1)
-    except UnicodeEncodeError as e:
-        print(f"Error: cannot write the program's output: {e}", file=sys.stderr)
-        sys.exit(1)
     except ValueError as e:
-        # The manifest is read while the program is resolved, not later.
-        label = "Manifest Error" if resolved_run is None else "Error"
-        print(f"{label}: {e}", file=sys.stderr)
+        print(f"Manifest Error: {e}", file=sys.stderr)
         sys.exit(1)
     except LexerError as e:
         _print_error("Lexer Error", e)

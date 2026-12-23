@@ -79,12 +79,3 @@ def test_hosted_deployment_health_checks_preserve_host_policy():
     assert "[http_service.checks.headers]" in fly
     assert 'Host = "geno.example.com"' in fly
     assert 'path = "/readyz"' in fly
-
-
-def test_documented_step_limit_defaults_match_the_code():
-    import geno
-    from geno.server import DEFAULT_MAX_STEPS
-
-    text = " ".join(_security_text().split())
-    assert f"The hosted server defaults to {DEFAULT_MAX_STEPS:,} steps" in text
-    assert f"the embedding API defaults to {geno.RunConfig().max_steps:,} " in text

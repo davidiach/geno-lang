@@ -38,17 +38,14 @@
     return '<span class="tok-' + cls + '">' + esc(text) + "</span>";
   }
 
-  // An f-string's {expr}, which may hold string literals.
-  var HOLE = '\\{(?:[^"}]|"(?:[^"\\\\\\n]|\\\\.)*")*\\}';
-
   // Ordered token rules for Geno. Each returns [className|null, text].
   var GENO_RE = new RegExp(
     [
       "(\\/\\/\\/[^\\n]*)", // 1 doc comment
       "(\\/\\/[^\\n]*)", // 2 line comment
       "(\\/\\*[\\s\\S]*?\\*\\/)", // 3 block comment
-      '(f"(?:' + HOLE + '|[^"\\\\{\\n]|\\\\.)*")', // 4 f-string
-      '("""[\\s\\S]*?"""|"(?:[^"\\\\\\n]|\\\\.)*")', // 5 string
+      '(f"(?:[^"\\\\]|\\\\.)*")', // 4 f-string
+      '("(?:[^"\\\\]|\\\\.)*")', // 5 string
       "(\\b\\d[\\d_]*(?:\\.\\d+)?(?:e[+-]?\\d+)?\\b)", // 6 number
       "([A-Za-z_][A-Za-z0-9_]*)", // 7 identifier / keyword
       "(->|\\|>|==|!=|<=|>=|&&|\\|\\||[-+*/%<>=|?!])", // 8 operator
@@ -63,7 +60,7 @@
     // Highlight {expr} holes inside an f-string.
     var out = '<span class="tok-str">' + esc(text.slice(0, 2));
     var body = text.slice(2, -1);
-    var re = new RegExp(HOLE, "g");
+    var re = /\{[^}]*\}/g;
     var last = 0;
     var m;
     while ((m = re.exec(body))) {

@@ -6075,14 +6075,16 @@ class TestSymbolTableCaching:
         utils_file.write_text(utils_source)
 
         build_calls = 0
-        original = lsp_server._load_project_symbols
+        original = lsp_server._build_symbol_table_for_document
 
         def counting_build(*args, **kwargs):
             nonlocal build_calls
             build_calls += 1
             return original(*args, **kwargs)
 
-        monkeypatch.setattr(lsp_server, "_load_project_symbols", counting_build)
+        monkeypatch.setattr(
+            lsp_server, "_build_symbol_table_for_document", counting_build
+        )
 
         server = create_server(diag_debounce_sec=0)
         server.lsp._workspace = Workspace(
@@ -6150,14 +6152,16 @@ class TestSymbolTableCaching:
         utils_file.write_text(utils_v1)
 
         build_calls = 0
-        original = lsp_server._load_project_symbols
+        original = lsp_server._build_symbol_table_for_document
 
         def counting_build(*args, **kwargs):
             nonlocal build_calls
             build_calls += 1
             return original(*args, **kwargs)
 
-        monkeypatch.setattr(lsp_server, "_load_project_symbols", counting_build)
+        monkeypatch.setattr(
+            lsp_server, "_build_symbol_table_for_document", counting_build
+        )
 
         server = create_server(diag_debounce_sec=0)
         server.lsp._workspace = Workspace(

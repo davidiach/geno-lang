@@ -178,7 +178,7 @@ class TestPermittedPositions:
             let xs = array_to_list(a)
             let c = array_copy(a)
             return k + array_get(a, 0) + length(xs) + array_length(c)
-        """) == frozenset({"a", "c"})
+        """) == frozenset({"a"})
 
     def test_borrowed_builtin_arguments_by_name(self):
         assert _owned_in("""
@@ -228,22 +228,6 @@ func f(xs: List[Int]) -> List[Int]
     return counts |> array_to_list
 end func
 """) == frozenset({"counts"})
-
-    @pytest.mark.parametrize(
-        "snippet",
-        [
-            "let s = to_string(a)",
-            "let s = a |> to_string",
-            "a.to_string()",
-            'let s = f"{a}"',
-            'let s = f"{a:>9}"',
-            "let same = a == param",
-            "let same = param != a",
-        ],
-    )
-    def test_rendered_or_compared(self, snippet: str):
-        # P7: the value becomes text or a Bool, so nothing keeps the array.
-        assert "a" in _owned_in(f"var a = array_new(3, 0)\n{snippet}\nreturn 0")
 
     def test_membership_container(self):
         assert _owned_in("""
@@ -418,7 +402,7 @@ end func
 
 _ESCAPES = {
     "user function argument": "let k = helper(a)",
-    "non-borrowed builtin parameter": "let s = append([param], a)",
+    "non-borrowed builtin parameter": "let s = to_string(a)",
     "builtin default element": "var g = array_new(2, a)",
     "let initializer": "let b = a",
     "var initializer": "var b = a",
@@ -435,9 +419,7 @@ _ESCAPES = {
     "pipeline input filling a parameter a builtin keeps": (
         "let g = a |> array_new(2, _)"
     ),
-    "pipeline input to a non-borrowed builtin parameter": (
-        "let s = a |> append([param], _)"
-    ),
+    "pipeline input to a non-borrowed builtin parameter": "let s = a |> to_string",
     "pipeline stage argument": "let k = 2 |> weigh(_, a)",
     "pipeline stage argument a builtin keeps": "let g = 2 |> array_new(_, a)",
     "pipeline input inside a lambda": ("let g = fn() -> a |> array_length"),
@@ -446,6 +428,8 @@ _ESCAPES = {
     "branch passed to a borrowing builtin": (
         "let k = array_length(if n > 0 then a else param end if)"
     ),
+    "f-string interpolation": 'let s = f"{a}"',
+    "equality operand": "let same = a == param",
     "comprehension element": "let l = [a for x in [1, 2]]",
     "returned through a user function": "return helper(a)",
     "closure reading it": "let g = fn(i: Int) -> a[i]",
@@ -532,18 +516,9 @@ func f(n: Int) -> Int
 end func
 """)
 
-    def test_o0_a_fresh_let_is_owned(self):
-        # `let v = vec_new()` cannot be reassigned, so the name holds one
-        # collection; a mutating builtin writes it without a `var` (#244).
-        assert _owned_in("""
-            let a = array_new(3, 0)
-            array_set(array: a, index: 0, value: 1)
-            return a[0]
-        """) == frozenset({"a"})
-
-    def test_o0_names_without_a_fresh_declaration_are_never_owned(self):
+    def test_o0_names_without_a_fresh_var_are_never_owned(self):
         owned = _owned_in("""
-            let l = param
+            let l = array_new(3, 0)
             var c = 0
             c = c + 1
             var alias = param
@@ -582,7 +557,7 @@ end func
     @pytest.mark.parametrize(
         "declaration",
         [
-            "let a = param",
+            "let a = array_new(3, 0)",
             "var (a, k) = (array_new(1, 0), 1)",
             "for a in [1, 2] do\nlet z = 0\nend for",
             "let k = match n with\n| a -> 0\nend match",
@@ -590,7 +565,7 @@ end func
         ],
         ids=["let", "destructure", "for variable", "pattern variable", "rest pattern"],
     )
-    def test_o2_every_declaration_must_be_fresh(self, declaration: str):
+    def test_o2_every_declaration_must_be_a_fresh_var(self, declaration: str):
         owned = _owned_in(f"var a = array_new(3, 0)\na[0] = 1\n{declaration}\nreturn 0")
         assert "a" not in owned
 
@@ -880,8 +855,7 @@ class TestCompleteness:
         """Every unit in the examples, the stdlib and selfhost walks completely.
 
         With builtin calls marked as the checker would, each owned name is
-        also declared by a `var` or `let` in its unit and is never a parameter
-        (O0, O1).
+        also declared by a `var` in its unit and is never a parameter (O0, O1).
         """
         paths = sorted(
             [
@@ -919,9 +893,7 @@ class TestCompleteness:
                     declared = {
                         node.name
                         for node in _walk(body)
-                        if isinstance(
-                            node, (ast_nodes.VarStatement, ast_nodes.LetStatement)
-                        )
+                        if isinstance(node, ast_nodes.VarStatement)
                     }
                     assert owned <= declared, f"{path}: {defn.name}"
                     assert not owned & {param.name for param in params}

@@ -12,12 +12,11 @@
   "Function (no spec)": {
     "prefix": "fn",
     "body": [
-      "@no_example",
       "func ${1:name}(${2:params}) -> ${3:ReturnType}",
       "    ${0}",
       "end func ${1:name}"
     ],
-    "description": "Define a function marked as having no example"
+    "description": "Define a function without specification"
   },
   "If/Then": {
     "prefix": "if",
@@ -94,7 +93,6 @@
     "body": [
       "impl ${1:Trait} for ${2:Type}",
       "    func ${3:method}(self: ${2:Type}) -> ${4:ReturnType}",
-      "        example ${5:input} -> ${6:output}",
       "        ${0}",
       "    end func ${3:method}",
       "end impl"
