@@ -5330,7 +5330,7 @@ function _escapeJsonAscii(text) {
     let result = "";
     for (const ch of _stringCodePoints(text)) {
         const cp = ch.codePointAt(0);
-        if (cp <= 0x7f) {
+        if (cp < 0x7f) {
             result += ch;
         } else if (cp <= 0xffff) {
             result += "\\u" + cp.toString(16).padStart(4, "0");
@@ -5765,7 +5765,7 @@ function _genoJsonStringifyBounded(value, width, pretty, name) {
                 size += 2;
             } else if (code < 0x20 || (code >= 0xd800 && code <= 0xdfff)) {
                 size += 6;
-            } else if (!pretty && code > 0x7f) {
+            } else if (!pretty && code >= 0x7f) {
                 size += code > 0xffff ? 12 : 6;
             } else {
                 size += 1;

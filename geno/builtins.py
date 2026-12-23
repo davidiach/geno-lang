@@ -677,16 +677,17 @@ def _validate_clock_fmt(func_name: str, fmt: str) -> None:
 
 
 _CLOCK_PARSE_DIRECTIVES: dict[str, str] = {
-    "%Y": r"(?P<Y>\d{4})",
-    "%m": r"(?P<m>\d{2})",
-    "%d": r"(?P<d>\d{2})",
-    "%H": r"(?P<H>\d{2})",
-    "%M": r"(?P<M>\d{2})",
-    "%S": r"(?P<S>\d{2})",
+    "%Y": r"(?P<Y>[0-9]{4})",
+    "%m": r"(?P<m>[0-9]{2})",
+    "%d": r"(?P<d>[0-9]{2})",
+    "%H": r"(?P<H>[0-9]{2})",
+    "%M": r"(?P<M>[0-9]{2})",
+    "%S": r"(?P<S>[0-9]{2})",
 }
 
 
-def _clock_parse_pattern(fmt: str) -> str:
+def _clock_parse_pattern(fmt: str) -> str | None:
+    """The pattern for *fmt*; ``None`` if it repeats a directive."""
     parts: list[str] = []
     i = 0
     while i < len(fmt):
@@ -694,12 +695,15 @@ def _clock_parse_pattern(fmt: str) -> str:
             parts.append("%")
             i += 2
         elif i + 1 < len(fmt) and fmt[i : i + 2] in _CLOCK_PARSE_DIRECTIVES:
-            parts.append(_CLOCK_PARSE_DIRECTIVES[fmt[i : i + 2]])
+            directive = _CLOCK_PARSE_DIRECTIVES[fmt[i : i + 2]]
+            if directive in parts:
+                return None
+            parts.append(directive)
             i += 2
         else:
             parts.append(re.escape(fmt[i]))
             i += 1
-    return "^" + "".join(parts) + "$"
+    return "".join(parts)
 
 
 def builtin_clock_format(timestamp: int | float, fmt: str) -> str:
@@ -731,7 +735,8 @@ def builtin_clock_parse(text: str, fmt: str) -> ConstructorValue:
     if not isinstance(fmt, str):
         raise RuntimeError("clock_parse: fmt must be a string")
     _validate_clock_fmt("clock_parse", fmt)
-    match = re.match(_clock_parse_pattern(fmt), text)
+    pattern = _clock_parse_pattern(fmt)
+    match = None if pattern is None else re.fullmatch(pattern, text)
     if match is None:
         return ConstructorValue("None", {})
     groups = match.groupdict()
@@ -762,6 +767,8 @@ def builtin_clock_elapsed(start: int | float, end_time: int | float) -> float:
 def builtin_random_int(min_val: int, max_val: int) -> int:
     if not isinstance(min_val, int) or not isinstance(max_val, int):
         raise RuntimeError("random_int expects integer arguments")
+    if min_val > max_val:
+        raise RuntimeError("random_int: lower bound must be <= upper bound")
     return random.randint(min_val, max_val)
 
 
@@ -3796,6 +3803,8 @@ def builtin_math_random_int(lo: int, hi: int) -> int:
     """Random int in [lo, hi] (stdlib wrapper)."""
     import random
 
+    if lo > hi:
+        raise RuntimeError("math_random_int: lower bound must be <= upper bound")
     return random.randint(lo, hi)
 
 

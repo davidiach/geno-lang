@@ -2731,6 +2731,8 @@ def random_int(lo, hi):
 
     lo = _require_safe_js_int(lo, "random_int lower bound")
     hi = _require_safe_js_int(hi, "random_int upper bound")
+    if lo > hi:
+        raise RuntimeError("random_int: lower bound must be <= upper bound")
     result = _runtime_random.randint(lo, hi)  # noqa: S311
     return _require_safe_js_int(result, "random_int result")
 
@@ -2982,12 +2984,12 @@ def clock_parse(text: str, fmt: str):
     _validate_clock_fmt("clock_parse", fmt)
     # Replace directives with placeholders, escape the rest, restore placeholders
     _directives = {
-        "%Y": "(?P<Y>\\d{4})",
-        "%m": "(?P<m>\\d{2})",
-        "%d": "(?P<d>\\d{2})",
-        "%H": "(?P<H>\\d{2})",
-        "%M": "(?P<M>\\d{2})",
-        "%S": "(?P<S>\\d{2})",
+        "%Y": "(?P<Y>[0-9]{4})",
+        "%m": "(?P<m>[0-9]{2})",
+        "%d": "(?P<d>[0-9]{2})",
+        "%H": "(?P<H>[0-9]{2})",
+        "%M": "(?P<M>[0-9]{2})",
+        "%S": "(?P<S>[0-9]{2})",
     }
     parts = []
     i = 0
@@ -2996,13 +2998,16 @@ def clock_parse(text: str, fmt: str):
             parts.append("%")
             i += 2
         elif i + 1 < len(fmt) and fmt[i : i + 2] in _directives:
-            parts.append(_directives[fmt[i : i + 2]])
+            directive = _directives[fmt[i : i + 2]]
+            if directive in parts:
+                return None_  # A repeated directive matches nothing.
+            parts.append(directive)
             i += 2
         else:
             parts.append(_re.escape(fmt[i]))
             i += 1
     pattern = "".join(parts)
-    m = _re.match("^" + pattern + "$", text)
+    m = _re.fullmatch(pattern, text)
     if m is None:
         return None_
     g = m.groupdict()
@@ -5854,6 +5859,8 @@ def math_random_int(lo, hi):
 
     lo = _require_safe_js_int(lo, "math_random_int lower bound")
     hi = _require_safe_js_int(hi, "math_random_int upper bound")
+    if lo > hi:
+        raise RuntimeError("math_random_int: lower bound must be <= upper bound")
     result = _runtime_random.randint(lo, hi)  # noqa: S311
     return _require_safe_js_int(result, "math_random_int result")
 
@@ -6184,7 +6191,8 @@ def http_listen(port):
         handler.send_header("Connection", "close")
         handler.close_connection = True
         handler.end_headers()
-        handler.wfile.write(encoded)
+        if handler.command != "HEAD":
+            handler.wfile.write(encoded)
 
     class Handler(BaseHTTPRequestHandler):
         # Per-connection socket read timeout (StreamRequestHandler applies this
@@ -6290,7 +6298,7 @@ def http_listen(port):
                     self.send_header("Connection", "close")
                     self.close_connection = True
                     self.end_headers()
-                    if not bodyless:
+                    if not bodyless and self.command != "HEAD":
                         self.wfile.write(response_body)
                     return
             _plain(self, 404, "Not Found")
@@ -6307,13 +6315,22 @@ def http_listen(port):
         def do_DELETE(self):
             self._handle()
 
-        # http_route accepts any method; dispatch the common ones that
-        # BaseHTTPRequestHandler would otherwise answer with 501.
         def do_PATCH(self) -> None:
             self._handle()
 
         def do_OPTIONS(self) -> None:
             self._handle()
+
+        def do_HEAD(self) -> None:
+            self._handle()
+
+        def send_error(self, code: int, message: Any = None, explain: Any = None):
+            # http_route accepts any method. BaseHTTPRequestHandler reports one
+            # without a do_METHOD as 501, and uses that status for nothing else.
+            if code == 501:
+                self._handle()
+            else:
+                super().send_error(code, message, explain)
 
         def log_message(self, format, *args):
             pass
@@ -6672,10 +6689,26 @@ def _fs_cli_arg_roots():
 def _fs_policy_roots() -> list[str]:
     import os as _os
 
-    roots = _geno_env_list("GENO_FS_ROOTS")
-    if roots is None:
+    if "GENO_FS_ROOTS" in _os.environ:
+        roots = _geno_env_list("GENO_FS_ROOTS")
+        if not roots:
+            raise RuntimeError(
+                "GENO_FS_ROOTS must contain at least one filesystem root"
+            )
+    else:
         roots = [_os.getcwd(), *_fs_cli_arg_roots()]
     return [_os.path.realpath(root) for root in roots]
+
+
+def _fs_absolute_roots(roots: list[str]) -> list[str]:
+    """The roots that absolute paths may use: an explicit setting always wins."""
+    import os as _os
+
+    if "GENO_FS_ALLOW_ABSOLUTE" in _os.environ:
+        return roots if _geno_env_truthy("GENO_FS_ALLOW_ABSOLUTE") else []
+    if "GENO_FS_ROOTS" in _os.environ:
+        return []
+    return [_os.path.realpath(root) for root in _fs_cli_arg_roots()]
 
 
 def _is_under_root(path: str, root: str) -> bool:
@@ -6695,12 +6728,7 @@ def _resolve_fs_path(path: str, fn_name: str) -> str:
     roots = _fs_policy_roots()
     if _os.path.isabs(path):
         resolved = _os.path.realpath(path)
-        if _geno_env_truthy("GENO_FS_ALLOW_ABSOLUTE"):
-            absolute_roots = roots
-        elif _geno_env_list("GENO_FS_ROOTS") is None:
-            absolute_roots = [_os.path.realpath(root) for root in _fs_cli_arg_roots()]
-        else:
-            absolute_roots = []
+        absolute_roots = _fs_absolute_roots(roots)
         if any(_is_under_root(resolved, root) for root in absolute_roots):
             return resolved
         if any(_is_under_root(resolved, root) for root in roots):
@@ -6745,12 +6773,7 @@ def _resolve_fs_lstat_path(path: str, fn_name: str) -> str:
     roots = _fs_policy_roots()
     if _os.path.isabs(path):
         resolved = resolve_candidate(path)
-        if _geno_env_truthy("GENO_FS_ALLOW_ABSOLUTE"):
-            absolute_roots = roots
-        elif _geno_env_list("GENO_FS_ROOTS") is None:
-            absolute_roots = [_os.path.realpath(root) for root in _fs_cli_arg_roots()]
-        else:
-            absolute_roots = []
+        absolute_roots = _fs_absolute_roots(roots)
         if any(_is_under_root(resolved, root) for root in absolute_roots):
             return resolved
         if any(_is_under_root(resolved, root) for root in roots):
@@ -8302,6 +8325,8 @@ def stdin_read_all():
         return _check_collection_size(Ok(text))
     import sys as _sys
 
+    if _sys.stdin is None:
+        return Err("stdin is not available")
     try:
         buffered = getattr(_sys.stdin, "buffer", None)
         data = buffered.read() if buffered is not None else _sys.stdin.read()
@@ -8383,6 +8408,8 @@ def stdin_each_line(callback: Any) -> Any:
         return Ok(None)
     import sys as _sys
 
+    if _sys.stdin is None:
+        return Err("stdin is not available")
     buffered = getattr(_sys.stdin, "buffer", None)
     if buffered is not None:
         return _stream_limited_utf8_bytes_lines(buffered, callback, "stdin_each_line")

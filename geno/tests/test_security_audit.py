@@ -871,8 +871,9 @@ class TestServeHeaderValidation:
         with pytest.raises(StepLimitExceeded, match="step budget exhausted"):
             handler._handle()
 
-        assert handler.statuses == []
-        assert handler.wfile.getvalue() == b""
+        # The client is told, without details, before the error propagates.
+        assert handler.statuses == [500]
+        assert handler.wfile.getvalue() == b"Internal Server Error"
 
 
 class TestHostedServerWorkerIsolation:

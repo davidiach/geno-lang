@@ -1487,6 +1487,8 @@ def install_stdin_callbacks(interpreter) -> None:
     from .values import BuiltinFunction, ConstructorValue
 
     def _stdin_read_all():
+        if sys.stdin is None:
+            return ConstructorValue("Err", {"error": "stdin is not available"})
         try:
             buffered = getattr(sys.stdin, "buffer", None)
             data = buffered.read() if buffered is not None else sys.stdin.read()
@@ -1511,6 +1513,8 @@ def install_stdin_callbacks(interpreter) -> None:
         )
 
     def _stdin_each_line(callback: Any) -> Any:
+        if sys.stdin is None:
+            return ConstructorValue("Err", {"error": "stdin is not available"})
         buffered = getattr(sys.stdin, "buffer", None)
         if buffered is not None:
             from .values import GenoRuntimeError
@@ -1675,7 +1679,8 @@ def _plain_response(handler, status: int, body: str) -> None:
     handler.send_header("Connection", "close")
     handler.close_connection = True
     handler.end_headers()
-    handler.wfile.write(encoded)
+    if handler.command != "HEAD":
+        handler.wfile.write(encoded)
 
 
 def _validate_response_headers(headers):
@@ -1884,6 +1889,9 @@ def install_serve_callbacks(interpreter):
                                 status, response_body
                             )
                         except SandboxError:
+                            # The limit stays an error of the server, which
+                            # logs it; the client still gets an answer.
+                            _plain_response(self, 500, "Internal Server Error")
                             raise
                         except Exception:
                             # Log the failure server-side (with traceback) but
@@ -1904,7 +1912,7 @@ def install_serve_callbacks(interpreter):
                         self.send_header("Connection", "close")
                         self.close_connection = True
                         self.end_headers()
-                        if not bodyless:
+                        if not bodyless and self.command != "HEAD":
                             self.wfile.write(response_body)
                         return
                 _plain_response(self, 404, "Not Found")
@@ -1921,13 +1929,22 @@ def install_serve_callbacks(interpreter):
             def do_DELETE(self):
                 self._handle()
 
-            # http_route accepts any method; dispatch the common ones that
-            # BaseHTTPRequestHandler would otherwise answer with 501.
             def do_PATCH(self) -> None:
                 self._handle()
 
             def do_OPTIONS(self) -> None:
                 self._handle()
+
+            def do_HEAD(self) -> None:
+                self._handle()
+
+            def send_error(self, code: int, message: Any = None, explain: Any = None):
+                # http_route accepts any method. BaseHTTPRequestHandler reports one
+                # without a do_METHOD as 501, and uses that status for nothing else.
+                if code == 501:
+                    self._handle()
+                else:
+                    super().send_error(code, message, explain)
 
             def log_message(self, format, *args):
                 pass  # Suppress default logging

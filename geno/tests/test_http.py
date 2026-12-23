@@ -6,6 +6,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
@@ -1210,3 +1211,76 @@ def test_http_client_results_agree_on_every_backend(tmp_path, lane):
         actual = ["ERR" if line.startswith("ERR ") else line for line in actual]
         expected = ["ERR" if line.startswith("ERR ") else line for line in expected]
     assert actual == expected
+
+
+_SERVE_PROGRAM = """
+@untested("never returns")
+func deep(n: Int) -> Int
+  if n < 0 then
+    return 0
+  end if
+  return 1 + deep(n + 1)
+end func
+
+@untested("server")
+func main() -> Unit
+  http_route(method: "GET", path: "/deep", handler: fn(q: HttpRequest) -> http_respond(status: 200, headers: [], body: to_string(deep(0))))
+  http_route(method: "GET", path: "/ok", handler: fn(q: HttpRequest) -> http_respond(status: 200, headers: [], body: "fine"))
+  http_route(method: "HEAD", path: "/ok", handler: fn(q: HttpRequest) -> http_respond(status: 201, headers: [("X-A", "b")], body: "fine"))
+  http_route(method: "PURGE", path: "/ok", handler: fn(q: HttpRequest) -> http_respond(status: 200, headers: [], body: q.method))
+  http_listen(PORT)
+end func
+"""
+
+
+@pytest.mark.parametrize("lane", ["unsafe", "python"])
+def test_http_listen_serves_every_method_and_survives_handler_limits(tmp_path, lane):
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    (tmp_path / "s.geno").write_text(_SERVE_PROGRAM.replace("PORT", str(port)))
+    geno = [sys.executable, "-m", "geno"]
+    caps = ["--cap", "serve,http,print"]
+    if lane == "unsafe":
+        command = [*geno, "run", "--unsafe", *caps, "s.geno"]
+    else:
+        subprocess.run(
+            [*geno, "compile", "--target", "python", "-o", "s.py", "s.geno"],
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+            timeout=60,
+        )
+        command = [sys.executable, "s.py", *caps]
+
+    def exchange(method: str, path: str) -> tuple[int, bytes]:
+        """Return the status and every byte after the head of the response."""
+        with socket.create_connection(("127.0.0.1", port), timeout=60) as conn:
+            conn.sendall(
+                f"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode()
+            )
+            response = b""
+            while chunk := conn.recv(65_536):
+                response += chunk
+        head, _, rest = response.partition(b"\r\n\r\n")
+        assert b"Content-Length: " in head, (method, path, response)
+        return int(head.split()[1]), rest
+
+    with (tmp_path / "log").open("wb") as log:
+        server = subprocess.Popen(command, cwd=tmp_path, stdout=log, stderr=log)
+        try:
+            deadline = time.monotonic() + 60
+            while server.poll() is None and time.monotonic() < deadline:
+                try:
+                    socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                    break
+                except OSError:
+                    time.sleep(0.05)
+            assert exchange("GET", "/deep") == (500, b"Internal Server Error")
+            assert exchange("GET", "/ok") == (200, b"fine")
+            assert exchange("HEAD", "/ok") == (201, b"")
+            assert exchange("HEAD", "/missing") == (404, b"")
+            assert exchange("PURGE", "/ok") == (200, b"PURGE")
+        finally:
+            server.kill()
+            server.wait(timeout=10)

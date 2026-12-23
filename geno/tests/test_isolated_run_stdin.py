@@ -344,6 +344,36 @@ def test_unavailable_input_is_an_err(
     assert capsys.readouterr().out == "Err stdin is not available\n"
 
 
+@posix_only
+@pytest.mark.parametrize("lane", ["unsafe", "python"])
+def test_closed_input_is_an_err_outside_the_isolated_lane(
+    tmp_path: Path, lane: str
+) -> None:
+    source = _write(
+        tmp_path,
+        "func main() -> Unit\n"
+        "  print(stdin_read_all())\n"
+        "  print(stdin_each_line(fn(line: String) -> Ok(true)))\n"
+        "end func\n",
+    )
+    if lane == "python":
+        from geno.compiler import compile_to_python
+
+        artifact = _write(tmp_path, compile_to_python(source.read_text()), "main.py")
+        command = [sys.executable, str(artifact)]
+    else:
+        command = _geno_command("--unsafe", str(source))
+    result = subprocess.run(
+        ["/bin/sh", "-c", 'exec "$@" <&-', "sh", *command, "--cap", "print,stdin"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == 'Err(error: "stdin is not available")\n' * 2
+
+
 @needs_stdin
 def test_invalid_utf8_and_text_match_unsafe(tmp_path: Path) -> None:
     _write(tmp_path, READ_ONCE)
