@@ -597,7 +597,7 @@ class TestDefinitionPrefixes:
             "async func compute() -> Int\nreturn 1\nend func",
             '@untested("repl")\nfunc identity(x: Int) -> Int\nreturn x\nend func',
             "export type Count = Int",
-            "trait Show\nfunc show(x: Int) -> String\nend trait",
+            "trait Show\nfunc show(self) -> String\nend trait",
         ],
     )
     def test_definition_prefixes_use_program_parser(self, source):
