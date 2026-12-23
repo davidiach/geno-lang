@@ -2444,11 +2444,13 @@ def test_build_starts_the_app_of_a_project_without_entrypoint(
     ],
     ids=["main", "init, update and render"],
 )
-def test_a_library_is_not_replaced_by_the_part_that_could_run(tmp_path, part):
+@pytest.mark.parametrize("export", ["export ", ""], ids=["export", "no export"])
+def test_a_library_is_not_replaced_by_the_part_that_could_run(tmp_path, part, export):
     """A host imports the compiled library, and `geno run` starts nothing."""
     (tmp_path / "Part.geno").write_text(part, encoding="utf-8")
+    whole = "import Part\n" + APP_MATH.replace("sqrt", "half")
     (tmp_path / "Whole.geno").write_text(
-        "import Part\n" + APP_MATH.replace("sqrt", "half"), encoding="utf-8"
+        whole.replace("export ", export), encoding="utf-8"
     )
     for flags in ([], ["--unsafe"]):
         assert _run_cli("run", *flags, str(tmp_path)).stdout == ""

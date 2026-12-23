@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Mapping, Set, Tuple
 from . import ast_nodes as _ast_nodes
 from . import tokens as _tokens
 from . import types as _types
-from .ast_nodes import ImportStatement, Program
+from .ast_nodes import ImportStatement, Program, TestBlock
 from .entrypoint import find_start_function
 from .lexer import Lexer
 from .module_resolver import _STD_DIR
@@ -439,8 +439,8 @@ class DependencyGraph:
         else ``Main``, unless only others define one. None when the project has
         none of them. A ``main`` or ``init`` with parameters in a module that
         another one of the project imports is an ordinary function (spec 4.1.1).
-        So is the only one, outside ``Main``, when a module with exports imports
-        it: the project is a library."""
+        So is the only one, outside ``Main``, when a module other than a test
+        module imports it: the project is a library."""
         if self.project.entrypoint:
             return self.project.entrypoint
         targets = self.project.targets
@@ -460,10 +460,7 @@ class DependencyGraph:
         library_parts = {
             name
             for importer in starts
-            if any(
-                getattr(defn, "exported", False)
-                for defn in self.parsed[importer].definitions
-            )
+            if not _is_test_module(self.parsed[importer])
             for name in self.edges[importer]
         }
         if len(candidates) == 1 and candidates[0] not in library_parts:
@@ -548,6 +545,15 @@ class DependencyGraph:
         graph.sorted_modules = _topological_sort(graph.edges)
 
         return graph
+
+
+def _is_test_module(program: Program) -> bool:
+    """Whether the module has tests and offers importers nothing by ``export``.
+
+    A module with neither may be a library: it exposes all that it defines."""
+    return any(isinstance(defn, TestBlock) for defn in program.definitions) and not any(
+        getattr(defn, "exported", False) for defn in program.definitions
+    )
 
 
 def _is_application_file(resolved_file: ResolvedFile) -> bool:

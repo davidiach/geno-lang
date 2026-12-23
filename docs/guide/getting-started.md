@@ -61,10 +61,11 @@ project that defines `main`, or the `init`, `update` and `render` of a browser
 app, or `Main` when several do and it is one of them. In a project with targets
 that do not include `browser`, only `main` counts. Every command uses the same
 rule. A `main` with parameters is an ordinary function in a module that
-another one of the project imports. If a module with exports imports the only
-module with a `main`, the project is a library and that `main` does not run,
-unless its module is `Main`. Selecting another function such as `cli_main` is
-tracked in [#80](https://github.com/davidiach/geno-lang/issues/80).
+another one of the project imports. If a module other than a test module, which
+has `test` blocks and no `export`, imports the only module with a `main`, the
+project is a library and that `main` does not run, unless its module is `Main`.
+Selecting another function such as `cli_main` is tracked in
+[#80](https://github.com/davidiach/geno-lang/issues/80).
 A returned `String` is displayed and exits 0. A returned `Int` sets the exit
 status modulo 256.
 
