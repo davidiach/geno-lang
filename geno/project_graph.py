@@ -342,20 +342,9 @@ class ProjectGraph:
             registered_stems: set[str] = set()
             registered_paths: set[Path] = set()
             if dep_entry is not None:
-                import_name = package_import_name(dep_name, dep_entry.stem)
-                old_name = old_package_import_name(dep_name, dep_entry.stem)
-                if any(import_name == rf.graph_key for rf in resolved_files):
-                    # Another module could take this name while the package did not.
-                    import_name = old_name
-                elif import_name != old_name:
-                    import_aliases[old_name] = import_name
-                entry_mod_name = _validated_module_name(
-                    import_name,
-                    source=str(dep_entry),
-                )
                 resolved_files.append(
                     ResolvedFile(
-                        module_name=entry_mod_name,
+                        module_name=old_package_import_name(dep_name, dep_entry.stem),
                         path=dep_entry,
                         is_dependency=True,
                         package_name=dep_name,
@@ -432,6 +421,19 @@ class ProjectGraph:
                 for resolved_dep in resolved_files:
                     if resolved_dep.package_name == dep_name:
                         resolved_dep.example_policy = dep_manifest.checks_examples
+
+        # A package takes its import name unless another module has that name,
+        # as it could while the package had the old one.
+        names = {rf.graph_key for rf in resolved_files}
+        for rf in resolved_files:
+            if rf.package_name is None or rf.graph_name is not None:
+                continue
+            import_name = package_import_name(rf.package_name, rf.path.stem)
+            if import_name not in names:
+                import_aliases[rf.module_name] = import_name
+                rf.module_name = import_name
+                names.add(import_name)
+            _validated_module_name(rf.module_name, source=str(rf.path))
 
         # Check for module name collisions
         seen_modules: Dict[str, ResolvedFile] = {}

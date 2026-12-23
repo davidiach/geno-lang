@@ -2082,6 +2082,24 @@ class TestPackageNamedInPascalCase:
         printed = _printed_on_every_lane(tmp_path, capsys, repl=False)
         assert printed == {"8.0\nBox(size: 1)"}
 
+    @pytest.mark.parametrize("packages", [("MyLib", "my-lib"), ("my-lib", "MyLib")])
+    def test_other_package_keeps_its_name_in_any_order(
+        self, tmp_path, capsys, packages
+    ):
+        source = (
+            'export func origin() -> String\n    example -> "{0}"\n'
+            '    return "{0}"\nend func\n'
+        )
+        _write_package_project(
+            tmp_path,
+            {name: {"MyLib.geno": source.format(name)} for name in packages},
+            Main="import MyLib\nimport Mylib\n"
+            "func main() -> Unit\n"
+            "    print(MyLib.origin())\n    print(Mylib.origin())\nend func\n",
+        )
+
+        assert _printed_on_every_lane(tmp_path, capsys) == {"my-lib\nMyLib"}
+
     @pytest.mark.parametrize("name", ["MyLib", "Mylib"])
     def test_package_and_overlay_use_either_name(self, tmp_path, name):
         size = (
