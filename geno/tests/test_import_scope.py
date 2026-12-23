@@ -71,6 +71,9 @@ def _match(value: str) -> str:
     )
 
 
+BB_CC = {"Bb": _func("h", 3), "Cc": _func("h", 4)}
+FACADE = {**BB_CC, "Fac": "export import Bb\nexport import Cc\n"}
+
 ACCEPTED = {
     # A pattern names a constructor of the matched value's type, imported or not.
     "pattern-qualified-import": (
@@ -211,6 +214,32 @@ ACCEPTED = {
         _main("import Aa", "print(gid)", "let gid: Int = 3\n"),
         "3",
     ),
+    # Re-exports that do not clash, or that nothing uses.
+    "facade-unused-clash": (FACADE, _main("import Fac", "print(1)"), "1"),
+    "facade-own-definition": (
+        {**FACADE, "Fac": FACADE["Fac"] + "\n" + _func("h", 8)},
+        _main("import Fac", "print(h())"),
+        "8",
+    ),
+    "facade-local-definition": (
+        FACADE,
+        _main("import Fac", "print(h())", _func("h", 9)),
+        "9",
+    ),
+    "facade-one-function-twice": (
+        {
+            "Bb": BB_CC["Bb"],
+            "Dd": "export import Bb\n",
+            "Fac": "export import Bb\nexport import Dd\n",
+        },
+        _main("import Fac", "print(h())"),
+        "3",
+    ),
+    "facade-renamed": (
+        {**BB_CC, "Fac": "export import Bb\nexport import Cc (h as hh)\n"},
+        _main("import Fac", "print(h() * 10 + hh())"),
+        "34",
+    ),
 }
 
 
@@ -221,6 +250,8 @@ ACCEPTED = {
 def test_import_scope_on_every_backend(backend, modules, main, expected) -> None:
     assert backend(main, modules).split() == [expected]
 
+
+AMBIGUOUS = r"'h' is ambiguous: Fac re-exports it from Bb and Cc.*`import Bb \(h\)`"
 
 REJECTED = {
     "indirect-constructor": (
@@ -263,6 +294,24 @@ REJECTED = {
         {"Aa": _func("h", 1, "a: Int = 1")},
         _main("import Aa", "print(h())", _func("h", 2, "a: Int")),
         "'h' expects 1 argument, but 0 were given",
+    ),
+    "facade-bare": (FACADE, _main("import Fac", "print(h())"), AMBIGUOUS),
+    "facade-value": (
+        FACADE,
+        _main("import Fac", "let g = h\nprint(g())"),
+        AMBIGUOUS,
+    ),
+    "facade-qualified": (FACADE, _main("import Fac", "print(Fac.h())"), AMBIGUOUS),
+    "facade-selected": (FACADE, _main("import Fac (h)", "print(h())"), AMBIGUOUS),
+    "facade-renamed": (
+        {**BB_CC, "Fac": "export import Bb (h as k)\nexport import Cc (h as k)\n"},
+        _main("import Fac", "print(k())"),
+        r"'k' is ambiguous: Fac re-exports it from Bb and Cc.*`import Bb \(h as k\)`",
+    ),
+    "facade-of-a-facade": (
+        {**FACADE, "Outer": "export import Fac\n"},
+        _main("import Outer", "print(h())"),
+        "Outer re-exports it from Bb and Cc",
     ),
 }
 

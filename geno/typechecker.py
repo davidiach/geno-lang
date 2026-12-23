@@ -415,6 +415,10 @@ class _ModuleImportSummary:
     module_symbols: dict[str, Type]
     module_param_names: dict[str, list[str]]
     module_default_counts: dict[str, int]
+    # The module defining each exported function, and its name there.
+    function_origins: dict[str, tuple[str, str]] = dataclasses.field(
+        default_factory=dict
+    )
     # The exported generic functions, recorded with no defining module; the
     # importer fills that in when it applies the summary.
     generic_functions: dict[str, GenericSignature] = dataclasses.field(
@@ -425,6 +429,12 @@ class _ModuleImportSummary:
     # for constructors re-exported individually or under an alias.
     reexported_constructors: dict[str, tuple[str, str, TypeDefInfo]] = (
         dataclasses.field(default_factory=dict)
+    )
+    # Exported function names that `export import`s define differently -> the
+    # modules they come from, each with the function's name there. The other
+    # tables hold one of the functions.
+    ambiguous_functions: dict[str, tuple[tuple[str, str], ...]] = dataclasses.field(
+        default_factory=dict
     )
 
 
@@ -1491,6 +1501,9 @@ class TypeChecker(ExhaustivenessMixin):
         self._imported_module_names: dict[str, str | None] = {}
         # Unqualified names that two directly imported modules both export.
         self._ambiguous_imported_names: dict[str, tuple[str, ...]] = {}
+        # Unqualified names that one imported module re-exports with different
+        # definitions -> what to report where they are used.
+        self._ambiguous_reexports: dict[str, str] = {}
         self._project_module_index: dict[str, dict[str, tuple[str, ...]]] = {}
         self._fresh_tv_counter: int = 0
 
@@ -1499,6 +1512,8 @@ class TypeChecker(ExhaustivenessMixin):
         # Module param names for qualified calls: alias/name → {func: [param_names]}
         self._module_param_names: dict[str, dict[str, list[str]]] = {}
         self._module_default_counts: dict[str, dict[str, int]] = {}
+        # Names unusable as Module.name -> what to report where they are used.
+        self._module_ambiguous_names: dict[str, dict[str, str]] = {}
         # Generic functions visible unqualified, and reachable as Module.name.
         self._generic_functions: dict[str, GenericSignature] = {}
         self._module_generic_functions: dict[str, dict[str, GenericSignature]] = {}
@@ -2628,13 +2643,39 @@ class TypeChecker(ExhaustivenessMixin):
             name: tuple(owners) for name, owners in sources.items() if len(owners) > 1
         }
 
+    @staticmethod
+    def _ambiguous_reexport_message(
+        name: str, module: str, sources: tuple[tuple[str, str], ...]
+    ) -> str:
+        source, original = sources[0]
+        item = name if original == name else f"{original} as {name}"
+        return (
+            f"'{name}' is ambiguous: {module} re-exports it from "
+            f"{' and '.join(source for source, _name in sources)}. Import it "
+            f"from one of them, as in `import {source} ({item})`"
+        )
+
+    def _reject_ambiguous_reexport_use(
+        self, name: str, env: TypeEnv, location: SourceLocation
+    ) -> bool:
+        """Report a bare use of a name one imported module gives two meanings."""
+        message = self._ambiguous_reexports.get(name)
+        if (
+            message is None
+            or name in self.trait_methods
+            or env.binding_scope(name) is not self.global_env
+        ):
+            return False
+        self._error(message, location, ErrorCode.TYPE_UNDEFINED_FUNC)
+        return True
+
     def _reject_ambiguous_import_use(
         self, name: str, env: TypeEnv, location: SourceLocation
     ) -> bool:
         """Report a bare use of a name two imported modules export."""
         owners = self._ambiguous_imported_names.get(name)
         if not owners:
-            return False
+            return self._reject_ambiguous_reexport_use(name, env, location)
         scope: TypeEnv | None = env
         while scope is not None and name not in scope.bindings:
             scope = scope.parent
@@ -2678,9 +2719,28 @@ class TypeChecker(ExhaustivenessMixin):
         module_symbols: dict[str, Type] = {}
         module_param_names: dict[str, list[str]] = {}
         module_default_counts: dict[str, int] = {}
+        function_origins: dict[str, tuple[str, str]] = {}
         generic_functions: dict[str, GenericSignature] = {}
         private_names: set[str] = set()
         reexported_constructors: dict[str, tuple[str, str, TypeDefInfo]] = {}
+        function_sources: dict[str, tuple[str, str]] = {}
+        ambiguous_functions: dict[str, tuple[tuple[str, str], ...]] = {}
+
+        def note_reexported_function(
+            exported: str, source: str, src: _ModuleImportSummary, name: str
+        ) -> None:
+            """Record where a re-exported function is defined."""
+            origin = src.function_origins.get(name, (source, name))
+            known = function_origins.setdefault(exported, origin)
+            first = function_sources.setdefault(exported, (source, name))
+            if name in src.ambiguous_functions:
+                ambiguous_functions[exported] = src.ambiguous_functions[name]
+            elif known != origin:
+                ambiguous_functions[exported] = (
+                    *ambiguous_functions.get(exported, (first,)),
+                    (source, name),
+                )
+
         module_type_defs = [
             defn for defn in program.definitions if isinstance(defn, TypeDef)
         ]
@@ -2729,6 +2789,9 @@ class TypeChecker(ExhaustivenessMixin):
                             module_symbols[sname] = stype
                         for pname, pnames in src.module_param_names.items():
                             module_param_names[pname] = list(pnames)
+                            note_reexported_function(
+                                pname, defn.module_name, src, pname
+                            )
                         for dname, dcount in src.module_default_counts.items():
                             module_default_counts[dname] = dcount
                         for gname, gsig in src.generic_functions.items():
@@ -2740,6 +2803,9 @@ class TypeChecker(ExhaustivenessMixin):
                             orig = item.name
                             exp = item.local_name
                             if orig in src.module_param_names:
+                                note_reexported_function(
+                                    exp, defn.module_name, src, orig
+                                )
                                 fn_type = cast(FuncType, src.module_symbols[orig])
                                 functions[exp] = fn_type
                                 func_param_names[exp] = list(
@@ -2875,6 +2941,8 @@ class TypeChecker(ExhaustivenessMixin):
                     module_default_counts[defn.name] = num_defaults
                     module_symbols[defn.name] = func_type
                     module_param_names[defn.name] = param_names
+                    function_origins[defn.name] = (module_name, defn.name)
+                    ambiguous_functions.pop(defn.name, None)
                     generic_functions.pop(defn.name, None)
                     generic = self._generic_signature(defn, None)
                     if generic is not None:
@@ -2892,9 +2960,11 @@ class TypeChecker(ExhaustivenessMixin):
             module_symbols=module_symbols,
             module_param_names=module_param_names,
             module_default_counts=module_default_counts,
+            function_origins=function_origins,
             generic_functions=generic_functions,
             private_names=frozenset(private_names),
             reexported_constructors=reexported_constructors,
+            ambiguous_functions=ambiguous_functions,
         )
 
     @staticmethod
@@ -3005,6 +3075,13 @@ class TypeChecker(ExhaustivenessMixin):
                         )
                     ),
                 )
+                sources = summary.ambiguous_functions.get(func_name)
+                if sources is not None:
+                    self._ambiguous_reexports[func_name] = (
+                        self._ambiguous_reexport_message(
+                            func_name, module_name, sources
+                        )
+                    )
 
         ns_name = alias or module_name
         self._module_generic_functions[ns_name] = {
@@ -3019,6 +3096,10 @@ class TypeChecker(ExhaustivenessMixin):
             for name, param_names in summary.module_param_names.items()
         }
         self._module_default_counts[ns_name] = dict(summary.module_default_counts)
+        self._module_ambiguous_names[ns_name] = {
+            name: self._ambiguous_reexport_message(name, module_name, sources)
+            for name, sources in summary.ambiguous_functions.items()
+        }
         self.global_env.bind(ns_name, ModuleType(module_name))
 
     def _apply_selective_import_item(
@@ -3034,6 +3115,13 @@ class TypeChecker(ExhaustivenessMixin):
         loc = item.location or fallback_location
 
         if orig in summary.module_param_names:
+            sources = summary.ambiguous_functions.get(orig)
+            if sources is not None:
+                self._error(
+                    self._ambiguous_reexport_message(orig, module_name, sources),
+                    loc,
+                    ErrorCode.TYPE_UNDEFINED_FUNC,
+                )
             generic = summary.generic_functions.get(orig)
             self._register_function_signature(
                 local,
@@ -3595,6 +3683,7 @@ class TypeChecker(ExhaustivenessMixin):
         """Register a function signature into the global environment."""
         self.global_env.bind(name, func_type)
         self._user_defined_names.add(name)
+        self._ambiguous_reexports.pop(name, None)
         self.func_param_names[name] = list(param_names)
         if num_defaults > 0:
             self.func_default_counts[name] = num_defaults
@@ -5765,6 +5854,7 @@ class TypeChecker(ExhaustivenessMixin):
         # or defaults merely because the constant has the same spelling.
         self.func_param_names.pop(defn.name, None)
         self.func_default_counts.pop(defn.name, None)
+        self._ambiguous_reexports.pop(defn.name, None)
         self._generic_functions.pop(defn.name, None)
         self._user_defined_names.add(defn.name)
 
@@ -8440,6 +8530,7 @@ class TypeChecker(ExhaustivenessMixin):
         if (
             method_name in self._user_defined_names
             and method_name not in self._ambiguous_imported_names
+            and method_name not in self._ambiguous_reexports
             and self._first_param_accepts(env.lookup(method_name), receiver_type)
         ):
             return method_name
@@ -8704,6 +8795,9 @@ class TypeChecker(ExhaustivenessMixin):
                 else target_type.module_name
             )
             if ns_name in self._module_exports:
+                ambiguous = self._module_ambiguous_names[ns_name].get(expr.field_name)
+                if ambiguous is not None:
+                    self._error(ambiguous, expr.location, ErrorCode.TYPE_UNDEFINED_FUNC)
                 sym_type = self._module_exports[ns_name].get(expr.field_name)
                 if isinstance(sym_type, FuncType) and sym_type.unavailable is not None:
                     self._error(sym_type.unavailable, expr.location)
