@@ -860,3 +860,196 @@ class TestPanicsExamples:
         other = source.replace('"a"', '"b"')
 
         assert _ast_key(parse(source)) != _ast_key(parse(other))
+
+
+# Each program is in canonical layout already. The first group is told apart by
+# what is a comment or a string, the second by what stays open between lines.
+_ALREADY_FORMATTED = {
+    "a block comment opener inside a line comment": """\
+// Reads every file under src/*
+func main() -> Unit
+    if true then
+        print("a")  // also src/*
+        print("/*")
+    end if
+end func
+""",
+    "a string alone on a continuation line": """\
+func greet(name: String) -> Int
+    example "Al" -> 17
+    let text = "Hello " + name +
+        ", welcome"
+    let size = length(text)
+    return size
+end func
+""",
+    "code after an inline block comment": """\
+func main() -> Unit
+    let a = scale(3, /* factor ( */ 4)
+    if a > 0 then
+        print(a)
+    /* the end */ end if
+    print("done")
+end func
+""",
+    "a comment that opens after one that closes": """\
+func main() -> Unit
+    let a = 1 /* first */ + 2 /* second
+        note
+    */
+    /* show it */
+    print(a)
+end func
+""",
+    "a block opened before a multi-line comment, and one after it": """\
+func main() -> Unit
+    if a then /* why
+                 so */
+        print(1)
+    end if
+    /* and
+       now */ if b then
+        print(2)
+    end if
+end func
+""",
+    "text laid out inside a block comment": """\
+/*
+Usage:
+    parse(text)
+        |> render()
+
+  - a list
+*/
+func main() -> Unit
+    print(1)
+end func
+""",
+    "a wrapped interpolation": """\
+func main() -> Unit
+    print(f"{max(
+        1,
+      2)} {"a"}")
+    print(2)
+end func
+""",
+    "a variant whose fields span lines": """\
+type Shape =
+    | Circle(
+        r: Int
+    )
+    // flat
+    | Square(side: Int)
+    | Empty
+
+func main() -> Unit
+    print(Empty)
+end func
+""",
+    "variants after an unbarred first one": """\
+type Shape =
+    Circle(r: Int)
+    | @json(name: "sq")
+    Square(side: Int)
+    | Empty
+@untested("draws")
+func main() -> Unit
+    print(Empty)
+end func
+""",
+    "an annotation on the line of the type": """\
+@json(rename_all: "snake_case") type Shape =
+    | Circle(r: Int)
+    | Empty
+""",
+    "variants level with an = on its own line": """\
+type Shape
+= Circle(
+    r: Int
+)
+| Empty
+""",
+    "an arm whose pattern spans lines": """\
+func port(c: Cfg) -> Int
+    match c with
+        | Cfg(
+            port: p,
+            ..
+        ) ->
+            let q = p
+            return q
+        /* anything
+             else */
+        | _ -> return 0
+    end match
+end func
+""",
+    "a lambda whose do starts a line": """\
+func main() -> Unit
+    let g = fn(x: Int)
+        do
+            return x + 1
+        end fn
+    let y = g(1)
+    print(y)
+end func
+""",
+}
+
+
+class TestLayoutState:
+    """What one line leaves open is known on the next."""
+
+    @pytest.mark.parametrize("name", _ALREADY_FORMATTED)
+    def test_a_formatted_program_is_unchanged(self, name):
+        _assert_fixed_point_and_parses(_ALREADY_FORMATTED[name])
+
+    @pytest.mark.parametrize(
+        "name",
+        sorted(
+            _ALREADY_FORMATTED.keys()
+            - {
+                # Their unindented text is another valid layout.
+                "a comment that opens after one that closes",
+                "a block opened before a multi-line comment, and one after it",
+                "text laid out inside a block comment",
+                "a wrapped interpolation",
+                "an arm whose pattern spans lines",
+            }
+        ),
+    )
+    def test_indentation_is_rebuilt_from_nothing(self, name):
+        source = _ALREADY_FORMATTED[name]
+        flattened = "\n".join(line.strip() for line in source.split("\n"))
+        assert format_source(flattened) == source
+
+    def test_a_comment_before_an_unspaced_variant_settles_in_one_run(self):
+        source = "type S =\n    // round\n    |Circle(r: Int)\n    // flat\n    |Sq\n"
+        assert format_source(source) == (
+            "type S =\n    // round\n    | Circle(r: Int)\n    // flat\n    | Sq\n"
+        )
+
+    @pytest.mark.parametrize(
+        ("source", "expected"),
+        [
+            # Moved with its first line.
+            (
+                "        /* a\n             b\n           c\n        */\n",
+                "    /* a\n         b\n       c\n    */\n",
+            ),
+            # Moved only as far as its leftmost line allows.
+            ("        /* a\n  b\n    c */\n", "    /* a\nb\n  c */\n"),
+            ("\t\t/* a\n\t\t   b */\n", "    /* a\n       b */\n"),
+            ("/* a\n     b\n*/\n", "    /* a\n         b\n    */\n"),
+        ],
+    )
+    def test_a_block_comment_moves_as_a_whole(self, source, expected):
+        head, tail = "func main() -> Unit\n", "    print(1)\nend func\n"
+        formatted = format_source(head + source + tail)
+        assert formatted == head + expected + tail
+        assert format_source(formatted) == formatted
+
+    def test_a_long_operator_chain_is_formatted(self):
+        chain = " + ".join(["1"] * 800)
+        source = f"func main() -> Unit\n    print( {chain})\nend func\n"
+        assert format_source(source) == source.replace("( ", "(")
