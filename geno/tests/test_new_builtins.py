@@ -415,3 +415,49 @@ end func
 """
         result = geno.run(source, config=geno.RunConfig(timeout=5.0))
         assert not result.ok
+
+
+SLEEP = """func nap(ms: Int) -> Int
+  example 1 -> 1
+  sleep_ms(ms)
+  return ms
+end func
+
+func main() -> Unit
+  sleep_ms(1)
+  print("slept")
+end func
+"""
+
+
+@pytest.mark.parametrize(
+    ("args", "output"),
+    [
+        (["run"], "slept\n"),
+        (["run", "--unsafe"], "slept\n"),
+        (["run", "--unsafe", "--cap", "clock,print"], "slept\n"),
+        (["test"], "1 passed"),
+    ],
+    ids=["run", "unsafe", "unsafe-cap", "test"],
+)
+def test_sleep_ms_works_wherever_clock_is_granted(tmp_path, args, output):
+    program = tmp_path / "Main.geno"
+    program.write_text(SLEEP, encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, "-m", "geno", *args, str(program)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert output in result.stdout
+
+
+def test_sleep_ms_works_in_the_repl(capsys):
+    from geno.repl import REPL
+
+    repl = REPL()
+    repl._process_input("sleep_ms(1)")
+    repl._process_input(":clear")
+    repl._process_input("sleep_ms(1)")
+    assert "Error" not in capsys.readouterr().out

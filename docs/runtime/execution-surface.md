@@ -66,7 +66,11 @@ Additional constraints:
   `RunConfig(max_recursion_depth=...)` apply to interpreter execution;
   call depth defaults to 10,000 (`geno run --max-recursion-depth` sets it
   for every lane), while the hosted server keeps `GENO_MAX_RECURSION_DEPTH`
-  (default 500)
+  (default 500). The interpreter counts calls exactly. The default `geno run`
+  lane runs compiled Python and sizes Python's own recursion limit from the
+  value: it admits that many nested calls and stops several times deeper.
+  The interpreter and compiled Python also stop at 500 `sort` calls nested in
+  one another's comparators
 - OS-backed process limits (`max_memory_bytes`, `max_cpu_time`,
   `max_file_size_bytes`, and `max_processes`) are not available through
   `RunConfig` because `geno.run()` is an in-process embedding API

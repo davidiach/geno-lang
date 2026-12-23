@@ -58,7 +58,7 @@ llm = [
 
 [project.scripts]
 geno = "geno.__main__:main"
-geno-serve = "geno.server:main"
+geno-serve = "geno.cli.serve:hosted_main"
 
 [project.urls]
 Homepage = "https://geno-lang.org"
