@@ -35,10 +35,12 @@ from typing import (
 from urllib.parse import unquote, urlparse
 
 if TYPE_CHECKING:
+    from geno.lsp_rename import ProjectSymbols
     from geno.symbol_table import SymbolDef, SymbolTable
 
 try:
     from lsprotocol import types
+    from pygls.exceptions import JsonRpcException
     from pygls.server import LanguageServer
 
     HAS_PYGLS = True
@@ -85,6 +87,19 @@ from geno.lsp_diagnostics import (
     to_lsp_diagnostic as _to_lsp_diagnostic,
 )
 from geno.lsp_positions import convert_positions
+from geno.lsp_positions import source_lines as _source_lines
+from geno.lsp_syntax import (
+    CallContext as _CallContext,
+)
+from geno.lsp_syntax import (
+    find_call as _find_call,
+)
+from geno.lsp_syntax import (
+    function_signature as _function_signature,
+)
+from geno.lsp_syntax import (
+    missing_end as _infer_missing_end_text,
+)
 from geno.tokens import KEYWORDS, SourceLocation
 
 _logger = logging.getLogger(__name__)
@@ -168,6 +183,82 @@ def _diagnostics_by_uri_from_exceptions(
     return grouped
 
 
+def _diagnostics_by_file(
+    diagnostics: Iterable[Any], default_uri: str
+) -> dict[str, list[Any]]:
+    """Convert Geno diagnostics, grouped by the URI of the file each is in."""
+    grouped: dict[str, list[Any]] = {}
+    for diagnostic in diagnostics:
+        file_uri = default_uri
+        if diagnostic.location is not None:
+            path = Path(diagnostic.location.filename)
+            if path.is_absolute():
+                file_uri = path.as_uri()
+        grouped.setdefault(file_uri, []).append(_to_lsp_diagnostic(diagnostic))
+    return grouped
+
+
+def _project_diagnostics(project: Any, graph: Any, uri: str) -> dict[str, list[Any]]:
+    """Check a resolved project as ``geno check`` does, for every declared target.
+
+    Returns each file's diagnostics by URI; a clean file has an empty list.
+    """
+    from geno.target_profile import TargetProfile, resolve_manifest_targets
+    from geno.target_validation import (
+        TargetValidationError,
+        validate_default_run_lowering,
+        validate_project_for_target,
+    )
+    from geno.typechecker import TypeChecker
+    from geno.types import GenoTypeError
+    from geno.types import TypeErrors as GenoTypeErrors
+
+    errors: list[Exception] = []
+    try:
+        targets: list[str | None] = [*resolve_manifest_targets(project.root)] or [None]
+        for target in targets:
+            try:
+                profile = TargetProfile.load(target) if target is not None else None
+                TypeChecker(target_profile=profile).check_project_graph(graph)
+                if profile is not None:
+                    validate_project_for_target(graph, profile)
+                else:
+                    validate_default_run_lowering(graph)
+            except (
+                TargetValidationError,
+                GenoTypeError,
+                GenoTypeErrors,
+                TypeError,
+            ) as exc:
+                errors.append(exc)
+    except ValueError as exc:
+        errors = [exc]
+    return {
+        **{rf.path.as_uri(): [] for rf in project.files},
+        **(
+            _diagnostics_by_uri_from_exceptions(errors, uri)
+            if errors
+            else _warning_diagnostics_by_uri(graph, project.files)
+        ),
+    }
+
+
+def _is_member(path: Path, files: Iterable[Any]) -> bool:
+    """Whether *path* is one of a project's resolved files."""
+    resolved_path = path.resolve()
+    return any(rf.path.resolve() == resolved_path for rf in files)
+
+
+def _imports_project_module(source: str) -> bool:
+    """Whether *source* imports a module that the standard library lacks."""
+    from geno.module_resolver import _STD_DIR
+
+    return any(
+        not (_STD_DIR / f"{name}.geno").is_file()
+        for name in re.findall(r"(?m)^[ \t]*(?:export[ \t]+)?import[ \t]+(\w+)", source)
+    )
+
+
 # ---------------------------------------------------------------------------
 # Keyword and builtin lists for completion
 # ---------------------------------------------------------------------------
@@ -211,6 +302,8 @@ def _top_level_symbol_defs(table: SymbolTable, filename: str) -> list[SymbolDef]
         if defn.location.filename != filename:
             continue
         if defn.kind not in {"function", "type", "constructor", "trait"}:
+            continue
+        if defn.alias_of is not None:
             continue
         key = (defn.name, defn.location.line, defn.location.column, defn.kind)
         if key in seen:
@@ -257,7 +350,7 @@ def _symbol_range_from_lines(
 
 def _line_at(source: str, line_1_based: int) -> str | None:
     """Return one source line using 1-based indexing."""
-    lines = source.splitlines()
+    lines = _source_lines(source)
     index = line_1_based - 1
     if 0 <= index < len(lines):
         return lines[index]
@@ -310,7 +403,7 @@ def _find_constructor_parent_type(name: str, source: str) -> str | None:
                 return cast(str, defn.name)
 
     current_type: str | None = None
-    for line in source.splitlines():
+    for line in _source_lines(source):
         type_match = re.match(
             r"^[ \t]*(?:export[ \t]+)?type[ \t]+(\w+)[ \t]*(?:\[[^\]]*\])?[ \t]*=[ \t]*(.*)$",
             line,
@@ -471,6 +564,7 @@ def _extract_unknown_symbol_name(message: str) -> str | None:
     patterns = (
         r"Unknown (?:name|identifier)\s+'(\w+)'",
         r"Undefined variable:\s*(\w+)",
+        r"Undefined function:\s*(\w+)",
         r"Unknown constructor:\s*(\w+)",
         r"Unknown type:\s*'(\w+)'",
     )
@@ -479,43 +573,6 @@ def _extract_unknown_symbol_name(message: str) -> str | None:
         if match is not None:
             return match.group(1)
     return None
-
-
-def _infer_missing_end_text(source: str) -> tuple[str, str] | None:
-    """Infer the innermost unclosed block from incomplete Geno source."""
-    block_patterns = (
-        ("func", r"^\s*(?:export\s+)?(?:@\w+\([^)]*\)\s+)?(?:async\s+)?func\b"),
-        ("if", r"^\s*if\b.*\bthen\b"),
-        ("match", r"^\s*match\b.*\bwith\b"),
-        ("while", r"^\s*while\b.*\bdo\b"),
-        ("for", r"^\s*for\b.*\bdo\b"),
-        ("trait", r"^\s*trait\b"),
-        ("impl", r"^\s*impl\b"),
-        ("test", r"^\s*test\b"),
-    )
-    stack: list[tuple[str, str]] = []
-    for line in source.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        end_match = re.match(r"^\s*end\s+(\w+)\b", line)
-        if end_match is not None:
-            kind = end_match.group(1)
-            for idx in range(len(stack) - 1, -1, -1):
-                if stack[idx][0] == kind:
-                    del stack[idx]
-                    break
-            continue
-        indent_match = re.match(r"(\s*)", line)
-        indent = indent_match.group(1) if indent_match else ""
-        for kind, pattern in block_patterns:
-            if re.match(pattern, line):
-                stack.append((kind, indent))
-                break
-    if not stack:
-        return None
-    kind, indent = stack[-1]
-    return f"end {kind}", indent
 
 
 def _uri_to_path(uri: str) -> Path:
@@ -548,6 +605,14 @@ def _uri_to_path_or_none(uri: str) -> Path | None:
 def _has_lsp_line(lines: list[str], line: int) -> bool:
     """Return whether a zero-based LSP line is inside a split document."""
     return 0 <= line < len(lines)
+
+
+def _is_end_of_source(source: str, position: types.Position) -> bool:
+    """Whether only blank space follows a code-point position."""
+    lines = _source_lines(source)[position.line :]
+    return not lines or not (
+        lines[0][position.character :].strip() or "".join(lines[1:]).strip()
+    )
 
 
 def _range_key(uri: str, rng: types.Range) -> tuple[str, int, int, int, int]:
@@ -971,6 +1036,66 @@ def _build_symbol_table_for_document(
             return None
 
 
+def _load_project_symbols(
+    file_path: Path, source: str, source_overrides: Mapping[Path, str]
+) -> ProjectSymbols:
+    """Resolve and check every name in the document's project.
+
+    A project that does not load leaves the document on its own, which still
+    resolves its local names. A document that does not parse raises.
+    """
+    from geno.dependency_graph import DependencyGraph, DependencyGraphError
+    from geno.lexer import Lexer, LexerError
+    from geno.lsp_rename import load_document_symbols, load_project_symbols
+    from geno.package_manager import PackageLockSetupError
+    from geno.parser import Parser
+    from geno.parser_base import ParseError, ParseErrors
+    from geno.project_graph import ProjectGraph, ProjectGraphError, ResolvedFile
+    from geno.project_resolution import ProjectResolutionError, resolve_file_context
+
+    program = Parser(Lexer(source, str(file_path)).tokenize()).parse_program()
+    path = file_path.resolve()
+    try:
+        _project, _overrides, graph = _load_validation_project(
+            file_path, source, source_overrides
+        )
+        if graph is None or all(
+            resolved.path.resolve() != path for resolved in graph.file_map.values()
+        ):
+            if path.exists():
+                graph = resolve_file_context(
+                    file_path,
+                    source_override=source,
+                    source_overrides=cast(
+                        Mapping[Union[str, Path], str], source_overrides
+                    ),
+                ).dependency_graph
+            else:
+                graph = DependencyGraph.resolve(
+                    ProjectGraph(
+                        root=None,
+                        entrypoint=path.stem,
+                        files=[ResolvedFile(module_name=path.stem, path=path)],
+                        dependencies={},
+                    ),
+                    source_overrides={path: source},
+                )
+        return load_project_symbols(graph, path)
+    except (
+        LexerError,
+        ParseError,
+        ParseErrors,
+        ProjectGraphError,
+        DependencyGraphError,
+        ProjectResolutionError,
+        PackageLockSetupError,
+        OSError,
+        ValueError,  # Manifest validation/TOML and Unicode decoding failures.
+    ) as error:
+        _logger.debug("The project does not load", exc_info=True)
+        return load_document_symbols(program, path, source, str(error))
+
+
 _DOC_CACHE_MAX = 512
 _PROJECT_VIEW_CACHE_MAX = 128
 _SYMBOL_TABLE_CACHE_MAX = 256
@@ -1065,6 +1190,10 @@ class GenoLanguageServer:
         # the line being typed does not.
         self._analyses: _BoundedDict = _BoundedDict(_DOC_CACHE_MAX)
         self._parsed_analyses: _BoundedDict = _BoundedDict(_DOC_CACHE_MAX)
+        # Files whose last published diagnostics were not empty: URI -> each
+        # open document whose check found some, and the refresh that ran it.
+        self._published: dict[str, dict[str, int]] = {}
+        self._refresh_count = 0
         # The pending debounced refresh per URI (#253).
         self._debounce_timers: dict[str, _DebouncedRefresh] = {}
         self._register_handlers()
@@ -1118,7 +1247,15 @@ class GenoLanguageServer:
             to_client=to_client,
         )
 
-    def _send_diagnostics(self, uri: str, diagnostics: list[Any]) -> None:
+    def _send_diagnostics(
+        self, uri: str, diagnostics: list[Any], *, checked_from: str | None = None
+    ) -> None:
+        """Publish one file's diagnostics, found by checking *checked_from*."""
+        if diagnostics:
+            checks = self._published.setdefault(uri, {})
+            checks[checked_from or uri] = self._refresh_count
+        else:
+            self._published.pop(uri, None)
         self.server.publish_diagnostics(
             uri, self._convert_positions(diagnostics, uri=uri, to_client=True)
         )
@@ -1288,7 +1425,9 @@ class GenoLanguageServer:
             return True, None
 
         if defn.kind == "function":
-            return True, _extract_user_func_sig(defn.name, symbol_source)
+            return True, _extract_user_func_sig(
+                defn.name, symbol_source, defn.location.line
+            )
         if defn.kind in {"variable", "parameter"}:
             line_text = _line_at(symbol_source, defn.location.line)
             if line_text is None:
@@ -1308,7 +1447,7 @@ class GenoLanguageServer:
             return None
 
         if defn.kind == "function":
-            sig = _extract_user_func_sig(defn.name, symbol_source)
+            sig = _extract_user_func_sig(defn.name, symbol_source, defn.location.line)
             if sig is not None:
                 label, _params = sig
                 kind = "function"
@@ -1385,6 +1524,8 @@ class GenoLanguageServer:
         else:
             self._open_doc_paths.pop(uri, None)
             self._project_views.pop(uri, None)
+        if self._open_docs.get(uri) != source:
+            self._analyses.clear()  # other documents may import this one
         self._open_docs[uri] = source
         self._open_doc_versions[uri] = self._open_doc_versions.get(uri, 0) + 1
         if lsp_version is not None:
@@ -1538,16 +1679,19 @@ class GenoLanguageServer:
         reuse_refreshed_views: bool = False,
     ) -> None:
         """Republish diagnostics for the affected open documents only."""
+        self._refresh_count += 1
         if not self._open_docs:
             self._project_views.clear()
             self._project_view_cache.clear()
             self._symbol_table_cache.clear()
+            self._clear_outdated_diagnostics([])
             return
 
         affected_uris, covered_paths = self._affected_open_document_uris(
             focus_uri, previous_project_paths
         )
         if not affected_uris:
+            self._clear_outdated_diagnostics([])
             return
 
         from geno.project_graph import _find_project_root
@@ -1573,16 +1717,39 @@ class GenoLanguageServer:
         groups: dict[frozenset[str], list[str]] = {}
         for open_uri in affected_uris:
             project_paths = self._project_view_for_uri(open_uri).project_paths
+            open_path = self._open_doc_paths.get(open_uri)
+            if open_path is not None and str(open_path) not in project_paths:
+                # A project's check does not cover a file outside the project.
+                project_paths = frozenset({str(open_path)})
             groups.setdefault(project_paths, []).append(open_uri)
 
         for group_uris in groups.values():
             representative_uri = group_uris[0]
             if focus_uri is not None and focus_uri in group_uris:
                 representative_uri = focus_uri
-            self._publish_diagnostics(
+            published = self._publish_diagnostics(
                 representative_uri, self._open_docs[representative_uri]
             )
+            # A project that cannot be checked as a whole leaves some out.
+            for open_uri in group_uris:
+                if open_uri not in published:
+                    published |= self._publish_diagnostics(
+                        open_uri, self._open_docs[open_uri]
+                    )
+        self._clear_outdated_diagnostics(affected_uris)
         self._retire_covered_refreshes(affected_uris, covered_paths)
+
+    def _clear_outdated_diagnostics(self, refreshed_uris: list[str]) -> None:
+        """Clear what no open document's last check reports any more."""
+        for uri, checks in list(self._published.items()):
+            for checked_from, refresh in list(checks.items()):
+                if refresh < self._refresh_count and (
+                    checked_from in refreshed_uris
+                    or checked_from not in self._open_docs
+                ):
+                    del checks[checked_from]
+            if not checks:
+                self._send_diagnostics(uri, [])
 
     def _retire_covered_refreshes(
         self, affected_uris: list[str], covered_paths: frozenset[str] | None
@@ -1606,134 +1773,88 @@ class GenoLanguageServer:
             ):
                 self._cancel_debounce(uri)
 
-    def _publish_diagnostics(self, uri: str, source: str) -> None:
-        """Run geno.check() and publish diagnostics."""
-        # Use ProjectGraph → DependencyGraph → check_project_graph() pipeline
-        # to match geno check output exactly. Always attempt discovery —
-        # _index_project may have failed (e.g., circular imports) but we
-        # still want to surface those errors as LSP diagnostics.
+    def _publish_diagnostics(self, uri: str, source: str) -> set[str]:
+        """Check a document as ``geno check`` does and publish what it reports.
+
+        Each diagnostic goes to the file it is located in. Returns the URIs
+        published to, clean files included.
+        """
+        all_symbols, _ = _extract_completion_symbols(source)
+        self._doc_cache[uri] = (source, all_symbols)
+        file_path = _uri_to_path_or_none(uri)
+        if file_path is None:
+            result = geno.check(source, filename=uri, _check_default_run=True)
+            self._send_diagnostics(
+                uri, [_to_lsp_diagnostic(d) for d in result.diagnostics]
+            )
+            return {uri}
+
+        from geno.dependency_graph import DependencyGraphError
+        from geno.project_graph import ProjectGraphError as _ProjectGraphError
+        from geno.project_resolution import (
+            ProjectResolutionError,
+            describe_project_resolution_error,
+        )
+
+        by_uri: dict[str, list[Any]] = {uri: []}
         try:
-            from geno.dependency_graph import (
-                DependencyGraphError,
-            )
-            from geno.lexer import LexerError
-            from geno.parser_base import ParseError, ParseErrors
-            from geno.project_graph import (
-                ProjectGraphError as _ProjectGraphError,
-            )
-            from geno.project_resolution import (
-                ProjectResolutionError,
-                resolve_file_context,
-            )
-            from geno.types import GenoTypeError
-            from geno.types import TypeErrors as GenoTypeErrors
-
-            file_path = _uri_to_path_or_none(uri)
-            if file_path is None:
+            for file_uri, diagnostics in self._check_document(
+                uri, file_path, source
+            ).items():
+                path = _uri_to_path_or_none(file_uri)
+                target = file_uri if path is None else self._project_uri_for_path(path)
+                by_uri.setdefault(target, []).extend(diagnostics)
+        except (
+            DependencyGraphError,
+            _ProjectGraphError,
+            ProjectResolutionError,
+            ValueError,
+        ) as e:
+            by_uri = {uri: [_error_diagnostic(str(e))]}
+        except Exception as e:
+            _logger.debug("Project-level diagnostics failed for %s", uri, exc_info=True)
+            if _imports_project_module(source):
+                # Without its modules, every use of one would be an error.
+                reason = describe_project_resolution_error(e)
+                by_uri = {uri: [_error_diagnostic(f"Cannot check this file: {reason}")]}
+            else:
                 result = geno.check(source, filename=uri, _check_default_run=True)
-                virtual_diags = [_to_lsp_diagnostic(d) for d in result.diagnostics]
-                self._send_diagnostics(uri, virtual_diags)
-                all_symbols, _ = _extract_completion_symbols(source)
-                self._doc_cache[uri] = (source, all_symbols)
-                return
-            source_overrides = self._source_overrides_from_open_documents()
-            project, source_overrides, dg = _load_validation_project(
-                file_path,
-                source,
-                source_overrides,
+                by_uri = {uri: [_to_lsp_diagnostic(d) for d in result.diagnostics]}
+        for target, diagnostics in by_uri.items():
+            self._send_diagnostics(target, diagnostics, checked_from=uri)
+        return set(by_uri)
+
+    def _check_document(
+        self, uri: str, file_path: Path, source: str
+    ) -> dict[str, list[Any]]:
+        """Diagnostics by file URI from checking a document and what it needs.
+
+        A member of a manifest project is checked with the whole project, whose
+        clean files have an empty list. Any other document is checked with the
+        modules it imports.
+        """
+        from geno.api import (
+            _PROJECT_SYNTAX_ERRORS,
+            _project_parse_diagnostics,
+            _remap_module_diagnostic_locations,
+        )
+        from geno.project_resolution import resolve_file_context
+        from geno.target_profile import resolve_manifest_targets
+
+        source_overrides = self._source_overrides_from_open_documents()
+        syntax_errors: dict[str, list[Any]] = {}
+        try:
+            project, source_overrides, graph = _load_validation_project(
+                file_path, source, source_overrides
             )
-            if dg is not None:
-                # Read manifest targets if available
-                from geno.target_profile import (
-                    TargetProfile,
-                    resolve_manifest_targets,
-                )
-                from geno.target_validation import (
-                    TargetValidationError,
-                    validate_default_run_lowering,
-                    validate_project_for_target,
-                )
+            if graph is not None and _is_member(file_path, project.files):
+                return _project_diagnostics(project, graph, uri)
+        except _PROJECT_SYNTAX_ERRORS as e:
+            # Some file of the project does not parse. This document may not
+            # import it, so check it on its own below.
+            syntax_errors = _diagnostics_by_file(_project_parse_diagnostics(e, {}), uri)
 
-                # Typecheck via the same pipeline as geno check
-                from geno.typechecker import TypeChecker
-
-                try:
-                    manifest_target_names: list[str] = resolve_manifest_targets(
-                        project.root
-                    )
-                    manifest_check_targets: list[str | None] = (
-                        list(manifest_target_names) if manifest_target_names else [None]
-                    )
-                    target_errors: list[Exception] = []
-                    for manifest_target_name in manifest_check_targets:
-                        try:
-                            manifest_target_profile = (
-                                TargetProfile.load(manifest_target_name)
-                                if manifest_target_name is not None
-                                else None
-                            )
-                            checker = TypeChecker(
-                                target_profile=manifest_target_profile
-                            )
-                            checker.check_project_graph(dg)
-                            if manifest_target_profile is not None:
-                                validate_project_for_target(dg, manifest_target_profile)
-                            else:
-                                validate_default_run_lowering(dg)
-                        except (
-                            TargetValidationError,
-                            GenoTypeError,
-                            GenoTypeErrors,
-                            TypeError,
-                        ) as exc:
-                            target_errors.append(exc)
-                    if target_errors:
-                        grouped_diags = _diagnostics_by_uri_from_exceptions(
-                            target_errors, uri
-                        )
-                        for err_uri, diagnostics in grouped_diags.items():
-                            self._send_diagnostics(err_uri, diagnostics)
-                        for rf in project.files:
-                            mod_uri = rf.path.as_uri()
-                            if mod_uri not in grouped_diags:
-                                self._send_diagnostics(mod_uri, [])
-                        all_symbols, _ = _extract_completion_symbols(source)
-                        self._doc_cache[uri] = (source, all_symbols)
-                        return
-                except (
-                    DependencyGraphError,
-                    LexerError,
-                    ParseError,
-                    ParseErrors,
-                    _ProjectGraphError,
-                    ProjectResolutionError,
-                    TargetValidationError,
-                    GenoTypeError,
-                    GenoTypeErrors,
-                    TypeError,
-                    ValueError,
-                ) as e:
-                    grouped_diags = _diagnostics_by_uri_from_exception(e, uri)
-                    for err_uri, diagnostics in grouped_diags.items():
-                        self._send_diagnostics(err_uri, diagnostics)
-                    for rf in project.files:
-                        mod_uri = rf.path.as_uri()
-                        if mod_uri not in grouped_diags:
-                            self._send_diagnostics(mod_uri, [])
-                    all_symbols, _ = _extract_completion_symbols(source)
-                    self._doc_cache[uri] = (source, all_symbols)
-                    return
-
-                # No errors — publish warnings, clear every other file
-                warnings_by_uri = _warning_diagnostics_by_uri(dg, project.files)
-                for rf in project.files:
-                    mod_uri = rf.path.as_uri()
-                    self._send_diagnostics(mod_uri, warnings_by_uri.get(mod_uri, []))
-
-                all_symbols, _ = _extract_completion_symbols(source)
-                self._doc_cache[uri] = (source, all_symbols)
-                return
-
+        try:
             context = resolve_file_context(
                 file_path,
                 source_override=source,
@@ -1742,169 +1863,57 @@ class GenoLanguageServer:
                     source_overrides,
                 ),
             )
-            if len(context.project.files) > 1 and _has_manifest_project(
-                context.project.root
-            ):
-                dg = context.dependency_graph
+        except _PROJECT_SYNTAX_ERRORS as e:
+            return {
+                **syntax_errors,
+                **_diagnostics_by_file(_project_parse_diagnostics(e, {}), uri),
+            }
+        if len(context.project.files) > 1 and _has_manifest_project(
+            context.project.root
+        ):
+            return {
+                **_project_diagnostics(context.project, context.dependency_graph, uri),
+                **syntax_errors,
+            }
 
-                # Read manifest targets if available
-                from geno.target_profile import (
-                    TargetProfile,
-                    resolve_manifest_targets,
-                )
-                from geno.target_validation import (
-                    TargetValidationError,
-                    validate_default_run_lowering,
-                    validate_project_for_target,
-                )
-
-                # Typecheck via the same pipeline as geno check
-                from geno.typechecker import TypeChecker
-
-                try:
-                    target_names: list[str] = resolve_manifest_targets(
-                        context.project.root
-                    )
-                    check_targets: list[str | None] = (
-                        list(target_names) if target_names else [None]
-                    )
-                    target_errors = []
-                    for target_name in check_targets:
-                        try:
-                            target_profile = (
-                                TargetProfile.load(target_name)
-                                if target_name is not None
-                                else None
-                            )
-                            checker = TypeChecker(target_profile=target_profile)
-                            checker.check_project_graph(dg)
-                            if target_profile is not None:
-                                validate_project_for_target(dg, target_profile)
-                            else:
-                                validate_default_run_lowering(dg)
-                        except (
-                            TargetValidationError,
-                            GenoTypeError,
-                            GenoTypeErrors,
-                            TypeError,
-                        ) as exc:
-                            target_errors.append(exc)
-                    if target_errors:
-                        grouped_diags = _diagnostics_by_uri_from_exceptions(
-                            target_errors, uri
-                        )
-                        for err_uri, diagnostics in grouped_diags.items():
-                            self._send_diagnostics(err_uri, diagnostics)
-                        for rf in context.project.files:
-                            mod_uri = rf.path.as_uri()
-                            if mod_uri not in grouped_diags:
-                                self._send_diagnostics(mod_uri, [])
-                        all_symbols, _ = _extract_completion_symbols(source)
-                        self._doc_cache[uri] = (source, all_symbols)
-                        return
-                except (
-                    DependencyGraphError,
-                    LexerError,
-                    ParseError,
-                    ParseErrors,
-                    _ProjectGraphError,
-                    ProjectResolutionError,
-                    TargetValidationError,
-                    GenoTypeError,
-                    GenoTypeErrors,
-                    TypeError,
-                    ValueError,
-                ) as e:
-                    grouped_diags = _diagnostics_by_uri_from_exception(e, uri)
-                    for err_uri, diagnostics in grouped_diags.items():
-                        self._send_diagnostics(err_uri, diagnostics)
-                    for rf in context.project.files:
-                        mod_uri = rf.path.as_uri()
-                        if mod_uri not in grouped_diags:
-                            self._send_diagnostics(mod_uri, [])
-                    all_symbols, _ = _extract_completion_symbols(source)
-                    self._doc_cache[uri] = (source, all_symbols)
-                    return
-
-                # No errors — publish warnings, clear every other file
-                warnings_by_uri = _warning_diagnostics_by_uri(dg, context.project.files)
-                for rf in context.project.files:
-                    mod_uri = rf.path.as_uri()
-                    self._send_diagnostics(mod_uri, warnings_by_uri.get(mod_uri, []))
-
-                all_symbols, _ = _extract_completion_symbols(source)
-                self._doc_cache[uri] = (source, all_symbols)
-                return
+        errors: list[Any] = []
+        warnings: list[Any] = []
+        target_names: list[str | None] = [
+            *resolve_manifest_targets(context.project.root)
+        ] or [None]
+        for target_name in target_names:
+            result = geno.check(
+                source,
+                filename=context.filename,
+                modules=context.merged_module_sources(),
+                target=target_name,
+                example_policy=context.project.example_policy,
+                _module_name=context.module_name,
+                _check_default_run=True,
+                # Warn only about this document; siblings warn when opened.
+                _lint_modules=(),
+            )
+            if result.ok:
+                # Warnings do not depend on the target; keep one copy.
+                warnings = result.diagnostics
             else:
-                from geno.target_profile import resolve_manifest_targets
-
-                lsp_diags: list[types.Diagnostic] = []
-                passing_diags: list[types.Diagnostic] = []
-                target_names = resolve_manifest_targets(context.project.root)
-                single_file_check_targets: list[str | None] = (
-                    list(target_names) if target_names else [None]
-                )
-                for target_name in single_file_check_targets:
-                    result = geno.check(
-                        source,
-                        filename=context.filename,
-                        modules=context.merged_module_sources(),
-                        target=target_name,
-                        example_policy=context.project.example_policy,
-                        _module_name=context.module_name,
-                        _check_default_run=True,
-                        # Diagnostics here land on this URI, so warn only
-                        # about this document; siblings warn when opened.
-                        _lint_modules=(),
-                    )
-                    if not result.ok:
-                        lsp_diags.extend(
-                            _to_lsp_diagnostic(d) for d in result.diagnostics
-                        )
-                    else:
-                        # Warnings do not depend on the target; keep one copy.
-                        passing_diags = [
-                            _to_lsp_diagnostic(d) for d in result.diagnostics
-                        ]
-                self._send_diagnostics(uri, lsp_diags or passing_diags)
-                all_symbols, _ = _extract_completion_symbols(source)
-                self._doc_cache[uri] = (source, all_symbols)
-                return
-        except DependencyGraphError as e:
-            diag = _error_diagnostic(str(e))
-            self._send_diagnostics(uri, [diag])
-            all_symbols, _ = _extract_completion_symbols(source)
-            self._doc_cache[uri] = (source, all_symbols)
-            return
-        except _ProjectGraphError as e:
-            diag = _error_diagnostic(str(e))
-            self._send_diagnostics(uri, [diag])
-            all_symbols, _ = _extract_completion_symbols(source)
-            self._doc_cache[uri] = (source, all_symbols)
-            return
-        except ProjectResolutionError as e:
-            diag = _error_diagnostic(str(e))
-            self._send_diagnostics(uri, [diag])
-            all_symbols, _ = _extract_completion_symbols(source)
-            self._doc_cache[uri] = (source, all_symbols)
-            return
-        except ValueError as e:
-            diag = _error_diagnostic(str(e))
-            self._send_diagnostics(uri, [diag])
-            all_symbols, _ = _extract_completion_symbols(source)
-            self._doc_cache[uri] = (source, all_symbols)
-            return
-        except Exception:
-            _logger.debug("Project-level diagnostics failed for %s", uri, exc_info=True)
-
-        # Single-file fallback — also uses geno.check() for consistency
-        result = geno.check(source, filename=uri, _check_default_run=True)
-        lsp_diags = [_to_lsp_diagnostic(d) for d in result.diagnostics]
-        self._send_diagnostics(uri, lsp_diags)
-
-        # Extract user-defined names for completion
-        all_symbols, _ = _extract_completion_symbols(source)
-        self._doc_cache[uri] = (source, all_symbols)
+                errors.extend(result.diagnostics)
+        found = _diagnostics_by_file(
+            _remap_module_diagnostic_locations(
+                errors or warnings,
+                {
+                    name: str(resolved.path)
+                    for name, resolved in context.dependency_graph.file_map.items()
+                },
+            ),
+            uri,
+        )
+        for file_uri in list(found):
+            # An open sibling is checked, and its diagnostics published, itself.
+            target_uri = self._project_uri_for_path(_uri_to_path(file_uri))
+            if target_uri != uri and target_uri in self._open_docs:
+                del found[file_uri]
+        return {**syntax_errors, **found}
 
     # _extract_names is defined at module level for testability
 
@@ -2036,6 +2045,7 @@ class GenoLanguageServer:
         self._open_doc_lsp_versions.pop(uri, None)
         self._doc_cache.pop(uri, None)
         self._project_views.pop(uri, None)
+        self._analyses.clear()  # imports of it now read the file on disk
         self._send_diagnostics(uri, [])
         self._refresh_open_documents(previous_project_paths=previous_project_paths)
 
@@ -2062,6 +2072,7 @@ class GenoLanguageServer:
         self._project_views.clear()
         self._project_view_cache.clear()
         self._symbol_table_cache.clear()
+        self._analyses.clear()
         self._refresh_open_documents(reuse_refreshed_views=True)
         current_paths = {
             path for view in self._project_views.values() for path in view.project_paths
@@ -2108,7 +2119,11 @@ class GenoLanguageServer:
         cached = self._analyses.get(uri)
         if cached is not None and cached[0] == source:
             return cast("Analysis | None", cached[1])
-        analysis = analyze(source, _uri_to_path_or_none(uri))
+        analysis = analyze(
+            source,
+            _uri_to_path_or_none(uri),
+            self._source_overrides_from_open_documents(),
+        )
         self._analyses[uri] = (source, analysis)
         if analysis is not None:
             self._parsed_analyses[uri] = analysis
@@ -2146,7 +2161,7 @@ class GenoLanguageServer:
                 else "variable"
             )
             if binding is not None and binding.kind == "local":
-                lines = source.splitlines()
+                lines = _source_lines(source)
                 declared = lines[binding.line - 1].strip()
                 declaration = f"\n\n```\n{declared}\n```"
         return types.Hover(
@@ -2164,7 +2179,7 @@ class GenoLanguageServer:
         project_modules = self._project_view_for_uri(uri).project_modules
 
         # Get the word under cursor
-        lines = doc.source.splitlines()
+        lines = _source_lines(doc.source)
         if not _has_lsp_line(lines, line):
             return None
         if _position_is_in_comment_or_string(doc.source, line, char):
@@ -2244,7 +2259,7 @@ class GenoLanguageServer:
             )
         if fact is None or fact.kind != "method" or fact.target is None:
             return None
-        lines = source.splitlines()
+        lines = _source_lines(source)
         start, stop = 0, len(lines)
         receiver = fact.receiver
         receiver_name = getattr(receiver, "name", None)
@@ -2289,10 +2304,8 @@ class GenoLanguageServer:
         line = params.position.line
         char = params.position.character
 
-        lines = doc.source.splitlines()
+        lines = _source_lines(doc.source)
         if not _has_lsp_line(lines, line):
-            return None
-        if _position_is_in_comment_or_string(doc.source, line, char):
             return None
         word = _word_at(lines[line], char)
         if not word:
@@ -2302,9 +2315,9 @@ class GenoLanguageServer:
         if method_location is not None:
             return method_location
 
-        result = self._semantic_locations(uri, doc.source, line, char, word=word)
-        if result:
-            defn, _locs = result
+        defn = self._symbol_at(uri, doc.source, line, char, word)
+        if defn is not None:
+            defn = defn.origin
             def_path = self._resolved_path_for_symbol_filename(
                 uri, defn.location.filename
             )
@@ -2326,12 +2339,14 @@ class GenoLanguageServer:
                 return types.Location(
                     uri=def_uri,
                     range=_symbol_range_from_lines(
-                        lines if def_uri == uri else def_source.splitlines(),
+                        lines if def_uri == uri else _source_lines(def_source),
                         defn.name,
-                        defn.location.line,
-                        defn.location.column,
+                        defn.written_at.line,
+                        defn.written_at.column,
                     ),
                 )
+        if _position_is_in_comment_or_string(doc.source, line, char):
+            return None
 
         # Search current document first
         for i, src_line in enumerate(lines):
@@ -2355,7 +2370,7 @@ class GenoLanguageServer:
                 mod_source = self._read_project_source(mod_path)
                 if mod_source is None:
                     continue
-                mod_lines = mod_source.splitlines()
+                mod_lines = _source_lines(mod_source)
                 for i, src_line in enumerate(mod_lines):
                     m = re.match(
                         rf"(?:export\s+)?(?:func|type)\s+{re.escape(word)}\b", src_line
@@ -2385,7 +2400,7 @@ class GenoLanguageServer:
         line = params.position.line
         char = params.position.character
 
-        lines = doc.source.splitlines()
+        lines = _source_lines(doc.source)
         if not _has_lsp_line(lines, line):
             return []
         if _position_is_in_comment_or_string(doc.source, line, char):
@@ -2394,18 +2409,20 @@ class GenoLanguageServer:
         if not word:
             return []
 
-        filename = str(_uri_to_path(uri))
+        filename = str(_uri_to_path_or_none(uri))
         result = self._semantic_locations(uri, doc.source, line, char, word=word)
-        if result:
-            _defn, locs = result
+        # The uses of a field or method are known only once types are checked,
+        # which takes too long for a request made at every cursor move.
+        if result and result[0].kind not in {"field", "method"}:
+            _defn, occurrences = result
             semantic_highlights: list[types.DocumentHighlight] = []
             seen: set[tuple[str, int, int, int, int]] = set()
-            for loc in locs:
+            for name, loc in occurrences:
                 if loc.filename != filename:
                     continue
                 highlight_range = _symbol_range_from_lines(
                     lines,
-                    word,
+                    name,
                     loc.line,
                     loc.column,
                 )
@@ -2421,28 +2438,14 @@ class GenoLanguageServer:
                 )
             return semantic_highlights
 
-        highlights: list[types.DocumentHighlight] = []
-        pattern = re.compile(rf"\b{re.escape(word)}\b")
-        for line_no, line_text in enumerate(lines):
-            for match in pattern.finditer(line_text):
-                if _is_in_comment_or_string(line_text, match.start()):
-                    continue
-                highlights.append(
-                    types.DocumentHighlight(
-                        range=types.Range(
-                            start=types.Position(
-                                line=line_no,
-                                character=match.start(),
-                            ),
-                            end=types.Position(
-                                line=line_no,
-                                character=match.end(),
-                            ),
-                        ),
-                        kind=types.DocumentHighlightKind.Text,
-                    )
-                )
-        return highlights
+        locations: list[types.Location] = []
+        _collect_references(doc.source, word, uri, locations)
+        return [
+            types.DocumentHighlight(
+                range=location.range, kind=types.DocumentHighlightKind.Text
+            )
+            for location in locations
+        ]
 
     def document_symbol(
         self,
@@ -2455,7 +2458,7 @@ class GenoLanguageServer:
             return []
 
         filename = str(_uri_to_path(uri))
-        lines = doc.source.splitlines()
+        lines = _source_lines(doc.source)
         symbols: list[types.DocumentSymbol] = []
         for defn in _top_level_symbol_defs(table, filename):
             symbol_range = _symbol_range_from_lines(
@@ -2508,7 +2511,7 @@ class GenoLanguageServer:
                     continue
 
                 if lines is None:
-                    lines = source.splitlines()
+                    lines = _source_lines(source)
                 symbol_range = _symbol_range_from_lines(
                     lines,
                     defn.name,
@@ -2533,7 +2536,7 @@ class GenoLanguageServer:
         self, uri: str, source: str, line: int, char: int
     ) -> list[types.CompletionItem]:
         """Return completions for dot-access (record fields or module members)."""
-        lines = source.splitlines()
+        lines = _source_lines(source)
         if not _has_lsp_line(lines, line):
             return []
         line_text = lines[line]
@@ -2587,7 +2590,11 @@ class GenoLanguageServer:
                     *lines[line + 1 :],
                 ]
             )
-            analysis = analyze(repaired, _uri_to_path_or_none(uri))
+            analysis = analyze(
+                repaired,
+                _uri_to_path_or_none(uri),
+                self._source_overrides_from_open_documents(),
+            )
         if analysis is None:
             analysis = self._parsed_analyses.get(uri)
         receiver = analysis.type_of(target_name, line) if analysis else None
@@ -2628,7 +2635,7 @@ class GenoLanguageServer:
         Scopes the search to the enclosing function to avoid returning a type
         from a different function that happens to use the same variable name.
         """
-        src_lines = source.splitlines()
+        src_lines = _source_lines(source)
 
         # Find the enclosing function header by scanning backwards from cursor
         func_start = -1
@@ -2726,7 +2733,7 @@ class GenoLanguageServer:
         self, uri: str, source: str, line: int, char: int
     ) -> list[types.CompletionItem]:
         """Return completions for match arms (unmatched variant patterns)."""
-        lines = source.splitlines()
+        lines = _source_lines(source)
         if not _has_lsp_line(lines, line):
             return []
 
@@ -2813,7 +2820,7 @@ class GenoLanguageServer:
         source = self._open_docs.get(uri, "")
         line = params.position.line
         char = params.position.character
-        lines = source.splitlines()
+        lines = _source_lines(source)
         line_text = lines[line] if _has_lsp_line(lines, line) else ""
 
         # --- Context-aware completions ---
@@ -2935,39 +2942,24 @@ class GenoLanguageServer:
         uri = params.text_document.uri
         doc = self.server.workspace.get_text_document(uri)
         project_modules = self._project_view_for_uri(uri).project_modules
-        line = params.position.line
-        char = params.position.character
-
-        lines = doc.source.splitlines()
-        if not _has_lsp_line(lines, line):
+        call = _find_call(doc.source, params.position.line, params.position.character)
+        if call is None:
             return None
 
-        text = lines[line][:char]
-
-        # Walk backwards to find the function name and active parameter
-        func_name, active_param, func_name_col = _find_call_context(text)
-        if func_name is None:
-            return None
-
-        method_help = self._method_signature_help(
-            uri, doc.source, line, text, func_name, func_name_col, active_param
-        )
+        method_help = self._method_signature_help(uri, doc.source, call)
         if method_help is not None:
             return method_help
 
-        semantic_resolved = False
-        sig = None
-        if func_name_col is not None:
-            semantic_resolved, sig = self._semantic_function_signature(
-                uri,
-                doc.source,
-                line,
-                func_name,
-                func_name_col,
-            )
+        semantic_resolved, sig = self._semantic_function_signature(
+            uri,
+            doc.source,
+            call.line,
+            call.name,
+            call.column,
+        )
         if sig is None and not semantic_resolved:
             sig = _get_func_signature(
-                func_name,
+                call.name,
                 doc.source,
                 project_modules,
                 project_source_reader=self._read_project_source,
@@ -2984,31 +2976,26 @@ class GenoLanguageServer:
                 )
             ],
             active_signature=0,
-            active_parameter=min(active_param, max(len(param_infos) - 1, 0)),
+            active_parameter=min(call.argument, max(len(param_infos) - 1, 0)),
         )
 
     def _method_signature_help(
         self,
         uri: str,
         source: str,
-        line: int,
-        text: str,
-        method: str,
-        method_col: int | None,
-        active_param: int,
+        call: _CallContext,
     ) -> types.SignatureHelp | None:
         """Signature help inside ``receiver.method(...)``, receiver left out."""
-        if not method_col or text[method_col - 1] != ".":
-            return None
-        receiver_match = re.search(
-            r"([A-Za-z_][A-Za-z0-9_]*)\s*$", text[: method_col - 1]
-        )
+        before_method = _source_lines(source)[call.line][: call.column]
+        receiver_match = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*\.$", before_method)
         if receiver_match is None:
             return None
         analysis = self._recent_analysis(uri, source)
-        receiver = analysis.type_of(receiver_match.group(1), line) if analysis else None
+        receiver = (
+            analysis.type_of(receiver_match.group(1), call.line) if analysis else None
+        )
         signature = (
-            analysis.method_call_signature(receiver, method)
+            analysis.method_call_signature(receiver, call.name)
             if analysis is not None and receiver is not None
             else None
         )
@@ -3023,7 +3010,7 @@ class GenoLanguageServer:
                 )
             ],
             active_signature=0,
-            active_parameter=min(active_param, max(len(params) - 1, 0)),
+            active_parameter=min(call.argument, max(len(params) - 1, 0)),
         )
 
     def _symbol_table_cache_key(
@@ -3061,25 +3048,88 @@ class GenoLanguageServer:
             _logger.debug("Symbol table resolution failed", exc_info=True)
             return None
 
+    def _project_symbols(self, uri: str, source: str) -> ProjectSymbols | None:
+        """The document's project with its fields and methods resolved, cached.
+
+        None when the document does not parse.
+        """
+        path = _uri_to_path_or_none(uri)
+        if path is None:
+            return None
+        cache_key = (*self._symbol_table_cache_key(uri), "checked")
+        cached: ProjectSymbols | None = self._symbol_table_cache.get(cache_key)
+        if cached is None:
+            try:
+                cached = _load_project_symbols(
+                    path, source, self._source_overrides_from_open_documents()
+                )
+            except Exception:
+                _logger.debug("Project symbol resolution failed", exc_info=True)
+                return None
+            self._symbol_table_cache[cache_key] = cached
+        return cached
+
     def _semantic_locations(
-        self, uri: str, source: str, line: int, char: int, word: str | None = None
-    ) -> tuple | None:
-        """Find the symbol at cursor and all its locations via the symbol table."""
+        self, uri: str, source: str, line: int, char: int, word: str
+    ) -> tuple[SymbolDef, list[tuple[str, SourceLocation]]] | None:
+        """The symbol at the cursor, and each name used for it and where.
+
+        Without checking types, so the uses of fields and methods are missing.
+        """
         table = self._build_symbol_table(uri, source)
         if not table:
             return None
-
-        file_path = _uri_to_path(uri)
-        filename = str(file_path)
-
-        # LSP lines are 0-based, Geno locations are 1-based
-        if _position_is_in_comment_or_string(source, line, char):
-            return None
-        defn = table.symbol_at(filename, line + 1, char + 1, name=word)
+        defn = _symbol_named_at(
+            table, str(_uri_to_path(uri)), _source_lines(source)[line], line, char, word
+        )
         if not defn:
             return None
 
-        return defn, table.all_locations(defn)
+        return defn.origin, table.occurrences(defn)
+
+    def _symbol_at(
+        self, uri: str, source: str, line: int, char: int, word: str
+    ) -> SymbolDef | None:
+        """The symbol at the cursor, checking types only to resolve a member."""
+        path = _uri_to_path_or_none(uri)
+        if path is None:
+            return None
+        table = self._build_symbol_table(uri, source)
+        if table is not None:
+            text = _source_lines(source)[line]
+            member = False
+            # A project opened through a symbolic link is read by its real path.
+            for filename in dict.fromkeys((str(path), str(path.resolve()))):
+                defn = _symbol_named_at(table, filename, text, line, char, word)
+                if defn is not None:
+                    return defn
+                at = SourceLocation(line + 1, _word_start(text, char) + 1, filename)
+                member = member or at in table.unresolved_members
+            if not member:
+                return None
+        checked = self._checked_occurrences(uri, source, line, char, word)
+        return checked[0] if checked is not None else None
+
+    def _checked_occurrences(
+        self, uri: str, source: str, line: int, char: int, word: str
+    ) -> tuple[SymbolDef, list[tuple[str, SourceLocation]]] | None:
+        """The symbol at the cursor, and each name used for it and where.
+
+        Unlike :meth:`_semantic_locations`, this knows fields and methods.
+        """
+        path = _uri_to_path_or_none(uri)
+        if path is None:
+            return None
+        project = self._project_symbols(uri, source)
+        filename = project.filename_of(path) if project is not None else None
+        # What can be read of a document with a syntax error still helps.
+        table = project.table if project else self._build_symbol_table(uri, source)
+        if table is None:
+            return None
+        defn = _symbol_named_at(
+            table, filename or str(path), _source_lines(source)[line], line, char, word
+        )
+        return (defn, table.occurrences(defn)) if defn is not None else None
 
     def _semantic_location_target(
         self,
@@ -3107,7 +3157,7 @@ class GenoLanguageServer:
             lines = current_lines
         else:
             source = self._read_project_source(str(resolved_path))
-            lines = source.splitlines() if source is not None else None
+            lines = _source_lines(source) if source is not None else None
 
         if lines is not None:
             location_range = _symbol_range_from_lines(
@@ -3129,126 +3179,84 @@ class GenoLanguageServer:
             )
         return loc_uri, location_range
 
-    def _rename_project_is_complete(self, uri: str, source: str) -> bool:
-        """Refuse project edits when unresolved files could hide references.
-
-        Semantic lookup deliberately falls back to a single document while a
-        project has parse errors. That view remains useful for local symbols,
-        but cannot establish all references to a potentially exported symbol.
-        """
-        from geno.dependency_graph import DependencyGraphError
-        from geno.lexer import LexerError
-        from geno.package_manager import PackageLockSetupError
-        from geno.parser_base import ParseError, ParseErrors
-        from geno.project_graph import ProjectGraphError
-
-        file_path = _uri_to_path_or_none(uri)
-        if file_path is None:
-            return True
-        try:
-            _load_validation_project(
-                file_path, source, self._source_overrides_from_open_documents()
-            )
-        except (
-            LexerError,
-            ParseError,
-            ParseErrors,
-            ProjectGraphError,
-            DependencyGraphError,
-            PackageLockSetupError,
-            OSError,
-            ValueError,  # Manifest validation/TOML and Unicode decoding failures.
-        ):
-            _logger.debug("Project rename index is incomplete", exc_info=True)
-            return False
-        return True
-
     def rename(self, params: types.RenameParams) -> types.WorkspaceEdit | None:
+        """Rename the symbol at the cursor wherever the project names it.
+
+        Without a name at the cursor there is nothing to rename. A rename that
+        would change what the program means is an error that says why.
+        """
+        from geno.lexer import LexerError
+        from geno.lsp_rename import RenameRefused, plan_rename
+        from geno.parser_base import ParseError, ParseErrors
+
         uri = params.text_document.uri
-        doc = self.server.workspace.get_text_document(uri)
-        project_modules = self._project_view_for_uri(uri).project_modules
+        source = self.server.workspace.get_text_document(uri).source
         line = params.position.line
         char = params.position.character
-        new_name = params.new_name
 
-        lines = doc.source.splitlines()
+        lines = _source_lines(source)
         if not _has_lsp_line(lines, line):
-            return None
-        if _position_is_in_comment_or_string(doc.source, line, char):
             return None
         old_name = _word_at(lines[line], char)
         if not old_name:
             return None
 
-        if old_name in _KEYWORDS:
-            return None
-        # Validate new name is a valid identifier that is not a keyword
-        if not new_name or not re.match(r"^[a-zA-Z_]\w*$", new_name):
-            return None
-        if new_name in _KEYWORDS:
-            return None
-        builtin_names = _get_builtin_names()
+        # A buffer that is not a file yet is a program of its own.
+        path = (_uri_to_path_or_none(uri) or Path("Untitled.geno")).resolve()
+        opened = {path: source, **self._source_overrides_from_open_documents()}
 
-        # Try semantic rename first. A program's own binding may share a
-        # builtin's name (proposal 0011), so the symbol decides, not the name:
-        # a local may take a builtin's name, which it shadows only in its scope.
-        result = self._semantic_locations(uri, doc.source, line, char, word=old_name)
-        if result:
-            defn, locs = result
-            if new_name in builtin_names and defn.kind not in {"variable", "parameter"}:
+        def read(file: Path) -> str:
+            return opened[file] if file in opened else _read_package_source(file)
+
+        def load(focus: Path, edited: Mapping[Path, str]) -> ProjectSymbols:
+            text = edited[focus] if focus in edited else read(focus)
+            return _load_project_symbols(focus, text, {**opened, **edited})
+
+        def refuse(reason: str) -> JsonRpcException:
+            return JsonRpcException(
+                reason, code=types.LSPErrorCodes.RequestFailed.value
+            )
+
+        skipped = _position_is_in_comment_or_string(source, line, char)
+        try:
+            project = load(path, {})
+        except (LexerError, ParseError, ParseErrors) as error:
+            if skipped or old_name in _KEYWORDS:
                 return None
-            if defn.kind not in {"variable", "parameter"} and not (
-                self._rename_project_is_complete(uri, doc.source)
-            ):
-                return None
-            changes: dict[str, list[types.TextEdit]] = {}
-            # The LSP forbids overlapping edits in one rename.
-            seen: set[tuple[str, int, int, int, int]] = set()
-            for loc in locs:
-                target = self._semantic_location_target(uri, lines, defn.name, loc)
-                if target is None:
-                    continue
-                loc_uri, location_range = target
-                key = _range_key(loc_uri, location_range)
-                if key in seen:
-                    continue
-                seen.add(key)
-                edit = types.TextEdit(
-                    range=location_range,
-                    new_text=new_name,
+            raise refuse(
+                f"Cannot rename '{old_name}' while the file has a syntax error: {error}"
+            ) from error
+        at = SourceLocation(
+            line + 1,
+            _word_start(lines[line], char) + 1,
+            project.filename_of(path) or str(path),
+        )
+        if not project.table.has_name_at(at) and (skipped or old_name in _KEYWORDS):
+            return None
+        try:
+            edits = plan_rename(
+                project, load, read, at, old_name, params.new_name, _get_builtin_names()
+            )
+        except RenameRefused as refusal:
+            raise refuse(str(refusal)) from refusal
+        changes = {
+            (uri if edited_path == path else self._project_uri_for_path(edited_path)): [
+                types.TextEdit(
+                    range=types.Range(
+                        start=types.Position(
+                            line=edit.line - 1, character=edit.column - 1
+                        ),
+                        end=types.Position(
+                            line=edit.line - 1, character=edit.end_column - 1
+                        ),
+                    ),
+                    new_text=edit.text,
                 )
-                changes.setdefault(loc_uri, []).append(edit)
-            return types.WorkspaceEdit(changes=changes) if changes else None
-
-        # Fallback to text-based rename, which cannot tell a builtin's uses apart
-        if old_name in builtin_names or new_name in builtin_names:
-            return None
-        if not self._rename_project_is_complete(uri, doc.source):
-            return None
-        changes = {}
-        edits = _find_word_occurrences(doc.source, old_name, new_name)
-        if edits:
-            changes[uri] = edits
-
-        for _mod_name, (mod_path, _all, _exported) in project_modules.items():
-            try:
-                mod_file = Path(mod_path)
-                mod_source = self._read_project_source(mod_path)
-                if mod_source is None:
-                    continue
-                mod_uri = self._project_uri_for_path(mod_file)
-                if mod_uri == uri:
-                    continue
-                mod_edits = _find_word_occurrences(mod_source, old_name, new_name)
-                if mod_edits:
-                    changes[mod_uri] = mod_edits
-            except Exception:
-                _logger.debug("Rename in module failed", exc_info=True)
-                continue
-
-        if not changes:
-            return None
-        return types.WorkspaceEdit(changes=changes)
+                for edit in file_edits
+            ]
+            for edited_path, file_edits in edits.items()
+        }
+        return types.WorkspaceEdit(changes=changes) if changes else None
 
     def references(
         self,
@@ -3260,23 +3268,21 @@ class GenoLanguageServer:
         line = params.position.line
         char = params.position.character
 
-        lines = doc.source.splitlines()
+        lines = _source_lines(doc.source)
         if not _has_lsp_line(lines, line):
-            return None
-        if _position_is_in_comment_or_string(doc.source, line, char):
             return None
         word = _word_at(lines[line], char)
         if not word:
             return None
 
         # Try semantic references first
-        result = self._semantic_locations(uri, doc.source, line, char, word=word)
+        result = self._checked_occurrences(uri, doc.source, line, char, word)
         if result:
-            _defn, locs = result
+            _defn, occurrences = result
             semantic_results: list[types.Location] = []
             seen: set[tuple[str, int, int, int, int]] = set()
-            for loc in locs:
-                target = self._semantic_location_target(uri, lines, _defn.name, loc)
+            for name, loc in occurrences:
+                target = self._semantic_location_target(uri, lines, name, loc)
                 if target is None:
                     continue
                 loc_uri, location_range = target
@@ -3291,6 +3297,8 @@ class GenoLanguageServer:
                     )
                 )
             return semantic_results
+        if _position_is_in_comment_or_string(doc.source, line, char):
+            return None
 
         # Fallback to text-based references
         results: list[types.Location] = []
@@ -3328,18 +3336,18 @@ class GenoLanguageServer:
             actions.extend(_fix_code_actions(uri, diag))
 
             # Code action: add missing 'end' block
-            end_match = re.search(r"[Ee]xpected '(end \w+(?:\s+\w+)?)'", msg)
-            inferred_end = (
-                _infer_missing_end_text(source) if "Expected 'end'" in msg else None
+            closing = (
+                _infer_missing_end_text(source)
+                if "Expected 'end'" in msg
+                and _is_end_of_source(source, diag.range.start)
+                else None
             )
-            if end_match or inferred_end:
-                if end_match is not None:
-                    end_text = end_match.group(1)
-                else:
-                    assert inferred_end is not None
-                    end_text = inferred_end[0]
-                indent = inferred_end[1] if inferred_end else ""
-                insert_line = len(source.splitlines())
+            if closing is not None:
+                end_text, indent = closing
+                last_line = source.rstrip().split("\n")
+                insert_at = types.Position(
+                    line=len(last_line) - 1, character=len(last_line[-1])
+                )
                 actions.append(
                     types.CodeAction(
                         title=f"Add missing '{end_text}'",
@@ -3350,16 +3358,9 @@ class GenoLanguageServer:
                                 uri: [
                                     types.TextEdit(
                                         range=types.Range(
-                                            start=types.Position(
-                                                line=insert_line,
-                                                character=0,
-                                            ),
-                                            end=types.Position(
-                                                line=insert_line,
-                                                character=0,
-                                            ),
+                                            start=insert_at, end=insert_at
                                         ),
-                                        new_text=f"{indent}{end_text}\n",
+                                        new_text=f"\n{indent}{end_text}",
                                     )
                                 ]
                             }
@@ -3422,6 +3423,23 @@ def create_server(*, diag_debounce_sec: float = _DIAG_DEBOUNCE_SEC) -> LanguageS
 # ---------------------------------------------------------------------------
 
 
+def _word_start(line: str, char: int) -> int:
+    """Where the word that :func:`_word_at` finds at *char* starts."""
+    start = min(char, max(len(line) - 1, 0))
+    while start > 0 and (line[start - 1].isalnum() or line[start - 1] == "_"):
+        start -= 1
+    return start
+
+
+def _symbol_named_at(
+    table: SymbolTable, filename: str, text: str, line: int, char: int, word: str
+) -> SymbolDef | None:
+    """The symbol *word*, the word at *char* of a line's *text*, refers to."""
+    defn = table.symbol_at(filename, line + 1, _word_start(text, char) + 1)
+    # The start of a declaration stands for the name declared, `let` for `x`.
+    return defn if defn is not None and defn.name == word else None
+
+
 def _word_at(line: str, char: int) -> str | None:
     """Extract the word at the given character position in a line."""
     if char < 0:
@@ -3457,42 +3475,6 @@ def _get_type_info(name: str) -> str | None:
         func_type, _params = _cached_builtin_types[name]
         return f"```\n{name}: {func_type}\n```\n(builtin)"
     return None
-
-
-def _find_call_context(text: str) -> tuple:
-    """Find the function being called and active parameter index.
-
-    Walks backwards through *text* (the line up to the cursor) counting
-    parentheses and commas to determine the call site.
-
-    Returns (func_name, active_param_index, name_start_column) or
-    (None, 0, None).
-    """
-    depth = 0
-    commas = 0
-    i = len(text) - 1
-    while i >= 0:
-        ch = text[i]
-        if ch == ")":
-            depth += 1
-        elif ch == "(":
-            if depth == 0:
-                # Found the opening paren — extract function name
-                j = i - 1
-                while j >= 0 and text[j] == " ":
-                    j -= 1
-                end = j + 1
-                while j >= 0 and (text[j].isalnum() or text[j] == "_"):
-                    j -= 1
-                name = text[j + 1 : end]
-                if name:
-                    return name, commas, j + 1
-                return None, 0, None
-            depth -= 1
-        elif ch == "," and depth == 0:
-            commas += 1
-        i -= 1
-    return None, 0, None
 
 
 def _get_func_signature(
@@ -3552,43 +3534,18 @@ def _get_func_signature(
     return None
 
 
-def _extract_user_func_sig(name: str, source: str) -> tuple | None:
-    """Extract function signature from Geno source via regex."""
-    # Match: [export] [@annotation(...)] [async] func name[TypeParams](params)
-    #        -> RetType [with effects]
-    pattern = (
-        rf"^\s*(?:export\s+)?(?:@\w+\([^)]*\)\s+)?(?:async\s+)?func\s+{re.escape(name)}"
-        r"(\[[^\]]*\])?"
-        r"\s*\(([^)]*)\)"
-        r"\s*(?:->\s*(\S+))?"
-        r"[ \t]*(?:with[ \t]+([A-Za-z_]\w*(?:[ \t]*,[ \t]*[A-Za-z_]\w*)*))?"
-    )
-    m = re.search(pattern, source, re.MULTILINE)
-    if not m:
+def _extract_user_func_sig(
+    name: str, source: str, line: int | None = None
+) -> tuple | None:
+    """Label and parameters of a function written in ``source``.
+
+    ``line`` is the 1-based line of its header, if known.
+    """
+    signature = _function_signature(name, source, line)
+    if signature is None:
         return None
-
-    type_params = m.group(1) or ""
-    params_str = m.group(2).strip()
-    ret_type = m.group(3) or "Unit"
-    effects_str = m.group(4)
-
-    suffix = f" -> {ret_type}"
-    if effects_str:
-        effects = ", ".join(e.strip() for e in effects_str.split(",") if e.strip())
-        suffix += f" with {effects}"
-
-    if not params_str:
-        label = f"{name}{type_params}(){suffix}"
-        return label, []
-
-    param_infos = []
-    for param in params_str.split(","):
-        param = param.strip()
-        if param:
-            param_infos.append(_parameter_information(param))
-
-    label = f"{name}{type_params}({params_str}){suffix}"
-    return label, param_infos
+    label, params = signature
+    return label, [_parameter_information(param) for param in params]
 
 
 # ---------------------------------------------------------------------------
@@ -3606,7 +3563,7 @@ def _position_is_in_comment_or_string(source: str, line: int, char: int) -> bool
     """Check if a document position falls inside a comment or string."""
     in_block_comment = False
     in_triple_string = False
-    lines = source.splitlines()
+    lines = _source_lines(source)
     for line_no, line_text in enumerate(lines):
         start = char if line_no == line else len(line_text)
         inside, (in_block_comment, in_triple_string) = _scan_line_context(
@@ -3744,7 +3701,7 @@ def _collect_references(source: str, name: str, uri: str, results: list) -> None
     pattern = re.compile(rf"\b{re.escape(name)}\b")
     in_block_comment = False
     in_triple_string = False
-    for line_no, line_text in enumerate(source.splitlines()):
+    for line_no, line_text in enumerate(_source_lines(source)):
         for m in pattern.finditer(line_text):
             in_ignored, _state = _scan_line_context(
                 line_text,
@@ -3769,43 +3726,6 @@ def _collect_references(source: str, name: str, uri: str, results: list) -> None
             in_block_comment=in_block_comment,
             in_triple_string=in_triple_string,
         )
-
-
-def _find_word_occurrences(source: str, old_name: str, new_name: str) -> list:
-    """Find all whole-word occurrences of old_name in source and return TextEdits.
-
-    Skips matches inside comments and string literals.
-    """
-    edits = []
-    pattern = re.compile(rf"\b{re.escape(old_name)}\b")
-    in_block_comment = False
-    in_triple_string = False
-    for line_no, line_text in enumerate(source.splitlines()):
-        for m in pattern.finditer(line_text):
-            in_ignored, _state = _scan_line_context(
-                line_text,
-                m.start(),
-                in_block_comment=in_block_comment,
-                in_triple_string=in_triple_string,
-            )
-            if in_ignored:
-                continue
-            edits.append(
-                types.TextEdit(
-                    range=types.Range(
-                        start=types.Position(line=line_no, character=m.start()),
-                        end=types.Position(line=line_no, character=m.end()),
-                    ),
-                    new_text=new_name,
-                )
-            )
-        _inside, (in_block_comment, in_triple_string) = _scan_line_context(
-            line_text,
-            len(line_text),
-            in_block_comment=in_block_comment,
-            in_triple_string=in_triple_string,
-        )
-    return edits
 
 
 _LSP_LOG_HANDLER_NAME = "geno-lsp-stderr"
