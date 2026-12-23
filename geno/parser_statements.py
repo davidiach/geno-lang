@@ -259,16 +259,19 @@ class StatementParserMixin(ParserBase):
         ):
             return self._parse_pattern_destructure(location, mutable=False)
         self._reject_let_mut(let_token)
-        name = self._expect(TokenType.IDENTIFIER).value
+        name_token = self._expect(TokenType.IDENTIFIER)
+        name = name_token.value
         type_annotation = None
         if self._match(TokenType.COLON):
             type_annotation = self._parse_type()
         self._reject_missing_initializer("let", name, location)
         self._expect(TokenType.ASSIGN)
         value = self._parse_expression()
-        return LetStatement(
+        statement = LetStatement(
             location=location, name=name, type_annotation=type_annotation, value=value
         )
+        statement._name_location = name_token.location
+        return statement
 
     def _parse_var_statement(self) -> Statement:
         """Parse: var x: Type = value, var (x, y) = value, or var Record(a, b) = value"""
@@ -281,16 +284,19 @@ class StatementParserMixin(ParserBase):
             and self._peek(1).type is TokenType.LPAREN
         ):
             return self._parse_pattern_destructure(location, mutable=True)
-        name = self._expect(TokenType.IDENTIFIER).value
+        name_token = self._expect(TokenType.IDENTIFIER)
+        name = name_token.value
         type_annotation = None
         if self._match(TokenType.COLON):
             type_annotation = self._parse_type()
         self._reject_missing_initializer("var", name, location)
         self._expect(TokenType.ASSIGN)
         value = self._parse_expression()
-        return VarStatement(
+        statement = VarStatement(
             location=location, name=name, type_annotation=type_annotation, value=value
         )
+        statement._name_location = name_token.location
+        return statement
 
     def _parse_pattern_destructure(
         self, location: SourceLocation, mutable: bool
@@ -321,24 +327,24 @@ class StatementParserMixin(ParserBase):
     ) -> TupleDestructureStatement:
         """Parse: (x, y, ...): (Type, Type, ...) = value"""
         self._expect(TokenType.LPAREN)
-        names = [self._expect(TokenType.IDENTIFIER, "Expected variable name").value]
+        names = [self._expect(TokenType.IDENTIFIER, "Expected variable name")]
         while self._match(TokenType.COMMA):
-            names.append(
-                self._expect(TokenType.IDENTIFIER, "Expected variable name").value
-            )
+            names.append(self._expect(TokenType.IDENTIFIER, "Expected variable name"))
         self._expect(TokenType.RPAREN)
         type_annotation: TypeAnnotation = InferredType(location=location)
         if self._match(TokenType.COLON):
             type_annotation = self._parse_type()
         self._expect(TokenType.ASSIGN)
         value = self._parse_expression()
-        return TupleDestructureStatement(
+        statement = TupleDestructureStatement(
             location=location,
-            names=names,
+            names=[name.value for name in names],
             type_annotation=type_annotation,
             value=value,
             mutable=mutable,
         )
+        statement._name_locations = tuple(name.location for name in names)
+        return statement
 
     def _parse_assign_statement(self) -> AssignStatement:
         """Parse: x = value"""
@@ -368,12 +374,14 @@ class StatementParserMixin(ParserBase):
                     location=location, target=expr.target, index=expr.index, value=value
                 )
             elif isinstance(expr, FieldAccess):
-                return FieldAssignStatement(
+                assignment = FieldAssignStatement(
                     location=location,
                     target=expr.target,
                     field_name=expr.field_name,
                     value=value,
                 )
+                assignment._name_location = expr.name_location
+                return assignment
             else:
                 # At the `=`: the parser is past the value, often on the
                 # next statement.
@@ -429,12 +437,14 @@ class StatementParserMixin(ParserBase):
             return IndexAssignStatement(
                 location=location, target=target.target, index=target.index, value=value
             )
-        return FieldAssignStatement(
+        assignment = FieldAssignStatement(
             location=location,
             target=target.target,
             field_name=target.field_name,
             value=value,
         )
+        assignment._name_location = target.name_location
+        return assignment
 
     def _parse_if_statement(
         self, consume_end: bool = True
@@ -552,6 +562,7 @@ class StatementParserMixin(ParserBase):
         location = self._current().location
         self._expect(TokenType.FOR)
         self._reject_c_style_for()
+        variable_location = self._current().location
         variable, var_type, pattern = self._parse_loop_binding()
         self._expect(TokenType.IN)
         self._reject_range_operator()
@@ -566,7 +577,7 @@ class StatementParserMixin(ParserBase):
         if self._check(TokenType.STRING):
             label = self._advance().value
 
-        return ForStatement(
+        loop = ForStatement(
             location=location,
             variable=variable,
             var_type=var_type,
@@ -574,6 +585,9 @@ class StatementParserMixin(ParserBase):
             body=body,
             label=label,
         )
+        if pattern is None:
+            loop._name_location = variable_location
+        return loop
 
     def _parse_match_statement(self) -> MatchStatement:
         """Parse: match expr with | pattern -> body ... end match [label]"""

@@ -1442,6 +1442,10 @@ class TypeChecker(ExhaustivenessMixin):
         self.binding_types: list[tuple[SourceLocation, str, Type]] | None = None
         # With ``binding_types``: each local's use and the binding it resolves to.
         self.binding_uses: list[tuple[SourceLocation, SourceLocation]] = []
+        # With ``binding_types``: each field or method name written after a
+        # `.` or in an update, and what it resolves to, as (location, the
+        # field's type as ``Module.Type``, field) or (location, "", function).
+        self.member_uses: list[tuple[SourceLocation, str, str]] = []
         # Set once every function's inferred effects have settled. They do
         # not when an error stops checking before stabilization, so a tool
         # (the language server's hover) must not report effects inferred
@@ -5547,6 +5551,15 @@ class TypeChecker(ExhaustivenessMixin):
             if binding is not None:
                 self.binding_uses.append((use, binding))
 
+    def _record_field_use(
+        self, name: str, location: SourceLocation | None, owner: UserType
+    ) -> None:
+        """Note the type whose field *name* means, for ``member_uses``."""
+        if self.binding_types is not None and location is not None:
+            info = self._user_type_info(owner)
+            if info is not None:
+                self.member_uses.append((location, info.json_constructor_scope, name))
+
     def _bind_local(
         self,
         name: str,
@@ -6200,6 +6213,7 @@ class TypeChecker(ExhaustivenessMixin):
             )
             return
 
+        self._record_field_use(stmt.field_name, stmt._name_location, target_type)
         expected_field_type = self._consistent_field_type(
             target_type,
             stmt.field_name,
@@ -8217,6 +8231,8 @@ class TypeChecker(ExhaustivenessMixin):
             ]
             return _ANY_TYPE
 
+        if self.binding_types is not None and callee.name_location is not None:
+            self.member_uses.append((callee.name_location, "", chosen))
         receiver_param = self._first_param_name(chosen)
         named = any(arg.name is not None for arg in expr.arguments)
         expr._method_call = method_name
@@ -8602,6 +8618,7 @@ class TypeChecker(ExhaustivenessMixin):
                 )
                 return AnyType()
             if field_types:
+                self._record_field_use(expr.field_name, expr.name_location, target_type)
                 field_type = self._consistent_field_type(
                     target_type,
                     expr.field_name,
@@ -8837,6 +8854,12 @@ class TypeChecker(ExhaustivenessMixin):
                 all_fields[field_name] = self._apply_substitutions(
                     field_type, substitutions
                 )
+
+        for (field_name, _value), location in zip(
+            expr.updates, expr._field_name_locations
+        ):
+            if field_name in all_fields:
+                self._record_field_use(field_name, location, target_type)
 
         for field_name, value_expr in expr.updates:
             if field_name not in all_fields:
