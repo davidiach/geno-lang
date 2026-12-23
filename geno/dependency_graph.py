@@ -438,7 +438,8 @@ class DependencyGraph:
         itself that defines ``main`` or an app; else ``Main``, unless only
         others define one. None when the project has none of them. A ``main`` or
         ``init`` with parameters in a module that another one of the project
-        imports is an ordinary function (spec 4.1.1)."""
+        imports is an ordinary function (spec 4.1.1). So is the only one when a
+        module with exports imports it: the project is a library."""
         if self.project.entrypoint:
             return self.project.entrypoint
         starts = {
@@ -453,7 +454,16 @@ class DependencyGraph:
             if not (start and start.params and name in imported)
         }
         candidates = [name for name, start in own_modules.items() if start]
-        if len(candidates) == 1:
+        library_parts = {
+            name
+            for importer in starts
+            if any(
+                getattr(defn, "exported", False)
+                for defn in self.parsed[importer].definitions
+            )
+            for name in self.edges[importer]
+        }
+        if len(candidates) == 1 and candidates[0] not in library_parts:
             return candidates[0]
         return "Main" if "Main" in (candidates or own_modules) else None
 

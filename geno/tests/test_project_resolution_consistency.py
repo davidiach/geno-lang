@@ -2413,7 +2413,10 @@ APP_LIFECYCLE = (
     ("importer", "source"),
     [
         ("app", "export func main() -> Unit\n    print(0)\nend func\n"),
-        ("test", 'import {app}\ntest "init"\n    assert {app}.init().x == 0\nend test\n'),
+        (
+            "test",
+            'import {app}\ntest "init"\n    assert {app}.init().x == 0\nend test\n',
+        ),
     ],
     ids=["an imported helper with main", "a test module"],
 )
@@ -2427,6 +2430,39 @@ def test_build_starts_the_app_of_a_project_without_entrypoint(
     built = _run_cli("build", str(tmp_path), "-o", str(page))
     assert built.returncode == 0, built.stderr
     assert "// App mode: game loop" in page.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        'export func main() -> Unit\n    print("demo")\nend func\n',
+        "export func init() -> Int\n    example () -> 0\n    return 0\nend func\n"
+        "export func update(x: Int) -> Int\n    example 0 -> 1\n"
+        "    return x + 1\nend func\n"
+        'export func render(x: Int) -> String\n    example 1 -> "1"\n'
+        '    return f"{x}"\nend func\n',
+    ],
+    ids=["main", "init, update and render"],
+)
+def test_a_library_is_not_replaced_by_the_part_that_could_run(tmp_path, part):
+    """A host imports the compiled library, and `geno run` starts nothing."""
+    (tmp_path / "Part.geno").write_text(part, encoding="utf-8")
+    (tmp_path / "Whole.geno").write_text(
+        "import Part\n" + APP_MATH.replace("sqrt", "half"), encoding="utf-8"
+    )
+    for flags in ([], ["--unsafe"]):
+        assert _run_cli("run", *flags, str(tmp_path)).stdout == ""
+    for flags in (["-o", "lib.py"], ["--target", "js", "--esm", "-o", "lib.mjs"]):
+        *options, output = flags
+        compiled = _run_cli("compile", str(tmp_path), *options, str(tmp_path / output))
+        assert compiled.returncode == 0, compiled.stderr
+    python_host = "import lib; print(lib.half(3.0))"
+    node_host = "import('./lib.mjs').then((lib) => console.log(lib.half(3.0)))"
+    for command in ([sys.executable, "-c", python_host], ["node", "-e", node_host]):
+        host = subprocess.run(
+            command, cwd=tmp_path, capture_output=True, text=True, timeout=15
+        )
+        assert host.stdout == "1.5\n", host.stderr
 
 
 class TestAnImportOfTheEntryModule:
