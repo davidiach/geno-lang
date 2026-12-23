@@ -56,7 +56,8 @@ by `let x = 2` makes subsequent assignment to `x` invalid. If an existing closur
 writes that binding, the immutable redeclaration is rejected because it would
 invalidate the closure's checked assignment.
 
-A declaration in a nested block creates a separate binding. Module constants
+A declaration in a nested block creates a separate binding; a closure created
+earlier in that block keeps the outer variable it refers to. Module constants
 may be shadowed by function parameters and local bindings; initializers and
 parameter defaults resolve names in their enclosing scope before introducing
 the new binding.
