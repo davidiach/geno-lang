@@ -1019,7 +1019,7 @@ def _load_project_symbols(
                     ),
                     source_overrides={path: source},
                 )
-        return load_project_symbols(graph)
+        return load_project_symbols(graph, path)
     except (
         LexerError,
         ParseError,
@@ -3251,10 +3251,10 @@ class GenoLanguageServer:
         path = (_uri_to_path_or_none(uri) or Path("Untitled.geno")).resolve()
         overrides = self._source_overrides_from_open_documents()
 
-        def load(edited: Mapping[Path, str]) -> ProjectSymbols:
-            return _load_project_symbols(
-                path, edited.get(path, source), {**overrides, **edited}
-            )
+        def load(focus: Path, edited: Mapping[Path, str]) -> ProjectSymbols:
+            current = {path: source, **overrides, **edited}
+            text = current[focus] if focus in current else _read_package_source(focus)
+            return _load_project_symbols(focus, text, current)
 
         def refuse(reason: str) -> JsonRpcException:
             return JsonRpcException(
@@ -3263,7 +3263,7 @@ class GenoLanguageServer:
 
         skipped = _position_is_in_comment_or_string(source, line, char)
         try:
-            project = load({})
+            project = load(path, {})
         except (LexerError, ParseError, ParseErrors) as error:
             if skipped or old_name in _KEYWORDS:
                 return None
@@ -3284,11 +3284,7 @@ class GenoLanguageServer:
         except RenameRefused as refusal:
             raise refuse(str(refusal)) from refusal
         changes = {
-            (
-                uri
-                if project.files[filename].path == path
-                else self._project_uri_for_path(project.files[filename].path)
-            ): [
+            (uri if edited_path == path else self._project_uri_for_path(edited_path)): [
                 types.TextEdit(
                     range=types.Range(
                         start=types.Position(
@@ -3302,7 +3298,7 @@ class GenoLanguageServer:
                 )
                 for edit in file_edits
             ]
-            for filename, file_edits in edits.items()
+            for edited_path, file_edits in edits.items()
         }
         return types.WorkspaceEdit(changes=changes) if changes else None
 

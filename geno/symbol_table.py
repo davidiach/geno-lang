@@ -634,6 +634,15 @@ class SymbolTableBuilder:
                 if isinstance(defn, ImportStatement):
                     self._bind_import(defn, scope, modules, resolved, direct=False)
 
+        module_def = SymbolDef(
+            module_name,
+            import_stmt.location,
+            "module",
+            module_name=module_name,
+            name_location=import_stmt._name_location,
+        )
+        if direct:
+            self.table.definitions.append(module_def)
         export_scope = self._module_export_scopes.get(module_name, Scope())
         if import_stmt.items is not None:
             for item in import_stmt.items if direct else ():
@@ -658,20 +667,17 @@ class SymbolTableBuilder:
                 ):
                     continue
                 scope.bind(name, sym)
-        if direct:
-            module_def = SymbolDef(
+        if direct and import_stmt.alias is None:
+            scope.bind(module_name, module_def)
+        elif direct:
+            alias_def = SymbolDef(
                 import_stmt.alias or module_name,
                 import_stmt.location,
                 "module",
                 module_name=module_name,
-                name_location=(
-                    import_stmt._name_location
-                    if import_stmt.alias is None
-                    else import_stmt._alias_location
-                ),
+                name_location=import_stmt._alias_location,
             )
-            scope.bind(module_def.name, module_def)
-            self.table.definitions.append(module_def)
+            self._define(scope, alias_def)
 
     def _imported_by(
         self, item: ImportItem, export_scope: Scope

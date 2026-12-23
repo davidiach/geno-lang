@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .ast_nodes import Program
+from .lexer import LexerError
+from .parser_base import ParseError, ParseErrors
 from .stdlib_scope import STDLIB_DIR
 from .symbol_table import SymbolDef, SymbolTable, SymbolTableBuilder, build_symbol_table
 from .tokens import KEYWORDS, SourceLocation
@@ -31,6 +33,10 @@ _CAPITALIZED_KINDS = frozenset(
 # name keeps its meaning elsewhere.
 _LOCAL_KINDS = frozenset({"variable", "parameter", "field", "type parameter"})
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+# Resolves the project of the file at a path, with the given files replaced.
+Loader = Callable[[Path, Mapping[Path, str]], "ProjectSymbols"]
 
 
 class RenameRefused(Exception):
@@ -59,6 +65,8 @@ class SourceFile:
 class ProjectSymbols:
     """The names in a project and, once checked, what each refers to."""
 
+    # The document the project was loaded for.
+    path: Path
     table: SymbolTable
     # By the filename that source locations carry.
     files: dict[str, SourceFile]
@@ -81,6 +89,7 @@ def load_document_symbols(
     """Resolve the names one document spells, when *error* hides its project."""
     filename = program.location.filename
     return ProjectSymbols(
+        path,
         build_symbol_table(program, filename),
         {filename: SourceFile(path, source)},
         [error],
@@ -88,7 +97,7 @@ def load_document_symbols(
     )
 
 
-def load_project_symbols(graph: DependencyGraph) -> ProjectSymbols:
+def load_project_symbols(graph: DependencyGraph, path: Path) -> ProjectSymbols:
     """Resolve every name in the project *graph* describes, and check it."""
     builder = SymbolTableBuilder()
     table = builder.build(
@@ -97,16 +106,16 @@ def load_project_symbols(graph: DependencyGraph) -> ProjectSymbols:
     files: dict[str, SourceFile] = {}
     for module, program in graph.parsed.items():
         resolved = graph.file_map[module]
-        path = resolved.path.resolve()
+        file_path = resolved.path.resolve()
         provider = None
-        if path.parent == STDLIB_DIR:
+        if file_path.parent == STDLIB_DIR:
             provider = "the standard library"
         elif resolved.is_dependency:
             provider = f"the dependency '{resolved.package_name}'"
         files[program.location.filename] = SourceFile(
-            path, graph.original_sources[module], provider
+            file_path, graph.original_sources[module], provider
         )
-    return ProjectSymbols(table, files, _check(graph, builder))
+    return ProjectSymbols(path, table, files, _check(graph, builder))
 
 
 def _check(graph: DependencyGraph, builder: SymbolTableBuilder) -> list[str]:
@@ -155,16 +164,74 @@ def _check(graph: DependencyGraph, builder: SymbolTableBuilder) -> list[str]:
 
 def plan_rename(
     project: ProjectSymbols,
-    reload: Callable[[Mapping[Path, str]], ProjectSymbols],
+    load: Loader,
     at: SourceLocation,
     old_name: str,
     new_name: str,
     builtin_names: Iterable[str],
-) -> dict[str, list[Edit]]:
-    """The edits, by filename, that rename the symbol *old_name* names at *at*.
+) -> dict[Path, list[Edit]]:
+    """The edits, by file, that rename the symbol *old_name* names at *at*."""
+    builtins = set(builtin_names)
+    symbol, planned = _plan_in(project, load, at, old_name, new_name, builtins)
+    edits = {path: set(file_edits) for path, file_edits in planned.items()}
+    if symbol.kind not in ("variable", "type parameter"):
+        definition = project.files[symbol.written_at.filename].path
+        for path in _importers_beside(project, old_name):
+            try:
+                other = load(path, {})
+            except (LexerError, ParseError, ParseErrors) as error:
+                raise RenameRefused(
+                    f"Cannot rename '{old_name}': {path.name} imports this program "
+                    f"and has a syntax error: {_first_line(error)}"
+                ) from error
+            filename = other.filename_of(definition)
+            if filename is None:
+                continue
+            place = SourceLocation(
+                symbol.written_at.line, symbol.written_at.column, filename
+            )
+            _, planned = _plan_in(other, load, place, old_name, new_name, builtins)
+            for path, file_edits in planned.items():
+                edits.setdefault(path, set()).update(file_edits)
+    return {
+        path: sorted(file_edits, key=lambda edit: (edit.line, edit.column))
+        for path, file_edits in edits.items()
+    }
 
-    *reload* resolves the project again with the given files replaced.
+
+def _importers_beside(project: ProjectSymbols, name: str) -> list[Path]:
+    """Files that import this project's modules, mention *name* and are no part of it.
+
+    Nothing but a manifest lists every file that belongs together.
     """
+    own = {file.path for file in project.files.values() if file.provider is None}
+    modules = "|".join(re.escape(path.stem) for path in own)
+    imports = re.compile(rf"^\s*(?:export\s+)?import\s+(?:{modules})\b", re.MULTILINE)
+    mention = re.compile(rf"\b{re.escape(name)}\b")
+    found = []
+    for directory in sorted({path.parent for path in own}):
+        for path in sorted(directory.glob("*.geno")):
+            path = path.resolve()
+            if path in own:
+                continue
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                continue
+            if imports.search(text) and mention.search(text):
+                found.append(path)
+    return found
+
+
+def _plan_in(
+    project: ProjectSymbols,
+    load: Loader,
+    at: SourceLocation,
+    old_name: str,
+    new_name: str,
+    builtin_names: set[str],
+) -> tuple[SymbolDef, dict[Path, list[Edit]]]:
+    """The symbol at *at* and the edits that rename it in one project."""
     table = project.table
     symbol = table.symbol_at(at.filename, at.line, at.column)
     if symbol is None or symbol.name != old_name:
@@ -178,11 +245,11 @@ def plan_rename(
             reason = f"the project does not load: {project.errors[0]}"
         raise RenameRefused(f"Cannot rename '{old_name}': {reason}")
     if new_name == old_name:
-        return {}
+        return symbol, {}
     refusal = f"Cannot rename '{old_name}' to {new_name!r}"
     symbols = table.renamed_with(symbol)
     _reject_fixed_name(project, symbols, new_name, refusal)
-    _reject_invalid_name(symbol, new_name, set(builtin_names), refusal)
+    _reject_invalid_name(symbol, new_name, builtin_names, refusal)
 
     edits, moved = _edits(project, symbols, old_name, new_name, refusal)
     if project.errors:
@@ -193,14 +260,24 @@ def plan_rename(
         )
         for filename, file_edits in edits.items()
     }
-    renamed = reload(sources)
+    try:
+        renamed = load(project.path, sources)
+    except (LexerError, ParseError, ParseErrors) as error:
+        raise RenameRefused(
+            f"{refusal}: that would be an error: {_first_line(error)}"
+        ) from error
+    if project.complete and not renamed.complete:
+        raise RenameRefused(f"{refusal}: that would be an error: {renamed.errors[0]}")
     _reject_changed_bindings(table, renamed.table, edits, moved, refusal)
     if len(renamed.errors) > len(project.errors):
         added = [error for error in renamed.errors if error not in project.errors]
         raise RenameRefused(
             f"{refusal}: that would be an error: {(added or renamed.errors)[0]}"
         )
-    return edits
+    return symbol, {
+        project.files[filename].path: file_edits
+        for filename, file_edits in edits.items()
+    }
 
 
 def _reject_fixed_name(
@@ -328,8 +405,6 @@ def _edits(
             variable = old_name if location in labels else new_name
             file_edits.append(Edit(location.line, after, after, f" {variable}"))
             moved[location] = after
-    for file_edits in edits.values():
-        file_edits.sort(key=lambda edit: (edit.line, edit.column))
     return edits, moved
 
 
@@ -407,6 +482,10 @@ def _bindings(
     for ref in table.references:
         bindings.setdefault((ref.location, ref.label), set()).add(ref.definition)
     return bindings
+
+
+def _first_line(error: Exception) -> str:
+    return str(error).split("\n", 1)[0]
 
 
 def _place(location: SourceLocation) -> str:
