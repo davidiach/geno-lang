@@ -6727,6 +6727,9 @@ class TypeChecker(ExhaustivenessMixin):
         target_type = self._check_expression(stmt.target, env)
         classification = self._classify_container_write(stmt.target, env)
 
+        if self._already_reported(target_type):
+            self._check_expression(stmt.value, env)
+            return
         if not isinstance(target_type, UserType):
             self._error(
                 f"Cannot assign field '{stmt.field_name}' on type {target_type}",
