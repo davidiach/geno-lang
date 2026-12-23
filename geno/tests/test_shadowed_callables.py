@@ -639,6 +639,25 @@ def test_a_function_hides_a_builtin_only_from_what_it_accepts(
     assert outputs == dict.fromkeys(outputs, expected)
 
 
+def test_arithmetic_calls_the_programs_own_length() -> None:
+    """Compiled Python inlines the builtin's result in Int arithmetic."""
+    outputs = _outputs("""@untested("t")
+func length(s: String) -> Int
+    return 100
+end func
+@untested("t")
+func total(length: (List[Int]) -> Int, xs: List[Int]) -> Int
+    return length(xs) + xs.length() - 1
+end func
+func main() -> Unit
+    print(length("ab") + 1)
+    print(length("ab") > 50)
+    print(total(fn(xs) -> 10, [1, 2]))
+end func
+""")
+    assert outputs == dict.fromkeys(outputs, "101\ntrue\n11\n")
+
+
 def test_an_operator_ignores_a_local_named_like_its_builtin() -> None:
     outputs = _outputs("""@untested("t")
 func joined(concat: List[Int]) -> List[Int]

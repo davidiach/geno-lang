@@ -3545,8 +3545,7 @@ class Compiler(BaseCompiler, ASTVisitor):
         """
         if (
             isinstance(operand, FunctionCall)
-            and isinstance(operand.function, Identifier)
-            and operand.function.name == LENGTH_FAST_PATH_BUILTIN
+            and operand._resolved_builtin_name == LENGTH_FAST_PATH_BUILTIN
             and len(operand.arguments) == 1
             and operand.arguments[0].name is None
         ):
