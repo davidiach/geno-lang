@@ -9130,6 +9130,17 @@ class TypeChecker(ExhaustivenessMixin):
         open_arguments: list[tuple[Type, SourceLocation]] = []
 
         if has_named_args and param_names:
+            if (
+                any(arg.name and arg.name not in param_names for arg in arguments)
+                and arguments[0].name is None
+                and not self._needs_context(arguments[0].value)
+            ):
+                # The names may be those of the method call this one spells.
+                first_type = self._check_expression(arguments[0].value, env)
+                if not self._types_compatible(func_type.param_types[0], first_type):
+                    target = self._overload_target(expr, first_type, env)
+                    if target is not None:
+                        return self._check_overloaded_call(expr, target, env)
             ordered_args = self._reorder_call_args(
                 arguments, param_names, func_type.param_types, expr.location
             )
@@ -9162,27 +9173,28 @@ class TypeChecker(ExhaustivenessMixin):
                             f"__arg{i}_",
                             self._placeholder_identity_mapping(arg_type),
                         )
-                    if use_subs:
-                        if not self._types_compatible_with_subs(
-                            expected_type, arg_type, subs
-                        ):
-                            resolved = self._apply_substitutions(expected_type, subs)
-                            self._error(
-                                f"Argument '{param_names[i]}' type mismatch: {_mismatch(resolved, arg_type)}"
-                                + self._lambda_effect_cause(
-                                    resolved, arg_type, ca.value, env
-                                ),
-                                ca.value.location,
-                            )
-                    else:
-                        if not self._types_compatible(expected_type, arg_type):
-                            self._error(
-                                f"Argument '{param_names[i]}' type mismatch: {_mismatch(expected_type, arg_type)}"
-                                + self._lambda_effect_cause(
-                                    expected_type, arg_type, ca.value, env
-                                ),
-                                ca.value.location,
-                            )
+                    accepted = (
+                        self._types_compatible_with_subs(expected_type, arg_type, subs)
+                        if use_subs
+                        else self._types_compatible(expected_type, arg_type)
+                    )
+                    if not accepted and i == 0:
+                        target = self._overload_target(expr, arg_type, env)
+                        if target is not None:
+                            return self._check_overloaded_call(expr, target, env)
+                    if not accepted:
+                        resolved = (
+                            self._apply_substitutions(expected_type, subs)
+                            if use_subs
+                            else expected_type
+                        )
+                        self._error(
+                            f"Argument '{param_names[i]}' type mismatch: {_mismatch(resolved, arg_type)}"
+                            + self._lambda_effect_cause(
+                                resolved, arg_type, ca.value, env
+                            ),
+                            ca.value.location,
+                        )
                     self._record_expected_runtime_type(
                         ca.value,
                         self._apply_substitutions(expected_type, subs),

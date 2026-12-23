@@ -616,6 +616,28 @@ end func
         id="project",
     ),
     pytest.param(
+        """type W = W(n: Int)
+@untested("t")
+func take(w: W, k: Int) -> Int
+    return w.n * k
+end func
+@untested("t")
+func replace(w: W, old: Int, new: Int) -> Int
+    return w.n * old + new
+end func
+func main() -> Unit
+    print(take([1, 2, 3], count: 2))
+    print([1, 2, 3] |> take(count: 1))
+    print("a-b" |> replace(old: "-", new: "+"))
+    print("a-b" |> replace(_, new: "+", old: "-"))
+    print(take(W(2), k: 3) + (W(2) |> replace(new: 1, old: 5)))
+    print("ab" |> contains(substring: "b"))
+end func
+""",
+        "[1, 2]\n[1]\na+b\na+b\n17\ntrue\n",
+        id="named_arguments",
+    ),
+    pytest.param(
         """@untested("t")
 func length(m: Map[String, Int]) -> Int
     return -1
@@ -793,3 +815,20 @@ def test_a_call_no_function_of_the_name_accepts_is_rejected() -> None:
     }.items():
         (error,) = check(source.format(call)).diagnostics
         assert error.message.startswith(message)
+
+
+def test_an_unknown_name_is_reported_for_the_function_the_call_means() -> None:
+    source = """type W = W(n: Int)
+@untested("t")
+func take(w: W, k: Int) -> Int
+    return w.n * k
+end func
+func main() -> Unit
+    print(take({}, cnt: 2))
+end func
+"""
+    for argument, names in {"W(1)": "w, k", "[1]": "list, count"}.items():
+        error = check(source.format(argument)).diagnostics[0]
+        assert error.message == (
+            f"Unknown parameter name: cnt. The parameters are {names}"
+        )
