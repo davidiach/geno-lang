@@ -317,6 +317,7 @@ def _build_dev_server_html(
             result = compile_to_html(
                 resolved.source,
                 resolved.filename,
+                typecheck=False,  # checked above, under the project's settings
                 width=width,
                 height=height,
                 title=title,

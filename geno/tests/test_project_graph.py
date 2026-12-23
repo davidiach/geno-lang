@@ -12,6 +12,7 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
 
 from geno.project_graph import ProjectGraph, ProjectGraphError
+from geno.project_resolution import resolve_project_context
 from geno.tests.project_resolution_fixture_helpers import (
     write_dependency_private_collision_fixture,
     write_dependency_private_package_name_collision_fixture,
@@ -286,6 +287,18 @@ class TestFoldersNamedLikeSources:
             (tmp_path / "geno.toml").write_text(manifest)
 
         assert ProjectGraph.discover(tmp_path).module_names == ["Main"]
+
+    @pytest.mark.parametrize("manifest", [None, 'entrypoint = "Main"\n'])
+    def test_folder_does_not_hide_a_standard_module(self, tmp_path, manifest):
+        main = tmp_path / "Main.geno"
+        main.write_text("import Math\n\nfunc main() -> Int\n  return 0\nend func\n")
+        (tmp_path / "Math.geno").mkdir()
+        if manifest is not None:
+            (tmp_path / "geno.toml").write_text(manifest)
+
+        for target in (tmp_path, main):
+            graph = resolve_project_context(target).dependency_graph
+            assert graph.sorted_modules == ["Math", "Main"]
 
     def test_folder_is_not_a_dependency_module(self, tmp_path):
         (tmp_path / "geno.toml").write_text(

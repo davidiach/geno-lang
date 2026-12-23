@@ -217,7 +217,7 @@ def _resolve_imports(
             )
             if declared_file is not None:
                 pass  # Canonical manifest path, already validated by discovery.
-            elif _exists(file_path):
+            elif _is_module_file(file_path):
                 exact_path = _find_exact_case(name, base_dir)
                 if exact_path is None:
                     case_path = _find_case_insensitive(
@@ -326,16 +326,18 @@ def _resolve_imports(
 _STD_DIR = Path(__file__).parent / "std"
 
 
-def _exists(path: Path) -> bool:
-    """Whether *path* exists. ``Path.exists`` raises on a name too long for the
-    file system, which source text can contain; no module has that name."""
-    return os.path.exists(path)
+def _is_module_file(path: Path) -> bool:
+    """Whether *path* is a file; a folder may be named ``<name>.geno`` too.
+
+    ``Path.is_file`` raises on a name too long for the file system, which source
+    text can contain; no module has that name."""
+    return os.path.isfile(path)
 
 
 def _find_in_std(name: str) -> Path | None:
     """Look for a module in the Geno standard library (geno/std/)."""
     candidate = _STD_DIR / f"{name}.geno"
-    if _exists(candidate):
+    if _is_module_file(candidate):
         return candidate
     return None
 
@@ -478,13 +480,13 @@ def _find_in_geno_modules(name: str, base_dir: Path) -> Path | None:
 
         # Direct match: geno_modules/<dir_name>/<name>.geno
         candidate = dep_dir / f"{name}.geno"
-        if _exists(candidate):
+        if _is_module_file(candidate):
             return candidate
 
         # Also try the dir_name as file name
         if dir_name != name:
             candidate = dep_dir / f"{dir_name}.geno"
-            if candidate.exists():
+            if _is_module_file(candidate):
                 return candidate
 
         # Fallback: read the dependency's geno.toml for its entrypoint
@@ -505,7 +507,7 @@ def _find_in_geno_modules(name: str, base_dir: Path) -> Path | None:
                 if m.entrypoint:
                     entrypoint = cast(str, m.entrypoint)
                     candidate = dep_dir / f"{entrypoint}.geno"
-                    if candidate.exists():
+                    if _is_module_file(candidate):
                         return candidate
             except (OSError, ValueError, RuntimeError):
                 # A corrupt dependency manifest otherwise surfaces as a
