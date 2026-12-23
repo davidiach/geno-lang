@@ -257,17 +257,35 @@ class TypeParam(Type):
 
 
 @dataclass(frozen=True)
+class BoundCall:
+    """A trait method that a generic function runs on a type parameter's values.
+
+    ``parameter`` is the position among the function's type parameters.
+    ``module`` is the one the call is in, whose trait it names, or ``None``
+    for the module being checked.
+    """
+
+    parameter: int
+    module: str | None
+    trait: str
+    method: str
+
+
+@dataclass(frozen=True)
 class GenericSignature:
     """A generic function as its callers see it, for checking each use.
 
     ``module`` is the defining module, or ``None`` for the module being
     checked; ``bounds`` lists each type parameter's declared bounds.
+    ``bound_calls`` are the trait methods a call runs on values of the type
+    parameters, known once the defining module's functions are checked.
     """
 
     module: str | None
     name: str
     type_params: tuple[str, ...]
     bounds: tuple[tuple[str, ...], ...] = ()
+    bound_calls: tuple[BoundCall, ...] = ()
 
     def bounds_of(self, index: int) -> tuple[str, ...]:
         return self.bounds[index] if index < len(self.bounds) else ()

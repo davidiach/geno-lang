@@ -275,6 +275,10 @@ class Identifier(Expression):
     # whose implementation the call runs. Two traits of a module may declare
     # methods of one name.
     _trait: str | None = field(default=None, init=False, repr=False, compare=False)
+    # With ``_trait``: the type parameter the receiver has, if it has one.
+    _trait_parameter: str | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
     # How the result of a trait method called through a bound is widened: the
     # impl it runs can return an ``Int`` for the trait's ``Float`` (#137).
     _trait_result_promotion: Any = field(

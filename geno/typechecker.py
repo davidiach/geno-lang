@@ -137,6 +137,7 @@ from .project_graph import (
     module_display_name,
 )
 from .stdlib_scope import binds_unqualified
+from .tail_calls import _walk
 from .tokens import SourceLocation
 from .typechecker_calls import CallParameterInfo, resolve_call_parameter_info
 from .types import (
@@ -146,6 +147,7 @@ from .types import (
     ArrayType,
     AsyncType,
     BoolType,
+    BoundCall,
     BytesType,
     FloatType,
     FuncType,
@@ -487,7 +489,7 @@ class _ModuleImportSummary:
         default_factory=dict
     )
     # The types of each trait's methods, which name the implementing type Self,
-    # and of each impl's, by (trait, type name, type scope).
+    # and of each impl's, with their effects, by (trait, type name, type scope).
     traits: dict[str, dict[str, FuncType]] = dataclasses.field(default_factory=dict)
     impls: dict[tuple[str, str, str], dict[str, FuncType]] = dataclasses.field(
         default_factory=dict
@@ -2392,6 +2394,7 @@ class TypeChecker(ExhaustivenessMixin):
                     )
 
         if not self.errors:
+            self._record_bound_calls(function_defs)
             self._stabilize_function_effects(program)
             self.effects_settled = True
 
@@ -3116,7 +3119,9 @@ class TypeChecker(ExhaustivenessMixin):
                     generic_functions.pop(defn.name, None)
                     generic = self._generic_signature(defn, None)
                     if generic is not None:
-                        generic_functions[defn.name] = generic
+                        generic_functions[defn.name] = self._with_bound_calls(
+                            generic, module_name
+                        )
             type_scopes = {
                 name: info.json_constructor_scope
                 for name, info in self.type_defs.items()
@@ -3125,7 +3130,7 @@ class TypeChecker(ExhaustivenessMixin):
                 type_scopes[type_def.name] = type_def._json_constructor_scope
             impls = {
                 (defn.trait_name, defn.target_type, type_scopes[defn.target_type]): (
-                    self._method_types(defn.methods)
+                    self._impl_method_types(defn)
                 )
                 for defn in program.definitions
                 if isinstance(defn, ImplDef) and defn.target_type in type_scopes
@@ -3169,6 +3174,28 @@ class TypeChecker(ExhaustivenessMixin):
             )
             for method in methods
         }
+
+    def _with_bound_calls(
+        self, generic: GenericSignature, module_name: str
+    ) -> GenericSignature:
+        """*generic*, a function of the module *module_name*, with its bound calls."""
+        if not self.effects_settled:
+            return generic
+        calls = self._generic_functions[generic.name].bound_calls
+        return dataclasses.replace(
+            generic,
+            bound_calls=tuple(
+                dataclasses.replace(call, module=call.module or module_name)
+                for call in calls
+            ),
+        )
+
+    def _impl_method_types(self, impl: ImplDef) -> dict[str, FuncType]:
+        """The type of each method of *impl*, with its settled effects if any."""
+        settled = self.impl_registry.get((impl.trait_name, impl.target_type))
+        if self.effects_settled and settled is not None:
+            return settled
+        return self._method_types(impl.methods)
 
     @staticmethod
     def _find_constructor_owner(
@@ -5022,25 +5049,31 @@ class TypeChecker(ExhaustivenessMixin):
 
         For an E300 where *value*, a lambda, has type *actual* and the context
         expects *expected*: the first site in the lambda's body that charges
-        each extra effect, as text to append, or "". *value* is None where
+        each extra effect, as text to append, or "". A generic function used
+        as a value carries those of the methods it calls. *value* is None where
         the value was not written as an expression, as for a pipeline stage
         that receives the previous stage's result.
         """
         if isinstance(value, PlaceholderExpr):
             value = value._piped_value
-        if not (
-            isinstance(value, LambdaExpr)
-            and isinstance(expected, FuncType)
-            and isinstance(actual, FuncType)
+        if (
+            value is None
+            or not isinstance(expected, FuncType)
+            or not isinstance(actual, FuncType)
         ):
             return ""
         extra = actual.effects - expected.effects
         if not extra:
             return ""
-        causes = self._local_lambda_causes(value, env, extra)
+        if isinstance(value, LambdaExpr):
+            causes = self._local_lambda_causes(value, env, extra)
+        else:
+            bound = self._bound_effects(value)
+            causes = {effect: bound[effect] for effect in extra & bound.keys()}
         if not causes:
             return ""
-        return ". The lambda carries " + "; ".join(
+        carrier = "lambda" if isinstance(value, LambdaExpr) else "function"
+        return f". The {carrier} carries " + "; ".join(
             f"'{effect}' from {causes[effect]}" for effect in sorted(causes)
         )
 
@@ -5052,7 +5085,7 @@ class TypeChecker(ExhaustivenessMixin):
             return
         lam = self._called_local_lambda(call, env)
         scope = None if lam is None else self._local_lambda_scopes.get(id(lam))
-        inner: dict[str, str] | None = None
+        inner = self._bound_effects(call.function)
         if lam is not None and scope is not None:
             self._lambdas_being_explained.add(id(lam))
             try:
@@ -5449,7 +5482,9 @@ class TypeChecker(ExhaustivenessMixin):
     ) -> None:
         """Record the trait whose method *callee* calls on *receiver_type*."""
         callee._trait = trait_name
+        callee._trait_parameter = None
         if isinstance(receiver_type, TypeParam):
+            callee._trait_parameter = receiver_type.name
             # Any impl may run, and one may return Int for the trait's Float.
             callee._trait_result_promotion = float_shape(method_type.return_type)
         if not callee._global_callee:
@@ -5565,6 +5600,7 @@ class TypeChecker(ExhaustivenessMixin):
                 arg_type.effects,
                 expr.location,
                 lambda: self._describe_callback(expr, caller),
+                self._bound_effects(expr),
             )
             return set(arg_type.effects)
         return set()
@@ -5694,6 +5730,7 @@ class TypeChecker(ExhaustivenessMixin):
                         stage_effects,
                         stage.location,
                         partial(self._describe_stage, stage, piped),
+                        self._bound_effects(stage.function),
                     )
                     if callee_type.effect_polymorphic:
                         if piped is not None:
@@ -7404,6 +7441,85 @@ class TypeChecker(ExhaustivenessMixin):
             )
         return None
 
+    def _refer_to_generic(
+        self, expr: Expression, target: GenericSignature, type_: Type
+    ) -> Type:
+        """The type of *expr*, which names the generic function *target*.
+
+        Its effects include those of the instance recorded for *expr* by an
+        earlier check.
+        """
+        expr._generic_target = target
+        self._generic_value_refs.append(expr)
+        effects = self._bound_effects(expr)
+        if not effects or not isinstance(type_, FuncType):
+            return type_
+        return dataclasses.replace(type_, effects=type_.effects | effects.keys())
+
+    def _bound_effects(self, expr: Expression) -> dict[str, str]:
+        """The effects that the types chosen at *expr*, a generic function, add.
+
+        The function's type has the effects of the impls its own module sees.
+        Each effect comes with the method that has it, for a diagnostic.
+        """
+        target, instance = expr._generic_target, expr._generic_instance
+        effects: dict[str, str] = {}
+        if target is None or instance is None:
+            return effects
+        for call in target.bound_calls:
+            arg = instance.type_args[call.parameter]
+            # The function being checked is itself charged where it is called
+            # with a type for its type parameter (``_record_bound_calls``).
+            if call.module is None or not isinstance(arg, UserType):
+                continue
+            for impl in self._impls_run_by(call.module, call.trait, arg):
+                method = impl.get(call.method)
+                for effect in method.effects if method is not None else ():
+                    effects.setdefault(effect, f"method '{call.method}' of {arg}")
+        return effects
+
+    def _record_bound_calls(self, functions: Iterable[FunctionDef]) -> None:
+        """Record the bound calls of this module's checked generic functions.
+
+        A function also has those of each generic function its body passes a
+        type parameter on to.
+        """
+        names = {
+            defn.name: (
+                defn.type_params,
+                [n for n in _walk(defn) if isinstance(n, (Identifier, FieldAccess))],
+            )
+            for defn in functions
+            if defn.type_param_bounds
+        }
+        calls: dict[str, tuple[BoundCall, ...]] = dict.fromkeys(names, ())
+        settled = False
+        while not settled:
+            settled = True
+            for name, (type_params, nodes) in names.items():
+                found: dict[BoundCall, None] = {}
+                for node in nodes:
+                    if isinstance(node, Identifier) and node._trait_parameter:
+                        index = type_params.index(node._trait_parameter)
+                        assert node._trait is not None
+                        found[BoundCall(index, None, node._trait, node.name)] = None
+                    target, instance = node._generic_target, node._generic_instance
+                    if target is None or instance is None:
+                        continue
+                    own = target.module is None and target.name in calls
+                    for call in calls[target.name] if own else target.bound_calls:
+                        arg = instance.type_args[call.parameter]
+                        if isinstance(arg, TypeParam):
+                            index = type_params.index(arg.name)
+                            found[dataclasses.replace(call, parameter=index)] = None
+                if len(found) != len(calls[name]):
+                    calls[name] = tuple(found)
+                    settled = False
+        for name, bound_calls in calls.items():
+            self._generic_functions[name] = dataclasses.replace(
+                self._generic_functions[name], bound_calls=bound_calls
+            )
+
     @staticmethod
     def _generic_instance(
         target: GenericSignature,
@@ -7455,18 +7571,28 @@ class TypeChecker(ExhaustivenessMixin):
             return type_.has_bound(bound) and self._own_trait_fits(bound, module)
         if not isinstance(type_, UserType):
             return False
-        key = (bound, type_.name, type_.definition_scope)
-        if key in summary.impls:
+        if (bound, type_.name, type_.definition_scope) in summary.impls:
             return True
-        impls = [
-            s.impls[key] for s in self._module_summaries.values() if key in s.impls
-        ]
-        own = self._impl_for(bound, type_)
-        if own is not None:
-            impls.append(own)
+        impls = self._impls_run_by(module, bound, type_)
         return bool(impls) and all(
             self._methods_fit(required, impl, type_) for impl in impls
         )
+
+    def _impls_run_by(
+        self, module: str, trait_name: str, type_: UserType
+    ) -> list[dict[str, FuncType]]:
+        """The impls for *type_* that a call through *module*'s trait can run."""
+        key = (trait_name, type_.name, type_.definition_scope)
+        summary = self._module_summaries.get(module)
+        if summary is not None and key in summary.impls:
+            return [summary.impls[key]]
+        impls = [
+            s.impls[key] for s in self._module_summaries.values() if key in s.impls
+        ]
+        own = self._impl_for(trait_name, type_)
+        if own is not None:
+            impls.append(own)
+        return impls
 
     def _own_trait_fits(self, trait_name: str, module: str) -> bool:
         """Whether this module's trait can stand for *module*'s of the same name."""
@@ -7873,8 +7999,7 @@ class TypeChecker(ExhaustivenessMixin):
                 self._typed_json_names.append(expr)
         target = self._generic_target(expr, env)
         if target is not None:
-            expr._generic_target = target
-            self._generic_value_refs.append(expr)
+            return self._refer_to_generic(expr, target, type_)
         return type_
 
     def _stage_name_hint(
@@ -9757,8 +9882,7 @@ class TypeChecker(ExhaustivenessMixin):
                 if sym_type is not None:
                     target = self._generic_target(expr, env)
                     if target is not None:
-                        expr._generic_target = target
-                        self._generic_value_refs.append(expr)
+                        return self._refer_to_generic(expr, target, sym_type)
                     return sym_type
             self._error(
                 f"Module '{ns_name}' has no exported symbol '{expr.field_name}'",

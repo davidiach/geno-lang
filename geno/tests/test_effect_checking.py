@@ -2165,6 +2165,214 @@ end func
         assert "Unknown module: 'Missing'" in [d.message for d in result.diagnostics]
 
 
+_TRAITS = """trait Priced
+    func price_of(self: Self) -> Int
+    func label_of(self: Self) -> String
+end trait
+
+trait Tagged
+    func tag_of(self: Self) -> Int
+end trait
+"""
+
+_PRICES = f"""{_TRAITS}
+export @untested("generic")
+func total[T: Priced](x: T, n: Int) -> Int
+    return (x |> price_of) * n
+end func
+
+export @untested("generic")
+func price[T: Priced](x: T) -> Int
+    return total(x, 1)
+end func
+
+export @untested("generic")
+func label[T: Priced](x: T) -> String
+    return x.label_of()
+end func
+
+export @untested("generic")
+func both[A: Priced, B: Tagged](a: A, b: B) -> Int
+    return a.price_of() + b.tag_of()
+end func
+
+export @untested("generic")
+func sum_all[T: Priced](xs: List[T]) -> Int
+    return xs.map(fn(x) -> price(x)).sum()
+end func
+
+export @untested("generic")
+func swap[A: Priced, B: Priced](a: A, b: B, n: Int) -> Int
+    if n == 0 then
+        return a.price_of()
+    end if
+    return swap(a: b, b: a, n: n - 1)
+end func
+"""
+
+_RESALE = f"""import Prices
+
+{_TRAITS}
+export @untested("generic")
+func resale[T: Priced](x: T) -> Int
+    return Prices.total(x, 2)
+end func
+"""
+
+
+def _impls(name: str, *, price: str = "self.n", tag: str = "self.n") -> str:
+    """A type *name* whose methods return *price* and *tag*."""
+    return f"""type {name} = {name}(n: Int)
+
+impl Priced for {name}
+    func price_of(self: {name}) -> Int
+        example {name}(1) -> 1
+        return {price}
+    end func
+    func label_of(self: {name}) -> String
+        example {name}(1) -> "x"
+        return "x"
+    end func
+end impl
+
+impl Tagged for {name}
+    func tag_of(self: {name}) -> Int
+        example {name}(1) -> 1
+        return {tag}
+    end func
+end impl
+"""
+
+
+_GOODS = f"""{_TRAITS}
+@untested("prints")
+func said(n: Int) -> Int
+    print(n)
+    return n
+end func
+
+{_impls("Quiet")}
+{_impls("Loud", price="said(self.n)")}
+{_impls("Marked", tag="said(self.n)")}"""
+
+_SHOP = f"""{_GOODS}
+@untested("generic")
+func own_total[T: Priced](x: T) -> Int
+    return Prices.total(x, 3)
+end func
+
+@untested("takes a function")
+func with_loud(f: (Loud) -> Int with io) -> Int
+    return f(Loud(1))
+end func
+"""
+
+
+def _check_shop(body: str, *, also: str = "", clause: str = "clock"):
+    from geno import check
+
+    source = f"""import Prices
+{also}
+
+{_SHOP}
+@untested("effects")
+func sell(n: Int) -> Int with {clause}
+    {body}
+end func
+"""
+    modules = {
+        "Prices": _PRICES,
+        "Resale": _RESALE,
+        "Again": "export import Prices\n",
+        "Renamed": "export import Prices (total as t)\n",
+    }
+    return check(source, modules=modules)
+
+
+class TestEffectsOfAnImportedBound:
+    """An imported generic function runs the methods its caller's types have."""
+
+    @pytest.mark.parametrize(
+        ("also", "body", "callee"),
+        [
+            ("", "return Prices.total(Loud(n), 2)", "'Prices.total'"),
+            ("", "return total(Loud(n), 2)", "'total'"),
+            ("", "return Loud(n).total(2)", "method 'total'"),
+            ("", "return Loud(n) |> total(2)", "'total'"),
+            ("", "return Loud(n) |> Prices.total(2)", "a pipeline stage"),
+            ("", "return Prices.price(Loud(n))", "'Prices.price'"),
+            ("", "return Prices.sum_all([Loud(n)])", "'Prices.sum_all'"),
+            ("", "return Prices.both(Loud(n), Quiet(n))", "'Prices.both'"),
+            ("", "return Prices.swap(a: Quiet(n), b: Loud(n), n: 1)", "'Prices.swap'"),
+            ("", "return own_total(Loud(n))", "'own_total'"),
+            ("import Prices as P", "return P.total(Loud(n), 2)", "'P.total'"),
+            ("import Prices (total as t)", "return t(Loud(n), 2)", "'t'"),
+            ("import Resale", "return Resale.resale(Loud(n))", "'Resale.resale'"),
+            ("import Again", "return Again.total(Loud(n), 2)", "'Again.total'"),
+            ("import Renamed", "return Renamed.t(Loud(n), 2)", "'Renamed.t'"),
+        ],
+    )
+    def test_a_use_has_the_effects_of_the_chosen_impl(
+        self, also: str, body: str, callee: str
+    ) -> None:
+        (error,) = _check_shop(body, also=also).diagnostics
+        assert error.code is not None and error.code.value == "E310"
+        assert "Function 'sell' performs undeclared effects: io" in error.message
+        assert f"First use: 'io' from calling {callee} at " in error.message
+        assert error.message.endswith("(method 'price_of' of Loud)")
+        assert [fix.title for fix in error.fixes] == ["Declare io"]
+
+        assert _check_shop(body, also=also, clause="clock, io").ok
+        assert _check_shop(body.replace("Loud", "Quiet"), also=also).ok
+
+    def test_only_the_methods_a_function_calls_are_charged(self) -> None:
+        assert _check_shop("return Prices.label(Loud(n)).length()").ok
+        assert _check_shop("return Prices.both(Marked(n), Loud(n))").ok
+        (error,) = _check_shop("return Prices.both(Quiet(n), Marked(n))").diagnostics
+        assert error.message.endswith("(method 'tag_of' of Marked)")
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "return [Loud(n)].map(Prices.price).sum()",
+            "return [Loud(n)].map(fn(x) -> Prices.price(x)).sum()",
+            "let f: (Loud) -> Int = Prices.price\n    return f(Loud(n))",
+        ],
+    )
+    def test_a_function_value_carries_them(self, body: str) -> None:
+        (error,) = _check_shop(body, clause="io").diagnostics
+        assert error.code is not None and error.code.value == "E300"
+        assert "carries 'io' from " in error.message
+        assert "method 'price_of' of Loud" in error.message
+        assert _check_shop(body.replace("Loud", "Quiet")).ok
+
+    def test_a_callback_type_may_declare_them(self) -> None:
+        assert _check_shop("return with_loud(Prices.price)", clause="io").ok
+
+    def test_an_impl_of_a_third_module_counts(self) -> None:
+        from geno import check
+
+        goods = _GOODS.replace("type Loud", "export type Loud")
+        source = """import Prices
+import Goods
+
+@untested("effects")
+func sell(n: Int) -> Int with clock
+    return Prices.total(Loud(n), 2)
+end func
+"""
+        (error,) = check(
+            source, modules={"Prices": _PRICES, "Goods": goods}
+        ).diagnostics
+        assert error.message.endswith("(method 'price_of' of Loud)")
+
+    def test_the_library_alone_stays_pure(self) -> None:
+        checker = TypeChecker()
+        checker.check_program(parse(_PRICES))
+        for name in ("total", "price", "label", "both", "sum_all", "swap"):
+            assert checker.global_env.lookup(name).effects == frozenset()
+
+
 class TestLocalClosureRebinding:
     def test_a_closure_name_rebound_by_a_pattern_is_not_followed(self) -> None:
         message = _e310("""func run(g: Option[() -> Int with mutation]) -> Int with io
