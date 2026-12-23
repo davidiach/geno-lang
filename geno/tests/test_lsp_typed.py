@@ -828,3 +828,17 @@ def test_import_quick_fix_for_every_kind_of_name(tmp_path, use) -> None:
     paths = _project(tmp_path, _MANIFEST, Main=main, Util=util)
     editor = _Editor(main, paths["Main"].as_uri())
     assert "Import 'Util'" in editor.quick_fixes()
+
+
+def test_completion_lists_the_fields_of_a_type_only_an_import_uses(tmp_path) -> None:
+    main = "import Util\n\nfunc main() -> Unit\n    let p = mk()\n    print(p.x)\nend func\n"
+    paths = _project(
+        tmp_path,
+        _MANIFEST,
+        Core="export type Pt = Pt(x: Int)\n",
+        Util="import Core\n\nexport func mk() -> Pt\n"
+        "    example () -> Pt(1)\n    return Pt(1)\nend func\n",
+        Main=main,
+    )
+    editor = _Editor(main, paths["Main"].as_uri())
+    assert "x" in editor.completion("p.x", 2)

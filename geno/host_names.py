@@ -25,6 +25,6 @@ def geno_runtime_names() -> frozenset[str]:
     checker = TypeChecker()
     names = set(all_builtin_names())
     names.update(checker.type_defs)
-    names.update(checker._constructor_to_type)
+    names.update(checker._constructors)
     names.add("None")
     return frozenset(names)

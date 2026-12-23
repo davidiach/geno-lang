@@ -652,6 +652,11 @@ class ConstructorPattern(Pattern):
     _constructor_field_names: tuple[str, ...] = field(
         default=(), init=False, compare=False, repr=False
     )
+    # The module does not import the constructor: its name is unbound here, or
+    # means another type's constructor. The scrutinee's type tells which it is.
+    _constructor_not_in_scope: bool = field(
+        default=False, init=False, compare=False, repr=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_constructor_pattern(self)

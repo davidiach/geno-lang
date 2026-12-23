@@ -2808,6 +2808,8 @@ class Compiler(BaseCompiler, ASTVisitor):
             # Check constructor name
             if pattern.constructor == "None":
                 cond = f"isinstance({scrutinee}, _None)"
+            elif pattern._constructor_not_in_scope:
+                cond = f"type({scrutinee}).__name__ == {pattern.constructor!r}"
             else:
                 cond = (
                     f"isinstance({scrutinee}, {self._mangle_name(pattern.constructor)})"

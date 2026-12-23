@@ -145,7 +145,7 @@ class Analysis:
         env = checker.global_env
         entries: list[tuple[str, str, str | None]] = []
         if isinstance(receiver, UserType):
-            info = checker.type_defs.get(receiver.name)
+            info = checker._user_type_info(receiver)
             if info is not None and len(info.variants) == 1:
                 for field_name, field_type in next(iter(info.variants.values())):
                     entries.append((field_name, str(field_type), None))
