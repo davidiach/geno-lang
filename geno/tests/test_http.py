@@ -1017,6 +1017,9 @@ _RAW_RESPONSES = {
     b"/303": b"HTTP/1.1 303 See Other\r\nLocation: /echo\r\n\r\n",
     b"/307": b"HTTP/1.1 307 Moved\r\nLocation: /echo\r\n\r\n",
     b"/to-blank": b"HTTP/1.1 302 Found\r\nLocation: /echo \t\r\n\r\n",
+    b"/to-empty-query": b"HTTP/1.1 302 Found\r\nLocation: /echo?#x\r\n\r\n",
+    b"/drop-query?q=1": b"HTTP/1.1 302 Found\r\nLocation: ?\r\n\r\n",
+    b"/drop-query?": b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\ndropped",
     b"/length-negative": b"HTTP/1.1 200 OK\r\nContent-Length: -5\r\n\r\nabc",
     b"/length-text": b"HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\nabc",
     b"/length-underscore": b"HTTP/1.1 200 OK\r\nContent-Length: 0_3\r\n\r\nabc",
@@ -1137,6 +1140,8 @@ _HTTP_CLIENT_CASES = [
     ('http_fetch("{base}/no-location")', "OK body"),
     ('http_fetch("{base}/to-utf8")', "OK GET /echo/%C3%A9 | "),
     ('http_fetch("{base}/to-blank")', "OK GET /echo | "),
+    ('http_fetch("{base}/to-empty-query")', "OK GET /echo? | "),
+    ('http_fetch("{base}/drop-query?q=1")', "OK dropped"),
     (
         _http_request_call("POST", "/303", _TWICE, "b"),
         "OK 200 GET /echo | X-A: 1 | X-A: 2 | ",

@@ -8506,6 +8506,9 @@ def _open_http_url(request, *, timeout: int, fn_name: str):
                 r"[\x80-\xff]", lambda match: f"%{ord(match[0]):02X}", location
             )
             target_url = urljoin(request.full_url, location)
+            if _re.match(r"[^?#]*\?(#|$)", location):
+                # urljoin ignores an empty query, which replaces the old one.
+                target_url = _re.sub(r"(\?[^#]*)?(#.*)?$", r"?\2", target_url, count=1)
             _validate_http_scheme(target_url, fn_name)
             method = request.get_method()
             data = request.data

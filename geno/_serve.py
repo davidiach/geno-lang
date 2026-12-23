@@ -1086,6 +1086,9 @@ def _open_validated_http_request(
                 r"[\x80-\xff]", lambda match: f"%{ord(match[0]):02X}", location
             )
             target_url = urljoin(request.full_url, location)
+            if re.match(r"[^?#]*\?(#|$)", location):
+                # urljoin ignores an empty query, which replaces the old one.
+                target_url = re.sub(r"(\?[^#]*)?(#.*)?$", r"?\2", target_url, count=1)
             _validate_http_target(
                 target_url, fn_name, allow_private_networks=allow_private_networks
             )
