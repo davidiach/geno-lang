@@ -226,6 +226,7 @@ _RESERVED_TYPE_NAMES = (
     | {"Tuple"}
 )
 _NUMERIC_OPERATORS = frozenset({"+", "-", "*", "/", "%", "**", "&", "^", "<<", ">>"})
+_COMPARISONS = frozenset({"==", "!=", "<", ">", "<=", ">="})
 
 # Entrypoints a host calls without type arguments, so they cannot be generic.
 _NON_GENERIC_ENTRYPOINTS = frozenset({"main", "init", "update", "render"})
@@ -5237,7 +5238,7 @@ class TypeChecker(ExhaustivenessMixin):
         # Check requires clauses - must be Bool
         for req in defn.specs.requires:
             req_type = self._check_expression(req.condition, env)
-            if not isinstance(req_type, BoolType):
+            if not isinstance(req_type, (BoolType, NeverType)):
                 self._error(
                     f"Requires clause must be Bool, got {req_type}",
                     req.condition.location,
@@ -5248,7 +5249,7 @@ class TypeChecker(ExhaustivenessMixin):
         ensures_env.bind("result", self.current_return_type)  # type: ignore[arg-type]
         for ens in defn.specs.ensures:
             ens_type = self._check_expression(ens.condition, ensures_env)
-            if not isinstance(ens_type, BoolType):
+            if not isinstance(ens_type, (BoolType, NeverType)):
                 self._error(
                     f"Ensures clause must be Bool, got {ens_type}",
                     ens.condition.location,
@@ -6120,7 +6121,7 @@ class TypeChecker(ExhaustivenessMixin):
         if isinstance(target_type, (ArrayType, VecType, MutableMapType)):
             self._set_write_classification(stmt, classification)
         if isinstance(target_type, ArrayType):
-            if not isinstance(index_type, IntType):
+            if not isinstance(index_type, (IntType, NeverType)):
                 self._error(f"Array index must be Int, got {index_type}", stmt.location)
             self._record_expected_runtime_type(stmt.value, target_type.element_type)
             if not self._types_strictly_compatible(
@@ -6134,7 +6135,7 @@ class TypeChecker(ExhaustivenessMixin):
                     stmt.location,
                 )
         elif isinstance(target_type, VecType):
-            if not isinstance(index_type, IntType):
+            if not isinstance(index_type, (IntType, NeverType)):
                 self._error(f"Vec index must be Int, got {index_type}", stmt.location)
             self._record_expected_runtime_type(stmt.value, target_type.element_type)
             if not self._types_strictly_compatible(
@@ -6276,7 +6277,7 @@ class TypeChecker(ExhaustivenessMixin):
     def _check_if_statement(self, stmt: IfStatement, env: TypeEnv) -> None:
         """Type check an if statement."""
         cond_type = self._check_expression(stmt.condition, env)
-        if not isinstance(cond_type, BoolType):
+        if not isinstance(cond_type, (BoolType, NeverType)):
             self._error(
                 f"If condition must be Bool, got {cond_type}"
                 + _condition_hint(cond_type),
@@ -6294,7 +6295,7 @@ class TypeChecker(ExhaustivenessMixin):
     def _check_while_statement(self, stmt: WhileStatement, env: TypeEnv) -> None:
         """Type check a while statement."""
         cond_type = self._check_expression(stmt.condition, env)
-        if not isinstance(cond_type, BoolType):
+        if not isinstance(cond_type, (BoolType, NeverType)):
             self._error(
                 f"While condition must be Bool, got {cond_type}"
                 + _condition_hint(cond_type),
@@ -6354,7 +6355,7 @@ class TypeChecker(ExhaustivenessMixin):
 
             if arm.guard is not None:
                 guard_type = self._check_expression(arm.guard, arm_env)
-                if not isinstance(guard_type, BoolType):
+                if not isinstance(guard_type, (BoolType, NeverType)):
                     self._error(
                         f"Match guard must be Bool, got {guard_type}", arm.location
                     )
@@ -7321,6 +7322,8 @@ class TypeChecker(ExhaustivenessMixin):
         """
         if isinstance(container_type, AnyType) or isinstance(element_type, AnyType):
             return _BOOL_TYPE
+        if isinstance(container_type, NeverType):
+            container_type = ListType(element_type)
         member: tuple[str, Type] | None = None
         if isinstance(container_type, ListType):
             member = ("contains", container_type.element_type)
@@ -7496,14 +7499,24 @@ class TypeChecker(ExhaustivenessMixin):
         ):
             return _ANY_TYPE
 
+        # Never fits wherever a value is expected (spec 7.14), so an operand
+        # that never yields one has whatever type the other operand needs.
+        if expr.operator not in ("and", "or"):
+            if isinstance(left_type, NeverType):
+                left_type = right_type
+            elif isinstance(right_type, NeverType):
+                right_type = left_type
+            if isinstance(left_type, NeverType):
+                return _BOOL_TYPE if expr.operator in _COMPARISONS else left_type
+
         # Bitwise operators (Int only)
         if expr.operator in ("&", "^", "<<", ">>"):
-            if not isinstance(left_type, IntType):
+            if not isinstance(left_type, (IntType, NeverType)):
                 self._error(
                     f"Left operand of '{expr.operator}' must be Int, got {left_type}",
                     expr.location,
                 )
-            if not isinstance(right_type, IntType):
+            if not isinstance(right_type, (IntType, NeverType)):
                 self._error(
                     f"Right operand of '{expr.operator}' must be Int, got {right_type}",
                     expr.location,
@@ -7626,12 +7639,12 @@ class TypeChecker(ExhaustivenessMixin):
 
         # Logical operators
         if expr.operator in ("and", "or"):
-            if not isinstance(left_type, BoolType):
+            if not isinstance(left_type, (BoolType, NeverType)):
                 self._error(
                     f"Left operand of '{expr.operator}' must be Bool, got {left_type}",
                     expr.location,
                 )
-            if not isinstance(right_type, BoolType):
+            if not isinstance(right_type, (BoolType, NeverType)):
                 self._error(
                     f"Right operand of '{expr.operator}' must be Bool, got {right_type}",
                     expr.location,
@@ -7689,7 +7702,9 @@ class TypeChecker(ExhaustivenessMixin):
                 return _INT_TYPE
             elif isinstance(operand_type, FloatType):
                 return _FLOAT_TYPE
-            elif isinstance(operand_type, TypeParam) and operand_type.has_bound("Num"):
+            elif isinstance(operand_type, NeverType) or (
+                isinstance(operand_type, TypeParam) and operand_type.has_bound("Num")
+            ):
                 return operand_type
             else:
                 self._error(
@@ -7700,12 +7715,12 @@ class TypeChecker(ExhaustivenessMixin):
                 return _ANY_TYPE
 
         if expr.operator == "not":
-            if not isinstance(operand_type, BoolType):
+            if not isinstance(operand_type, (BoolType, NeverType)):
                 self._error(f"'not' requires Bool, got {operand_type}", expr.location)
             return _BOOL_TYPE
 
         if expr.operator == "~":
-            if not isinstance(operand_type, IntType):
+            if not isinstance(operand_type, (IntType, NeverType)):
                 self._error(f"'~' requires Int, got {operand_type}", expr.location)
             return _INT_TYPE
 
@@ -7766,7 +7781,7 @@ class TypeChecker(ExhaustivenessMixin):
                 )
             for arg in arguments:
                 arg_type = self._check_expression(arg.value, env)
-                if not isinstance(arg_type, IntType):
+                if not isinstance(arg_type, (IntType, NeverType)):
                     self._error(
                         f"range expects Int arguments, got {arg_type}",
                         arg.value.location,
@@ -8536,21 +8551,21 @@ class TypeChecker(ExhaustivenessMixin):
         index_type = self._check_expression(expr.index, env)
 
         if isinstance(target_type, ListType):
-            if not isinstance(index_type, IntType):
+            if not isinstance(index_type, (IntType, NeverType)):
                 self._error(f"List index must be Int, got {index_type}", expr.location)
             return target_type.element_type
         elif isinstance(target_type, ArrayType):
-            if not isinstance(index_type, IntType):
+            if not isinstance(index_type, (IntType, NeverType)):
                 self._error(f"Array index must be Int, got {index_type}", expr.location)
             return target_type.element_type
         elif isinstance(target_type, StringType):
-            if not isinstance(index_type, IntType):
+            if not isinstance(index_type, (IntType, NeverType)):
                 self._error(
                     f"String index must be Int, got {index_type}", expr.location
                 )
             return StringType()
         elif isinstance(target_type, BytesType):
-            if not isinstance(index_type, IntType):
+            if not isinstance(index_type, (IntType, NeverType)):
                 self._error(f"Bytes index must be Int, got {index_type}", expr.location)
             return _INT_TYPE
         elif isinstance(target_type, MapType):
@@ -8880,7 +8895,14 @@ class TypeChecker(ExhaustivenessMixin):
                     field_type, substitutions
                 )
 
+        updated: set[str] = set()
         for field_name, value_expr in expr.updates:
+            if field_name in updated:
+                self._error(
+                    f"Field '{field_name}' appears twice in this 'with'",
+                    value_expr.location,
+                )
+            updated.add(field_name)
             if field_name not in all_fields:
                 self._error(
                     f"Unknown field '{field_name}' on type {target_type}",
@@ -8930,7 +8952,7 @@ class TypeChecker(ExhaustivenessMixin):
         # Check condition if present
         if expr.condition is not None:
             cond_type = self._check_expression(expr.condition, comp_env)
-            if not isinstance(cond_type, BoolType):
+            if not isinstance(cond_type, (BoolType, NeverType)):
                 self._error(
                     f"Comprehension condition must be Bool, got {cond_type}",
                     expr.condition.location,
@@ -9570,7 +9592,7 @@ class TypeChecker(ExhaustivenessMixin):
 
             if arm.guard is not None:
                 guard_type = self._check_expression(arm.guard, arm_env)
-                if not isinstance(guard_type, BoolType):
+                if not isinstance(guard_type, (BoolType, NeverType)):
                     self._error(
                         f"Match guard must be Bool, got {guard_type}", arm.location
                     )

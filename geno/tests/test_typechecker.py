@@ -1337,6 +1337,15 @@ class TestTypecheckerUserTypes:
         error = expect_type_error(source)
         assert "Type 'Self' is only valid in trait method signatures" in str(error)
 
+    def test_with_rejects_a_field_named_twice(self):
+        error = expect_type_error("""
+        type P = P(x: Int, n: Int)
+        func main() -> Unit
+            let p = P(1, 2) with (x: 1, x: 2)
+        end func
+        """)
+        assert "Field 'x' appears twice" in error.message
+
 
 class TestTypeAliasArguments:
     """An alias's arguments belong to its use, not to its definition."""
@@ -3356,6 +3365,42 @@ class TestNeverType:
         end func
         """
         check_program(source)
+
+    @pytest.mark.parametrize(
+        "expression, type_",
+        [
+            ('n > 0 or panic("x")', "Bool"),
+            ('panic("x") and n > 0', "Bool"),
+            ('not panic("x")', "Bool"),
+            ('n + panic("x")', "Int"),
+            ('panic("x") * 2.5', "Float"),
+            ('"a" + panic("x")', "String"),
+            ('[n] + panic("x")', "List[Int]"),
+            ('n & panic("x")', "Int"),
+            ('n < panic("x")', "Bool"),
+            ('n == panic("x")', "Bool"),
+            ('n in panic("x")', "Bool"),
+            ('-panic("x")', "Int"),
+            ('~panic("x")', "Int"),
+            ('panic("x") + panic("y")', "Int"),
+            ('[n][panic("x")]', "Int"),
+            ('range(panic("x"))', "List[Int]"),
+        ],
+    )
+    def test_never_is_an_operand_of_any_type(self, expression, type_):
+        check_program(
+            f'@untested("test")\nfunc f(n: Int) -> {type_}\n'
+            f"    return {expression}\nend func\n"
+        )
+
+    @pytest.mark.parametrize(
+        "expression", ['"a" - panic("x")', 'n and panic("x")', '~"a" + panic("x")']
+    )
+    def test_never_does_not_excuse_the_other_operand(self, expression):
+        expect_type_error(
+            f'@untested("test")\nfunc f(n: Int) -> Unit\n'
+            f"    let y = {expression}\nend func\n"
+        )
 
 
 if __name__ == "__main__":
