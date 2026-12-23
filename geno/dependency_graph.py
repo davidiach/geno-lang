@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Mapping, Set, Tuple
 from . import ast_nodes as _ast_nodes
 from . import tokens as _tokens
 from . import types as _types
-from .ast_nodes import ImportStatement, Program, TestBlock
+from .ast_nodes import FunctionDef, ImportStatement, Program, TestBlock
 from .entrypoint import find_start_function
 from .lexer import Lexer
 from .module_resolver import _STD_DIR
@@ -443,6 +443,25 @@ class DependencyGraph:
         module imports it: the project is a library."""
         if self.project.entrypoint:
             return self.project.entrypoint
+        own_modules = self._start_functions
+        candidates = [name for name, start in own_modules.items() if start]
+        library_parts = {
+            name
+            for importer, resolved_file in self.file_map.items()
+            if _is_application_file(resolved_file)
+            and not _is_test_module(self.parsed[importer])
+            for name in self.edges[importer]
+        }
+        if len(candidates) == 1 and candidates[0] not in library_parts:
+            return candidates[0]
+        return "Main" if "Main" in (candidates or own_modules) else None
+
+    @cached_property
+    def _start_functions(self) -> dict[str, FunctionDef | None]:
+        """What a host calls first in each module of the project it may start.
+
+        They are all its own modules but those whose ``main`` or ``init`` is an
+        ordinary function: it has parameters and another module imports it."""
         targets = self.project.targets
         browser = not targets or "browser" in targets
         starts = {
@@ -451,21 +470,11 @@ class DependencyGraph:
             if _is_application_file(resolved_file)
         }
         imported = {name for importer in starts for name in self.edges[importer]}
-        own_modules = {
+        return {
             name: start
             for name, start in starts.items()
             if not (start and start.params and name in imported)
         }
-        candidates = [name for name, start in own_modules.items() if start]
-        library_parts = {
-            name
-            for importer in starts
-            if not _is_test_module(self.parsed[importer])
-            for name in self.edges[importer]
-        }
-        if len(candidates) == 1 and candidates[0] not in library_parts:
-            return candidates[0]
-        return "Main" if "Main" in (candidates or own_modules) else None
 
     @cached_property
     def dependencies(self) -> frozenset[str]:
@@ -490,6 +499,34 @@ class DependencyGraph:
             if name in self.file_map and _is_application_file(self.file_map[name])
         ]
         return (own_modules or self.sorted_modules)[-1]
+
+    @cached_property
+    def start_notice(self) -> str | None:
+        """The warning for a project that proposal 0032 will treat differently.
+
+        A later release picks ``Main`` or the only candidate, and stops when
+        there is neither. The candidates are the modules with a ``main`` or an
+        app; without any, the modules other than test modules."""
+        if self.project.entrypoint:
+            return None
+        candidates = [name for name, start in self._start_functions.items() if start]
+        candidates = (
+            candidates
+            or [m for m in self._start_functions if not _is_test_module(self.parsed[m])]
+            or list(self._start_functions)
+        )
+        later = "Main" if "Main" in candidates else None
+        if len(candidates) == 1:
+            later = candidates[0]
+        now = self.start_module
+        if later == now:
+            return None
+        change = f"pick {later}" if later else "stop and ask for one"
+        return (
+            f"No `entrypoint` is set, so Geno picked {now}; a later release will "
+            f'{change}. To keep {now}, add `entrypoint = "{now}"` to geno.toml '
+            f"or pass {self.file_map[now].path.name}."
+        )
 
     @classmethod
     def resolve(

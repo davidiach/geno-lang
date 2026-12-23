@@ -8,6 +8,7 @@ import shlex
 import signal
 import sys
 import threading
+import warnings
 from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -59,6 +60,7 @@ from ._util import (
     end_without_stdout,
     format_unreadable_source,
     host_traceback_requested,
+    print_start_notice,
     report_deep_nesting_error,
     report_unreadable_source,
     runtime_report_lines,
@@ -79,6 +81,7 @@ class ResolvedRunProgram:
     parsed_modules: dict[str, Any] | None
     check_targets: list[str | None]
     project_root: Any
+    start_notice: str | None
 
 
 def _write_program_output(text: str) -> None:
@@ -156,6 +159,7 @@ def _resolve_run_program(filename: str, target: str | None) -> ResolvedRunProgra
         parsed_modules=resolved.parsed_modules or None,
         check_targets=check_targets,
         project_root=resolved.project.root,
+        start_notice=resolved.start_notice,
     )
 
 
@@ -607,6 +611,7 @@ def _prepare_process_run(
         python_code += _process_run_result_envelope(
             classify_entrypoint_result(program, parsed_modules)
         )
+        python_code += f"__result__['notice'] = {resolved_run.start_notice!r}\n"
     return {
         "python_code": python_code,
         "runtime_capabilities": sorted(policy.capabilities),
@@ -1033,9 +1038,13 @@ def run_file(
 
         _set_cli_args_env()
         try:
-            result = api_run_path(filename, cfg)
+            with warnings.catch_warnings(record=True) as notices:
+                warnings.simplefilter("always")
+                result = api_run_path(filename, cfg)
         finally:
             _restore_cli_args_env()
+        for notice in notices:
+            print(f"Warning: {notice.message}", file=sys.stderr)
         # The envelope keeps the raw result: 258 stays 258 in `value` while the
         # process exits 2, and a normal nonzero result leaves `ok` true with an
         # empty stderr and no diagnostics.
@@ -1188,6 +1197,8 @@ def run_file(
                 if hint:
                     print(hint, file=sys.stderr)
                 sys.exit(1)
+            if isinstance(result, dict) and isinstance(result.get("notice"), str):
+                print_start_notice(result["notice"])
             # Captured output is printed before the status is returned, so a
             # nonzero exit never costs the program its output.
             if run_output:
@@ -1269,6 +1280,7 @@ def run_file(
         _typecheck_run_graph(dg, resolved_run.check_targets)
 
         if run_mode == "unsafe":
+            print_start_notice(resolved_run.start_notice)
             # Direct interpreter (no process isolation)
             from ..api import _apply_capabilities
             from ..entrypoint import classify_entrypoint_result

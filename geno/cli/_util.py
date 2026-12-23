@@ -85,6 +85,12 @@ def _print_warning(diagnostic: Diagnostic, file: TextIO | None = None) -> None:
     )
 
 
+def print_start_notice(notice: str | None) -> None:
+    """Warn that a later release will start another module (proposal 0032)."""
+    if notice is not None:
+        print(f"Warning: {notice}", file=sys.stderr)
+
+
 def report_deep_nesting_error(filename: str) -> None:
     """Report a RecursionError from an extremely deeply-nested program cleanly.
 

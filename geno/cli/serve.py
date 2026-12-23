@@ -15,6 +15,7 @@ from .._cli_format import dim as _dim
 from .._cli_format import green as _green
 from .._cli_format import red as _red
 from ..exit_status import end_by_interrupt
+from ._util import print_start_notice
 
 _DEV_MAX_CONNECTIONS = 64
 _DEV_MAX_SSE_CLIENTS = 16
@@ -319,6 +320,7 @@ def _build_dev_server_html(
         dg = resolved.dependency_graph
         checker = TypeChecker(target_profile=TargetProfile.load("browser"))
         checker.check_project_graph(dg)
+        print_start_notice(resolved.start_notice)
         if len(dg.sorted_modules) > 1:
             result = compile_project_to_html(
                 dg,

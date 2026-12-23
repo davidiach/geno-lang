@@ -44,7 +44,9 @@ result = geno.run(
 ### `geno.run_path(path, config=None) -> RunResult`
 
 Resolve a Geno file or project from disk, then execute it. Discovers the
-project graph and dependency modules automatically.
+project graph and dependency modules automatically. A project directory without
+a clear entry module issues a `DeprecationWarning` that names the module it
+runs; set `entrypoint` in `geno.toml`.
 
 ```python
 result = geno.run_path(
@@ -120,7 +122,7 @@ print(result.allowed_next.unfinished_token)  # True
 | `host_callbacks` | `dict[str, Callable] \| None` | `None` | Host-provided builtin implementations. |
 | `modules` | `dict[str, str] \| None` | `None` | In-memory module sources for `import` resolution. Standard modules resolve without an entry; an import found in neither place is an error. |
 | `target` | `str \| None` | `None` | Check builtins against this target. `None` means the project's targets in `geno.run_path()` and no check in `geno.run()`. |
-| `check_examples` | `bool` | `True` | Verify example clauses at runtime. |
+| `check_examples` | `bool` | `True` | Verify the example clauses of the program and of the modules it imports before `main` runs, except those of installed packages and the standard library. |
 | `example_policy` | `str \| None` | `None` | Which functions need an example clause: `"all"`, `"exported"` or `"off"`. `None` means the project's `[checks] examples` in `geno.run_path()` and `"all"` in `geno.run()`. |
 | `monitoring_hook` | `Callable \| None` | `None` | Receives `RunMetrics` after every run. |
 

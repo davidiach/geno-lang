@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from ._util import (
     _format_source_snippet,
     _print_error,
+    print_start_notice,
     refuse_to_overwrite_source,
     report_deep_nesting_error,
     report_unreadable_source,
@@ -86,6 +87,7 @@ def build_app(
             )
         checker = TypeChecker(target_profile=TargetProfile.load("browser"))
         checker.check_project_graph(dg)
+        print_start_notice(resolved.start_notice)
 
         if single_file:
             # Legacy single-file HTML output

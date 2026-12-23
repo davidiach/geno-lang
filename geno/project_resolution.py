@@ -738,6 +738,9 @@ class ResolvedProjectContext:
     module_sources: dict[str, str]
     graph_module_sources: dict[str, str]
     parsed_modules: dict[str, Program]
+    # The warning when a later release will start another module (proposal
+    # 0032); a path that names a module has none.
+    start_notice: str | None = None
 
     @property
     def filename(self) -> str:
@@ -1215,6 +1218,9 @@ def _resolve_project_context_unlocked(
         raise ProjectResolutionError("No modules found in project")
     else:
         entrypoint = dependency_graph.start_module
+    start_notice = (
+        dependency_graph.start_notice if requested_module_name is None else None
+    )
     project, dependency_graph, entrypoint = _maybe_expand_single_file_project(
         requested_path,
         project,
@@ -1242,4 +1248,5 @@ def _resolve_project_context_unlocked(
         module_sources=file_context.module_sources,
         graph_module_sources=file_context.graph_module_sources,
         parsed_modules=file_context.parsed_modules,
+        start_notice=start_notice,
     )

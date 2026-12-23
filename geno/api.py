@@ -1271,6 +1271,8 @@ def run_path(path: str, config: RunConfig | None = None) -> RunResult:
             ),
         )
 
+    if resolved.start_notice is not None:
+        warnings.warn(resolved.start_notice, DeprecationWarning, stacklevel=2)
     example_policy = (
         cfg.example_policy
         if cfg.example_policy is not None

@@ -8,6 +8,7 @@ from pathlib import Path
 from ._util import (
     _format_source_snippet,
     _print_error,
+    print_start_notice,
     refuse_to_overwrite_source,
     report_deep_nesting_error,
     report_unreadable_source,
@@ -69,6 +70,7 @@ def compile_file(
         for target_profile in profiles:
             checker = TypeChecker(target_profile=target_profile)
             checker.check_project_graph(dg)
+        print_start_notice(resolved.start_notice)
 
         if target == "js":
             from ..js_compiler import (

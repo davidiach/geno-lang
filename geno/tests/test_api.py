@@ -461,7 +461,7 @@ class TestRunErrors:
         """Host RecursionError must map to E502, not escape the embedding API."""
         from geno.interpreter import Interpreter
 
-        def _boom(self, program, modules=None, execute_main=True):
+        def _boom(self, program, **_options):
             raise RecursionError("host stack exhausted")
 
         monkeypatch.setattr(Interpreter, "run", _boom)
@@ -2419,11 +2419,10 @@ class TestRuntimeStacks:
 
     def test_a_step_limit_inside_the_stdlib_names_std(self) -> None:
         source = (
-            "import List\n"
+            "import Crypto\n"
             "\n"
             "func main() -> Int\n"
-            "    let xs = range(0, 3000)\n"
-            "    return length(List.flatten([xs, xs, xs]))\n"
+            '    return length(Crypto.sha256_hex(bytes_from_utf8("a")))\n'
             "end func\n"
         )
 
@@ -2433,7 +2432,7 @@ class TestRuntimeStacks:
 
         payload = diagnostic.to_dict()
         assert payload["code"] == ErrorCode.SANDBOX_STEP_LIMIT.value
-        assert payload["location"]["filename"] == "std/List.geno"
+        assert payload["location"]["filename"] == "std/Crypto.geno"
         # Neither the message text nor any structured field names the
         # installed library's host directory.
         std_dir = str(Path(__file__).resolve().parents[1] / "std")

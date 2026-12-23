@@ -179,6 +179,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A callback parameter that should accept such a function says so:
   `f: (Vec[Int]) -> Unit with mutation`.
 
+- `geno run` and the embedding API verify the examples of every module of the
+  project that the program loads, however it imports them
+  ([proposal 0031](docs/proposals/0031-examples-of-imported-modules.md)).
+  0.7.0 skipped those of a module imported by an alias, of functions that a
+  selective import does not name and of functions that are not exported. A
+  program with a false example there now stops with E409 before `main` runs.
+  `geno test` already reports them. Correct the example or the function, or
+  run with `--no-check-examples`:
+
+  ```geno
+  // before: in Lib.geno, reached only by `import Lib as L`
+  func half(n: Int) -> Int
+      example 4 -> 3
+      return n // 2
+  end func
+  // after
+  func half(n: Int) -> Int
+      example 4 -> 2
+      return n // 2
+  end func
+  ```
+
+  The examples of installed packages and of the standard library no longer run
+  with your program. They stay part of `geno test`.
+
 The other entries correct the checker and the runtime
 where they accepted programs that the specification excludes. The
 [compatibility policy](docs/operations/compatibility-policy.md#after-070-programs-the-07-specification-already-excluded)
@@ -254,6 +279,16 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 - `geno run`, the embedding API and `geno serve` now verify the examples of
   `impl` methods, as `geno test` already did. A program with a false one stops
   with E409 before `main` runs.
+
+### Deprecated
+
+- Starting a project whose entry module is unclear. With no `entrypoint` in
+  `geno.toml`, no `Main` that can start and not exactly one module that can,
+  `geno run`, `compile`, `build` and `dev` pick a module by its place in the
+  dependency order. They now warn, and `geno.run_path()` issues a
+  `DeprecationWarning`; a later release will stop and ask
+  ([proposal 0032](docs/proposals/0032-choosing-the-entry-module.md)). Add the
+  line the warning names, such as `entrypoint = "App"`, or pass the file.
 
 ### Fixed
 
