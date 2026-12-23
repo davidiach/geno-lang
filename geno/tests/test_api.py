@@ -1837,6 +1837,73 @@ class TestHostCallbacks:
         assert (handlers[0].name, repr(handlers[0])) == ("handle", "<function handle>")
         assert copy(handlers[0]).value is handlers[0].value
 
+    def _run_printing_handler(self, listen, **config):
+        """Run a program whose http_listen is ``listen(request)``.
+
+        ``request(path)`` calls the handler, which prints the path. "/a" calls
+        it again for "/b" before it ends, and "/bad" fails."""
+        source = """
+        @untested("http")
+        func handle(req: HttpRequest) -> HttpResponse with http, io, env
+            print("in " + req.path)
+            let nested = env_get_or(req.path, "")
+            print("out " + req.path)
+            return http_respond(status: 200 / (4 - req.path.length()), headers: [], body: nested)
+        end func
+
+        @untested("http")
+        func main() -> Unit with http, io, env
+            http_route(method: "GET", path: "/", handler: handle)
+            print("listening")
+            http_listen(80)
+            print("stopped")
+        end func
+        """
+        handlers = []
+
+        def request(path):
+            fields = {"method": "GET", "path": path, "query": "", "headers": []}
+            response = handlers[0](
+                ConstructorValue("HttpRequest", {**fields, "body": ""})
+            )
+            return response.fields["body"]
+
+        config = RunConfig(
+            capabilities={"serve", "http", "print", "env"},
+            host_callbacks={
+                "http_route": lambda method, path, handler: handlers.append(handler),
+                "http_listen": lambda port: listen(request),
+                "env_get_or": lambda path, _: request("/b") if path == "/a" else "x",
+            },
+            **config,
+        )
+        return run(source, config=config), request
+
+    def test_what_a_handler_prints_during_the_run_is_output_of_the_run(self):
+        def listen(request):
+            assert request("/a") == "x"
+            with pytest.raises(geno.values.RuntimeError, match="Division by zero"):
+                request("/bad")
+
+        result, request = self._run_printing_handler(listen)
+        assert result.ok, result.diagnostics
+        printed = ["listening", "in /a", "in /b", "out /b", "out /a"]
+        printed += ["in /bad", "out /bad", "stopped"]
+        assert result.output.splitlines() == printed
+
+    def test_what_a_handler_prints_counts_towards_the_output_limit_of_the_run(self):
+        def listen(request):
+            for _ in range(10):
+                request("/b")
+
+        result, request = self._run_printing_handler(listen, max_output_length=40)
+        assert result.output == "listening\n" + "in /b\nout /b\n" * 2
+        assert [d.message for d in result.diagnostics] == [
+            "Output limit exceeded (40 characters)"
+        ]
+        # After the run every call has the whole limit.
+        assert [request("/b") for _ in range(10)] == ["x"] * 10
+
 
 class TestTimeoutBehavior:
     """Timeout handling should not leave background work running."""

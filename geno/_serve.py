@@ -1814,6 +1814,9 @@ def _run_serve_handler(interp: Any, handler: Any, request: Any) -> Any:
     failure through the output channel. The interpreter's prior state is restored
     afterwards so nothing leaks between requests.
 
+    A handler that the host of the embedding API calls during the run is the
+    exception: what it prints is part of the run's output, and of its limit.
+
     This save/reset/restore of shared interpreter state is only correct because
     the serve HTTP server is single-threaded (``HTTPServer``, requests handled
     serially). A threaded server would need per-request interpreter state.
@@ -1822,10 +1825,12 @@ def _run_serve_handler(interp: Any, handler: Any, request: Any) -> Any:
     saved_steps = interp.steps
     saved_output = list(interp.output_buffer)
     saved_output_length = interp._output_length
+    own_output = interp.output_sink is not None or not interp.is_running
     interp._deadline = None
     interp.steps = 0
-    interp.output_buffer.clear()
-    interp._output_length = 0
+    if own_output:
+        interp.output_buffer.clear()
+        interp._output_length = 0
     try:
         return interp.call_function(
             handler, [request], timeout=interp.sandbox_config.timeout
@@ -1833,8 +1838,9 @@ def _run_serve_handler(interp: Any, handler: Any, request: Any) -> Any:
     finally:
         interp._deadline = saved_deadline
         interp.steps = saved_steps
-        interp.output_buffer[:] = saved_output
-        interp._output_length = saved_output_length
+        if own_output:
+            interp.output_buffer[:] = saved_output
+            interp._output_length = saved_output_length
 
 
 def install_serve_callbacks(interpreter):

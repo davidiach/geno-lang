@@ -2198,6 +2198,11 @@ class Interpreter:
             event_loop, self._event_loop = self._event_loop, None
             event_loop.close()
 
+    @property
+    def is_running(self) -> bool:
+        """True while a program, or a call of one of its functions, runs."""
+        return self._event_loop is not None
+
     @contextmanager
     def step_allowance(self, steps: int) -> Generator[None, None, None]:
         """Run with a budget of *steps* interpreter steps of its own.

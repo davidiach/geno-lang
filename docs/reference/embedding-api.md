@@ -345,6 +345,11 @@ returns an `HttpResponse`. It can also be called after the run, and each call
 has a time limit and a step budget of its own. Call a function only on the
 thread that runs the program, or one call at a time after the run.
 
+What the function prints during the run is part of `RunResult.output` and counts
+towards `max_output_length`. The output of a call after the run is dropped. A
+`print` callback receives each printed value instead, during the run and after
+it.
+
 ### Trust
 
 Host callbacks run as trusted code inside the interpreter. They are **not**
