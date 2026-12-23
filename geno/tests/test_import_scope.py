@@ -163,6 +163,15 @@ ACCEPTED = {
         ),
         "Other72",
     ),
+    "local-constructor-named-like-an-imported-module": (
+        {"Aa": _func("h", 7), "Bb": _func("h", 8)},
+        _main(
+            "import Aa\nimport Bb as Cc",
+            'print(f"{Aa}{Aa.h()}{Cc.h()}{Cc(3) == Aa}")',
+            "type T = Aa | Cc(x: Int)\n",
+        ),
+        "Aa78false",
+    ),
     # A module's private imports stay private, so their names are free.
     "indirect-constructor-name-is-free": (
         {"Core": CORE, "Api": API},

@@ -538,16 +538,14 @@ def test_js_export_does_not_capture_emitted_host_global(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("compiler", "error_type"),
-    [(Compiler, CompileError), (JSCompiler, JSCompileError)],
-)
-@pytest.mark.parametrize(
     ("import_line", "constructor_name"),
     [("import Helper", "Helper"), ("import Helper as H", "H")],
 )
-def test_imported_module_binding_cannot_collide_with_local_constructor(
-    tmp_path, compiler, error_type, import_line, constructor_name
+def test_local_constructor_may_have_the_name_of_an_imported_module(
+    tmp_path, import_line, constructor_name
 ):
+    """The checker and the interpreter accept it: only the name before a `.` is
+    the module, so the two cannot be confused in compiled code either."""
     (tmp_path / "geno.toml").write_text(
         'entrypoint = "Main"\nfiles = ["Main", "Helper"]\n'
     )
@@ -558,14 +556,18 @@ def test_imported_module_binding_cannot_collide_with_local_constructor(
         f"{import_line}\n"
         f"type Local = {constructor_name}(value: Int)\n"
         "func main() -> Int\n"
-        "  return 1\n"
+        f"  return {constructor_name}(4).value + {constructor_name}.value()\n"
         "end func\n"
     )
 
     graph = DependencyGraph.resolve(ProjectGraph.discover(tmp_path))
     TypeChecker().check_project_graph(graph)
-    with pytest.raises(error_type, match="conflicts with a local export"):
-        compiler().compile_project(graph)
+    result = run_python_code(
+        Compiler().compile_project(graph), python_executable=sys.executable
+    )
+    assert result.returncode == 5, result.stderr
+    result = run_node_code(JSCompiler().compile_project(graph))
+    assert result.returncode == 5, result.stderr
 
 
 def test_js_project_app_lifecycle_uses_private_entry_namespace(tmp_path):

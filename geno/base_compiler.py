@@ -740,10 +740,6 @@ class BaseCompiler(ABC):
             for local, module in names.namespaces.items()
             if module in module_bindings
         }
-        if collisions := self._active_module_bindings.keys() & names.own:
-            raise error_type(
-                f"Imported module '{min(collisions)}' conflicts with a local export"
-            )
         imported = self._members_with_copies(names.imports)
         self._validate_reserved_local_names(
             program,
