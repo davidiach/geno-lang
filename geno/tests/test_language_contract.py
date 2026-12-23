@@ -272,12 +272,12 @@ def test_v07_records_local_mutation_masking() -> None:
     """Proposal 0019 is in the 0.7 spec, its Changes list and spec.json."""
     spec = _load_spec()
     assert any(
-        "proposal 0019" in addition and "known limitation" in addition
+        "proposal 0019" in addition and "proposal 0030" in addition
         for addition in spec["changes_from_previous_series"]
     )
     inference = spec["effect_system"]["inference"]
     assert "writes observable outside the writing function or lambda" in inference
-    assert "mutating builtins" in inference and "#244" in inference
+    assert "mutating builtin" in inference and "proposal 0030" in inference
 
     link = "](../proposals/0019-local-mutation-is-not-an-effect.md)"
     (entry,) = [entry for entry in _v07_changes() if link in entry]
@@ -294,13 +294,12 @@ def test_v07_records_local_mutation_masking() -> None:
         spec["effect_system"]["valid_effects"]
     )
     assert "Declaring a `var` is never an effect." in section
-    # The builtin rule is normative; the checker's gap is a non-normative note.
     assert (
         "Writing a reference collection that is reachable from outside the "
         "writing function or lambda is a `mutation`, whether the write is an "
         "index assignment or a mutating builtin"
     ) in section
-    assert "*Known limitation (0.7).*" in section
+    assert "The checker now applies the rule above" in section
     assert "Argument snapshots (see 3.2.1)" in section
     # The shapes compiled JavaScript used to diverge on (#241, #242).
     assert "include element and field reads" in section
