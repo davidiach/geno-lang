@@ -582,6 +582,16 @@ func halver[T: Num]() -> (T) -> T
 end func
 
 @untested("returns a function")
+func curried[A, B]() -> (A) -> (B) -> String
+    return fn(a: A) -> labels(a)
+end func
+
+@untested("returns a function")
+func labels[A, B](a: A) -> (B) -> String
+    return fn(b: B) -> f"{a} {b}"
+end func
+
+@untested("returns a function")
 func nested[T](x: T) -> String
     return same(to_string)(x) + shower()(x)
 end func
@@ -610,6 +620,12 @@ end func
         ("halver()(5.0)", "2.5"),
         ("halver()(5)", "2"),
         ("nested(4.0)", "4.04.0"),
+        # Each of the calls settles one of the type parameters.
+        ("curried()(4.0)(2.0)", "4.0 2.0"),
+        ("same(curried)()(4)(2.0)", "4 2.0"),
+        ("[curried()][0](4.0)(2.0)", "4.0 2.0"),
+        ("(4.0 |> labels)(2.0)", "4.0 2.0"),
+        ("(4 |> same |> labels)((2.0, 1))", "4 (2.0, 1)"),
     ],
 )
 def test_the_call_of_a_returned_function_settles_its_type(

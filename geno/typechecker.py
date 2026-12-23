@@ -7383,6 +7383,8 @@ class TypeChecker(ExhaustivenessMixin):
         prefix = "__result_"
         mapping: dict[str, TypeVar] = {}
         fresh_result = self._freshen_type_vars(result, prefix, mapping)
+        # An earlier context may have left some open, already renamed.
+        mapping.update({var.name: var for var in list(mapping.values())})
         subs: dict[str, Type] = {}
         if not self._types_compatible_with_subs(fresh_result, expected, subs):
             return
@@ -8805,15 +8807,7 @@ class TypeChecker(ExhaustivenessMixin):
         generic_target = getattr(func_expr, "_generic_target", None)
         if generic_target is not None:
             func_expr._generic_callee = True
-            instance = self._generic_instance(generic_target, subs)
-            previous = func_expr._generic_instance
-            if previous is None or not any(
-                map(self._reopens, previous.type_args, instance.type_args)
-            ):
-                func_expr._generic_instance = instance
-            self._check_instance_bounds(
-                generic_target, instance.type_args, expr.location
-            )
+            self._record_call_instance(func_expr, generic_target, subs, expr.location)
         self._record_builtin_callee_type(func_expr, func_type, subs)
         self._settle_callee(func_expr, subs)
         # A later argument can settle the type an earlier argument expects,
@@ -8836,6 +8830,22 @@ class TypeChecker(ExhaustivenessMixin):
                     self._apply_substitutions(param_type, subs), location
                 )
         return result_type
+
+    def _record_call_instance(
+        self,
+        callee: Expression,
+        target: GenericSignature,
+        substitutions: dict[str, Type],
+        location: SourceLocation,
+    ) -> None:
+        """Record the type arguments *substitutions* gives a call of *callee*."""
+        instance = self._generic_instance(target, substitutions)
+        previous = callee._generic_instance
+        if previous is None or not any(
+            map(self._reopens, previous.type_args, instance.type_args)
+        ):
+            callee._generic_instance = instance
+        self._check_instance_bounds(target, instance.type_args, location)
 
     def _record_builtin_callee_type(
         self, callee: Expression, func_type: FuncType, substitutions: dict[str, Type]
@@ -9954,10 +9964,8 @@ class TypeChecker(ExhaustivenessMixin):
             generic_target = getattr(stage.function, "_generic_target", None)
             if generic_target is not None:
                 stage.function._generic_callee = True
-                instance = self._generic_instance(generic_target, subs)
-                stage.function._generic_instance = instance
-                self._check_instance_bounds(
-                    generic_target, instance.type_args, stage.location
+                self._record_call_instance(
+                    stage.function, generic_target, subs, stage.location
                 )
             self._record_builtin_callee_type(stage.function, func_type, subs)
             self._settle_callee(stage.function, subs)
