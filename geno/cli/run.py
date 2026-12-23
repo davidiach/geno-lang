@@ -82,6 +82,8 @@ class ResolvedRunProgram:
 
 def _write_program_output(text: str) -> None:
     """Write what an `--unsafe` program prints, as it prints it."""
+    if sys.stdout is None:
+        return  # Python's value for a closed stdout, which print() accepts too.
     try:
         sys.stdout.write(text)
         sys.stdout.flush()
