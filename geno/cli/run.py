@@ -52,8 +52,10 @@ from ._util import (
     _format_source_snippet,
     _print_error,
     _print_runtime_error,
+    format_unreadable_source,
     host_traceback_requested,
     report_deep_nesting_error,
+    report_unreadable_source,
     runtime_report_lines,
 )
 
@@ -736,6 +738,8 @@ def _format_process_frontend_error(
 
     if isinstance(error, FileNotFoundError):
         return f"Error: File not found: {filename}"
+    if isinstance(error, OSError) and error.filename is not None:
+        return format_unreadable_source(error)
     if isinstance(error, ProjectResolutionError):
         return f"Error: {error}"
     if isinstance(error, ProjectGraphError):
@@ -1124,8 +1128,12 @@ def run_file(
         except FileNotFoundError:
             print(f"Error: File not found: {filename}", file=sys.stderr)
             sys.exit(1)
+        except UnicodeEncodeError as e:
+            print(f"Error: cannot write the program's output: {e}", file=sys.stderr)
+            sys.exit(1)
         except ValueError as e:
-            print(f"Manifest Error: {e}", file=sys.stderr)
+            # Not a manifest error: the worker reports those behind the prefix.
+            print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
         except SecurityViolation as e:
             print(f"Security Error: {e}", file=sys.stderr)
@@ -1170,8 +1178,14 @@ def run_file(
     from ..typechecker import TypeError
     from ..values import RuntimeError as GenoRuntimeError
 
+    resolved_run = None
     try:
-        resolved_run = _resolve_run_program(filename, target)
+        try:
+            resolved_run = _resolve_run_program(filename, target)
+        except FileNotFoundError:
+            raise
+        except OSError as e:
+            report_unreadable_source(e)
         dg = resolved_run.dependency_graph
         program = resolved_run.program
         parsed_modules = resolved_run.parsed_modules
@@ -1285,8 +1299,13 @@ def run_file(
     except DependencyGraphError as e:
         print(f"Dependency Error: {e}", file=sys.stderr)
         sys.exit(1)
+    except UnicodeEncodeError as e:
+        print(f"Error: cannot write the program's output: {e}", file=sys.stderr)
+        sys.exit(1)
     except ValueError as e:
-        print(f"Manifest Error: {e}", file=sys.stderr)
+        # The manifest is read while the program is resolved, not later.
+        label = "Manifest Error" if resolved_run is None else "Error"
+        print(f"{label}: {e}", file=sys.stderr)
         sys.exit(1)
     except LexerError as e:
         _print_error("Lexer Error", e)

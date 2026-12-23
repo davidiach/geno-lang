@@ -273,6 +273,39 @@ class TestDependencyResolution:
         assert len({f.graph_name for f in private_utils}) == 2
 
 
+class TestFoldersNamedLikeSources:
+    """A folder may be called ``foo.geno``; it is not a module."""
+
+    @pytest.mark.parametrize("manifest", [None, 'entrypoint = "Main"\n'])
+    def test_folder_is_not_a_project_module(self, tmp_path, manifest):
+        (tmp_path / "Main.geno").write_text(
+            "func main() -> Int\n  return 0\nend func\n"
+        )
+        (tmp_path / "foo.geno").mkdir()
+        if manifest is not None:
+            (tmp_path / "geno.toml").write_text(manifest)
+
+        assert ProjectGraph.discover(tmp_path).module_names == ["Main"]
+
+    def test_folder_is_not_a_dependency_module(self, tmp_path):
+        (tmp_path / "geno.toml").write_text(
+            '[dependencies.dep]\ngit = "https://example.test/dep"\n'
+        )
+        package = tmp_path / "geno_modules" / "dep"
+        (package / "Dep.geno").mkdir(parents=True)
+        (package / "foo.geno").mkdir()
+        (package / "dep.geno").write_text("func f() -> Int\n  return 0\nend func\n")
+
+        assert ProjectGraph.discover(tmp_path).file_paths == [package / "dep.geno"]
+
+    def test_manifest_file_entry_must_be_a_file(self, tmp_path):
+        (tmp_path / "geno.toml").write_text('files = ["Main"]\n')
+        (tmp_path / "Main.geno").mkdir()
+
+        with pytest.raises(ProjectGraphError, match=r"'Main' declared in geno\.toml"):
+            ProjectGraph.discover(tmp_path)
+
+
 class TestPathContainment:
     """Manifest file paths and dependency entrypoints must not escape their root."""
 

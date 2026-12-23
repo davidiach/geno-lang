@@ -240,6 +240,9 @@ def _resolve_imports(
                     found = _find_case_insensitive(
                         name, base_dir, location=defn.location
                     )
+                # Fallback 4: a module that exists only in memory.
+                if found is None and file_path.resolve() in (source_overrides or {}):
+                    found = file_path
                 if found is None:
                     raise ModuleResolutionError(name, base_dir, defn.location)
                 file_path = found

@@ -1149,7 +1149,7 @@ class BaseCompiler(ABC):
         if not has_defaults and order == list(range(len(expr.arguments))):
             return None
         names = [self._fresh_temp() for _ in expr.arguments]
-        values = [self._compile_expr(arg) for arg in expr.arguments]
+        values = [self._compile_stored_value(arg) for arg in expr.arguments]
         resolved_ctor = expr._resolved_constructor or expr.constructor
         field_names = expr._constructor_field_names
         if not field_names:
@@ -1919,9 +1919,15 @@ class BaseCompiler(ABC):
         ``_with_expr_emit`` below.  #622 slice.
         """
         target = self._compile_expr(expr.target)
-        updates = [(name, self._compile_expr(value)) for name, value in expr.updates]
+        updates = [
+            (name, self._compile_stored_value(value)) for name, value in expr.updates
+        ]
         awaits = _awaits_directly(value for _name, value in expr.updates)
         return self._with_expr_emit(target, updates, awaits)
+
+    def _compile_stored_value(self, value: Expression) -> str:
+        """Compile the value of a constructor field or a ``with`` update."""
+        return self._compile_expr(value)
 
     @abstractmethod
     def _with_expr_emit(

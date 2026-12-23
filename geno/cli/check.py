@@ -14,6 +14,7 @@ from ._util import (
     _print_error,
     _print_warning,
     report_deep_nesting_error,
+    report_unreadable_source,
 )
 
 
@@ -111,6 +112,8 @@ def check_file(filename: str, target: str | None = None):
     except FileNotFoundError:
         print(f"Error: File not found: {filename}", file=sys.stderr)
         sys.exit(1)
+    except OSError as e:
+        report_unreadable_source(e)
     except ProjectResolutionError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)

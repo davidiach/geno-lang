@@ -845,6 +845,32 @@ class TestTestErrorDetail:
             for rec in caplog.records
         )
 
+    @pytest.mark.parametrize(
+        ("filename", "content", "error"),
+        [
+            ("my-script.geno", b"", "Project Error: Invalid module name 'my-script'"),
+            ("na\u00efve.geno", b"", "Project Error: Invalid module name"),
+            ("Bad.geno", b"\xff\xfe", "Module Error: "),
+            ("Main.geno", b"import Main\n", "Project Error: Circular import"),
+            ("geno.toml", b"entrypoint = \n", "Manifest Error: "),
+        ],
+    )
+    def test_user_mistakes_are_not_internal_errors(
+        self, tmp_path, caplog, filename, content, error
+    ):
+        from geno.test_runner import run_test_suite
+
+        source = tmp_path / "Main.geno"
+        source.write_text("func main() -> Int\n  return 0\nend func\n")
+        path = tmp_path / filename
+        path.write_bytes(content)
+        target = path if path.suffix == ".geno" else source
+        with caplog.at_level("ERROR", logger="geno.test_runner"):
+            result = run_test_suite([target])
+
+        assert result.file_results[0].error.startswith(error)
+        assert not caplog.records
+
 
 class TestRejectionExampleExplanation:
     """`geno test` runs examples itself rather than through

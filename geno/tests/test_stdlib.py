@@ -7,7 +7,11 @@ import os
 import subprocess
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
+
+import geno
 
 
 class TestStdStringTypecheck:
@@ -992,3 +996,37 @@ class TestStd07Batteries:
             js_res = run_node_code(js_code)
             assert js_res.returncode == 0, js_res.stderr
             _check(js_res.stdout)
+
+    @pytest.mark.parametrize(
+        ("authority", "parsed"),
+        [
+            ("h", "h None"),
+            ("h:", "h None"),
+            ("h:0080", "h Some(value: 80)"),
+            ("[::1]:", "[::1] None"),
+            ("bücher.example", "bücher.example None"),
+            ("h:80:90", "Invalid character ':' in URL host: h:80"),
+            ("::1", "Invalid character ':' in URL host: :"),
+            ("a b", "Invalid character ' ' in URL host: a b"),
+            ("[]", "URL host cannot be empty"),
+            ("[a@b]", "URL user information (before '@') is not supported"),
+            (
+                "user@good.example:80",
+                "URL user information (before '@') is not supported",
+            ),
+            ("user:pw@host", "URL user information (before '@') is not supported"),
+            ("h:" + "9" * 1001, "Invalid URL port: " + "9" * 1001),
+        ],
+    )
+    def test_url_authority_follows_rfc_3986(self, authority, parsed):
+        source = f"""
+import Url
+func main() -> String
+    return match Url.parse_url("http://{authority}/p") with
+        | Ok(url) -> url.host + " " + to_string(url.port)
+        | Err(message) -> message
+    end match
+end func
+"""
+        result = geno.run(source, config=geno.RunConfig(timeout=10.0))
+        assert result.value_raw == parsed, result.diagnostics

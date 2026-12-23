@@ -1006,7 +1006,7 @@ def run_compiled_project(
     except (LexerError, ParseError, ParseErrors) as exc:
         return error_result(f"Parse Error: {exc}")
     except (
-        FileNotFoundError,
+        OSError,
         DependencyGraphError,
         ProjectGraphError,
         ProjectResolutionError,

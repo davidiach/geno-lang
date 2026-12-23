@@ -263,6 +263,7 @@ SUBSYSTEMS: tuple[Subsystem, ...] = (
             "geno/tests/test_lsp.py",
             "geno/tests/test_lsp_cache.py",
             "geno/tests/test_lsp_helpers.py",
+            "geno/tests/test_lsp_rename.py",
             "geno/tests/test_lsp_typed.py",
         ),
     ),

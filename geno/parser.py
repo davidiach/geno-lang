@@ -324,7 +324,8 @@ class Parser(
                 self._current().location,
                 ErrorCode.PARSE_INVALID_SYNTAX,
             )
-        name = self._expect(TokenType.IDENTIFIER, "Expected a name after 'let'").value
+        name_token = self._expect(TokenType.IDENTIFIER, "Expected a name after 'let'")
+        name = name_token.value
         type_annotation = None
         if self._match(TokenType.COLON):
             type_annotation = self._parse_type()
@@ -339,12 +340,14 @@ class Parser(
                 value.location,
                 ErrorCode.PARSE_INVALID_SYNTAX,
             )
-        return ModuleConstant(
+        constant = ModuleConstant(
             location=location,
             name=str(name),
             type_annotation=type_annotation,
             value=value,
         )
+        constant._name_location = name_token.location
+        return constant
 
     def _parse_top_level_annotation(self) -> tuple[str, Any]:
         """Parse a top-level annotation: ``@untested("...")``, ``@no_example``, or ``@json(...)``."""
@@ -503,25 +506,30 @@ class Parser(
                         ErrorCode.PARSE_INVALID_SYNTAX,
                     )
                 seen_local.add(local_name)
-                items.append(
-                    ImportItem(
-                        name=str(item_tok.value),
-                        alias=item_alias,
-                        location=item_tok.location,
-                    )
+                item = ImportItem(
+                    name=str(item_tok.value),
+                    alias=item_alias,
+                    location=item_tok.location,
                 )
+                if item_alias is not None:
+                    item._alias_location = alias_tok.location
+                items.append(item)
                 if not self._match(TokenType.COMMA):
                     break
                 if self._check(TokenType.RPAREN):
                     break
             self._expect(TokenType.RPAREN, "Expected ')' after selective import list")
-        return ImportStatement(
+        statement = ImportStatement(
             location=location,
             module_name=name.value,
             alias=alias,
             items=items,
             exported=exported,
         )
+        statement._name_location = name.location
+        if alias is not None:
+            statement._alias_location = alias_tok.location
+        return statement
 
     def _parse_test_block(self) -> TestBlock:
         """Parse: test "name" ... end test"""
@@ -612,23 +620,25 @@ class Parser(
             self._expect(TokenType.ARROW)
             return_type = self._parse_type()
 
-            methods.append(
-                TraitMethodSig(
-                    name=method_name,
-                    params=params,
-                    return_type=return_type,
-                    location=method_loc,
-                )
+            method = TraitMethodSig(
+                name=method_name,
+                params=params,
+                return_type=return_type,
+                location=method_loc,
             )
+            method._name_location = method_name_token.location
+            methods.append(method)
 
         # Closing: end trait
         self._expect_end(TokenType.TRAIT)
 
-        return TraitDef(
+        trait = TraitDef(
             location=location,
             name=trait_name,
             methods=methods,
         )
+        trait._name_location = name_token.location
+        return trait
 
     def _parse_impl_def(self) -> ImplDef:
         """Parse an impl block.
@@ -667,12 +677,15 @@ class Parser(
         # Closing: end impl
         self._expect_end(TokenType.IMPL)
 
-        return ImplDef(
+        impl = ImplDef(
             location=location,
             trait_name=trait_name,
             target_type=target_type,
             methods=methods,
         )
+        impl._name_location = trait_name_token.location
+        impl._target_location = type_name_token.location
+        return impl
 
     def _parse_function_def(self, is_async: bool = False) -> FunctionDef:
         """Parse a function definition."""
@@ -684,18 +697,23 @@ class Parser(
 
         # Optional type parameters: func name[T, U: Ord + Hash](...)
         type_params: list[str] = []
+        type_param_locations: list[SourceLocation] = []
         type_param_bounds: dict[str, list[str]] = {}
+        bound_locations: dict[str, list[SourceLocation]] = {}
         if self._check(TokenType.LT):
             self._reject_angle_type_parameters(name)
         if self._match(TokenType.LBRACKET):
             while True:
-                param = self._expect_type_parameter_name().value
+                param_token = self._expect_type_parameter_name()
+                param = param_token.value
                 type_params.append(param)
+                type_param_locations.append(param_token.location)
                 if self._match(TokenType.COLON):
-                    bounds = [self._expect_bound_name().value]
+                    bounds = [self._expect_bound_name()]
                     while self._match(TokenType.PLUS):
-                        bounds.append(self._expect_bound_name().value)
-                    type_param_bounds[param] = bounds
+                        bounds.append(self._expect_bound_name())
+                    type_param_bounds[param] = [bound.value for bound in bounds]
+                    bound_locations[param] = [bound.location for bound in bounds]
                 if not self._match(TokenType.COMMA):
                     break
             self._expect(TokenType.RBRACKET)
@@ -799,13 +817,7 @@ class Parser(
 
         # Closing: end func [name]
         self._expect_end(TokenType.FUNC)
-        closing_name = None
-        if self._check(TokenType.IDENTIFIER) and not self._at_extern_def():
-            closing_name = self._advance().value
-            if closing_name != name:
-                raise self._error(
-                    f"Function closing name '{closing_name}' doesn't match '{name}'"
-                )
+        closing = self._parse_function_closing_name(name)
 
         function = FunctionDef(
             location=location,
@@ -814,14 +826,31 @@ class Parser(
             return_type=return_type,
             specs=specs,
             body=body,
-            closing_name=closing_name,
+            closing_name=str(closing.value) if closing else None,
             is_async=is_async,
             effects=effects,
             type_params=type_params,
             type_param_bounds=type_param_bounds,
         )
         function._effects_end = effects_end
+        function._name_location = name_token.location
+        function._closing_location = closing.location if closing else None
+        function._type_param_locations = tuple(type_param_locations)
+        function._bound_locations = bound_locations
         return function
+
+    def _parse_function_closing_name(self, name: str) -> Token | None:
+        """Parse the optional name after ``end func``, which must be ``name``."""
+        if not self._check(TokenType.IDENTIFIER) or self._at_extern_def():
+            return None
+        closing = self._advance()
+        if closing.value != name:
+            raise ParseError(
+                f"Function closing name '{closing.value}' doesn't match '{name}'",
+                closing.location,
+                ErrorCode.PARSE_INVALID_SYNTAX,
+            )
+        return closing
 
     def _at_extern_def(self) -> bool:
         """Whether an extern declaration starts here (``extern func``).
@@ -859,7 +888,8 @@ class Parser(
             location = self._current().location
         self._advance()  # consume 'extern'
         self._expect(TokenType.FUNC)
-        name = self._expect(TokenType.IDENTIFIER, "Expected function name").value
+        name_token = self._expect(TokenType.IDENTIFIER, "Expected function name")
+        name = name_token.value
         if self._check(TokenType.LBRACKET):
             raise self._error(
                 f"Extern function '{name}' cannot have type parameters: a host "
@@ -930,25 +960,22 @@ class Parser(
                 f'python "module:function" or js "module#export"'
             )
         self._expect_end(TokenType.FUNC)
-        closing_name = None
-        if self._check(TokenType.IDENTIFIER) and not self._at_extern_def():
-            closing_name = self._advance().value
-            if closing_name != name:
-                raise self._error(
-                    f"Function closing name '{closing_name}' doesn't match '{name}'"
-                )
-        return FunctionDef(
+        closing = self._parse_function_closing_name(name)
+        function = FunctionDef(
             location=location,
             name=name,
             params=params,
             return_type=return_type,
             specs=SpecBlock(),
             body=[],
-            closing_name=closing_name,
+            closing_name=str(closing.value) if closing else None,
             is_async=is_async,
             effects=effects,
             extern_bindings=bindings,
         )
+        function._name_location = name_token.location
+        function._closing_location = closing.location if closing else None
+        return function
 
     def _expect_type_parameter_name(self) -> Token:
         """Consume a type parameter name, which is PascalCase like any type."""

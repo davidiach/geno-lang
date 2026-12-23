@@ -286,7 +286,7 @@ def _run_examples(
                     )
                     continue
                 with interp._execution_deadline(interp.sandbox_config.timeout):
-                    input_val = interp.eval_expr(example.input_expr, interp.global_env)
+                    input_val = interp.eval_example_input(example, interp.global_env)
                     expected = interp.eval_expr(example.output_expr, interp.global_env)
 
                     call_args = example_call_args(
@@ -378,7 +378,7 @@ def _panics_example_reason(
 
     timeout = interp.sandbox_config.timeout
     with interp._execution_deadline(timeout):
-        input_val = interp.eval_expr(example.input_expr, interp.global_env)
+        input_val = interp.eval_example_input(example, interp.global_env)
     call_args = example_call_args(
         input_val,
         param_count=len(harness.param_names),
@@ -729,7 +729,7 @@ def discover_files(target: Path) -> List[Path]:
         if target.suffix in {".geno", ".gen"}:
             return [target]
         return []
-    return sorted(target.rglob("*.geno"))
+    return sorted(path for path in target.rglob("*.geno") if path.is_file())
 
 
 def _suite_property_config(
@@ -893,7 +893,7 @@ def run_project_test_suite(
     try:
         context = resolve_project_context(project_path)
     except (
-        FileNotFoundError,
+        OSError,
         DependencyGraphError,
         ProjectGraphError,
         ProjectResolutionError,
@@ -1046,9 +1046,11 @@ def _test_file(
     """
     import time
 
+    from .dependency_graph import DependencyGraphError
     from .interpreter import Interpreter
     from .lexer import LexerError
     from .parser import ParseError, ParseErrors
+    from .project_graph import ProjectGraphError
     from .project_resolution import ProjectResolutionError, resolve_file_context
     from .target_profile import TargetProfile, resolve_manifest_targets
     from .target_validation import (
@@ -1060,15 +1062,23 @@ def _test_file(
     sandbox_config = sandbox_config or default_test_sandbox_config()
 
     file_start = time.monotonic()
+
+    def _load_error(message: str) -> FileTestResult:
+        return FileTestResult(
+            path=str(filepath),
+            error=message,
+            elapsed_ms=(time.monotonic() - file_start) * 1000,
+        )
+
     try:
         try:
             context = resolve_file_context(filepath)
-        except ProjectResolutionError as e:
-            return FileTestResult(
-                path=str(filepath),
-                error=f"Module Error: {e}",
-                elapsed_ms=(time.monotonic() - file_start) * 1000,
-            )
+        except (ProjectResolutionError, OSError, UnicodeError) as e:
+            return _load_error(f"Module Error: {e}")
+        except (ProjectGraphError, DependencyGraphError) as e:
+            return _load_error(f"Project Error: {e}")
+        except ValueError as e:
+            return _load_error(f"Manifest Error: {e}")
 
         source = context.source
         program = context.program

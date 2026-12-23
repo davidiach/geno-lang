@@ -900,3 +900,12 @@ git = "https://github.com/user/my-lib.git"
 ```
 
 Then run `geno install`. The module resolver automatically finds imported modules in `geno_modules/`.
+
+The package `my-lib` is imported as `MyLib`. A package whose name has an
+underscore or a digit is imported by the name of its entry module, for example
+`import Lib` for a package whose `geno.toml` says `entrypoint = "Lib"`.
+
+`branch = "..."` or `tag = "..."` picks what to install; the default is the
+`main` branch. `geno install` records the commit in `geno.lock` and installs
+that commit from then on, until `geno update`. A package that `geno.toml` no
+longer declares is removed from `geno.lock` and `geno_modules/`.

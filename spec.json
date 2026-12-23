@@ -157,7 +157,7 @@
     "function": {
       "template": "func name(param: Type, ...) -> ReturnType [with effect, ...]\\n  [requires condition]\\n  [ensures condition]\\n  [example args -> result | example args panics [substring]]\\n  body\\nend func",
       "notes": [
-        "The default example policy requires an example clause for eligible functions. The project can select all, exported or off with [checks] examples in geno.toml. A function may use @no_example or @untested to opt out.",
+        "The default example policy requires an example clause for eligible functions. The project can select all, exported or off with [checks] examples in geno.toml. A dependency is checked under the laxer of the project's policy and its own. A function may use @no_example or @untested to opt out.",
         "Named arguments are required when a function has 3+ required parameters or a call supplies 3+ arguments; a method call's receiver is not counted (xs.fold(0, f) is positional); range is positional-only",
         "Zero-arg examples use: example () -> value (or example -> value)"
       ]

@@ -59,6 +59,15 @@ Every tool returns both human-readable JSON text (`content`) and structured JSON
 | `geno_constrain` | `prefix` | Returns next-token constraints, prefix validity, and open block endings (`unclosed_blocks`) for guided generation. |
 | `geno_doc` | `source` or `path`, optional `filename`, `format` (`json` \| `markdown` \| `html`), `title` | Extracts module signatures, types, traits, contracts, examples, and doc comments. |
 
+With `path`, imports resolve from the files around it, and `modules` adds to
+those files or replaces the ones of the same name.
+
+### Expressions in `geno_doc`
+
+Contracts, examples, and default values are shown as written, on one line and
+without comments. In JSON, a parameter or field without a default value has
+`"default": null`.
+
 ### Inferred effects in `geno_doc`
 
 Function signatures and the JSON `effects` field show declared effects.
@@ -81,4 +90,4 @@ The server exposes packaged Geno metadata via `resources/list` and `resources/re
 - **Workspace confinement:** Every `path` argument is resolved against `--root` (default: current working directory). Project discovery stops at that root, including for imports and package locks. Paths that resolve outside the root (including through symlinks) and NUL bytes are rejected.
 - **Explicit writes:** `geno_fix` and `geno_fmt` preview changes in memory by default (`write: false`). Passing `--read-only` refuses all disk writes.
 - **Sandboxed tests:** `geno_test` runs under Geno's sandboxed test defaults with capped timeouts (`<= 30s`) and step/trial ceilings, and never grants `ffi`.
-- **Stream isolation:** Tool execution redirects `sys.stdout` internally so program output cannot corrupt JSON-RPC framing. Both newline-delimited JSON-RPC 2.0 and `Content-Length`-framed stdio streams are supported, capped at 10 MiB per message.
+- **Stream isolation:** Tool execution redirects `sys.stdout` internally so program output cannot corrupt JSON-RPC framing. Both newline-delimited JSON-RPC 2.0 and `Content-Length`-framed stdio streams are supported, capped at 10 MiB per message. A message the server cannot read gets a JSON-RPC error and the server keeps running, except after an oversized message or a broken `Content-Length` header. JSON-RPC batches are accepted.

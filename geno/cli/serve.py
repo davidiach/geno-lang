@@ -294,9 +294,9 @@ def _build_dev_server_html(
     try:
         resolved = resolve_project_context(path)
         dg = resolved.dependency_graph
+        checker = TypeChecker(target_profile=TargetProfile.load("browser"))
+        checker.check_project_graph(dg)
         if len(dg.sorted_modules) > 1:
-            checker = TypeChecker(target_profile=TargetProfile.load("browser"))
-            checker.check_project_graph(dg)
             result = compile_project_to_html(
                 dg,
                 width=width,
@@ -339,6 +339,9 @@ def dev_server(
     from .watch import _snapshot_watch_mtimes
 
     file_path = Path(path)
+    if not file_path.exists():
+        print(f"Error: File not found: {path}", file=sys.stderr)
+        sys.exit(1)
 
     # SSE script injected into HTML for live-reload
     _SSE_SCRIPT = """
@@ -455,7 +458,7 @@ def dev_server(
 
     try:
         server = _BoundedDevHTTPServer(("127.0.0.1", port), DevHandler)
-    except OSError as e:
+    except (OSError, OverflowError) as e:
         print(f"Error: cannot bind to port {port}: {e}", file=sys.stderr)
         sys.exit(1)
     watcher_thread = threading.Thread(target=_watcher, daemon=True)

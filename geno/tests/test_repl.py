@@ -597,7 +597,7 @@ class TestDefinitionPrefixes:
             "async func compute() -> Int\nreturn 1\nend func",
             '@untested("repl")\nfunc identity(x: Int) -> Int\nreturn x\nend func',
             "export type Count = Int",
-            "trait Show\nfunc show(x: Int) -> String\nend trait",
+            "trait Show\nfunc show(self) -> String\nend trait",
         ],
     )
     def test_definition_prefixes_use_program_parser(self, source):
@@ -811,3 +811,217 @@ class TestReplShowsProgramBehaviour:
         assert out.startswith("Type Error: Cannot apply '+' to String and Int")
         assert "can only concatenate" not in out
         assert "at <repl>:1:" in out
+
+
+def repl_session(repl: REPL, text: str) -> list[str]:
+    """Type the lines of *text*; return what each complete input printed."""
+    outputs = []
+    with patch("builtins.input", side_effect=text.strip("\n").split("\n")):
+        while True:
+            try:
+                source = repl._read_input()
+            except StopIteration:
+                assert repl.accumulated_source == []
+                return outputs
+            if source is not None:
+                outputs.append(repl_process(repl, source).strip())
+
+
+class TestReplReadsWholeInputs:
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "    if x > 5 then\n        return 5\n    else\n"
+            "        if x > 3 then\n            return 3\n        end if\n    end if",
+            "    let a = [if x > 0 then 1 else 2 end if]",
+            "    let a = [y for y in [x] if (if y > 0 then true else false end if)]",
+            "    let a = [if [y for y in [x] if y > 0][0] > 0 then 1 else 2 end if]",
+            "    let a = [fn() do\n        for i in [1, 2] do\n"
+            "            if i > 1 then\n                return i\n            end if\n"
+            "        end for\n        return 0\n    end fn]",
+            # A chain, although its second `if` is indented.
+            "    let a = if x > 5 then 1 else\n        if x > 3 then 2 else 3 end if",
+        ],
+    )
+    def test_a_definition_is_read_to_its_last_line(self, body):
+        lines = (
+            f"func f(x: Int) -> Int\n    example 1 -> 1\n{body}\n    return x\nend func"
+        )
+        repl = make_repl()
+
+        assert repl_session(repl, lines + "\nf(1)") == ["Defined.", "=> 1"]
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            '@json(unknown: "ignore")\ntype U = U(a: Int)',
+            '@json(unknown: "ignore") type U = U(a: Int)',
+            '@json(\n    unknown: "ignore"\n)\ntype U = U(a: Int)',
+        ],
+    )
+    def test_an_annotation_waits_for_a_type(self, source):
+        assert repl_session(make_repl(), source + "\nU(2)\n1 + 1") == [
+            "Defined.",
+            "=> U(a: 2)",
+            "=> 2",
+        ]
+
+    def test_an_annotation_does_not_swallow_an_expression(self):
+        error, value = repl_session(make_repl(), '@untested("x")\n1 + 1\n2 + 2')
+        assert error.startswith("Syntax Error") and "at <repl>:2:1" in error
+        assert value == "=> 4"
+
+    def test_extern_functions_are_definitions(self):
+        source = (
+            "extern func sq(x: Float) -> Float with ffi\n"
+            '    python "math:sqrt"\nend func'
+        )
+        defined, denied = repl_session(make_repl(), source + "\nsq(4.0)")
+        assert defined == "Defined."
+        assert "'sq' requires the 'ffi' capability" in denied
+
+    @pytest.mark.parametrize("source", ["1 +", "end", "import"])
+    def test_syntax_errors_are_located_in_the_input(self, source):
+        (output,) = repl_session(make_repl(), source)
+        assert output.startswith("Syntax Error: ")
+        assert "at <repl>:1:" in output and "wrapper" not in output
+
+
+class TestReplRejectedDefinitions:
+    """A definition the checker rejects leaves the earlier ones in force."""
+
+    INC = "func f(x: Int) -> Int\n    example 1 -> 2\n    return x + 1\nend func"
+    BAD = 'func f(s: String) -> Int\n    example "a" -> 1\n    return s\nend func'
+
+    def test_function(self):
+        outputs = repl_session(
+            make_repl(), "\n".join([self.INC, self.BAD, "f(1)", 'f("a")'])
+        )
+        assert outputs[2] == "=> 2"
+        assert "Type Error: Argument 1 type mismatch" in outputs[3]
+
+    def test_first_definition(self):
+        assert (
+            "Type Error: Undefined function: f"
+            in (repl_session(make_repl(), self.BAD + '\nf("a")')[1])
+        )
+
+    def test_type(self):
+        outputs = repl_session(
+            make_repl(),
+            "type A = MkA(v: String)\n"
+            'type A = MkA(v: Int, w: Int = "x")\n'
+            'MkA("s")\nMkA("s", 1)',
+        )
+        assert outputs[2] == '=> MkA(v: "s")'
+        assert "Type Error: Constructor MkA expects 1 arguments" in outputs[3]
+
+    def test_trait(self):
+        trait = "trait Shown\n    func shown(self: {}) -> String\nend trait"
+        outputs = repl_session(
+            make_repl(),
+            trait.format("Nope") + "\n" + trait.format("Self"),
+        )
+        assert outputs[0].startswith("Type Error") and outputs[1] == "Defined."
+
+    def test_loaded_file(self, tmp_path):
+        path = tmp_path / "Bad.geno"
+        path.write_text(self.BAD, encoding="utf-8")
+        outputs = repl_session(make_repl(), f"{self.INC}\n:load {path}\nf(1)")
+        assert "Error loading file" in outputs[1]
+        assert outputs[2] == "=> 2"
+
+    def test_accepted_redefinition_replaces_the_defaults(self):
+        source = (
+            "func g(x: Int{}) -> Int\n    example 1 -> 1\n    return x\nend func\ng()"
+        )
+        outputs = repl_session(
+            make_repl(), source.format(" = 3") + "\n" + source.format("")
+        )
+        assert outputs[1] == "=> 3"
+        assert outputs[3].startswith("Type Error")
+
+
+class TestReplImports:
+    SHAPES = (
+        "type Shape = Circle(r: Int) | Square(s: Int)\n\n"
+        "func area(s: Shape) -> Int\n"
+        "    example Circle(1) -> 3\n    example Square(2) -> 4\n"
+        "    match s with\n        | Circle(r) -> return 3 * r * r\n"
+        "        | Square(x) -> return x * x\n    end match\nend func\n"
+    )
+
+    def test_imports_stay_in_force_at_the_prompt(self, tmp_path, monkeypatch):
+        (tmp_path / "Shapes.geno").write_text(self.SHAPES, encoding="utf-8")
+        monkeypatch.chdir(tmp_path)
+        uses_alias = (
+            "func one() -> Int\n    example () -> 3\n    return size(Disc(1))\nend func"
+        )
+        assert repl_session(
+            make_repl(),
+            "import Math\nMath.sqrt(4.0)\n"
+            "import Shapes (Circle as Disc, area as size)\n"
+            f"let n: Int = 2\nsize(Disc(2))\n{uses_alias}\none()\nMath.sqrt(9.0)",
+        ) == [
+            "Imported.",
+            "=> 2.0",
+            "Imported.",
+            "Defined.",
+            "=> 12",
+            "Defined.",
+            "=> 3",
+            "=> 3.0",
+        ]
+
+    def test_load_resolves_imports_next_to_the_file(self, tmp_path):
+        (tmp_path / "Shapes.geno").write_text(self.SHAPES, encoding="utf-8")
+        path = tmp_path / "Main.geno"
+        path.write_text(
+            "import Math\nimport Shapes\n\nfunc main() -> Float\n"
+            "    return Math.sqrt(16.0) + int_to_float(area(Square(2)))\nend func\n",
+            encoding="utf-8",
+        )
+        loaded, value = repl_session(make_repl(), f":load {path}\narea(Circle(1))")
+        assert loaded.endswith("Loaded 3 definitions.\n=> 8.0")
+        assert value == "=> 3"
+
+    def test_failed_imports_are_reported(self, tmp_path, monkeypatch):
+        (tmp_path / "Bad.geno").write_text(
+            TestReplRejectedDefinitions.BAD, encoding="utf-8"
+        )
+        monkeypatch.chdir(tmp_path)
+        missing, bad, unknown, value = repl_session(
+            make_repl(), "import Nope\nimport Bad\nimport Math (nope)\n1 + 1"
+        )
+        assert missing.startswith("Error: Module 'Nope' not found.")
+        assert bad.startswith("Type Error: Return type mismatch") and "Bad" in bad
+        assert "'Math' does not export 'nope'" in unknown
+        assert value == "=> 2"
+
+
+class TestReplExpressionTypes:
+    @pytest.mark.parametrize(
+        "source, message",
+        [
+            ("nope", "Undefined variable: nope"),
+            ('1 + "a"', "Cannot apply '+' to Int and String"),
+        ],
+    )
+    def test_type_reports_the_error_of_the_expression(self, source, message):
+        shown, evaluated = repl_session(make_repl(), f":type {source}\n{source}")
+        assert shown.startswith(f"Type Error: {message}")
+        assert evaluated.startswith(shown)
+
+    def test_typed_json_works_at_the_prompt(self):
+        assert repl_session(
+            make_repl(),
+            'type U = U(a: Int)\njson_encode([1, 2])\njson_decode[U]("{\\"a\\": 1}")',
+        ) == ["Defined.", "=> [1,2]", "=> Ok(value: U(a: 1))"]
+
+    def test_generic_function_value_needs_its_type(self):
+        output = repl_session(
+            make_repl(),
+            "func id[T](x: T) -> T\n    example 1 -> 1\n    return x\nend func\nid\n1",
+        )
+        assert "Cannot infer the type argument T" in output[1]
+        assert output[2] == "=> 1"

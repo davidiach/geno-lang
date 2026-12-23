@@ -168,6 +168,40 @@ end func
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
+def test_example_inputs_are_widened_like_arguments(tmp_path, backend):
+    """An Int in an example is the Float the parameter's type says (#137)."""
+    path = _write(
+        tmp_path,
+        """
+type W[T] = W(xs: List[T])
+
+func ident(x: Int) -> Int
+    example 1 -> 1
+    return x
+end func
+
+func call(f: (Int) -> Float) -> Float
+    example ident -> 1.5
+    return f(3) / 2
+end func
+
+func first(w: W[Float], by: Float = 2) -> Float
+    example W([3]) -> 1.5
+    example (W([3]), 4) -> 0.75
+    return w.xs[0] / by
+end func
+
+func ratio(p: (Float, Int)) -> Float
+    example ((3, 2)) -> 1.5
+    return p[0] / p[1]
+end func
+""",
+    )
+    harness = _suite(path, backend).file_results[0].harness_result
+    assert [outcome.passed for outcome in harness.outcomes] == [True] * 5
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
 def test_every_backend_reports_the_same_passes_and_failures(tmp_path, backend):
     suite = _suite(_write(tmp_path, MIXED), backend)
 

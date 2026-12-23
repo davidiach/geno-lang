@@ -156,7 +156,7 @@ class Analysis:
             if not isinstance(function_type, FuncType):
                 continue
             first = function_type.param_types[0]
-            if isinstance(first, TypeVar) and first.name == "Num" and not numeric:
+            if isinstance(first, TypeVar) and first.numeric and not numeric:
                 continue  # numeric builtins take only Int and Float
             entries.append((method, method_signature(method, function_type), target))
         return entries
@@ -352,7 +352,8 @@ def _check_in_project(
         ),
         None,
     )
-    if module is None:
+    if module is None or any(name not in graph.parsed for name in graph.edges[module]):
+        # An unresolved import stops the project check before the bodies.
         return None
     method_names = _method_name_locations(graph.parsed[module])
     with contextlib.suppress(*_CHECK_ERRORS):

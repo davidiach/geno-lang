@@ -30,6 +30,7 @@ from ._backend_fastpath import (
 from ._definition_index import collect_definitions
 from ._js_generics import (
     SpecializationPlan,
+    outgrows_instances,
     plan_specializations,
     substitute_type_params,
 )
@@ -186,6 +187,13 @@ _PRELUDE_NAME_DEF_RE = _re.compile(
 )
 _MAX_SAFE_JS_INT = 9_007_199_254_740_991
 
+# Ends the runtime in every build, as the Python prelude's last lines do.
+_JS_GENERATED_CODE_MARKER = f"""\
+// {"=" * 77}
+// Generated Code Follows
+// {"=" * 77}
+"""
+
 # Proposal 0018: a Node entry build starts its user code with an anchor
 # function and the runtime trace table (geno/runtime_report.py documents the
 # format). The anchor's definition line is the table's host line 0; the
@@ -232,6 +240,9 @@ _CORE_NAMES = (
             "_divZero",
             "_safe_div",
             "_float_div",
+            "_float_add",
+            "_float_sub",
+            "_float_mul",
             "_float_power",
             "_safe_add",
             "_safe_sub",
@@ -458,6 +469,14 @@ _JS_RECORD_FORBIDDEN_FIELD_NAMES = frozenset(
     }
 )
 
+# Each arithmetic builtin's Int and Float runtime function.
+_ARITHMETIC_FUNCTIONS = {
+    "add": ("_safe_add", "_float_add"),
+    "subtract": ("_safe_sub", "_float_sub"),
+    "multiply": ("_safe_mul", "_float_mul"),
+    "divide": ("_safe_div", "_float_div"),
+}
+
 _JS_EMITTED_LOCAL_HELPER_NAMES = frozenset(
     {
         "_GENO_MAP",
@@ -542,6 +561,9 @@ _JS_LOCAL_RESERVED_NAMES = (
             "_safe_index_set",
             "_safe_div",
             "_float_div",
+            "_float_add",
+            "_float_sub",
+            "_float_mul",
             "_float_power",
             "_safe_add",
             "_safe_mul",
@@ -1317,6 +1339,7 @@ class JSCompiler(BaseCompiler):
             self._write(shared_shapes)
         if shared_formatters:
             self._write(shared_formatters)
+        self._write(_JS_GENERATED_CODE_MARKER)
 
         # Offset all recorded source mappings by the prelude line count
         if self._track_source_map:
@@ -1638,6 +1661,7 @@ class JSCompiler(BaseCompiler):
             self._write(shared_shapes)
         if shared_formatters:
             self._write(shared_formatters)
+        self._write(_JS_GENERATED_CODE_MARKER)
 
         if self._track_source_map:
             prelude_lines = self._out_line
@@ -2814,6 +2838,27 @@ class JSCompiler(BaseCompiler):
             return type_.has_bound("Num")
         return isinstance(type_, (IntType, FloatType))
 
+    def _arithmetic_function(self, expr: Identifier) -> str | None:
+        """The runtime function for an arithmetic builtin called or passed as *expr*.
+
+        A JavaScript number does not say whether it is an Int or a Float, so
+        the operand types recorded by the type checker decide.
+        """
+        functions = _ARITHMETIC_FUNCTIONS.get(expr._resolved_builtin_name or "")
+        type_ = self._static_type(expr._expected_runtime_type)
+        if functions is None or not isinstance(type_, FuncType):
+            return None
+        for_int, for_float = functions
+        name = for_int
+        for operand in type_.param_types:
+            if isinstance(operand, FloatType):
+                name = for_float
+            elif not isinstance(operand, IntType) and not (
+                isinstance(operand, TypeParam) and operand.has_bound("Num")
+            ):
+                return None
+        return name
+
     # =========================================================================
     # Statements
     # =========================================================================
@@ -3286,6 +3331,10 @@ class JSCompiler(BaseCompiler):
 
         variant_active_user_types = active_user_types
         if isinstance(resolved_type, UserType):
+            if outgrows_instances(resolved_type, active_user_types):
+                return self._compile_runtime_formatted_value(
+                    value_ref, mode=mode, top_level=top_level, seen_ref=seen_ref
+                )
             shared_fmt = self._shared_formatters
             if mode == "stringify" and shared_fmt is not None:
                 shared_key = (self._current_module, resolved_type)
@@ -3342,6 +3391,34 @@ class JSCompiler(BaseCompiler):
         return self._compile_runtime_formatted_value(
             value_ref, mode=mode, top_level=top_level, seen_ref=seen_ref
         )
+
+    def _formatter_argument(self, type_: Type | None) -> str:
+        """A trailing argument that formats a *type_* value in a runtime error.
+
+        Empty for a type whose values the runtime formats without help.
+        """
+        if type_ is None or isinstance(type_, (IntType, StringType, BoolType)):
+            return ""
+        if isinstance(type_, UserType) and not type_.type_args:
+            return ""  # its constructors carry their formatter
+        value = self._fresh_temp()
+        formatted = self._compile_formatted_value(
+            value, type_, mode="stringify", top_level=True
+        )
+        return f", ({value}) => {formatted}"
+
+    def _err_formatter_argument(self, callee: Expression) -> str:
+        """The `_formatter_argument` for a call that panics with an Err payload."""
+        type_ = self._static_type(callee._expected_runtime_type)
+        if callee._resolved_builtin_name not in (
+            "result_unwrap",
+            "result_expect",
+        ) or not isinstance(type_, FuncType):
+            return ""
+        result_type = type_.param_types[0]
+        if not isinstance(result_type, ResultType):
+            return ""
+        return self._formatter_argument(result_type.err_type)
 
     def _compile_formatted_expr(self, expr: Expression, *, mode: str) -> str:
         value = self._compile_expr(expr)
@@ -4051,20 +4128,9 @@ class JSCompiler(BaseCompiler):
             return "true" if expr.value else "false"
 
         if isinstance(expr, Identifier):
-            expected_type = getattr(expr, "_expected_runtime_type", None)
-            if expr._resolved_builtin_name == "divide" and isinstance(
-                expected_type, FuncType
-            ):
-                params = expected_type.param_types
-                if len(params) == 2 and all(isinstance(p, IntType) for p in params):
-                    return "_safe_div"
-                if len(params) == 2 and all(
-                    isinstance(p, (IntType, FloatType)) for p in params
-                ):
-                    return "_float_div"
-                raise JSCompileError(
-                    "First-class divide requires a concrete Int or Float function type"
-                )
+            arithmetic = self._arithmetic_function(expr)
+            if arithmetic is not None:
+                return arithmetic
             if expr._resolved_builtin_name == "divide":
                 raise JSCompileError(
                     "First-class divide requires a concrete Int or Float function type"
@@ -4121,7 +4187,13 @@ class JSCompiler(BaseCompiler):
             target = self._compile_expr(expr.target)
             index = self._compile_expr(expr.index)
             self._trace_candidate("_safe_index", expr.location)
-            return f"_safe_index({target}, {index})"
+            target_type = self._expr_static_type(expr.target)
+            show_key = (
+                self._formatter_argument(target_type.key_type)
+                if isinstance(target_type, MapType)
+                else ""
+            )
+            return f"_safe_index({target}, {index}{show_key})"
 
         if isinstance(expr, FieldAccess):
             target = self._compile_expr(expr.target)
@@ -4392,7 +4464,7 @@ class JSCompiler(BaseCompiler):
         self._trace_candidate(self._trace_callee(func), expr.location)
         self._trace_indirect_call(expr.function, expr.location)
 
-        return f"{func}({args})"
+        return f"{func}({args}{self._err_formatter_argument(expr.function)})"
 
     def _compile_builtin_fast_path(
         self, expr: FunctionCall, call_args: list[CallArg]
@@ -4704,6 +4776,7 @@ class JSCompiler(BaseCompiler):
                 self._trace_callee(func), stage.location or expr.location
             )
             self._trace_indirect_call(stage.function, stage.location or expr.location)
+            arg_str += self._err_formatter_argument(stage.function)
             current = self._bind_match_value(
                 current_temp,
                 current,
@@ -4856,6 +4929,8 @@ class JSCompiler(BaseCompiler):
             return '["tuple", [' + elements + "]]"
         shared = self._shared_fstring_shapes if definitions is None else None
         if isinstance(resolved_type, UserType):
+            if outgrows_instances(resolved_type, active_user_types):
+                return "null"
             if definitions is not None:
                 if resolved_type in definitions:
                     return definitions[resolved_type][0]

@@ -47,6 +47,12 @@ class ASTNode:
     """
 
     location: SourceLocation
+    # Where the name the node declares, binds or assigns is written, when that
+    # is not ``location``: `let x` is located at its `let`. Like the other
+    # name locations below, the parser sets it for the editor's rename.
+    _name_location: SourceLocation | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -266,6 +272,11 @@ class Identifier(Expression):
     # whose implementation the call runs. Two traits of a module may declare
     # methods of one name.
     _trait: str | None = field(default=None, init=False, repr=False, compare=False)
+    # How the result of a trait method called through a bound is widened: the
+    # impl it runs can return an ``Int`` for the trait's ``Float`` (#137).
+    _trait_result_promotion: Any = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_identifier(self)
@@ -395,6 +406,9 @@ class CallArg:
     _start: SourceLocation | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    _name_location: SourceLocation | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
 
 @dataclass
@@ -478,6 +492,13 @@ class PipelineStage:
     function: Expression
     arguments: list[Expression]  # May contain PlaceholderExpr
     location: SourceLocation
+    # How the piped value is widened for each parameter that takes it, by the
+    # parameter's index, as ``Expression._float_promotion`` is for an argument.
+    _piped_promotions: dict[int, Any] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    # The type of the trait method the stage calls, for its receiver's type.
+    _trait_method_type: Any = field(default=None, init=False, repr=False, compare=False)
 
 
 @dataclass
@@ -505,6 +526,12 @@ class LambdaExpr(Expression):
     _expected_param_types: tuple[Any, ...] | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    # The return type it expects, for a block body that never completes.
+    _expected_return_type: Any = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    # Set by the typechecker when a `?` in the body can return from the lambda.
+    _propagates: bool = field(default=False, init=False, repr=False, compare=False)
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_lambda(self)
@@ -541,6 +568,10 @@ class ConstructorCall(Expression):
     # defaulted fields: for each field in declaration order, the source index
     # of its argument, or -1 when omitted and filled from the field's default.
     argument_order: list[int] | None = field(default=None, compare=False, repr=False)
+    # Where each entry of ``argument_names`` is written.
+    _argument_name_locations: tuple[SourceLocation | None, ...] = field(
+        default=(), init=False, repr=False, compare=False
+    )
     # Set by the type checker: the defining type's constructor scope (e.g.
     # ".Config" or "Models.Config") and field names in declaration order, used
     # to look up field default factories.
@@ -586,6 +617,10 @@ class PropagateExpr(Expression):
     """
 
     operand: Expression
+    # How an ``Err`` this returns early is widened for the return type.
+    _propagated_promotion: Any = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_propagate_expr(self)
@@ -597,6 +632,10 @@ class WithExpr(Expression):
 
     target: Expression
     updates: list[tuple[str, Expression]]  # [(field_name, new_value)]
+    # Where each updated field's name is written.
+    _field_name_locations: tuple[SourceLocation, ...] = field(
+        default=(), init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_with_expr(self)
@@ -646,6 +685,10 @@ class ConstructorPattern(Pattern):
     subpatterns: list[Pattern]
     field_names: list[str] | None = field(default=None, compare=False)
     ignores_rest: bool = field(default=False, compare=False)
+    # Where each entry of ``field_names`` is written.
+    _field_name_locations: tuple[SourceLocation, ...] = field(
+        default=(), init=False, repr=False, compare=False
+    )
     _resolved_constructor: str | None = field(
         default=None, init=False, compare=False, repr=False
     )
@@ -734,6 +777,10 @@ class TupleDestructureStatement(Statement):
     type_annotation: TypeAnnotation
     value: Expression
     mutable: bool
+    # Where each of ``names`` is written.
+    _name_locations: tuple[SourceLocation, ...] = field(
+        default=(), init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_tuple_destructure(self)
@@ -1042,6 +1089,17 @@ class FunctionDef(Definition):
     _effects_end: SourceLocation | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    # Where the name after ``end func`` is written.
+    _closing_location: SourceLocation | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _type_param_locations: tuple[SourceLocation, ...] = field(
+        default=(), init=False, repr=False, compare=False
+    )
+    # As ``type_param_bounds``, with where each bound is written.
+    _bound_locations: dict[str, list[SourceLocation]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_function_def(self)
@@ -1058,6 +1116,9 @@ class ImportItem:
     name: str
     alias: str | None = None
     location: SourceLocation | None = None
+    _alias_location: SourceLocation | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     @property
     def local_name(self) -> str:
@@ -1078,6 +1139,9 @@ class ImportStatement(Definition):
     alias: str | None = None  # import Foo as Bar → alias="Bar"
     items: list[ImportItem] | None = None  # import Foo (a, b as c)
     exported: bool = False  # export import Foo ...
+    _alias_location: SourceLocation | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_import_statement(self)
@@ -1165,6 +1229,13 @@ class TypeVariant:
     field_defaults: dict[str, Expression] = field(default_factory=dict)
     field_json_names: dict[str, str] = field(default_factory=dict)
     json_name: str | None = None
+    _name_location: SourceLocation | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    # Where each field's name is written, in the order of ``fields``.
+    _field_locations: tuple[SourceLocation, ...] = field(
+        default=(), init=False, repr=False, compare=False
+    )
 
 
 @dataclass
@@ -1183,6 +1254,9 @@ class TypeDef(Definition):
     _json_constructor_scope: str = field(
         default="", init=False, repr=False, compare=False
     )
+    _type_param_locations: tuple[SourceLocation, ...] = field(
+        default=(), init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_type_def(self)
@@ -1200,6 +1274,9 @@ class TypeAlias(Definition):
     type_params: list[str]
     target_type: TypeAnnotation
     exported: bool = False  # True when declared with `export type`
+    _type_param_locations: tuple[SourceLocation, ...] = field(
+        default=(), init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_type_alias(self)
@@ -1213,6 +1290,9 @@ class TraitMethodSig:
     params: list[Parameter]
     return_type: TypeAnnotation
     location: SourceLocation
+    _name_location: SourceLocation | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
 
 @dataclass
@@ -1248,6 +1328,10 @@ class ImplDef(Definition):
     # The target type's constructors, recorded by the typechecker: a dispatch
     # tests a value's constructor, and another module may use the type's name.
     _target_constructors: tuple[str, ...] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    # ``_name_location`` is the trait's.
+    _target_location: SourceLocation | None = field(
         default=None, init=False, repr=False, compare=False
     )
 

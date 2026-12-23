@@ -16,6 +16,8 @@ import geno
 types = pytest.importorskip("lsprotocol.types")
 workspace = pytest.importorskip("pygls.workspace")
 
+from pygls.exceptions import JsonRpcException  # noqa: E402
+
 from geno.lsp_server import create_server  # noqa: E402
 
 SOURCE = """type Shape = Circle(radius: Float) | Square(side: Float)
@@ -243,6 +245,13 @@ def test_hover_on_a_function_keeps_its_signature(editor) -> None:
     )
 
 
+def test_hover_survives_an_import_that_does_not_resolve(tmp_path) -> None:
+    path = tmp_path / "Loose.geno"
+    path.write_text("import Missing\n\n" + SOURCE)
+    editor = _Editor(path.read_text(), path.as_uri())
+    assert "doubled: List[Int]" in (editor.hover("doubled") or "")
+
+
 def test_definition_of_a_local_is_its_binding(editor) -> None:
     location = editor.definition("x * 2")
     binding = editor.position("fn(x)", 3)
@@ -442,14 +451,14 @@ def test_a_top_level_function_keeps_off_builtin_names(tmp_path) -> None:
     path = tmp_path / "Main.geno"
     path.write_text(source, encoding="utf-8")
     editor = _Editor(source, path.as_uri())
-    result = editor._handler(types.TEXT_DOCUMENT_RENAME)(
-        types.RenameParams(
-            text_document=editor.document,
-            position=editor.position("helper(n"),
-            new_name="count",
+    with pytest.raises(JsonRpcException, match="'count' is a builtin"):
+        editor._handler(types.TEXT_DOCUMENT_RENAME)(
+            types.RenameParams(
+                text_document=editor.document,
+                position=editor.position("helper(n"),
+                new_name="count",
+            )
         )
-    )
-    assert result is None
 
 
 @pytest.mark.parametrize(

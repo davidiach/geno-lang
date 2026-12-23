@@ -261,17 +261,37 @@ class TraitMethod:
     ``traits`` has one entry when the typechecker chose the trait, and every
     trait of the module with a method of the name otherwise. ``fallback`` is
     what the name meant before: the builtin a trait method is named after.
+    ``result_shape`` widens the result of a call through a bound (#137).
     """
 
     name: str
     traits: list[TraitImpls]
     fallback: Any = None
+    result_shape: Any = None
+
+
+@dataclass
+class PromotedFunction:
+    """A function used where the type of its arguments or result holds Floats
+    that its own type has as Ints, or the other way round (#137).
+
+    The shapes are ``geno.float_promotion``'s.
+    """
+
+    function: Any
+    parameters: tuple[Any, ...]
+    result: Any
+    enclosing: tuple[Any, ...]
 
 
 class AsyncValue:
-    """Represents a pending async computation (lazy evaluation in interpreter)."""
+    """Represents a pending async computation (lazy evaluation in interpreter).
 
-    def __init__(self, closure: Closure, args: list[Any]) -> None:
+    *closure* is a :class:`PromotedFunction` when the computation awaits
+    another one, its only argument, and promotes the result.
+    """
+
+    def __init__(self, closure: Closure | PromotedFunction, args: list[Any]) -> None:
         self.closure = closure
         self.args = args
         # The first await runs the body; later awaits get the same outcome
@@ -281,6 +301,8 @@ class AsyncValue:
         self.error: BaseException | None = None
 
     def __repr__(self) -> str:
+        if isinstance(self.closure, PromotedFunction):
+            return repr(self.args[0])
         return f"<async {self.closure.name or 'anonymous'}>"
 
 
