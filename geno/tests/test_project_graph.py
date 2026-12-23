@@ -317,14 +317,14 @@ class TestFoldersNamedLikeSources:
 
     def test_folder_is_not_a_dependency_module(self, tmp_path):
         (tmp_path / "geno.toml").write_text(
-            '[dependencies.dep]\ngit = "https://example.test/dep"\n'
+            '[dependencies.my-dep]\ngit = "https://example.test/dep"\n'
         )
-        package = tmp_path / "geno_modules" / "dep"
-        (package / "Dep.geno").mkdir(parents=True)
+        package = tmp_path / "geno_modules" / "my-dep"
+        (package / "MyDep.geno").mkdir(parents=True)
         (package / "foo.geno").mkdir()
-        (package / "dep.geno").write_text("func f() -> Int\n  return 0\nend func\n")
+        (package / "my-dep.geno").write_text("func f() -> Int\n  return 0\nend func\n")
 
-        assert ProjectGraph.discover(tmp_path).file_paths == [package / "dep.geno"]
+        assert ProjectGraph.discover(tmp_path).file_paths == [package / "my-dep.geno"]
 
     def test_manifest_file_entry_must_be_a_file(self, tmp_path):
         (tmp_path / "geno.toml").write_text('files = ["Main"]\n')
