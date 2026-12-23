@@ -2697,11 +2697,6 @@ class Interpreter:
                 if variant.name == ctor_name and not variant.fields:
                     return ConstructorValue(ctor_name, {})
 
-        # Check if it's a module namespace
-        namespace = env.lookup(expr.name)
-        if isinstance(namespace, _ModuleNamespace):
-            return namespace
-
         raise RuntimeError(f"Unknown constructor: {expr.name}", expr.location)
 
     def _eval_binary_op(self, expr: BinaryOp, env: Environment) -> Any:
@@ -3806,7 +3801,14 @@ class Interpreter:
 
     def _eval_field_access(self, expr: FieldAccess, env: Environment) -> Any:
         """Evaluate field access."""
-        return self._field_of(self.eval_expr(expr.target, env), expr)
+        target = expr.target
+        if type(target) is TypeIdentifier:
+            # Before a `.`, a module's name is that module, even when a
+            # nullary constructor shares it.
+            namespace = env.lookup(target.name)
+            if isinstance(namespace, _ModuleNamespace):
+                return self._field_of(namespace, expr)
+        return self._field_of(self.eval_expr(target, env), expr)
 
     def _field_of(self, target: Any, expr: FieldAccess) -> Any:
         if isinstance(target, _ModuleNamespace):

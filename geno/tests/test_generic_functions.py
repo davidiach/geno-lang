@@ -554,6 +554,144 @@ def test_generic_function_may_come_before_the_argument_that_fixes_its_type() -> 
     )
 
 
+CALLED_AT_ONCE = """type Shower[T] = Shower(show: (T) -> String)
+
+@untested("returns a function")
+func same[T](x: T) -> T
+    return x
+end func
+
+@untested("returns a function")
+func shower[T]() -> (T) -> String
+    return fn(x: T) -> f"{x}"
+end func
+
+@untested("returns a function")
+func later[T](f: (T) -> String) -> () -> (T) -> String
+    return fn() -> f
+end func
+
+@untested("returns a function")
+func chain[A, B, C](f: (A) -> B, g: (B) -> C) -> (A) -> C
+    return fn(x: A) -> g(f(x))
+end func
+
+@untested("returns a function")
+func halver[T: Num]() -> (T) -> T
+    return fn(x: T) -> x / 2
+end func
+
+@untested("returns a function")
+func curried[A, B]() -> (A) -> (B) -> String
+    return fn(a: A) -> labels(a)
+end func
+
+@untested("returns a function")
+func labels[A, B](a: A) -> (B) -> String
+    return fn(b: B) -> f"{a} {b}"
+end func
+
+@untested("returns a function")
+async func promised[T: Num]() -> (T) -> T
+    return halver()
+end func
+
+@untested("returns a function")
+func possible[T: Num]() -> Option[(T) -> T]
+    return Some(halver())
+end func
+
+@untested("propagates")
+func half_of_five() -> Option[Float]
+    return Some(possible()?(5.0))
+end func
+
+@untested("takes a function")
+func used_at[A, B](f: (A) -> B, x: A) -> B
+    return f(x)
+end func
+
+@untested("returns a function")
+func nested[T](x: T) -> String
+    return same(to_string)(x) + shower()(x)
+end func
+
+"""
+
+
+@pytest.mark.parametrize(
+    "expression, expected",
+    [
+        ("same(to_string)(4.0)", "4.0"),
+        ("same(to_string)([4.0])", "[4.0]"),
+        ("same(to_string)((4.0, 1))", "(4.0, 1)"),
+        ("shower()(4.0)", "4.0"),
+        ("shower()(4)", "4"),
+        ("later(to_string)()(4.0)", "4.0"),
+        ("same(shower)()(4.0)", "4.0"),
+        ("chain(to_string, to_upper)(4.0)", "4.0"),
+        ("Shower(to_string).show(4.0)", "4.0"),
+        ("same(Shower(shower())).show(4.0)", "4.0"),
+        ("[to_string, shower()][0](4.0)", "4.0"),
+        ("[to_string, shower()][1](4.0)", "4.0"),
+        ("(1, same(to_string)).1(4.0)", "4.0"),
+        ("unwrap(Some(to_string))(4.0)", "4.0"),
+        ("4.0 |> (same(to_string))", "4.0"),
+        ("halver()(5.0)", "2.5"),
+        ("halver()(5)", "2"),
+        ("nested(4.0)", "4.04.0"),
+        ("(await promised())(5.0)", "2.5"),
+        ("half_of_five()", "Some(value: 2.5)"),
+        ("([shower()] + [shower()])[1](4.0)", "4.0"),
+        # The value taken out of a list, a record or a tuple is passed on.
+        ("later([to_string, shower()][1])()(4.0)", "4.0"),
+        ("later(Shower(shower()).show)()(4.0)", "4.0"),
+        ("(1, to_string).1 |> used_at(4.0)", "4.0"),
+        # A tuple's elements do not share a type parameter: halver takes a Num.
+        ('(to_string, halver()).0("a")', "a"),
+        ('same((halver(), to_string)).1("a")', "a"),
+        # The other element of a literal says what the open one is.
+        ("[same, fn(x: Float) -> x / 2][1](4)", "2.0"),
+        ("[halver(), fn(x: Float) -> x / 2][1](4)", "2.0"),
+        ('{"a": same, "b": fn(x: Float) -> x}["a"](4)', "4.0"),
+        # Each of the calls settles one of the type parameters.
+        ("curried()(4.0)(2.0)", "4.0 2.0"),
+        ("same(curried)()(4)(2.0)", "4 2.0"),
+        ("[curried()][0](4.0)(2.0)", "4.0 2.0"),
+        ("(4.0 |> labels)(2.0)", "4.0 2.0"),
+        ("(4 |> same |> labels)((2.0, 1))", "4 (2.0, 1)"),
+    ],
+)
+def test_the_call_of_a_returned_function_settles_its_type(
+    expression: str, expected: str
+) -> None:
+    main = f"func main() -> Unit\n    print({expression})\nend func\n"
+    _assert_parity(CALLED_AT_ONCE + main, f"{expected}\n")
+
+
+def test_the_call_of_a_returned_function_checks_its_bounds() -> None:
+    main = 'func main() -> Unit\n    print(halver()("a"))\nend func\n'
+    (error,) = _errors(CALLED_AT_ONCE + main)
+    assert error.error_code == ErrorCode.TYPE_UNSATISFIED_BOUND
+
+
+@pytest.mark.parametrize(
+    "functions",
+    [
+        "[same, fn(x: Float) -> x / 2][1]",
+        "[shower(), fn(x: Float) -> to_string(x)][1]",
+        '{"a": same, "b": fn(x: Float) -> x / 2}["b"]',
+    ],
+)
+def test_a_function_in_a_literal_takes_what_the_other_elements_take(
+    functions: str,
+) -> None:
+    main = f'func main() -> Unit\n    print({functions}("a"))\nend func\n'
+    assert "Argument 1 type mismatch: expected Float, got String" in _messages(
+        CALLED_AT_ONCE + main
+    )
+
+
 @pytest.mark.parametrize(
     "expression, message",
     [
@@ -726,6 +864,32 @@ def test_pipeline_stages_instantiate_generic_functions(tmp_path: Path) -> None:
     )
     expected = '[1]\n1\n["1", "2"]\n3.0\n2.5\n[2.5]\n'
     assert outputs == dict.fromkeys(outputs, expected)
+
+
+@pytest.mark.parametrize(
+    "expression, expected",
+    [
+        ("to_string |> at_four", "4.0"),
+        ("show |> at_four", "4.0"),
+        ("shower() |> at_four", "4.0"),
+        ("to_string |> used_at(4.0)", "4.0"),
+        ("to_string |> same |> same |> at_four", "4.0"),
+        ("to_string |> chain(to_upper) |> at_four", "4.0"),
+        ("(to_string |> same)(4.0)", "4.0"),
+        ("(shower() |> chain(_, to_upper) |> same)([4.0])", "[4.0]"),
+        ("at_four(to_string |> same)", "4.0"),
+        ("4.0 |> (to_string |> same)", "4.0"),
+    ],
+)
+def test_a_piped_function_is_typed_by_the_stage_that_takes_it(
+    expression: str, expected: str
+) -> None:
+    _assert_parity(
+        SHOW + CALLED_AT_ONCE + '@untested("takes a function")\n'
+        "func at_four(f: (Float) -> String) -> String\n    return f(4.0)\nend func\n"
+        f"func main() -> Unit\n    print({expression})\nend func\n",
+        f"{expected}\n",
+    )
 
 
 # ---------------------------------------------------------------------------

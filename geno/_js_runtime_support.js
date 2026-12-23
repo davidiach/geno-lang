@@ -485,6 +485,17 @@ function _requireSafeJsInt(value, context) {
     return _checkIntegerBits(value === 0 ? 0 : value);
 }
 
+// A rounded Float as an Int; Python words the two values no Int can hold.
+function _intFromRoundedFloat(value, context) {
+    if (_GENO_NUMBER.isNaN(value)) {
+        throw new Error("cannot convert float NaN to integer");
+    }
+    if (!_GENO_NUMBER.isFinite(value)) {
+        throw new Error("cannot convert float infinity to integer");
+    }
+    return _requireSafeJsInt(value, context);
+}
+
 function _toSafeJsBigInt(value, context) {
     return BigInt(_requireSafeJsInt(value, context));
 }
@@ -1796,12 +1807,12 @@ function sqrt(x) {
     return _GENO_MATH.sqrt(x);
 }
 
-function floor(x) { return _requireSafeJsInt(_GENO_MATH.floor(x), "floor result"); }
-function ceil(x) { return _requireSafeJsInt(_GENO_MATH.ceil(x), "ceil result"); }
+function floor(x) { return _intFromRoundedFloat(_GENO_MATH.floor(x), "floor result"); }
+function ceil(x) { return _intFromRoundedFloat(_GENO_MATH.ceil(x), "ceil result"); }
 function _roundNearest(x, context) {
     const lower = _GENO_MATH.floor(x);
     const result = x - lower >= 0.5 ? lower + 1 : lower;
-    return _requireSafeJsInt(result, context);
+    return _intFromRoundedFloat(result, context);
 }
 
 function round_(x) { return _roundNearest(x, "round result"); }
@@ -1908,7 +1919,7 @@ function to_string(x) {
     return result;
 }
 
-function float_to_int(x) { return _requireSafeJsInt(_GENO_MATH.trunc(x), "float_to_int result"); }
+function float_to_int(x) { return _intFromRoundedFloat(_GENO_MATH.trunc(x), "float_to_int result"); }
 function int_to_float(x) { return x; }
 
 // =============================================================================
@@ -3392,7 +3403,7 @@ function bytes_from_hex(text) {
     if (typeof text !== "string") {
         throw new Error("bytes_from_hex: text must be a string");
     }
-    if (text.length % 2 !== 0) {
+    if (_stringLength(text) % 2 !== 0) {
         return Err("bytes_from_hex: hex string must have even length");
     }
     if (!_BYTES_HEX_RE.test(text)) {
@@ -3516,11 +3527,8 @@ function fs_write_text(path, content) {
     }
     const fs = require("fs");
     try {
-        // As on the Python backends, text that UTF-8 cannot encode leaves the
-        // file empty and returns Err.
-        const encodable = !/[\ud800-\udfff]/u.test(content);
-        _genoQuietly(() => fs.writeFileSync(path, encodable ? content : "", "utf-8"));
         _requireUtf8Text("fs_write_text", content);
+        _genoQuietly(() => fs.writeFileSync(path, content, "utf-8"));
     } catch (e) {
         return { _tag: "Err", error: e.message };
     }
@@ -4224,11 +4232,20 @@ function _nodeHttpBridgeMain() {
                 req.destroy(new Error(fnName + ": request timed out"));
             });
             req.on("error", reject);
+            let interim = 0;
+            req.on("information", () => {
+                interim += 1;
+                if (interim > 100) {
+                    reject(new Error(fnName + ": too many interim responses"));
+                    req.destroy();
+                }
+            });
             req.on("upgrade", (response, socket) => {
                 socket.destroy();
                 resolve(response);
             });
-            if (body !== null && body !== undefined) req.write(String(body));
+            // With a string body, Node would write the headers as UTF-8 too.
+            if (body !== null && body !== undefined) req.write(Buffer.from(String(body)));
             req.end();
         });
     }
@@ -6954,8 +6971,8 @@ function math_abs(x) { return _GENO_MATH.abs(x); }
 function math_min(a, b) { return b < a ? b : a; }
 function math_max(a, b) { return b > a ? b : a; }
 function math_clamp(v, lo, hi) { return math_max(lo, math_min(hi, v)); }
-function math_floor(x) { return _requireSafeJsInt(_GENO_MATH.floor(x), "math_floor result"); }
-function math_ceil(x) { return _requireSafeJsInt(_GENO_MATH.ceil(x), "math_ceil result"); }
+function math_floor(x) { return _intFromRoundedFloat(_GENO_MATH.floor(x), "math_floor result"); }
+function math_ceil(x) { return _intFromRoundedFloat(_GENO_MATH.ceil(x), "math_ceil result"); }
 function math_round(x) { return _roundNearest(x, "math_round result"); }
 function math_sqrt(x) {
     if (typeof x !== 'number') {

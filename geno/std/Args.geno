@@ -64,6 +64,7 @@ end func
 export func parse_args(spec: ArgSpec, argv: List[String]) -> Result[ParsedArgs, String]
     example ArgSpec("app", "", [FlagSpec("verbose", "v", "")], [OptionSpec("port", "p", Some("8080"), false, "")], []), ["-v", "--port", "9000", "file.txt"] -> Ok(ParsedArgs(None, {"verbose": true}, {"port": "9000"}, ["file.txt"], false))
     example ArgSpec("app", "", [], [OptionSpec("port", "p", Some("8080"), false, "")], []), ["--port=3000"] -> Ok(ParsedArgs(None, {}, {"port": "3000"}, [], false))
+    example ArgSpec("app", "", [FlagSpec("verbose", "v", "")], [], []), ["--verbose=1"] -> Err("Flag --verbose does not take a value")
     example ArgSpec("app", "", [], [], ["run", "build"]), ["build", "src"] -> Ok(ParsedArgs(Some("build"), {}, {}, ["src"], false))
     example ArgSpec("app", "", [], [OptionSpec("token", "", None, true, "")], []), ["--help"] -> Ok(ParsedArgs(None, {}, {}, [], true))
     example ArgSpec("app", "", [], [OptionSpec("token", "", None, true, "")], []), [] -> Err("Missing required option: --token")
@@ -113,6 +114,9 @@ export func parse_args(spec: ArgSpec, argv: List[String]) -> Result[ParsedArgs, 
                         | Some(canonical) ->
                             options = map_insert(map: options, key: canonical, value: opt_val)
                         | None ->
+                            if option_is_some(find_flag_long(spec.flags, opt_name)) then
+                                return Err("Flag --" + opt_name + " does not take a value")
+                            end if
                             return Err("Unknown option: --" + opt_name)
                     end match
                 | None ->

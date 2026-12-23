@@ -740,10 +740,6 @@ class BaseCompiler(ABC):
             for local, module in names.namespaces.items()
             if module in module_bindings
         }
-        if collisions := self._active_module_bindings.keys() & names.own:
-            raise error_type(
-                f"Imported module '{min(collisions)}' conflicts with a local export"
-            )
         imported = self._members_with_copies(names.imports)
         self._validate_reserved_local_names(
             program,
@@ -1228,6 +1224,10 @@ class BaseCompiler(ABC):
         """Compile an if statement — shared control-flow logic."""
         cond = self._compile_expr(stmt.condition)
         self._writeln(self._if_open(cond))
+        self._compile_if_branches(stmt)
+        self._emit_block_close()
+
+    def _compile_if_branches(self, stmt: IfStatement) -> None:
         self._indent()
         if stmt.then_body:
             with self._block_scope(statements=stmt.then_body):
@@ -1238,13 +1238,15 @@ class BaseCompiler(ABC):
         self._dedent()
 
         if stmt.else_body:
-            self._writeln(self._else_open())
-            self._indent()
-            with self._block_scope(statements=stmt.else_body):
-                for s in stmt.else_body:
-                    self._compile_statement(s)
-            self._dedent()
-        self._emit_block_close()
+            self._compile_else_body(stmt.else_body)
+
+    def _compile_else_body(self, body: list[Statement]) -> None:
+        self._writeln(self._else_open())
+        self._indent()
+        with self._block_scope(statements=body):
+            for s in body:
+                self._compile_statement(s)
+        self._dedent()
 
     def _compile_while_statement(self, stmt: WhileStatement) -> None:
         """Compile a while loop — shared control-flow logic."""
@@ -1841,6 +1843,18 @@ class BaseCompiler(ABC):
     # =========================================================================
     # Expression compilation (partial — incremental #622 hoist)
     # =========================================================================
+
+    def _compile_member_target(self, target: Expression) -> str:
+        """Compile what stands before the ``.`` of a field access.
+
+        Only there does a capitalized name mean an imported module; anywhere
+        else it is a constructor, even one named like its module.
+        """
+        if isinstance(target, TypeIdentifier):
+            module_binding = self._active_module_bindings.get(target.name)
+            if module_binding is not None:
+                return module_binding
+        return self._compile_expr(target)
 
     def _compile_with_expr(self, expr: WithExpr) -> str:
         """Compile ``target with (field = value, ...)``.

@@ -537,6 +537,78 @@ def test_an_increment_never_becomes_an_addition(body: str, fixed) -> None:
 
 
 @pytest.mark.parametrize(
+    ("body", "fixed"),
+    [
+        # Read as `n - -print(n)`, so these are type errors.
+        ("n--\n    print(n)", "n -= 1\n    print(n)"),
+        ("n --  // next\n    print(n)", "n -= 1  // next\n    print(n)"),
+        ("n--\n    if n > 0 then print(n) else print(0) end if", "n -= 1\n    if"),
+        ("xs[0]--\n    print(n)", None),
+        ("let m = n--\n    print(n)", None),
+        # And these are parse errors.
+        ("n--\n    n = 3", "n -= 1\n    n = 3"),
+        ("n--\n    n += 3", "n -= 1\n    n += 3"),
+        ("n--\n    let m = 3", "n -= 1\n    let m = 3"),
+        ("n--\n    if n > 0 then print(n) end if", "n -= 1\n    if n > 0"),
+        (
+            "while n > 0 do\n        n--\n    end while",
+            "while n > 0 do\n        n -= 1",
+        ),
+        ("if n > 0 then n-- end if", "if n > 0 then n -= 1 end if"),
+        ("n--;", "n -= 1"),
+        ("xs[0]--\n    n = 3", None),
+        ("print(n--)", None),
+        # Each of several is a statement of its own.
+        ("n--\n    n--\n    print(n)", "n -= 1\n    n -= 1\n    print(n)"),
+        ("n--\n    n--\n    n = 3", "n -= 1\n    n -= 1\n    n = 3"),
+        # No fix: `n -= 1 + 1` would subtract 2.
+        ("n-- + 1\n    print(n)", None),
+        ("let m = n--\n    n = 3", None),
+        ("n = n--\n    n += 3", None),
+        ("n += n--\n    xs[0] = 3", None),
+    ],
+)
+def test_a_decrement_is_reported_where_it_is_written(body: str, fixed) -> None:
+    source = (
+        "func main() -> Unit\n    let xs = array_new(1, 0)\n    var n = 5\n"
+        f"    {body}\nend func\n"
+    )
+    error = _first(source)
+    assert "Geno has no '--'" in error.message
+    assert "--" in source.splitlines()[error.location.line - 1]
+    result = geno.fix(source)
+    if fixed is None:
+        assert result.source == source
+    else:
+        assert result.check.ok, result.source
+        assert f"    {fixed}" in result.source
+
+
+@pytest.mark.parametrize(
+    ("expression", "value"),
+    [
+        ("a--b", 7),
+        ("a - -b", 7),
+        ("a -- b", 7),
+        ("a---b", 3),
+        ("--a", 5),
+        ("a--\n        b", 7),
+        ("a -\n        -b", 7),
+        ("a\n        - -b", 7),
+        ("[a][0]--\n        b", 7),
+    ],
+)
+def test_two_minus_signs_still_subtract_a_negative(expression: str, value: int) -> None:
+    source = (
+        "func f(a: Int, b: Int) -> Int\n    example 5, 2 -> "
+        f"{value}\n    return {expression}\nend func\n"
+        "func main() -> Int\n    return f(5, 2)\nend func\n"
+    )
+    assert geno.check(source).ok
+    assert geno.run(source).value == value
+
+
+@pytest.mark.parametrize(
     ("literal", "fixed"),
     [
         ("f'v {m[\"a\"]}'", 'f"v {m["a"]}"'),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -112,7 +113,9 @@ def typescript():
     return node, tsc
 
 
-def _compile_library(tmp_path, library):
+def _compile_library(tmp_path, library, **modules):
+    for name, module in modules.items():
+        (tmp_path / f"{name}.geno").write_text(module, encoding="utf-8")
     source = tmp_path / "Library.geno"
     source.write_text(library, encoding="utf-8")
     (tmp_path / "package.json").write_text('{"type":"module"}', encoding="utf-8")
@@ -368,3 +371,124 @@ later(4).then((n: number) => console.log(n));
         "1 4 Shape b,a\na1Leaf\nODD\n1 true\n4\n",
         "",
     )
+
+
+SHADES = """
+export type Name = String
+export type Color = Rgb(red: Int, next: Option[Color])
+export type Promise = Promise(kept: Bool)
+export type Tree[T] = Leaf | Node(value: T, kids: List[Tree[T]])
+"""
+PAINTS = """
+import Shades
+export type Paint = Paint(color: Color, name: Name, promise: Promise)
+export type Paints = List[Paint]
+export func paint(red: Int) -> Paint
+    example 1 -> Paint(Rgb(1, None), "red", Promise(true))
+    return Paint(Rgb(red, None), "red", Promise(true))
+end func
+"""
+PAINT_SHOP = """
+import DateTime
+import Paints (Paints, paint, Paint as Tin)
+import Shades (Tree)
+type Color = Warm | Cold
+
+@untested("declaration")
+func color(tin: Tin, day: DateTime) -> Color
+    return Warm
+end func
+
+@untested("declaration")
+func shelf(red: Int) -> Paints
+    return [paint(red)]
+end func
+
+@untested("declaration")
+async func sorted_tins(paints: Paints) -> Tree[Tin]
+    return Node(paints[0], [Leaf])
+end func
+"""
+
+
+def test_declarations_describe_the_types_of_other_modules(tmp_path):
+    _compile_library(tmp_path, PAINT_SHOP, Paints=PAINTS, Shades=SHADES)
+    declarations = (tmp_path / "library.d.ts").read_text(encoding="utf-8")
+    assert "unknown" not in declarations
+    lines = declarations.splitlines()
+    for line in (
+        "export type Color = Warm | Cold;",
+        "export declare function color(tin: Paint, day: DateTime): Color;",
+        "export declare function shelf(red: number): Paints;",
+        "export declare function sorted_tins(paints: Paints): Promise<Tree<Paint>>;",
+        "export type DateTime = { readonly _tag: 'DateTime'; "
+        "readonly timestamp: number; };",
+        "export type Paints = Array<Paint>;",
+        "export type Name = string;",
+        # Two modules' types of one name, and one of TypeScript's.
+        "export type Paint = { readonly _tag: 'Paint'; readonly color: Shades_Color; "
+        "readonly name: Name; readonly promise: Shades_Promise; };",
+        "export type Shades_Promise = { readonly _tag: 'Promise'; "
+        "readonly kept: boolean; };",
+    ):
+        assert lines.count(line) == 1, line
+    # The module exports no constructor of theirs.
+    assert "function Paint(" not in declarations
+
+
+def test_types_of_other_modules_typecheck_and_execute(tmp_path, typescript):
+    _compile_library(tmp_path, PAINT_SHOP, Paints=PAINTS, Shades=SHADES)
+    (tmp_path / "consumer.ts").write_text(
+        """
+import { color, shelf, sorted_tins, type Paint, type Shades_Color } from "./library.js";
+
+const tin: Paint = shelf(7)[0];
+const shade: Shades_Color = tin.color;
+console.log(shade.red, shade.next._tag, tin.name.toUpperCase(), tin.promise.kept);
+console.log(color(tin, { _tag: "DateTime", timestamp: 1 })._tag);
+sorted_tins([tin]).then((tree) => {
+    if (tree._tag === "Node") console.log(tree.value.name, tree.kids[0]._tag);
+});
+""",
+        encoding="utf-8",
+    )
+    checked = _typecheck(tmp_path, *typescript, "consumer.ts")
+    assert checked.returncode == 0, checked.stdout + checked.stderr
+    executed = subprocess.run(
+        [typescript[0], "consumer.js"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=GENERATED_PROGRAM_TIMEOUT,
+    )
+    assert (executed.stdout, executed.stderr) == (
+        "7 None RED true\nWarm\nred Leaf\n",
+        "",
+    )
+
+
+def test_declarations_include_what_the_entry_module_re_exports(tmp_path):
+    _compile_library(
+        tmp_path,
+        "export import Paints (paint as max, Paints)\n"
+        "export import Shades (Tree, Color as Shade)\n",
+        Paints=PAINTS,
+        Shades=SHADES,
+    )
+    declarations = (tmp_path / "library.d.ts").read_text(encoding="utf-8")
+    lines = declarations.splitlines()
+    for line in (
+        "export declare function max_(red: number): Paint;",
+        "export declare function Leaf(): { readonly _tag: 'Leaf'; };",
+        "export declare function Node<T>(value: T, kids: Array<Tree<T>>): "
+        "{ readonly _tag: 'Node'; readonly value: T; readonly kids: Array<Tree<T>>; };",
+        "export type Paints = Array<Paint>;",
+        "export type Shade = { readonly _tag: 'Rgb'; readonly red: number; "
+        "readonly next: { readonly _tag: 'Some'; readonly value: Shade } "
+        "| { readonly _tag: 'None' }; };",
+    ):
+        assert lines.count(line) == 1, line
+    # The names are those that the ES module exports.
+    exported = (tmp_path / "library.js").read_text(encoding="utf-8")
+    names = re.findall(r" as (\w+)", exported[exported.rindex("export {") :])
+    assert names == re.findall(r"export declare function (\w+)", declarations)

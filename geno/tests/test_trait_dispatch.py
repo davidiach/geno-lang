@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import pytest
 
+from geno.api import check
+from geno.diagnostics import ErrorCode
+from geno.parser import parse
 from geno.tests.test_backend_parity import (
     HAS_NODE,
     _compiled_js_output,
@@ -17,6 +20,7 @@ from geno.tests.test_backend_parity import (
     _interpreter_output,
     _interpreter_project_output,
 )
+from geno.typechecker import TypeChecker
 
 
 def _outputs(program: str | dict[str, str]) -> dict[str, str]:
@@ -39,6 +43,44 @@ def _outputs(program: str | dict[str, str]) -> dict[str, str]:
         outputs["javascript"] = _compiled_js_project_output(main, modules)
     return outputs
 
+
+# Main and Lib each have a trait `Tr`. C implements only Lib's.
+SAME_TRAIT_LIB = """export type C = C(a: Int)
+trait Tr
+    func go(self) -> Int
+end trait
+impl Tr for C
+    func go(self) -> Int
+        example C(1) -> 1
+        return self.a
+    end func
+end impl
+export @untested("t")
+func run_it[T: Tr](c: T) -> Int
+    return c.go()
+end func
+"""
+SAME_TRAIT_MAIN = """import Lib
+type D = D(a: Int)
+trait Tr
+    func go(self) -> Int
+end trait
+impl Tr for D
+    func go(self) -> Int
+        example D(1) -> 10
+        return self.a * 10
+    end func
+end impl
+func main() -> Unit
+    let c = C(1)
+    let f: (C) -> Int = Lib.run_it
+    print(Lib.run_it(c))
+    print(f(c))
+    print([c].map(Lib.run_it))
+    c |> Lib.run_it |> print
+    print(D(2).go())
+end func
+"""
 
 DISPATCH = [
     pytest.param(
@@ -408,6 +450,59 @@ end func
     ),
     pytest.param(
         {
+            "Lib": SAME_TRAIT_LIB,
+            "Other": SAME_TRAIT_LIB.partition("export @untested")[0]
+            .replace("C", "E")
+            .replace("-> 1", "-> 5")
+            .replace("self.a", "self.a * 5"),
+            "Main": """import Lib
+import Other
+func main() -> Unit
+    print(run_it(E(3)))
+end func
+""",
+        },
+        "15\n",
+        id="imported_bound_met_by_a_third_module",
+    ),
+    pytest.param(
+        {"Lib": SAME_TRAIT_LIB, "Main": SAME_TRAIT_MAIN},
+        "1\n1\n[1]\n1\n20\n",
+        id="imported_bound_met_by_its_own_module",
+    ),
+    pytest.param(
+        {
+            "Lib": SAME_TRAIT_LIB,
+            "Facade": "export import Lib\n",
+            "Main": SAME_TRAIT_MAIN.replace("Lib", "Facade"),
+        },
+        "1\n1\n[1]\n1\n20\n",
+        id="reexported_bound_met_by_its_own_module",
+    ),
+    pytest.param(
+        {
+            "Lib": SAME_TRAIT_LIB,
+            "Main": SAME_TRAIT_MAIN.replace(
+                "    print(D(2).go())\n",
+                "    print(mine(D(2)))\n    print(mine(c))\n    print(c.go())\n",
+            )
+            + """impl Tr for C
+    func go(self) -> Int
+        example C(1) -> 100
+        return self.a * 100
+    end func
+end impl
+@untested("t")
+func mine[T: Tr](c: T) -> Int
+    return c.go()
+end func
+""",
+        },
+        "1\n1\n[1]\n1\n20\n100\n100\n",
+        id="each_module_runs_its_own_impl",
+    ),
+    pytest.param(
+        {
             "Lib": """export func go(x: Int) -> Int
     example 1 -> 100
     return x * 100
@@ -591,3 +686,95 @@ def test_type_named_like_another_types_constructor(
 ) -> None:
     outputs = _outputs(program)
     assert outputs == dict.fromkeys(outputs, expected)
+
+
+def test_the_embedding_api_accepts_an_imported_bound_met_by_its_own_module() -> None:
+    TypeChecker().check_program(
+        parse(SAME_TRAIT_MAIN), modules={"Lib": parse(SAME_TRAIT_LIB)}
+    )
+
+
+_OWN_IMPL = """type D = D(a: Int)
+trait Tr
+    func go(self) -> Int
+end trait
+impl Tr for D
+    func go(self) -> Int
+        example D(1) -> 1
+        return self.a
+    end func
+end impl
+"""
+_TEXT_IMPL = (
+    _OWN_IMPL.replace("(self) -> Int", "(self) -> String")
+    .replace("-> 1", '-> "d"')
+    .replace("self.a", '"d"')
+)
+_FORWARD = """@untested("t")
+func forward[T{bound}](x: T) -> Int
+    return run_it(x)
+end func
+"""
+
+
+@pytest.mark.parametrize(
+    ("definitions", "argument", "hint"),
+    [
+        pytest.param("", "run_it(5)", "of 'run_it'", id="no_trait_here"),
+        pytest.param("", 'Lib.run_it("a")', "of 'run_it'", id="qualified_call"),
+        pytest.param("", "[[1]].map(run_it)", "of 'run_it'", id="function_value"),
+        pytest.param(
+            "type D = D(a: Int)\n",
+            "run_it(D(1))",
+            "add `impl Tr for D`, after repeating trait Tr of module Lib",
+            id="type_without_impl",
+        ),
+        pytest.param(
+            _TEXT_IMPL, "run_it(D(1))", "has other methods", id="other_result_type"
+        ),
+        pytest.param(
+            _OWN_IMPL.replace("(self)", "(self, by: Int)").replace(
+                "example D(1)", "example (D(1), 1)"
+            ),
+            "run_it(D(1))",
+            "has other methods",
+            id="other_parameters",
+        ),
+        pytest.param(
+            _OWN_IMPL.replace("go", "run"),
+            "run_it(D(1))",
+            "has other methods",
+            id="other_method",
+        ),
+        pytest.param(
+            _FORWARD.format(bound=""),
+            "forward(C(1))",
+            "[T: Tr]",
+            id="unbounded_parameter",
+        ),
+        pytest.param(
+            _TEXT_IMPL + _FORWARD.format(bound=": Tr"),
+            "forward(D(1))",
+            "has other methods",
+            id="parameter_bound_by_another_trait",
+        ),
+    ],
+)
+def test_an_imported_bound_needs_an_impl_with_its_traits_methods(
+    definitions: str, argument: str, hint: str
+) -> None:
+    source = f"import Lib\n{definitions}func main() -> Unit\n    print({argument})\nend func\n"
+    (error,) = check(source, modules={"Lib": SAME_TRAIT_LIB}).diagnostics
+    assert error.code is ErrorCode.TYPE_UNSATISFIED_BOUND
+    assert "does not satisfy the bound 'Tr'" in error.message
+    assert hint in error.message
+
+
+def test_a_parameter_with_the_same_bound_passes_to_an_imported_function() -> None:
+    program = {
+        "Lib": SAME_TRAIT_LIB,
+        "Main": f"import Lib\n{_OWN_IMPL}{_FORWARD.format(bound=': Tr')}"
+        "func main() -> Unit\n    print(forward(D(7)))\nend func\n",
+    }
+    outputs = _outputs(program)
+    assert outputs == dict.fromkeys(outputs, "7\n")

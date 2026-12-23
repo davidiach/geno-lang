@@ -992,13 +992,10 @@ class IsolatedFs(IsolatedHostBinding):
         ``OSError`` from the open or the write does not refund the
         reservation.
 
-        Content that cannot be encoded as UTF-8 (a lone surrogate) behaves as
-        the text-mode ``open(path, "w")`` of ``--unsafe`` and compiled Python
-        does: it costs 0 bytes, the destination is still opened, so it is
-        truncated or created empty, and then the ``UnicodeEncodeError`` (a
-        ``ValueError`` the callers return as ``Err``) is raised with the same
-        text. Only a limit of 0 stops that truncation, as it stops an empty
-        write.
+        Content that cannot be encoded as UTF-8 (a lone surrogate) costs 0
+        bytes and raises the ``UnicodeEncodeError`` (a ``ValueError`` the
+        callers return as ``Err``) of ``--unsafe`` and compiled Python; with
+        a limit of 0, that limit is reported instead, as for an empty write.
         """
         self.require_writable(fn_name)
         resolved = self._resolve(path, fn_name)
@@ -1008,8 +1005,6 @@ class IsolatedFs(IsolatedHostBinding):
             data = content.replace("\n", self._linesep).encode("utf-8")
         except UnicodeEncodeError:
             self._reserve(0, fn_name)
-            with open(resolved, "wb"):
-                pass
             raise
         self._reserve(len(data), fn_name)
         with open(resolved, "wb") as handle:

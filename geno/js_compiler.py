@@ -35,7 +35,7 @@ from ._js_generics import (
     plan_specializations,
     substitute_type_params,
 )
-from ._module_names import resolve_module_names
+from ._module_names import TypeSymbol, resolve_module_names
 from .ast_nodes import (
     FORMAT_OPERATOR,
     SLICE_OPERATOR,
@@ -3853,8 +3853,6 @@ class JSCompiler(BaseCompiler):
             return self._compiled_identifier_name(expr.name)
 
         if isinstance(expr, TypeIdentifier):
-            if expr.name in self._active_module_bindings:
-                return self._active_module_bindings[expr.name]
             if expr.name == "None":
                 return "None_"
             variant = self._constructor_to_variant.get(expr.name)
@@ -3903,7 +3901,7 @@ class JSCompiler(BaseCompiler):
             return f"_safe_index({target}, {index}{show_key})"
 
         if isinstance(expr, FieldAccess):
-            target = self._compile_expr(expr.target)
+            target = self._compile_member_target(expr.target)
             field_name = self._specialized_name(expr) or expr.field_name
             return f"get_field({target}, {field_name!r})"
 
@@ -4888,9 +4886,14 @@ def _top_level_js_name(name: str, shadows: frozenset[str]) -> str:
     return JSCompiler._target_name(name)
 
 
-def generate_dts(program: Program) -> str:
-    """Generate TypeScript declaration file (.d.ts) from a Geno program."""
-    return _TypeScriptDeclarations(program).generate()
+def generate_dts(
+    program: Program, dependencies: Iterable[tuple[str, Program]] = ()
+) -> str:
+    """Generate TypeScript declaration file (.d.ts) from a Geno program.
+
+    *dependencies* are the other modules of its project, dependencies first.
+    """
+    return _TypeScriptDeclarations(program, dependencies).generate()
 
 
 class _TypeScriptDeclarations:
@@ -4921,8 +4924,16 @@ class _TypeScriptDeclarations:
         ),
     }
 
-    def __init__(self, program: Program) -> None:
+    # The program's own key among the modules; no module has an empty name.
+    _ENTRY = ""
+
+    def __init__(
+        self, program: Program, dependencies: Iterable[tuple[str, Program]]
+    ) -> None:
         self._program = program
+        self._modules = resolve_module_names([*dependencies, (self._ENTRY, program)])
+        # The module whose annotations are being written.
+        self._module = self._ENTRY
         self._shadows = top_level_runtime_shadows(program)
         self._types = {
             defn.name
@@ -4940,6 +4951,14 @@ class _TypeScriptDeclarations:
             name: f"globalThis.{name}" if name in declared else name
             for name in ("Array", "Map", "Promise", "Uint8Array")
         }
+        # Types of other modules that the declarations mention, by the name
+        # each is declared under here.
+        self._foreign: dict[TypeSymbol, str] = {}
+        self._pending: list[TypeSymbol] = []
+        self._taken = declared | self._host.keys()
+        # What the program re-exports comes first, so that it keeps its name.
+        for name, symbol in self._modules[self._ENTRY].type_exports.items():
+            self._type_name(symbol, name)
 
     def generate(self) -> str:
         blocks: list[str] = []
@@ -4953,8 +4972,80 @@ class _TypeScriptDeclarations:
                     f"{self._value(defn.target_type, scope)};"
                 )
             elif isinstance(defn, FunctionDef):
-                blocks.append(self._function(defn))
+                blocks.append(self._function(defn, defn.name))
+        for name, member in self._modules[self._ENTRY].exports.items():
+            if member.module != self._ENTRY:
+                self._module = member.module
+                blocks.append(
+                    self._function(member.definition, name)
+                    if isinstance(member.definition, FunctionDef)
+                    else self._foreign_constructor(member.definition, name)
+                )
+        for symbol in self._pending:  # which grows with the types they mention
+            blocks.append(self._foreign_type(symbol))
         return "".join(f"{block}\n\n" for block in blocks)
+
+    def _foreign_type(self, symbol: TypeSymbol) -> str:
+        """Declare a type of another module, without its constructors."""
+        self._module = symbol.module
+        defn = symbol.definition
+        scope = frozenset(defn.type_params)
+        if isinstance(defn, TypeAlias):
+            target = self._value(defn.target_type, scope)
+        else:
+            target = " | ".join(
+                self._object_type(self._properties(variant, scope))
+                for variant in defn.variants
+            )
+        name = self._generic(self._foreign[symbol], defn.type_params)
+        return f"export type {name} = {target};"
+
+    def _foreign_constructor(self, variant: TypeVariant, name: str) -> str:
+        """Declare a re-exported constructor, which returns its own variant."""
+        type_params = next(
+            defn.type_params
+            for defn in (
+                t.definition for t in self._modules[self._module].types.values()
+            )
+            if isinstance(defn, TypeDef) and any(v is variant for v in defn.variants)
+        )
+        fields = [
+            (field_name, self._value(annotation, frozenset(type_params)))
+            for field_name, annotation in variant.fields
+        ]
+        used = _type_names([annotation for _, annotation in variant.fields])
+        result = self._object_type(self._properties(variant, frozenset(type_params)))
+        return self._constructor(
+            name, [param for param in type_params if param in used], fields, result
+        )
+
+    def _type_name(self, symbol: TypeSymbol, name: str | None = None) -> str:
+        """The name a type is declared under; *name* is the one it would have."""
+        if symbol.module == self._ENTRY:
+            return symbol.name
+        if symbol not in self._foreign:
+            name = name or symbol.name
+            if name in self._taken:
+                name = f"{symbol.module}_{name}"
+            while name in self._taken:
+                name += "_"
+            self._taken.add(name)
+            self._foreign[symbol] = name
+            self._pending.append(symbol)
+        return self._foreign[symbol]
+
+    def _properties(self, variant: TypeVariant, scope: frozenset[str]) -> list[str]:
+        return [
+            f"readonly _tag: '{variant.name}';",
+            *(
+                f"readonly {name}: {self._value(annotation, scope)};"
+                for name, annotation in variant.fields
+            ),
+        ]
+
+    @staticmethod
+    def _object_type(properties: Iterable[str]) -> str:
+        return f"{{ {' '.join(properties)} }}"
 
     def _type_def(self, defn: TypeDef) -> Iterator[str]:
         members: list[str] = []
@@ -4968,31 +5059,36 @@ class _TypeScriptDeclarations:
             type_params = [
                 name for name in defn.type_params if is_the_type or name in used
             ]
-            properties = [f"readonly _tag: '{variant.name}';"]
-            properties += [f"readonly {name}: {ts_type};" for name, ts_type in fields]
+            properties = self._properties(variant, frozenset(defn.type_params))
             if variant.name in self._types and not is_the_type:
                 # `type Shape = Shape(r: Float) | Dot`: the name is the type's.
-                member = f"{{ {' '.join(properties)} }}"
+                member = self._object_type(properties)
             else:
                 member = self._generic(variant.name, type_params)
                 body = "".join(f"  {line}\n" for line in properties)
                 yield f"export interface {member} {{\n{body}}}"
-            constructor = JSCompiler._target_name(variant.name)
-            params = ", ".join(
-                f"{JSCompiler._target_name(name)}: {ts_type}"
-                for name, ts_type in fields
-            )
-            yield (
-                f"export declare function {self._generic(constructor, type_params)}"
-                f"({params}): {member};"
-            )
+            yield self._constructor(variant.name, type_params, fields, member)
             if not is_the_type:
                 members.append(member)
         if members:
             name = self._generic(defn.name, defn.type_params)
             yield f"export type {name} = {' | '.join(members)};"
 
-    def _function(self, defn: FunctionDef) -> str:
+    def _constructor(
+        self,
+        name: str,
+        type_params: list[str],
+        fields: list[tuple[str, str]],
+        result: str,
+    ) -> str:
+        params = ", ".join(
+            f"{JSCompiler._target_name(field_name)}: {ts_type}"
+            for field_name, ts_type in fields
+        )
+        constructor = self._generic(JSCompiler._target_name(name), type_params)
+        return f"export declare function {constructor}({params}): {result};"
+
+    def _function(self, defn: FunctionDef, name: str) -> str:
         scope = frozenset(defn.type_params)
         params = ", ".join(
             f"{JSCompiler._target_name(param.name)}"
@@ -5003,7 +5099,7 @@ class _TypeScriptDeclarations:
         result = self._result(defn.return_type, scope)
         if is_async_execution_form(defn):
             result = f"{self._host['Promise']}<{result}>"
-        name = _top_level_js_name(defn.name, self._shadows)
+        name = _top_level_js_name(name, self._shadows)
         return (
             f"export declare function {self._generic(name, defn.type_params)}"
             f"({params}): {result};"
@@ -5035,8 +5131,9 @@ class _TypeScriptDeclarations:
         args = [self._value(arg, scope) for arg in annotation.type_params]
         if name in scope:
             return name
-        if name in self._types:
-            return self._generic(name, args)
+        symbol = self._modules[self._module].types.get(name)
+        if symbol is not None:
+            return self._generic(self._type_name(symbol), args)
         if name == "Tuple":
             return f"[{', '.join(args)}]"
         if name == "Async" and args:
@@ -5045,8 +5142,7 @@ class _TypeScriptDeclarations:
             return self._TEMPLATES[name].format(
                 *args, "unknown", "unknown", **self._host
             )
-        # A builtin record or another module's type, which this file does not
-        # declare.
+        # A builtin record, which this file does not declare.
         return "unknown"
 
 

@@ -91,6 +91,7 @@ from .ast_nodes import (  # Types; Expressions; Patterns; Statements; Definition
     StringLiteral,
     TestBlock,
     TraitDef,
+    TraitMethodSig,
     TupleDestructureStatement,
     TupleExpr,
     TuplePattern,
@@ -438,6 +439,12 @@ class _ModuleImportSummary:
     ambiguous_functions: dict[str, tuple[tuple[str, str], ...]] = dataclasses.field(
         default_factory=dict
     )
+    # The types of each trait's methods, which name the implementing type Self,
+    # and of each impl's, by (trait, type name, type scope).
+    traits: dict[str, dict[str, FuncType]] = dataclasses.field(default_factory=dict)
+    impls: dict[tuple[str, str, str], dict[str, FuncType]] = dataclasses.field(
+        default_factory=dict
+    )
 
 
 @dataclass(frozen=True)
@@ -458,6 +465,11 @@ def _same_type_def(left: TypeDefInfo, right: TypeDefInfo) -> bool:
         right.json_constructor_scope,
         right.name,
     )
+
+
+def _is_prompt_type(info: TypeDefInfo) -> bool:
+    """Whether *info* was defined at the REPL prompt, which is in no module."""
+    return info.json_constructor_scope == f".{info.name}"
 
 
 # Proposal 0019: where a write's root binding lives, relative to the unit
@@ -1492,6 +1504,9 @@ class TypeChecker(ExhaustivenessMixin):
         self._module_constants: dict[str, Type] = {}
         self._constructors: dict[str, _ConstructorBinding] = {}
         self._import_summaries: dict[str, _ModuleImportSummary] = {}
+        # The same for every module imported so far: the REPL checks each
+        # input with one checker, and later inputs use earlier imports.
+        self._module_summaries: dict[str, _ModuleImportSummary] = {}
         self._loop_depth: int = 0
         self._is_app_mode: bool = False
         self._resolving_aliases: set[str] = set()
@@ -2992,6 +3007,25 @@ class TypeChecker(ExhaustivenessMixin):
                     generic = self._generic_signature(defn, None)
                     if generic is not None:
                         generic_functions[defn.name] = generic
+            type_scopes = {
+                name: info.json_constructor_scope
+                for name, info in self.type_defs.items()
+            }
+            for type_def in module_type_defs:
+                type_scopes[type_def.name] = type_def._json_constructor_scope
+            impls = {
+                (defn.trait_name, defn.target_type, type_scopes[defn.target_type]): (
+                    self._method_types(defn.methods)
+                )
+                for defn in program.definitions
+                if isinstance(defn, ImplDef) and defn.target_type in type_scopes
+            }
+            with self._allow_trait_self_type():
+                traits = {
+                    defn.name: self._method_types(defn.methods)
+                    for defn in program.definitions
+                    if isinstance(defn, TraitDef)
+                }
         self._refresh_type_def_variance(type_defs)
 
         return _ModuleImportSummary(
@@ -3010,7 +3044,21 @@ class TypeChecker(ExhaustivenessMixin):
             private_names=frozenset(private_names),
             reexported_constructors=reexported_constructors,
             ambiguous_functions=ambiguous_functions,
+            traits=traits,
+            impls=impls,
         )
+
+    def _method_types(
+        self, methods: Iterable[FunctionDef | TraitMethodSig]
+    ) -> dict[str, FuncType]:
+        """The type of each method of a trait or impl."""
+        return {
+            method.name: FuncType(
+                tuple(self._resolve_type(p.param_type) for p in method.params),
+                self._resolve_type(method.return_type),
+            )
+            for method in methods
+        }
 
     @staticmethod
     def _find_constructor_owner(
@@ -3043,9 +3091,17 @@ class TypeChecker(ExhaustivenessMixin):
     ) -> None:
         """Give constructor *name* its meaning, which must be its only one."""
         existing = self._constructors.get(name)
-        if existing is not None and (
-            existing.name != binding.name
-            or not _same_type_def(existing.owner, binding.owner)
+        if (
+            existing is not None
+            and (
+                existing.name != binding.name
+                or not _same_type_def(existing.owner, binding.owner)
+            )
+            # An import replaces what would hide it as a later definition.
+            and not (
+                _is_prompt_type(existing.owner)
+                and (binding.name != name or existing.owner.name == binding.owner.name)
+            )
         ):
             owner = existing.owner
             module = owner.json_constructor_scope.rpartition(".")[0]
@@ -3061,6 +3117,50 @@ class TypeChecker(ExhaustivenessMixin):
             )
         self._constructors[name] = binding
 
+    def _replace_prompt_type(self, name: str) -> None:
+        """Drop the type or alias *name* of the prompt, which an import redefines.
+
+        The REPL checks every input with one checker, so an import can follow
+        a definition there, and the later of the two wins.
+        """
+        alias = self.type_aliases.get(name)
+        if alias is not None and isinstance(alias[1], TypeAnnotation):
+            del self.type_aliases[name]
+        info = self.type_defs.get(name)
+        if info is None or not _is_prompt_type(info):
+            return
+        del self.type_defs[name]
+        for constructor, bound in list(self._constructors.items()):
+            if _same_type_def(bound.owner, info):
+                del self._constructors[constructor]
+        for key in [key for key in self.impl_registry if key[1] == name]:
+            del self.impl_registry[key]
+
+    def _refresh_imported_types(
+        self, module_name: str, summary: _ModuleImportSummary
+    ) -> None:
+        """Bring the types of an earlier REPL import up to date.
+
+        *summary* is the module as it is now, which may have been edited since
+        an earlier input imported it.
+        """
+        previous = self._module_summaries.get(module_name)
+        if previous is None or previous is summary:
+            return
+        for name, (_params, target) in previous.type_aliases.items():
+            alias = self.type_aliases.get(name)
+            if name in summary.type_defs and alias and alias[1] is target:
+                del self.type_aliases[name]
+        for name, bound in list(self._constructors.items()):
+            owner = previous.type_defs.get(bound.owner.name)
+            if owner is None or not _same_type_def(owner, bound.owner):
+                continue
+            current = summary.type_defs.get(owner.name)
+            if current is None or bound.name not in current.variants:
+                del self._constructors[name]
+            else:
+                self._constructors[name] = dataclasses.replace(bound, owner=current)
+
     def _apply_module_import_summary(
         self,
         module_name: str,
@@ -3074,6 +3174,8 @@ class TypeChecker(ExhaustivenessMixin):
         An indirect import binds no names. It only makes its type definitions
         known, for the values that reach this program (see ``_resolve_import``).
         """
+        self._refresh_imported_types(module_name, summary)
+        self._module_summaries[module_name] = summary
         for info in summary.type_defs.values():
             self._scoped_type_defs[info.json_constructor_scope] = info
         for _tname, _orig_ctor, info in summary.reexported_constructors.values():
@@ -3091,6 +3193,8 @@ class TypeChecker(ExhaustivenessMixin):
 
         alias = import_stmt.alias
         if alias is None:
+            for name in {*summary.type_aliases, *summary.type_defs}:
+                self._replace_prompt_type(name)
             for alias_name, alias_info in summary.type_aliases.items():
                 self.type_aliases[alias_name] = (list(alias_info[0]), alias_info[1])
             for type_name, type_info in summary.type_defs.items():
@@ -3182,6 +3286,9 @@ class TypeChecker(ExhaustivenessMixin):
                 ),
             )
             return
+
+        if orig in summary.type_defs or orig in summary.type_aliases:
+            self._replace_prompt_type(local)
 
         if orig in summary.type_defs:
             type_info = summary.type_defs[orig]
@@ -3837,6 +3944,19 @@ class TypeChecker(ExhaustivenessMixin):
 
         # Verify target type exists
         if defn.target_type not in self.type_defs:
+            builtin = defn.target_type in (
+                _BUILTIN_SIMPLE_TYPES.keys() | _PARAMETERIZED_BUILTIN_ARITY.keys()
+            )
+            if builtin or defn.target_type in self.type_aliases:
+                self._error(
+                    f"Cannot implement '{defn.trait_name}' for '{defn.target_type}', "
+                    f"{'a built-in type' if builtin else 'a type alias'}: an impl "
+                    "needs a type declared with constructors, such as "
+                    "'type Name = Name(value: Int)'",
+                    defn._target_location or defn.location,
+                    ErrorCode.TYPE_UNDEFINED_TYPE,
+                )
+                return
             missing = self._missing_import_hint(defn.target_type, constructor=False)
             hint = (
                 f".{missing}"
@@ -6890,6 +7010,8 @@ class TypeChecker(ExhaustivenessMixin):
 
     def _record_expected_runtime_type(self, expr: Expression, expected: Type) -> None:
         """Attach concrete contextual types used by backend lowering."""
+        if self._reopens(expr._expected_runtime_type, expected):
+            return
         expr._expected_runtime_type = expected
         if isinstance(expr, PropagateExpr):
             # `let user: User = json_decode(text)?` decodes a User.
@@ -6974,6 +7096,10 @@ class TypeChecker(ExhaustivenessMixin):
                                     argument_expected, substitutions
                                 ),
                             )
+                    self._settle_callee(expr.function, substitutions)
+            return
+        if isinstance(expr, Pipeline):
+            self._settle_pipeline(expr, len(expr.stages), expected)
             return
         if isinstance(expr, MatchExpr):
             for arm in expr.arms:
@@ -7039,6 +7165,9 @@ class TypeChecker(ExhaustivenessMixin):
                 update_field_type = field_types.get(field_name)
                 if update_field_type is not None:
                     self._record_expected_runtime_type(value, update_field_type)
+            return
+
+        self._settle_operands(expr, expected)
 
     def _generic_target(
         self, expr: Expression, env: TypeEnv
@@ -7082,10 +7211,16 @@ class TypeChecker(ExhaustivenessMixin):
             ),
         )
 
-    def _satisfies_bound(self, type_: Type, bound: str) -> bool:
-        """Return whether *type_* meets a type parameter bound."""
+    def _satisfies_bound(self, type_: Type, bound: str, module: str | None) -> bool:
+        """Return whether *type_* meets a type parameter bound.
+
+        *module* defines the function that declares the bound, or is ``None``
+        for the module being checked.
+        """
         if isinstance(type_, (AnyType, NeverType, TypeVar)):
             return True
+        if module is not None and bound not in BUILTIN_BOUNDS:
+            return self._satisfies_imported_bound(type_, bound, module)
         if isinstance(type_, TypeParam):
             return type_.has_bound(bound)
         if bound == "Num":
@@ -7096,6 +7231,73 @@ class TypeChecker(ExhaustivenessMixin):
             return self._is_hashable_type(type_)
         return self._impl_for(bound, type_) is not None
 
+    def _satisfies_imported_bound(self, type_: Type, bound: str, module: str) -> bool:
+        """Whether *type_* meets the bound *bound*, a trait of *module*.
+
+        A trait cannot be imported, and a call in *module* runs its own impl
+        or else another module's, of a trait with the same name. Such an impl
+        meets the bound when its methods have the types *module* expects.
+        """
+        summary = self._module_summaries[module]
+        required = summary.traits.get(bound)
+        if required is None:
+            return True  # reported as E322 where the function is defined
+        if isinstance(type_, TypeParam):
+            return type_.has_bound(bound) and self._own_trait_fits(bound, module)
+        if not isinstance(type_, UserType):
+            return False
+        key = (bound, type_.name, type_.definition_scope)
+        if key in summary.impls:
+            return True
+        impls = [
+            s.impls[key] for s in self._module_summaries.values() if key in s.impls
+        ]
+        own = self._impl_for(bound, type_)
+        if own is not None:
+            impls.append(own)
+        return bool(impls) and all(
+            self._methods_fit(required, impl, type_) for impl in impls
+        )
+
+    def _own_trait_fits(self, trait_name: str, module: str) -> bool:
+        """Whether this module's trait can stand for *module*'s of the same name."""
+        trait_def = self.trait_defs.get(trait_name)
+        required = self._module_summaries[module].traits.get(trait_name)
+        if trait_def is None or required is None:
+            return False
+        with self._allow_trait_self_type():
+            methods = self._method_types(trait_def.methods)
+        return self._methods_fit(required, methods, None)
+
+    def _methods_fit(
+        self,
+        required: Mapping[str, FuncType],
+        methods: Mapping[str, FuncType],
+        self_type: UserType | None,
+    ) -> bool:
+        """Whether *methods* can be called as the trait methods *required*.
+
+        *self_type* is what ``Self`` means in *methods*, if it is a type. The
+        rules are those between an impl and its trait (``_check_impl_def``).
+        """
+        for name, expected in required.items():
+            actual = methods.get(name)
+            if actual is None or len(actual.param_types) != len(expected.param_types):
+                return False
+            if self_type is not None:
+                expected = cast(
+                    FuncType, self._substitute_trait_self(expected, self_type)
+                )
+            if not self._types_strictly_compatible(
+                expected.return_type, actual.return_type
+            ) or not all(
+                self._types_strictly_compatible(left, right)
+                and self._types_strictly_compatible(right, left)
+                for left, right in zip(expected.param_types, actual.param_types)
+            ):
+                return False
+        return True
+
     def _check_instance_bounds(
         self,
         target: GenericSignature,
@@ -7105,17 +7307,38 @@ class TypeChecker(ExhaustivenessMixin):
         """Report each type argument that misses a bound of its parameter."""
         for index, (param, arg) in enumerate(zip(target.type_params, type_args)):
             for bound in target.bounds_of(index):
-                if bound not in BUILTIN_BOUNDS and bound not in self.trait_defs:
+                is_trait = bound not in BUILTIN_BOUNDS
+                if is_trait and target.module is None and bound not in self.trait_defs:
                     continue  # reported as E322 where the function is defined
-                if self._satisfies_bound(arg, bound):
+                if self._satisfies_bound(arg, bound, target.module):
                     continue
+                if is_trait and target.module is not None:
+                    hint = self._imported_bound_hint(bound, arg, target.module)
+                else:
+                    hint = _bound_hint(bound, arg)
                 self._error(
                     f"Type {_display_type(arg)} does not satisfy the bound "
-                    f"'{bound}' on type parameter {param} of '{target.name}'"
-                    f"{_bound_hint(bound, arg)}",
+                    f"'{bound}' on type parameter {param} of '{target.name}'{hint}",
                     location,
                     ErrorCode.TYPE_UNSATISFIED_BOUND,
                 )
+
+    def _imported_bound_hint(self, bound: str, type_: Type, module: str) -> str:
+        """``_bound_hint`` for the trait *bound* of *module*."""
+        if not isinstance(type_, (UserType, TypeParam)):
+            return ""
+        hint = _bound_hint(bound, type_)
+        if self._own_trait_fits(bound, module):
+            return hint
+        if bound in self.trait_defs:
+            return (
+                f"; the bound means trait {bound} of module {module}, and the "
+                f"trait {bound} of this module has other methods"
+            )
+        return (
+            f"{hint}, after repeating trait {bound} of module {module} in this "
+            "one: a trait cannot be imported"
+        )
 
     def _record_generic_value_instance(self, expr: Expression, expected: Type) -> None:
         """Instantiate a generic function used as a value from its context."""
@@ -7141,7 +7364,9 @@ class TypeChecker(ExhaustivenessMixin):
             return
         expr._generic_instance = instance
 
-    def _settle_generic_call(self, call: FunctionCall, expected: Type) -> None:
+    def _settle_generic_call(
+        self, call: FunctionCall | PipelineStage, expected: Type
+    ) -> None:
         """Settle the type arguments of a generic call from its result context.
 
         In `let f: (String) -> String = incrementer()` only the annotation
@@ -7161,6 +7386,8 @@ class TypeChecker(ExhaustivenessMixin):
         prefix = "__result_"
         mapping: dict[str, TypeVar] = {}
         fresh_result = self._freshen_type_vars(result, prefix, mapping)
+        # An earlier context may have left some open, already renamed.
+        mapping.update({var.name: var for var in list(mapping.values())})
         subs: dict[str, Type] = {}
         if not self._types_compatible_with_subs(fresh_result, expected, subs):
             return
@@ -7484,6 +7711,14 @@ class TypeChecker(ExhaustivenessMixin):
 
     def _check_type_identifier(self, expr: TypeIdentifier, env: TypeEnv) -> Type:
         """Type check a type identifier (constructor with no args or module ref)."""
+        # Before a `.`, an imported module's name is that module, even when a
+        # nullary constructor, which has no fields, shares the name.
+        if (
+            expr.name in self._module_exports
+            and self._member_read_from(expr) is not None
+        ):
+            return ModuleType(expr.name)
+
         # Check if it's a nullary constructor (O(1) lookup via reverse index)
         ctor_name = expr.name
         bound = self._constructors.get(ctor_name)
@@ -7509,9 +7744,12 @@ class TypeChecker(ExhaustivenessMixin):
                     type_name, definition_scope=type_info.json_constructor_scope
                 )
 
-        # Check if it's a module namespace (for qualified access)
         if expr.name in self._module_exports:
-            return ModuleType(expr.name)
+            self._error(
+                self._module_value_message(expr.name, bound is not None),
+                expr.location,
+            )
+            return _ANY_TYPE
 
         if expr.name in ("True", "False"):
             lowercase = expr.name.lower()
@@ -7559,6 +7797,21 @@ class TypeChecker(ExhaustivenessMixin):
             fixes,
         )
         return _ANY_TYPE
+
+    def _module_value_message(self, name: str, is_constructor: bool) -> str:
+        """What to report where the imported module *name* is used as a value."""
+        ways = [
+            f"name one of its functions, as in {name}.{symbol}"
+            for symbol, type_ in self._module_exports[name].items()
+            if isinstance(type_, FuncType)
+            and type_.unavailable is None
+            and symbol not in self._module_ambiguous_names[name]
+            and not symbol[0].isupper()
+        ][:1]
+        if is_constructor:
+            ways.append(f"call the constructor, as in {name}(...)")
+        fix = ", or ".join(ways) or "use one of the names it exports"
+        return f"'{name}' is a module, not a value: {fix}"
 
     def _check_list_literal(self, expr: ListLiteral, env: TypeEnv) -> Type:
         """Type check a list literal."""
@@ -7614,14 +7867,16 @@ class TypeChecker(ExhaustivenessMixin):
         there, so the placeholders are then filled from the other elements,
         as match arms are: ``[Leaf, Node(Leaf, "s", Leaf)]`` is a
         ``List[Tree[String]]``, not a ``List[Tree[_]]`` that a
-        ``List[Tree[Int]]`` annotation would accept. Elements with rigid
-        type variables keep the old behaviour.
+        ``List[Tree[Int]]`` annotation would accept. A type without type
+        variables also wins over one that has some: ``[same, half]`` holds
+        what ``half`` is, whichever comes first.
         """
         chosen = types[0]
         for candidate in types[1:]:
-            if not self._types_compatible(chosen, candidate) and self._types_compatible(
-                candidate, chosen
-            ):
+            narrows = self._has_type_vars(chosen) and not self._has_type_vars(candidate)
+            if (
+                narrows or not self._types_compatible(chosen, candidate)
+            ) and self._types_compatible(candidate, chosen):
                 chosen = candidate
         if not any(self._placeholder_identity_mapping(t) for t in types):
             return chosen
@@ -8077,6 +8332,15 @@ class TypeChecker(ExhaustivenessMixin):
                 isinstance(operand_type, TypeParam) and operand_type.has_bound("Num")
             ):
                 return operand_type
+            elif expr._decrement is not None:
+                message, location, fixes = expr._decrement
+                self._error(
+                    f"{message}. Read as '- -', it negates what follows, "
+                    f"which has type {operand_type}",
+                    location,
+                    fixes=fixes,
+                )
+                return _ANY_TYPE
             else:
                 self._error(
                     f"Cannot negate type {operand_type}: "
@@ -8548,12 +8812,9 @@ class TypeChecker(ExhaustivenessMixin):
         generic_target = getattr(func_expr, "_generic_target", None)
         if generic_target is not None:
             func_expr._generic_callee = True
-            instance = self._generic_instance(generic_target, subs)
-            func_expr._generic_instance = instance
-            self._check_instance_bounds(
-                generic_target, instance.type_args, expr.location
-            )
+            self._record_call_instance(func_expr, generic_target, subs, expr.location)
         self._record_builtin_callee_type(func_expr, func_type, subs)
+        self._settle_callee(func_expr, subs)
         # A later argument can settle the type an earlier argument expects,
         # as in `apply(show, 2.0)` or `pick(json_decode(text), fallback)`.
         self._settle_call_argument_types((arg.value for arg in arguments), subs)
@@ -8575,6 +8836,22 @@ class TypeChecker(ExhaustivenessMixin):
                 )
         return result_type
 
+    def _record_call_instance(
+        self,
+        callee: Expression,
+        target: GenericSignature,
+        substitutions: dict[str, Type],
+        location: SourceLocation,
+    ) -> None:
+        """Record the type arguments *substitutions* gives a call of *callee*."""
+        instance = self._generic_instance(target, substitutions)
+        previous = callee._generic_instance
+        if previous is None or not any(
+            map(self._reopens, previous.type_args, instance.type_args)
+        ):
+            callee._generic_instance = instance
+        self._check_instance_bounds(target, instance.type_args, location)
+
     def _record_builtin_callee_type(
         self, callee: Expression, func_type: FuncType, substitutions: dict[str, Type]
     ) -> None:
@@ -8586,6 +8863,89 @@ class TypeChecker(ExhaustivenessMixin):
         if callee._resolved_builtin_name is not None and substitutions:
             callee._expected_runtime_type = self._apply_substitutions(
                 func_type, substitutions
+            )
+
+    def _reopens(self, recorded: Type | None, type_: Type) -> bool:
+        """Whether effect inference would replace *recorded* by an open *type_*.
+
+        It re-checks a callee without the arguments that settled its type.
+        """
+        return (
+            self._effect_inference_depth > 0
+            and recorded is not None
+            and self._has_type_vars(type_)
+            and not self._has_type_vars(recorded)
+        )
+
+    def _settle_callee(
+        self, callee: Expression, substitutions: dict[str, Type]
+    ) -> None:
+        """Settle the types that only the call of a computed *callee* decides.
+
+        In `id(to_string)(2.0)` the outer call says what `to_string` takes.
+        """
+        if not isinstance(callee, Identifier) and callee._generic_target is None:
+            self._settle_from_part(callee, substitutions)
+
+    def _settle_from_part(
+        self, expr: Expression, substitutions: dict[str, Type]
+    ) -> None:
+        """Settle *expr* from what the use of a part of its value decides."""
+        type_ = expr._resolved_type
+        if substitutions and isinstance(type_, Type):
+            self._settle_open(expr, self._apply_substitutions(type_, substitutions))
+
+    def _settle_open(self, expr: Expression, expected: Type) -> None:
+        """Settle *expr* if its type is open; what uses its value widens it."""
+        if self._has_type_vars(cast(Type, expr._resolved_type)):
+            self._record_expected_runtime_type(expr, expected)
+            expr._float_promotion = None
+
+    def _settle_operands(self, expr: Expression, expected: Type) -> None:
+        """Settle an operand whose value, or part of it, is the value of *expr*."""
+        if isinstance(expr, (FieldAccess, IndexAccess)):
+            substitutions: dict[str, Type] = {}
+            part = expr._resolved_type
+            if isinstance(part, Type) and self._types_compatible_with_subs(
+                part, expected, substitutions
+            ):
+                self._settle_from_part(expr.target, substitutions)
+        elif isinstance(expr, AwaitExpr):
+            self._settle_open(expr.expr, AsyncType(expected))
+        elif isinstance(expr, PropagateExpr):
+            wrapper = expr.operand._resolved_type
+            if isinstance(wrapper, OptionType):
+                self._settle_open(expr.operand, OptionType(expected))
+            elif isinstance(wrapper, ResultType):
+                self._settle_open(expr.operand, ResultType(expected, wrapper.err_type))
+        elif isinstance(expr, BinaryOp) and isinstance(expected, ListType):
+            self._settle_open(expr.left, expected)
+            self._settle_open(expr.right, expected)
+
+    def _settle_pipeline(self, expr: Pipeline, stages: int, expected: Type) -> None:
+        """Settle what the first *stages* stages of *expr* left open.
+
+        *expected* is the type their value is used at. A stage is a call, and
+        the value piped into it is one of its arguments.
+        """
+        if stages == 0:
+            self._settle_open(expr.initial, expected)
+            return
+        stage = expr.stages[stages - 1]
+        result = stage._resolved_type
+        substitutions: dict[str, Type] = {}
+        if (
+            isinstance(result, Type)
+            and self._has_type_vars(result)
+            and self._types_compatible_with_subs(result, expected, substitutions)
+        ):
+            self._settle_generic_call(stage, expected)
+            self._settle_callee(stage.function, substitutions)
+            self._settle_call_argument_types(stage.arguments, substitutions)
+            self._settle_pipeline(
+                expr,
+                stages - 1,
+                self._apply_substitutions(stage._piped_type, substitutions),
             )
 
     def _settle_call_argument_types(
@@ -9444,7 +9804,7 @@ class TypeChecker(ExhaustivenessMixin):
         # receives one; a later stage receives what the stage before returns.
         piped_value: Expression | None = expr.initial
 
-        for stage in expr.stages:
+        for index, stage in enumerate(expr.stages):
             self._stage_checked = stage.function
             stage._trait_method_type = self._resolve_trait_stage(
                 stage, current_type, env
@@ -9631,12 +9991,11 @@ class TypeChecker(ExhaustivenessMixin):
             generic_target = getattr(stage.function, "_generic_target", None)
             if generic_target is not None:
                 stage.function._generic_callee = True
-                instance = self._generic_instance(generic_target, subs)
-                stage.function._generic_instance = instance
-                self._check_instance_bounds(
-                    generic_target, instance.type_args, stage.location
+                self._record_call_instance(
+                    stage.function, generic_target, subs, stage.location
                 )
             self._record_builtin_callee_type(stage.function, func_type, subs)
+            self._settle_callee(stage.function, subs)
             self._settle_call_argument_types(stage.arguments, subs)
             stage._piped_promotions = {
                 index: self._promotion_shape(
@@ -9651,6 +10010,11 @@ class TypeChecker(ExhaustivenessMixin):
                 if use_subs and subs
                 else func_type.return_type
             )
+            stage._resolved_type = current_type
+            stage._piped_type = self._apply_substitutions(
+                func_type.param_types[min(placeholder_positions or {0})], subs
+            )
+            self._settle_pipeline(expr, index, stage._piped_type)
             piped_value = None
 
         return current_type
@@ -10065,6 +10429,14 @@ class TypeChecker(ExhaustivenessMixin):
         elem_types = [self._check_expression(e, env) for e in expr.elements]
         if any(isinstance(t, NeverType) for t in elem_types):
             return NeverType()
+        if sum(map(self._has_type_vars, elem_types)) > 1:
+            # As in a call, two elements' variables are not the same one.
+            elem_types = [
+                self._freshen_type_vars(
+                    t, f"__arg{i}_", self._placeholder_identity_mapping(t)
+                )
+                for i, t in enumerate(elem_types)
+            ]
         return TupleType(tuple(elem_types))
 
     def _check_match_expr(self, expr: MatchExpr, env: TypeEnv) -> Type:

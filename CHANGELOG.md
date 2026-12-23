@@ -385,6 +385,23 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   of an `assert`, and the argument of `length` and `sort`.
 - A block lambda that uses `?` and then only panics fits the result type its
   context expects.
+- A module name used as a value (`print(Math)`, `let m = Math`, `f"{Math}"`) is
+  a type error that names a function to use instead; it passed the checker and
+  printed an internal Python object. A constructor with the same name as its
+  module now means the constructor on every backend.
+- A module that defines its own trait can call an imported generic function
+  whose bound is another module's trait of the same name. It was rejected with
+  E323.
+- A call of an imported generic function with a trait bound is checked against
+  that trait: a type without it, or with another trait of the same name whose
+  methods have other types, is rejected (E323). Such a call used to pass the
+  check and then fail, or return a value of the wrong type.
+- An `impl` for a built-in type or a type alias says that it needs a type
+  declared with constructors, instead of calling `Int` an unknown type.
+- A list or map literal that holds a generic function beside one with a known
+  type takes the known type whichever comes first.
+  `[same, fn(x: Float) -> x / 2]` needed an annotation, and one used at once
+  accepted an argument of any type.
 
 #### Syntax, fixes and formatter
 
@@ -492,6 +509,12 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   `OSError`.
 - The `elif` fix also covers `elif let Some(x) = o then` (and `elsif`,
   `elseif`), which becomes `else if let Some(x) = o then`.
+- `i--` at the end of a line that causes an error is reported where it is
+  written, with the fix `i -= 1` when it is a statement of its own. The error
+  was about the next line, such as "Cannot negate type Unit". `a - -b` and
+  `a--b` mean what they did.
+- `geno check --fix` corrects a misspelled type in `impl Trait for Type` where
+  it is written. It used to overwrite the `self` of the first method.
 
 #### Compilers and runtimes
 
@@ -667,6 +690,30 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 - JavaScript: a generic function called with tuples or Floats that contain
   different other types, such as `(1, "a")` and then `(1, [2])` in one place,
   no longer stops with a `TypeError` or shows a value by the wrong type.
+- Compiled JavaScript keeps `Float` values apart from `Int` in a function that
+  a generic call returns and that is called at once, as in
+  `id(to_string)(4.0)`, or that is taken out of a list, record or tuple, or
+  piped into a call. It printed `4` for `4.0`, and a generic `x / 2` divided
+  `5.0` as an integer. Such a call now also checks the bounds of the type
+  parameters (E323), and a generic function can be piped by name (`show |> f`).
+- The `.d.ts` file of a project declares the types that its signatures take
+  from other modules, which were `unknown`, and what the entry module
+  re-exports, which was missing.
+- A long `else if` chain runs in `geno run` and in compiled Python. From about
+  99 branches it passed `geno check` and then failed with `too many levels of
+  indentation`.
+- `fs_write_text` emptied the file when its text could not be encoded as UTF-8
+  (an unpaired surrogate), although it returned `Err`. The file now keeps its
+  contents on every backend, and a new file is not created.
+- The HTTP builtins on the Python backends returned an interim answer such as
+  `103 Early Hints` as the response, with an empty body. They now skip `1xx`
+  answers other than `101` and return the final response, as Node does. More
+  than 100 interim answers to one request is an `Err` on every backend.
+- Under Node, `http_request` sends a header value such as `café` as Latin-1
+  also when the request has a body, as the other backends do. It was sent as
+  UTF-8.
+- JavaScript: converting `nan` or an infinity to an `Int` gives the same reason
+  as the other backends, and `bytes_from_hex` counts an emoji as one character.
 
 #### Examples, tests and documentation
 
@@ -771,6 +818,11 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 - A folder named like a module, such as `Math.geno/`, is skipped when a command
   is given a file too. It hid the standard or installed module of that name.
 - `geno dev` follows `[checks] examples` in a project with a single module.
+- A flag of `std/Args` that is given a value, as in `--verbose=1`, is reported
+  as "Flag --verbose does not take a value" instead of "Unknown option".
+- Ending `geno test --backend python` or `--backend js` with SIGKILL left the
+  compiled program running, without limit for one that loops. It now ends with
+  the command on Linux and macOS.
 
 #### Editors, REPL and MCP server
 
@@ -886,6 +938,9 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 - Highlighting a type shows the uses of its constructor of the same name.
 - An editor rename is refused, with the reason, when a file beside the project
   imports it and has an unresolved import; that file used to keep the old name.
+- REPL: importing a module again after redefining one of its types, or after
+  the module changed one, works like a fresh import. It failed with
+  "Constructor 'Red' is already defined by type 'Color'" or kept the old type.
 
 #### Sandbox and servers
 
@@ -973,6 +1028,14 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 - `geno build` names a type error once and shows its source line, as `geno
   compile` does.
 - A malformed `geno.toml` in a dependency is reported in one line.
+- **Security:** an empty `GENO_PROCESS_EXECUTABLES` allowed every program, as
+  if it were unset. It now allows none, under `geno run --unsafe` and in
+  compiled Python. Unset the variable to run without an allowlist.
+- Ending `geno serve` with SIGKILL left the worker of a running request behind
+  until its time limit. On Linux it now ends with the server.
+- The Docker build context held the test suite and any caches or stray files
+  under `geno/`, which `.dockerignore` was meant to keep out. It now holds only
+  the files the image is built from.
 
 #### Benchmark reports
 

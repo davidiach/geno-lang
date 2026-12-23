@@ -52,11 +52,11 @@ sign of a `-0.0` Map key, which JavaScript stores as `0.0`.
 A `String` is a sequence of Unicode code points. `from_char_code` and a JSON
 escape such as `\ud800` can put an unpaired surrogate in one, which UTF-8
 cannot encode. `print` of such a String and `bytes_from_utf8` are runtime
-errors that name the code point, and `fs_write_text` returns `Err`. Inside a
-quoted String, as in `print([s])` or JSON text, it is written as an escape.
-A high surrogate followed by a low one becomes a single character in
-JavaScript only, so build characters above U+FFFF with one `from_char_code`
-call.
+errors that name the code point, and `fs_write_text` returns `Err` and leaves
+the file unchanged. Inside a quoted String, as in `print([s])` or JSON text,
+it is written as an escape. A high surrogate followed by a low one becomes a
+single character in JavaScript only, so build characters above U+FFFF with one
+`from_char_code` call.
 
 ## Values and copies
 

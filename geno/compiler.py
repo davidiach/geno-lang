@@ -2399,6 +2399,36 @@ class Compiler(BaseCompiler, ASTVisitor):
             return f"_geno_own_index({parent}, {index})"
         return self._compile_expr(expr)
 
+    def _compile_else_body(self, body: list[Statement]) -> None:
+        """Compile an `else if` to `elif`: Python limits levels of indentation."""
+        stmt = body[0]
+        if len(body) > 1 or not isinstance(stmt, IfStatement):
+            super()._compile_else_body(body)
+            return
+        with self._block_scope(statements=body), self._traced_statement(stmt.location):
+            outer_output = self.output
+            self.output = StringIO()
+            self._indent()
+            try:
+                cond = self._compile_expr(stmt.condition)
+                definitions = self.output.getvalue()
+            finally:
+                self._dedent()
+                self.output = outer_output
+            if definitions:
+                # The condition's lambdas are defined where it is evaluated.
+                self._writeln(self._else_open())
+                self._indent()
+                self._emit_source_location(stmt.location)
+                self._write(definitions)
+                self._writeln(self._if_open(cond))
+                self._compile_if_branches(stmt)
+                self._dedent()
+            else:
+                self._emit_source_location(stmt.location)
+                self._writeln(f"el{self._if_open(cond)}")
+                self._compile_if_branches(stmt)
+
     def _compile_while_statement(self, stmt: WhileStatement) -> None:
         self._loop_capture_names.append(self._loop_lambda_names(stmt.body))
         try:
@@ -2974,9 +3004,6 @@ class Compiler(BaseCompiler, ASTVisitor):
 
         if expr_type is TypeIdentifier:
             type_identifier = cast(TypeIdentifier, expr)
-            module_binding = self._active_module_bindings.get(type_identifier.name)
-            if module_binding is not None:
-                return module_binding
             if type_identifier.name == "None":
                 return "None_"
             # Check if this is a nullary constructor (type variant with no fields)
@@ -3024,7 +3051,7 @@ class Compiler(BaseCompiler, ASTVisitor):
 
         if expr_type is FieldAccess:
             field_access = cast(FieldAccess, expr)
-            target = self._compile_expr(field_access.target)
+            target = self._compile_member_target(field_access.target)
             return f"get_field({target}, {field_access.field_name!r})"
 
         if expr_type is Pipeline:
@@ -3153,8 +3180,6 @@ class Compiler(BaseCompiler, ASTVisitor):
             return self._compiled_identifier_name(expr.name)
 
         if isinstance(expr, TypeIdentifier):
-            if expr.name in self._active_module_bindings:
-                return self._active_module_bindings[expr.name]
             if expr.name == "None":
                 return "None_"
             variant = self._constructor_to_variant.get(expr.name)
@@ -3188,7 +3213,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             return f"_safe_index({target}, {index})"
 
         if isinstance(expr, FieldAccess):
-            target = self._compile_expr(expr.target)
+            target = self._compile_member_target(expr.target)
             return f"get_field({target}, {expr.field_name!r})"
 
         if isinstance(expr, Pipeline):

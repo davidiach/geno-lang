@@ -265,8 +265,10 @@ below, but those checks do not sandbox the artifact. See
 - `process` callbacks require absolute executable paths by default and run
   with a minimal environment unless `env` is also granted. Set
   `GENO_PROCESS_EXECUTABLES` to an `os.pathsep`-separated executable allowlist
-  for tighter deployments. Set `GENO_PROCESS_ALLOW_PATH_SEARCH=1` only when
-  trusted code may resolve programs through `PATH`.
+  for tighter deployments; every other executable is then refused with `Err`,
+  and an explicitly empty list refuses them all. Set
+  `GENO_PROCESS_ALLOW_PATH_SEARCH=1` only when trusted code may resolve
+  programs through `PATH`.
 
 HTTP response bodies and process stdout/stderr are read through bounded paths
 before they are converted into Geno values, so sandbox collection limits are

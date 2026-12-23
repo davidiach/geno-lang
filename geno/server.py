@@ -34,6 +34,7 @@ from typing import AbstractSet, Any, Callable, Iterator, cast
 from urllib.parse import urlsplit
 
 from ._darwin_resource import rlimit_as_ceiling
+from ._parent_death import end_with_parent
 from ._serve import sleep_callback
 from .api import RunConfig, RunResult, Timing, constrain_prefix, run
 from .builtin_registry import DEFAULT_ALLOWED_CAPABILITIES
@@ -1661,6 +1662,17 @@ def _apply_worker_resource_limits() -> tuple[str, ...]:
     return tuple(applied)
 
 
+def _end_with_server() -> None:
+    """End this worker with a killed server, which can no longer time it out.
+
+    Where the system has no such request, the run's own time limit and the CPU
+    limit still end the worker.
+    """
+    server = multiprocessing.parent_process()
+    if server is not None and server.pid is not None:
+        end_with_parent(server.pid)
+
+
 def _send_bounded_worker_result(result_conn: Connection, result: Any) -> None:
     """Bound the complete result frame and send those exact serialized bytes."""
     payload = ForkingPickler.dumps(("result", result))
@@ -1681,6 +1693,7 @@ def _run_request_worker(
     """Execute geno.run() in a child process and send back the outcome."""
     try:
         sys.dont_write_bytecode = True
+        _end_with_server()
         _apply_worker_resource_limits()
         result_conn.send((_WORKER_READY, None))
         if "clock" in (config.capabilities or ()):
@@ -1733,6 +1746,7 @@ def _constrain_request_worker(
     """Execute geno.constrain_prefix() in a child process and send back the result."""
     try:
         sys.dont_write_bytecode = True
+        _end_with_server()
         _apply_worker_resource_limits()
         result_conn.send((_WORKER_READY, None))
         result = constrain(prefix)

@@ -10,7 +10,8 @@ passed and what failed, in the terms the interpreter's runner uses.
 The subprocess is given the capabilities ``geno test`` grants and nothing
 else. Each case has a hard timeout: the parent watches the results file, and a
 case that runs past its allowance has its process killed and the remaining
-cases continue in a new one.
+cases continue in a new one. If this process is killed itself, the subprocess
+ends with it (see ``_parent_death``).
 """
 
 from __future__ import annotations
@@ -59,6 +60,8 @@ _STARTUP_TIMEOUT = 120.0
 # `done`, e.g. a lingering non-daemon thread or blocking exit hook).
 _SHUTDOWN_TIMEOUT = 5.0
 _POLL_SECONDS = 0.01
+# Runs the host bound to this process's life (POSIX only).
+_PARENT_DEATH_SCRIPT = Path(__file__).with_name("_parent_death.py")
 _ERROR_LINE = re.compile(r"^[\w.]*(Error|Exception)\b[^:]*:")
 
 # The Python launcher. It runs in its own namespace, so no name of the
@@ -608,6 +611,10 @@ def _run_cases(
                 f"globalThis.__GENO_CAPS = {json.dumps(caps)};\n", encoding="utf-8"
             )
             command = ["node", "--require", str(grant), str(artifact)]
+        guarded = os.name == "posix"
+        if guarded:
+            guard = [sys.executable, "-I", "-S", str(_PARENT_DEATH_SCRIPT)]
+            command = [*guard, str(os.getpid()), *command]
         artifact.write_text(code, encoding="utf-8", newline="\n")
         environment = dict(os.environ, GENO_TEST_PLAN=str(plan_path))
 
@@ -629,7 +636,8 @@ def _run_cases(
                 # module wrote; no shell and no user-supplied argument.
                 process = subprocess.Popen(  # noqa: S603
                     command,
-                    stdin=subprocess.DEVNULL,
+                    # For the guard: the host reads the null device either way.
+                    stdin=subprocess.PIPE if guarded else subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=stderr,
                     env=environment,
@@ -692,6 +700,8 @@ def _run_cases(
                 if process.poll() is None:
                     process.kill()
                 process.wait()
+                if process.stdin is not None:
+                    process.stdin.close()
 
             if timed_out and current is not None:
                 results[current] = {"outcome": "timeout"}

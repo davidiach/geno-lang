@@ -5,8 +5,14 @@ subprocess, and report them in the interpreter runner's terms. ``all`` runs
 the three and reports the cases whose outcome differs.
 """
 
+import contextlib
 import json
+import os
 import shutil
+import signal
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -32,6 +38,7 @@ from geno.tests.test_backend_parity import (
 )
 
 needs_node = pytest.mark.skipif(not HAS_NODE, reason="Node.js not available")
+needs_posix = pytest.mark.skipif(os.name != "posix", reason="POSIX processes")
 BACKENDS = ["interpreter", "python", pytest.param("js", marks=needs_node)]
 COMPILED = ["python", pytest.param("js", marks=needs_node)]
 
@@ -485,8 +492,6 @@ def test_an_index_out_of_bounds_is_named_as_written(tmp_path, backend):
 def test_termination_handlers_leave_a_set_disposition_alone(monkeypatch):
     """nohup's ignored SIGHUP, an embedder's handler and a handler set from C
     (read as None) stay; only the default action is replaced (0.7 review)."""
-    import signal
-
     from geno.compiled_tests import _stop_on_termination
 
     def handler(signum, frame):
@@ -564,24 +569,43 @@ end func
 """
 
 
-@pytest.mark.skipif(not Path("/proc/self/cmdline").exists(), reason="needs /proc")
-@pytest.mark.parametrize("backend", COMPILED)
-def test_sigterm_stops_the_case_process_and_removes_its_files(tmp_path, backend):
-    """SIGTERM used to end `geno test` without killing the case's host
-    process, which then ran on with no timeout (0.7 review)."""
-    import os
-    import signal
-    import subprocess
-    import sys
-    import time
+# Runs `geno`, with the parent-death guard of the case process replaced by
+# *guard* when there is one.
+GENO_WITH_GUARD = """
+import sys
+from pathlib import Path
+import geno.compiled_tests as compiled
+guard = sys.argv.pop(1)
+if guard:
+    compiled._PARENT_DEATH_SCRIPT = Path(guard)
+from geno.__main__ import main
+main()
+"""
 
+
+def _guard_without_kernel_request(tmp_path):
+    """The parent-death guard as a system without PR_SET_PDEATHSIG runs it."""
+    from geno.compiled_tests import _PARENT_DEATH_SCRIPT
+
+    source = _PARENT_DEATH_SCRIPT.read_text(encoding="utf-8")
+    portable = source.replace('sys.platform.startswith("linux")', "False")
+    assert portable != source
+    guard = tmp_path / "guard.py"
+    guard.write_text(portable, encoding="utf-8")
+    return guard
+
+
+@contextlib.contextmanager
+def _spinning_case(tmp_path, backend, guard=""):
+    """`geno test` in the middle of a case that never ends; yields the process
+    and the directory its scratch files are in."""
     scratch = tmp_path / "tmp"
     scratch.mkdir()
     source = _write(tmp_path, SPIN)
     environment = dict(os.environ, TMPDIR=str(scratch))
-    command = [sys.executable, "-m", "geno", "test", "--backend", backend]
+    command = [sys.executable, "-c", GENO_WITH_GUARD, str(guard)]
     process = subprocess.Popen(
-        [*command, "--timeout", "60", str(source)],
+        [*command, "test", "--backend", backend, "--timeout", "60", str(source)],
         env=environment,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -594,23 +618,169 @@ def test_sigterm_stops_the_case_process_and_removes_its_files(tmp_path, backend)
                 started = '"start"' in results.read_text(encoding="utf-8")
             time.sleep(0.05)
         assert started, "the case never started"
-        process.send_signal(signal.SIGTERM)
-        assert process.wait(timeout=30) == 128 + signal.SIGTERM
+        yield process, scratch
     finally:
         if process.poll() is None:
             process.kill()
             process.wait()
 
+
+def _processes_naming(path):
+    """The pid and command line of every process with *path* in its arguments."""
+    processes = []
+    if Path("/proc/self/cmdline").exists():  # `ps` need not be installed.
+        for cmdline in Path("/proc").glob("[0-9]*/cmdline"):
+            with contextlib.suppress(OSError):
+                args = cmdline.read_bytes().decode("utf-8", "replace")
+                processes.append((cmdline.parent.name, args.replace("\0", " ")))
+    else:
+        # One -o per column: POSIX reads all that follows a `=` as its header.
+        listing = subprocess.run(
+            ["ps", "-A", "-ww", "-o", "pid=", "-o", "args="],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        processes = [tuple(line.split(None, 1)) for line in listing.splitlines()]
+    return [process for process in processes if str(path) in process[-1]]
+
+
+def _survivors(scratch):
+    """The case processes that are still there after a grace period."""
+    deadline = time.monotonic() + 10
+    while (left := _processes_naming(scratch)) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    for pid, _args in left:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(int(pid), signal.SIGKILL)
+    return left
+
+
+@pytest.mark.skipif(not Path("/proc/self/cmdline").exists(), reason="needs /proc")
+@pytest.mark.parametrize("backend", COMPILED)
+def test_sigterm_stops_the_case_process_and_removes_its_files(tmp_path, backend):
+    """SIGTERM used to end `geno test` without killing the case's host
+    process, which then ran on with no timeout (0.7 review)."""
+    with _spinning_case(tmp_path, backend) as (process, scratch):
+        process.send_signal(signal.SIGTERM)
+        assert process.wait(timeout=30) == 128 + signal.SIGTERM
+
     assert list(scratch.iterdir()) == []
-    survivors = []
-    for cmdline in Path("/proc").glob("[0-9]*/cmdline"):
-        try:
-            text = cmdline.read_bytes().decode("utf-8", "replace")
-        except OSError:
-            continue
-        if str(scratch) in text:
-            survivors.append(text)
-    assert survivors == []
+    assert _processes_naming(scratch) == []
+
+
+@needs_posix
+@pytest.mark.parametrize("kernel_request", [True, False])
+@pytest.mark.parametrize("backend", COMPILED)
+def test_sigkill_of_geno_test_ends_the_case_process(tmp_path, backend, kernel_request):
+    """SIGKILL left the case's host process running with no timeout."""
+    guard = "" if kernel_request else _guard_without_kernel_request(tmp_path)
+    with _spinning_case(tmp_path, backend, guard) as (process, scratch):
+        assert _processes_naming(scratch)
+        process.kill()
+        process.wait()
+        assert _survivors(scratch) == []
+
+
+@needs_posix
+@pytest.mark.parametrize("kernel_request", [True, False])
+@pytest.mark.parametrize("backend", COMPILED)
+def test_a_finished_run_leaves_no_process(tmp_path, backend, kernel_request):
+    """A case that passes, one that is killed at its timeout and one after it."""
+    ok = "func {0}(n: Int) -> Int\n    example 1 -> 1\n    return n\nend func\n"
+    guard = "" if kernel_request else _guard_without_kernel_request(tmp_path)
+    scratch = tmp_path / "tmp"
+    scratch.mkdir()
+    source = _write(tmp_path, ok.format("before") + SPIN + ok.format("after"))
+    command = [sys.executable, "-c", GENO_WITH_GUARD, str(guard)]
+    result = subprocess.run(
+        [*command, "test", "--backend", backend, "--timeout", "2", "--json", source],
+        env=dict(os.environ, TMPDIR=str(scratch)),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 1, result.stderr
+    report = json.loads(result.stdout)
+    assert (report["passed"], report["failed"]) == (2, 1)
+    assert "timed out" in result.stdout
+    assert _survivors(scratch) == []
+    assert list(scratch.iterdir()) == []
+
+
+@needs_posix
+@pytest.mark.parametrize("kernel_request", [True, False])
+def test_the_guard_becomes_its_command(tmp_path, kernel_request):
+    """Same pid, output and exit status, and none of the guard's own stdin."""
+    from geno.compiled_tests import _PARENT_DEATH_SCRIPT
+
+    guard = (
+        _PARENT_DEATH_SCRIPT
+        if kernel_request
+        else _guard_without_kernel_request(tmp_path)
+    )
+    script = "cat; echo $$; echo err >&2; exit 7"
+    with open(tmp_path / "out", "w+") as out, open(tmp_path / "err", "w+") as err:
+        process = subprocess.Popen(
+            [sys.executable, "-I", "-S", str(guard), str(os.getpid())]
+            + ["sh", "-c", script],
+            stdin=subprocess.PIPE,
+            stdout=out,
+            stderr=err,
+        )
+        assert process.wait(timeout=60) == 7
+        assert process.stdin is not None
+        process.stdin.close()
+        out.seek(0)
+        err.seek(0)
+        assert (out.read(), err.read()) == (f"{process.pid}\n", "err\n")
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="PR_SET_PDEATHSIG")
+def test_the_guard_watches_a_command_that_loses_the_kernel_request(tmp_path):
+    """The kernel clears the request at the exec of a privileged file, such as
+    a `node` with cap_net_bind_service. Here the command clears it itself."""
+    from geno.compiled_tests import _PARENT_DEATH_SCRIPT
+
+    command = tmp_path / "command"
+    command.write_text(
+        f"#!{sys.executable}\n"
+        "import ctypes, time\n"
+        "ctypes.CDLL(None).prctl(1, 0, 0, 0, 0)\n"
+        "print('ready', flush=True)\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    command.chmod(0o2755)
+    process = subprocess.Popen(
+        [sys.executable, "-I", "-S", str(_PARENT_DEATH_SCRIPT), str(os.getpid())]
+        + [str(command)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert process.stdin is not None and process.stdout is not None
+    try:
+        assert process.stdout.readline() == "ready\n"
+        process.stdin.close()  # as the end of the parent does
+        assert process.wait(timeout=10) == -signal.SIGKILL
+    finally:
+        process.kill()
+        process.wait()
+        process.stdout.close()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="PR_SET_PDEATHSIG")
+def test_the_guard_ends_when_the_parent_is_already_gone():
+    from geno.compiled_tests import _PARENT_DEATH_SCRIPT
+
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", str(_PARENT_DEATH_SCRIPT), "0", "echo", "ran"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert (result.returncode, result.stdout) == (1, "")
 
 
 FILTERED = """
