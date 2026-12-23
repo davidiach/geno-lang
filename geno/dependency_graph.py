@@ -438,8 +438,8 @@ class DependencyGraph:
         itself that defines ``main`` or an app; else ``Main``, unless only
         others define one. None when the project has none of them. A ``main`` or
         ``init`` with parameters in a module that another one of the project
-        imports is an ordinary function (spec 4.1.1). So is the only one when a
-        module with exports imports it: the project is a library."""
+        imports is an ordinary function (spec 4.1.1). So is the only one, outside
+        ``Main``, when a module with exports imports it: the project is a library."""
         if self.project.entrypoint:
             return self.project.entrypoint
         starts = {
