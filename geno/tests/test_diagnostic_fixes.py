@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -399,6 +400,30 @@ def test_an_ambiguous_correction_carries_no_fix(body: str, hint: str) -> None:
     diagnostic = geno.check(source).diagnostics[0]
     assert hint in diagnostic.message
     assert diagnostic.fixes == ()
+
+
+def test_diagnostics_do_not_depend_on_the_hash_seed() -> None:
+    """Names tied for the nearest are suggested in alphabetical order; a set's
+    order changes with every process."""
+    source = (
+        "func f(cat: Int, hat: Int, bat: Int) -> Int\n    example 1, 2, 3 -> 1\n"
+        "    return cat\nend func\n\nfunc main() -> Unit\n    let cat = 1\n"
+        "    let hat = 3\n    let bat = 2\n    print(rat)\n"
+        "    print(f(rat: 1, mat: 2, hat: 3))\nend func\n"
+    )
+    script = "import geno, sys\nfor d in geno.check(sys.argv[1]).diagnostics: print(d.message)"
+    outputs = {
+        subprocess.run(
+            [sys.executable, "-c", script, source],
+            env={**os.environ, "PYTHONHASHSEED": str(seed)},
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        for seed in range(4)
+    }
+    [output] = outputs
+    assert output.splitlines()[0] == "Undefined variable: rat. Did you mean 'bat'?"
 
 
 def test_a_transposition_is_one_edit() -> None:
