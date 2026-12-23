@@ -388,6 +388,35 @@ def test_a_wrong_pattern_still_declares_its_names(
     assert not error.fixes
 
 
+@pytest.mark.parametrize("pattern", ["[x, ...r]", "(x, r)", "Some(x)", "3"])
+def test_a_pattern_adds_no_error_to_a_type_nothing_decides(pattern: str) -> None:
+    decode = (
+        'func main() -> Unit\n    match json_decode("[3]") with\n'
+        f"        | Ok({pattern}) -> print(1)\n        | Ok(_) -> print(2)\n"
+        "        | Err(_) -> print(3)\n    end match\nend func\n"
+    )
+    (error,) = geno.check(decode).diagnostics
+    assert "Cannot tell which type json_decode produces here" in error.message
+
+    bound = (
+        "func main() -> Unit\n    let n = None\n    match n with\n"
+        f"        | Some({pattern}) -> print(1)\n        | _ -> print(2)\n"
+        "    end match\nend func\n"
+    )
+    (error,) = geno.check(bound).diagnostics
+    assert "Cannot infer a concrete type for 'let n'" in error.message
+
+
+def test_a_pattern_on_an_undecided_type_is_reported_when_nothing_else_is() -> None:
+    source = (
+        "func main() -> Unit\n    match None with\n"
+        "        | Some([x]) -> print(1)\n        | _ -> print(2)\n"
+        "    end match\nend func\n"
+    )
+    (error,) = geno.check(source).diagnostics
+    assert error.message == "List pattern used with non-list type: _"
+
+
 @pytest.mark.parametrize(
     "statement",
     [

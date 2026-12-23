@@ -1529,6 +1529,8 @@ class TypeChecker(ExhaustivenessMixin):
         # ``_local_lambdas`` is defined in, by ``id`` of its lambda.
         self._local_lambda_scopes: dict[int, TypeEnv] = {}
         self.errors: list[TypeError] = []
+        # Errors of patterns matched against a type that nothing has decided.
+        self._open_pattern_errors: list[TypeError] = []
         # Opt-in for tools (the language server): every local the checker
         # binds, as (location of its binding construct, name, type). When set,
         # check_project_graph also keeps each module's checker here.
@@ -2239,6 +2241,7 @@ class TypeChecker(ExhaustivenessMixin):
             TypeError: If any type errors are found
         """
         self.errors = []
+        self._open_pattern_errors = []
         self.effects_settled = False
         self._resolved_type_cache.clear()
         self._unit_owned_names.clear()
@@ -7598,7 +7601,13 @@ class TypeChecker(ExhaustivenessMixin):
 
         An or-pattern arm's body is checked once per alternative, so a
         mistake inside it would otherwise be reported once per alternative.
+        A pattern matched against a type that nothing has decided is not
+        reported beside the error that says so where the type comes from.
         """
+        open_patterns = set(map(id, self._open_pattern_errors))
+        decided = [error for error in self.errors if id(error) not in open_patterns]
+        if decided:
+            self.errors = decided
         seen: set[tuple[str, int, int, str]] = set()
         unique: list[TypeError] = []
         for error in self.errors:
@@ -10988,6 +10997,14 @@ class TypeChecker(ExhaustivenessMixin):
         for name in sorted(pattern_bound_names(pattern)):
             self._bind_local(name, _ANY_TYPE, env, pattern.location, mutable=mutable)
 
+    def _pattern_mismatch(
+        self, message: str, pattern: Pattern, expected_type: Type
+    ) -> None:
+        """Report a pattern that no value of *expected_type* has the form of."""
+        error = self._error(message, pattern.location, ErrorCode.TYPE_PATTERN_MISMATCH)
+        if isinstance(expected_type, TypeVar):
+            self._open_pattern_errors.append(error)
+
     def _check_pattern(
         self,
         pattern: Pattern,
@@ -11007,10 +11024,10 @@ class TypeChecker(ExhaustivenessMixin):
         elif isinstance(pattern, LiteralPattern):
             literal_type = self._literal_type(pattern.value)
             if not self._types_strictly_compatible(expected_type, literal_type):
-                self._error(
+                self._pattern_mismatch(
                     f"Pattern type mismatch: {_mismatch(expected_type, literal_type)}",
-                    pattern.location,
-                    ErrorCode.TYPE_PATTERN_MISMATCH,
+                    pattern,
+                    expected_type,
                 )
         elif isinstance(pattern, ConstructorPattern):
             type_name: str | None = None
@@ -11030,10 +11047,10 @@ class TypeChecker(ExhaustivenessMixin):
                 self._bind_untyped_names(pattern, env, mutable=mutable)
                 return
             if type_info is None:
-                self._error(
+                self._pattern_mismatch(
                     f"Constructor pattern {pattern.constructor} is not valid for type {expected_type}",
-                    pattern.location,
-                    ErrorCode.TYPE_PATTERN_MISMATCH,
+                    pattern,
+                    expected_type,
                 )
                 self._bind_untyped_names(pattern, env, mutable=mutable)
                 return
@@ -11105,10 +11122,10 @@ class TypeChecker(ExhaustivenessMixin):
                         )
             else:
                 if not self._already_reported(expected_type):
-                    self._error(
+                    self._pattern_mismatch(
                         f"List pattern used with non-list type: {expected_type}",
-                        pattern.location,
-                        ErrorCode.TYPE_PATTERN_MISMATCH,
+                        pattern,
+                        expected_type,
                     )
                 self._bind_untyped_names(pattern, env, mutable=mutable)
         elif isinstance(pattern, TuplePattern):
@@ -11134,10 +11151,10 @@ class TypeChecker(ExhaustivenessMixin):
                 # Any is a value that already failed to check (such as the
                 # element of `for (a, b) in 5`), reported where it failed.
                 if not isinstance(expected_type, AnyType):
-                    self._error(
+                    self._pattern_mismatch(
                         f"Tuple pattern used with non-tuple type: {expected_type}",
-                        pattern.location,
-                        ErrorCode.TYPE_PATTERN_MISMATCH,
+                        pattern,
+                        expected_type,
                     )
                 self._bind_untyped_names(pattern, env, mutable=mutable)
         elif isinstance(pattern, RestPattern):
