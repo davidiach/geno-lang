@@ -104,9 +104,11 @@ def _select_run_mode(*, unsafe: bool, json_output: bool) -> RunMode:
 
 
 def _program_has_example_clauses(
-    program: Any, parsed_modules: dict[str, Any] | None
+    program: Any,
+    parsed_modules: dict[str, Any] | None,
+    dependencies: Collection[str],
 ) -> bool:
-    """True when any function example or test block exists to verify.
+    """True when the program or one of its own modules has examples to verify.
 
     Gates the interpreter example pre-pass: with nothing to verify, the
     pre-pass is pure re-registration of definitions the typechecker has
@@ -116,7 +118,12 @@ def _program_has_example_clauses(
     """
     from ..ast_nodes import FunctionDef, ImplDef, TestBlock
 
-    for prog in (program, *(parsed_modules or {}).values()):
+    own_modules = [
+        module
+        for name, module in (parsed_modules or {}).items()
+        if name not in dependencies
+    ]
+    for prog in (program, *own_modules):
         for defn in prog.definitions:
             if isinstance(defn, TestBlock):
                 return True
@@ -544,7 +551,10 @@ def _prepare_process_run(
         clock=clock,
     )
     example_output_length = 0
-    if check_examples and _program_has_example_clauses(program, parsed_modules):
+    dependencies = dependency_graph.dependencies
+    if check_examples and _program_has_example_clauses(
+        program, parsed_modules, dependencies
+    ):
         # The displayed timeout stays the run's --timeout; the time already
         # spent is charged through the outer deadline below, which the
         # interpreter's own deadline nests inside (it takes the minimum).
@@ -560,7 +570,12 @@ def _prepare_process_run(
         with interpreter._execution_deadline(
             None if remaining is None else max(remaining, 0.001)
         ):
-            interpreter.run(program, modules=parsed_modules, execute_main=False)
+            interpreter.run(
+                program,
+                modules=parsed_modules,
+                execute_main=False,
+                dependencies=dependencies,
+            )
         # Example output is never shown, but it is counted: the run has one
         # output budget across examples and `main`.
         example_output_length = interpreter.example_output_length
@@ -1314,7 +1329,11 @@ def run_file(
             interpreter.output_sink = _write_program_output
             _set_cli_args_env()
             try:
-                result = interpreter.run(program, modules=parsed_modules)
+                result = interpreter.run(
+                    program,
+                    modules=parsed_modules,
+                    dependencies=resolved_run.dependency_graph.dependencies,
+                )
             finally:
                 _restore_cli_args_env()
             kind = classify_entrypoint_result(program, parsed_modules)

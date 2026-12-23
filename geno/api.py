@@ -875,6 +875,7 @@ def run(
     _module_name: str | None = None,
     _declared_entrypoint: bool = True,
     _module_policies: Mapping[str, str] | None = None,
+    _dependencies: Collection[str] = (),
 ) -> RunResult:
     """
     Parse, type-check, and execute a Geno program.
@@ -1062,7 +1063,9 @@ def run(
 
         _install_env_policy(interp, cfg)
 
-        result_raw = interp.run(program, modules=parsed_modules)
+        result_raw = interp.run(
+            program, modules=parsed_modules, dependencies=_dependencies
+        )
         output = interp.get_output()
         steps = interp.steps
 
@@ -1312,6 +1315,7 @@ def run_path(path: str, config: RunConfig | None = None) -> RunResult:
         _module_name=resolved.entrypoint,
         _declared_entrypoint=resolved.project.entrypoint is not None,
         _module_policies=resolved.dependency_example_policies,
+        _dependencies=resolved.dependency_graph.dependencies,
         filename=resolved.filename,
         config=replace(
             cfg,

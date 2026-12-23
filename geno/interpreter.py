@@ -12,7 +12,7 @@ import math
 import sys
 import threading
 import time
-from collections.abc import Callable, Collection, Generator, Iterator, Sequence
+from collections.abc import Callable, Collection, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -124,7 +124,7 @@ from .sandbox import (
     StepLimitExceeded,
 )
 from .sandbox import TimeoutError as SandboxTimeout
-from .stdlib_scope import binds_unqualified
+from .stdlib_scope import binds_unqualified, is_stdlib_program
 from .tail_calls import mark_self_tail_calls
 from .tokens import SourceLocation
 from .types import FloatType, FuncType, Type
@@ -653,11 +653,12 @@ class Interpreter:
         self._field_default_entries: dict[
             tuple[str, str, str], tuple[Expression, Any, Environment]
         ] = {}
+        # The functions the entry program can name, for the REPL's completion.
         self.functions: dict[str, FunctionDef] = {}
-        # The closure each entry in ``functions`` names, for example checks:
-        # an imported function is not bound in the entry program's scope
-        # unless that program imported it directly.
-        self._function_closures: dict[str, Closure] = {}
+        # What _verify_examples checks, under the names errors give it: the
+        # functions and impl methods of the program and of its own modules.
+        self._example_subjects: list[tuple[str, Closure]] = []
+        self._dependencies: frozenset[str] = frozenset()
         # Builtins as last seen, including host overrides and capability
         # stubs. Imported modules see these and their own definitions only,
         # never the entry program's functions or imports (see run()).
@@ -1781,6 +1782,7 @@ class Interpreter:
         program: Program,
         modules: dict[str, "Program"] | None = None,
         execute_main: bool = True,
+        dependencies: Collection[str] = (),
     ) -> Any:
         """
         Execute a Geno program.
@@ -1789,6 +1791,9 @@ class Interpreter:
             program: The program AST
             modules: Optional map of module names to parsed Program ASTs.
             execute_main: Whether to invoke `main` after loading definitions.
+            dependencies: The names in *modules* that belong to installed
+                packages. Their examples are not verified, nor are those of
+                the standard library.
 
         Returns:
             The result of the main function, or None
@@ -1797,6 +1802,8 @@ class Interpreter:
             SandboxTimeout: If execution exceeds timeout
             RuntimeError: For runtime errors
         """
+        self._dependencies = frozenset(dependencies)
+        self._example_subjects = []
         try:
             return self.run_with_recursion_room(
                 lambda: self._run_program(program, modules, execute_main)
@@ -1894,10 +1901,10 @@ class Interpreter:
                         tail_snapshots=tail_plan is not None and tail_plan.snapshots,
                     )
                     self.global_env.bind(defn.name, closure)
-                    self._function_closures[defn.name] = closure
+                    self._example_subjects.append((defn.name, closure))
 
             # Second pass: process trait impls
-            self._bind_trait_methods(program, self.global_env)
+            self._bind_trait_methods(program, self.global_env, own=True)
 
             # Verify examples if enabled. Steps spent verifying examples
             # count against the same max_steps budget as `main` so the
@@ -2016,6 +2023,7 @@ class Interpreter:
         # the namespace and unqualified bindings offered to the importer.
         module_ns: dict[str, Closure] = {}
         module_functions: dict[str, FunctionDef] = {}
+        own = name not in self._dependencies and not is_stdlib_program(mod_program)
         # The module's own functions win over its re-exports.
         for defn in sorted(
             mod_program.definitions, key=lambda d: not isinstance(d, ImportStatement)
@@ -2048,6 +2056,10 @@ class Interpreter:
                     tail_snapshots=tail_plan is not None and tail_plan.snapshots,
                 )
                 module_env.bind(defn.name, closure)
+                if own:
+                    self._example_subjects.append(
+                        (f"{module_display_name(name)}.{defn.name}", closure)
+                    )
                 if has_exports and not defn.exported:
                     continue
                 module_ns[defn.name] = closure
@@ -2055,18 +2067,21 @@ class Interpreter:
 
         # Trait methods called by imported functions must also capture their
         # defining module's constants, helpers and imported namespaces.
-        self._bind_trait_methods(mod_program, module_env)
+        self._bind_trait_methods(mod_program, module_env, own=own)
 
         module_import = (module_ns, module_functions)
         module_imports[name] = module_import
         self._apply_module_import(import_stmt, module_import, import_env)
 
-    def _bind_trait_methods(self, program: Program, env: Environment) -> None:
+    def _bind_trait_methods(
+        self, program: Program, env: Environment, *, own: bool
+    ) -> None:
         """Register *program*'s impls and bind its trait methods in scope *env*.
 
         A method is bound under ``Trait.method``, which the typechecker's
         resolution names, and under its own name for a program that was not
-        checked, unless a function of the module has that name.
+        checked, unless a function of the module has that name. *own* says
+        whether the examples of its impls are verified.
         """
         signatures = {
             (defn.name, method.name): [param.name for param in method.params]
@@ -2091,6 +2106,12 @@ class Interpreter:
                 for method in defn.methods
             }
             self.trait_impls[(defn.trait_name, defn.target_type)] = closures
+            if own:
+                # The names `geno test` reports for the same methods.
+                prefix = f"{defn.target_type}.{defn.trait_name}"
+                self._example_subjects += [
+                    (f"{prefix}.{name}", closure) for name, closure in closures.items()
+                ]
             constructors = defn._target_constructors
             if constructors is None:
                 type_def = self.type_defs.get(defn.target_type)
@@ -2134,10 +2155,8 @@ class Interpreter:
             for item in import_stmt.items:
                 if item.name in module_ns:
                     local = item.local_name
-                    closure = module_ns[item.name]
                     self.functions[local] = module_functions[item.name]
-                    self._function_closures[local] = closure
-                    import_env.bind(local, closure)
+                    import_env.bind(local, module_ns[item.name])
             return
         ns_name = import_stmt.alias or import_stmt.module_name
         import_env.bind(ns_name, _ModuleNamespace(ns_name, dict(module_ns)))
@@ -2146,7 +2165,6 @@ class Interpreter:
                 if not binds_unqualified(module_functions[func_name], func_name):
                     continue  # see geno/stdlib_scope.py
                 self.functions[func_name] = module_functions[func_name]
-                self._function_closures[func_name] = closure
                 import_env.bind(func_name, closure)
 
     def _note_builtins(self) -> None:
@@ -2282,37 +2300,24 @@ class Interpreter:
         """Evaluate an example's inputs, widened as a call's arguments are."""
         return self._eval_stored(example.input_expr, env)
 
-    def _callables_with_examples(self) -> Iterator[tuple[str, FunctionDef | Closure]]:
-        """Every function, then every impl method, with the name errors give it."""
-        yield from self.functions.items()
-        for (trait, target), methods in self.trait_impls.items():
-            for method_name, closure in methods.items():
-                # The name `geno test` reports for the same method.
-                yield f"{target}.{trait}.{method_name}", closure
-
     def _verify_examples(self) -> None:
-        """Verify all example clauses of functions and impl methods."""
-        for name, definition in list(self._callables_with_examples()):
-            for example in definition.specs.examples if definition.specs else ():
+        """Verify the examples of the program and of the modules it loaded.
+
+        Proposal 0031: however a module is imported, and whatever it exports,
+        but not in installed packages or the standard library.
+        """
+        for name, func in self._example_subjects:
+            for example in func.specs.examples if func.specs else ():
                 try:
                     # Examples resolve names in the defining module, just like
                     # the function body and its default arguments.
-                    func: Any = definition
-                    if isinstance(definition, FunctionDef):
-                        func = self._function_closures.get(name)
-                        if func is None:
-                            func = self.global_env.lookup(name)
-                    example_env = (
-                        func.env if isinstance(func, Closure) else self.global_env
-                    )
+                    example_env = func.env
                     input_val = self.eval_example_input(example, example_env)
                     call_args = example_call_args(
                         input_val,
-                        param_count=len(definition.params),
+                        param_count=len(func.params),
                         required_count=sum(
-                            1
-                            for param in definition.params
-                            if param.default_value is None
+                            1 for param in func.params if param.default_value is None
                         ),
                     )
                     if example.output_expr is None:
@@ -4491,13 +4496,6 @@ class Interpreter:
                 defn.value,
             )
             env.bind(defn.name, self._deep_copy_value(value), mutable=False)
-            if env is self.global_env:
-                # In this module the name is a constant, not a function, even
-                # if an import brought a function of that name into scope.
-                # Example verification looks functions up by name, so a stale
-                # entry would make it call the constant.
-                self.functions.pop(defn.name, None)
-                self._function_closures.pop(defn.name, None)
 
     def _exec_var(self, stmt: VarStatement, env: Environment) -> None:
         """Execute a var statement."""

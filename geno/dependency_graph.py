@@ -468,6 +468,15 @@ class DependencyGraph:
         return "Main" if "Main" in (candidates or own_modules) else None
 
     @cached_property
+    def dependencies(self) -> frozenset[str]:
+        """The modules of installed packages and of the standard library."""
+        return frozenset(
+            name
+            for name, resolved_file in self.file_map.items()
+            if not _is_application_file(resolved_file)
+        )
+
+    @cached_property
     def start_module(self) -> str:
         """The module that commands run or compile, also when none is selected.
 
