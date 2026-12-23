@@ -237,6 +237,40 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 - `geno check --fix` applies a lexer error's fix. It printed the fix for
   `&&`, `||`, `!`, `=>` and `#` but never applied it, so the file was left
   unchanged; only the embedding API's `geno.fix` applied them.
+- The VS Code command Run Geno File leaves the program's output on screen. It
+  made `geno` the terminal's own process, so VS Code closed the terminal as
+  soon as a program succeeded. It now runs `geno run` as a task, whose panel
+  stays open; VS Code saves unsaved files first, and a new run replaces one
+  that is still going.
+- Run Geno File starts `geno` without a shell. In a PowerShell or fish
+  terminal, a file name with a typographic quote or a backslash could break the
+  command or run another one. A path that contains `${` is refused, because VS
+  Code would expand it.
+- The VS Code grammar ends a block comment at the first `*/`, also after `//`
+  or `/*`, and knows `"""` strings. A URL in a block comment, or an odd quote
+  in a triple-quoted string, coloured the rest of the file wrongly. The
+  website's highlighter has the string fix too.
+- The VS Code extension's fallback diagnostics, used when `geno lsp` is not
+  available, show an error in an imported file on that file. They showed it on
+  the same line of the open file.
+- VS Code indents the line after `export func`, `async func`, an annotated
+  `func`, `else` and a line that ends in `then`, `do` or `with`, and no longer
+  after a one-line `if ... end if`. Folding follows the indentation, so a
+  one-line block no longer folds the code below it.
+- The `fn` and `impl` snippets of the VS Code extension insert functions that
+  pass the default example policy: `fn` with `@no_example`, `impl` with an
+  `example` line.
+- Two programs on the website's landing page type-check again. They used the
+  `Result` of `fs_read_text` and `http_fetch` as a String. The capability demo
+  prints the stack trace that `geno run` prints now, and `website/build.py
+  --verify` checks the landing page's programs too.
+- The playground's compiled JavaScript view shows all code generated for the
+  program. It hid type constructors, exported types and annotated functions as
+  runtime prelude. Compiled JavaScript now marks where the runtime ends with
+  the `Generated Code Follows` comment that compiled Python has.
+- The website's docs pages keep `__` inside a word as written instead of making
+  it bold, and leave out HTML comments, which were shown to readers and used as
+  a page's description.
 - A function without a `with` clause now carries its inferred effects into
   other modules, in projects and in the embedding API's `modules`. Before, an
   importing module saw it as pure, so a caller there could print, read files
@@ -659,6 +693,55 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   `generation_outcomes`, and the report lists them. Scoring is unchanged; the
   [methodology](docs/benchmark/llm-correctness-methodology.md) no longer
   publishes a run with `error` or `truncated` generations.
+- The benchmark runner scores a Geno answer that does not define the requested
+  function as `incomplete`, as it does for Python. Before, it looked the name
+  up among the builtins too, so an empty answer passed a problem such as `add`,
+  and any other one failed with a different error.
+- The chi-square test in benchmark reports covers every error category and
+  ignores categories that no answer fell into. Before, timeouts and incomplete
+  answers were left out and empty categories counted as degrees of freedom, so
+  clear differences were reported as independent.
+- Benchmark reports compute confidence intervals from the exact number of
+  passes. Before, rounding could drop one: 29 of 100 was treated as 28.
+- Benchmark reports give Cohen's g between -0.5 and 0.5. Before, the value was
+  twice as large, so small effects were labelled medium. `analysis/analyzer.py`
+  now uses the same McNemar formula as the rest, which is 0 for equal
+  discordant counts.
+- The difficulty table of the Markdown benchmark report has a column for every
+  condition and a row for every tier, including `expert`. Before, it showed the
+  numbers of the last model only. The reports count the problems in the corpus
+  instead of quoting a fixed number.
+- `metrics.json` holds `null` for a relative improvement over a baseline of 0,
+  and reports print `n/a (baseline is 0%)`. Before, it held `Infinity`, which
+  is not valid JSON.
+- The experiment metrics report prints the difference of each rate. Before, the
+  "Parse Success Rate" row showed the difference of the overall pass rate.
+- `experiment/README.md` says that Step 3a makes billed API calls unless
+  `--canonical` is given, and lists the real defaults.
+- The self-hosted parser reads an `if` that is indented under an `else` as a
+  nested statement, as the reference parser does. It also accepts example
+  inputs without parentheses (`example a, b -> c`) and tuple `let` and `var`.
+  It now accepts `examples/fibonacci.geno` and its own source files, and
+  rejects such a nested `if` without its own `end if`.
+- The self-hosted type checker gives a pattern variable, a field or a `with`
+  update on a generic type the type of the actual type argument. Before, it
+  rejected valid matches on `Option` and `Result` and accepted some with the
+  wrong type, such as returning the `Int` of an `Option[Int]` as a `String`.
+- The `_` placeholder works in self-hosted `|>` stages, and the type of the
+  piped value and of each generic stage is checked. `_` is no longer accepted
+  as a variable name there, as in the reference parser.
+- The self-hosted interpreter agrees with the reference on strings inside
+  collections (quoted and escaped), `MutableMap` display, negative indexes,
+  string comparison, integer literals beyond 64 bits, `Float` values such as
+  `1.50` or `1e+16`, and `sqrt`, `abs`, `max`, `add`, `subtract`, `multiply`
+  and `divide` on `Float` arguments. `set_at` with an index out of range is an
+  error. `parse_float` is available.
+- The self-hosted frontend reports an invalid escape sequence, a line break in
+  a plain string, an unexpected character, and syntax errors in imported
+  modules. Before, it accepted them or reported a different problem.
+- The self-hosted `test` command passes a tuple to a function of one tuple
+  parameter, and no argument for `example ()`. Before, those examples failed
+  with an argument count error.
 
 ## [0.7.0] - 2026-12-08
 

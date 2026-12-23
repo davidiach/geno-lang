@@ -97,7 +97,7 @@
     "vscode:prepublish": "node ./scripts/prepare-language-client.js",
     "check:node": "node ./scripts/check-node-version.js",
     "compile": "tsc -p ./",
-    "test": "npm run check:node && npm run compile && node ./out/shellEscape.test.js && node ./out/lspStatus.test.js && node ./out/extension.test.js",
+    "test": "npm run check:node && npm run compile && node ./out/lspStatus.test.js && node ./out/extension.test.js",
     "watch": "tsc -watch -p ./",
     "package": "npx @vscode/vsce package --dependencies"
   },
@@ -108,7 +108,9 @@
     "@types/node": "^22.20.8",
     "@types/vscode": "~1.91.0",
     "@vscode/vsce": "^4.1.1",
-    "typescript": "^7.0.2"
+    "typescript": "^7.0.2",
+    "vscode-oniguruma": "^2.0.1",
+    "vscode-textmate": "^9.4.1"
   },
   "overrides": {
     "@azure/identity": {

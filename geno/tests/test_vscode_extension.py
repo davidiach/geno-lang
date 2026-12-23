@@ -61,14 +61,10 @@ def test_extension_runtime_gates_execution_on_workspace_trust():
 
 def test_run_file_uses_configured_geno_path():
     extension = (EXTENSION_ROOT / "src" / "extension.ts").read_text(encoding="utf-8")
-    shell_escape = (EXTENSION_ROOT / "src" / "shellEscape.ts").read_text(
-        encoding="utf-8"
-    )
 
-    assert "const genoPath = getGenoServerPath()" in extension
-    assert "buildRunFileInvocation(\n      genoPath,\n      filePath" in extension
-    assert "shellPath: genoPath" in shell_escape
-    assert "text: `geno run" not in shell_escape
+    assert 'ProcessExecution(getGenoServerPath(), ["run", filePath]' in extension
+    # No shell reads the file name, so it needs no quoting.
+    assert "sendText" not in extension
 
 
 def test_packaged_extension_includes_language_client_runtime_dependencies():
