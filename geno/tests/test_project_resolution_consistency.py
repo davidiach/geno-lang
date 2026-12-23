@@ -23,7 +23,11 @@ from geno.project_resolution import (
     resolve_project_context,
 )
 from geno.test_runner import run_project_test_suite
-from geno.tests._script_runner import run_node_code, run_python_code
+from geno.tests._script_runner import (
+    GENERATED_PROGRAM_TIMEOUT,
+    run_node_code,
+    run_python_code,
+)
 from geno.tests.project_resolution_fixture_helpers import (
     write_dependency_collision_fixture,
     write_dependency_private_collision_fixture,
@@ -2519,7 +2523,7 @@ class TestAnAppLifecycleWithoutTheBrowser:
             cwd=tmp_path,
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=GENERATED_PROGRAM_TIMEOUT,
         )
         assert host.stdout == "1.5\n", host.stderr
 
