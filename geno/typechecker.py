@@ -4263,7 +4263,9 @@ class TypeChecker(ExhaustivenessMixin):
             method_types[method.name] = FuncType(param_types, return_type, effects)
 
         self.impl_registry[(defn.trait_name, defn.target_type)] = method_types
-        defn._target_constructors = tuple(self.type_defs[defn.target_type].variants)
+        target_info = self.type_defs[defn.target_type]
+        defn._target_constructors = tuple(target_info.variants)
+        defn._target_scope = target_info.json_constructor_scope
 
         # Register trait method dispatch function in the type environment.
         # This allows calls like `describe(c)` to resolve.
@@ -8138,6 +8140,7 @@ class TypeChecker(ExhaustivenessMixin):
             if bound.name != ctor_name:
                 expr._resolved_constructor = bound.name
             fields = type_info.variants[bound.name]
+            expr._constructor_scope = type_info.json_constructor_scope
             if len(fields) == 0:
                 # Return the parent type (e.g., Option for None). For a
                 # generic ADT, emit a fresh TypeVar per parameter so later

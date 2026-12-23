@@ -185,7 +185,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   0.7.0 skipped those of a module imported by an alias, of functions that a
   selective import does not name and of functions that are not exported. A
   program with a false example there now stops with E409 before `main` runs.
-  `geno test` already reports them. Correct the example or the function, or
+  `geno test .` already reports them. Correct the example or the function, or
   run with `--no-check-examples`:
 
   ```geno
@@ -202,7 +202,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ```
 
   The examples of installed packages and of the standard library no longer run
-  with your program. They stay part of `geno test`.
+  with your program. They stay part of `geno test` on a project.
 
 The other entries correct the checker and the runtime
 where they accepted programs that the specification excludes. The
@@ -282,16 +282,24 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 
 ### Deprecated
 
-- Starting a project whose entry module is unclear. With no `entrypoint` in
-  `geno.toml`, no `Main` that can start and not exactly one module that can,
-  `geno run`, `compile`, `build` and `dev` pick a module by its place in the
-  dependency order. They now warn, and `geno.run_path()` issues a
-  `DeprecationWarning`; a later release will stop and ask
-  ([proposal 0032](docs/proposals/0032-choosing-the-entry-module.md)). Add the
-  line the warning names, such as `entrypoint = "App"`, or pass the file.
+- Starting a project that does not say which module to start. When several
+  modules have a `main` (or are browser apps), none of them is `Main` and
+  `geno.toml` has no `entrypoint`, Geno picks the last one in dependency order.
+  When the only one with a `main` is imported by another module, Geno does not
+  start it. `geno run`, `compile`, `build`, `bundle` and `dev` now warn in both
+  cases, and `geno.run_path()` issues a `DeprecationWarning`. A later release
+  will stop and ask in the first case and start the module in the second
+  ([proposal 0032](docs/proposals/0032-choosing-the-entry-module.md)). Name the
+  module in `geno.toml`, as in `entrypoint = "App"`.
 
 ### Fixed
 
+- A generic function with a trait bound, such as `describe[T: Show](x: T)`, uses
+  the `impl` of the value's own type when two modules of a project have types or
+  constructors of the same name. It used the one of the module loaded last, on
+  every backend, so a program could print the wrong text without an error.
+- `geno dev App.geno` builds an app that names constructor arguments, as in
+  `State(x: 0)`. It showed a build error, while `geno build` accepted the app.
 - `geno check --fix` applies a lexer error's fix. It printed the fix for
   `&&`, `||`, `!`, `=>` and `#` but never applied it, so the file was left
   unchanged; only the embedding API's `geno.fix` applied them.

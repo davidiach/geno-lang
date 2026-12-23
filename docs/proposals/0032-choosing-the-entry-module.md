@@ -14,67 +14,66 @@ happened yet.
 
 ## Summary
 
-A command given a project whose manifest has no `entrypoint` starts the module
-`Main`, or the only module that can be started. When there is neither, it stops
-and asks for `entrypoint` instead of picking the last module. The next minor
-release only warns the projects this will affect.
+A command given a project whose manifest has no `entrypoint` starts the only
+module that can be started, or `Main` when several can. When several can and
+none is `Main`, it stops and asks for `entrypoint` instead of picking one. The
+next minor release only warns the projects this will affect.
 
 ## Motivation
 
-Today's rule covers every project, so it has many cases: whether the project is
-a library, whether a test module does the importing, and, when nothing else
-decides, which module comes last in dependency order. A project with a `main`
-in both `App.geno` and `Zed.geno` runs `Zed`, until a new import changes the
-order. The author has no way to see that a choice was made.
+A project with a `main` in both `App.geno` and `Zed.geno` runs `Zed`, because
+it comes last in dependency order. A new import can change that. The author has
+no way to see that a choice was made.
 
-`entrypoint = "App"` in `geno.toml` says it in one line, and `geno init` starts
-a project with `Main.geno`, which needs none.
+A second case is as quiet. When `Use.geno` imports `Tool.geno`, the only module
+with a `main`, the project counts as a library: `geno run .` starts `Use`,
+prints nothing and exits 0.
+
+`entrypoint = "App"` in `geno.toml` settles both in one line. `geno init`
+starts a project with `Main.geno`, which needs none.
 
 ## Guide-Level Design
 
 In the next minor release, such a project runs as before and warns:
 
 ```text
-Warning: No `entrypoint` is set, so Geno picked Zed; a later release will stop
-and ask for one. To keep Zed, add `entrypoint = "Zed"` to geno.toml or pass
-Zed.geno.
+Warning: No `entrypoint` is set, so Geno picked Zed, but App and Zed can start;
+a later release will stop and ask. Choose one in geno.toml, for example
+`entrypoint = "Zed"`.
 ```
 
 In the later release it stops:
 
 ```text
-Error: This project does not say which module to start: App and Zed both have
-a `main`. Add `entrypoint = "App"` or `entrypoint = "Zed"` to geno.toml, or
-pass the file.
+Error: No `entrypoint` is set, but App and Zed can start. Choose one in
+geno.toml, for example `entrypoint = "Zed"`, or pass the file.
 ```
 
 ## Reference Design
 
 The rule for a project path without `entrypoint`:
 
-1. The candidates are the project's own modules with a `main`, or with the
-   `init`, `update` and `render` of an app if the project may target the
-   browser. If no module has either, they are all its own modules except test
-   modules, which have `test` blocks and export nothing.
-2. A `main` or `init` with parameters does not count in a module that another
-   module of the project imports. It is an ordinary function there.
-3. `Main` is started if it is a candidate, else the only candidate.
-4. Otherwise the command stops with a project error that names the candidates.
+1. A module can start if it is one of the project's own and defines `main`, or
+   the `init`, `update` and `render` of an app if the project may target the
+   browser. A `main` or `init` with parameters does not count in a module that
+   another module of the project imports: it is an ordinary function there.
+2. If one module can start, it is the entry module.
+3. If several can, `Main` is the entry module when it is one of them. Otherwise
+   the command stops with a project error that names them.
+4. If none can, the project is a library. Nothing changes: `geno run` does
+   nothing and exits 0. `compile` and `build` take `Main` as the entry module,
+   else the last module in dependency order, and `bundle` needs a `Main`.
 
 It applies to the commands that start or compile a module: `geno run`,
 `compile`, `build`, `bundle` and `dev`, and `geno.run_path()`. `geno check`,
 `geno test`, `geno.check_path()` and the editor keep working on a project
-without a clear entry module.
+without a clear entry module. A command given a file starts that file.
 
-Two things go: the last module in dependency order is never picked, and a
-module that another one imports can be the entry module when it is the only one
-with a `main`.
-
-Until then those commands, except `bundle`, which already stops, print one line
-on standard error when the later rule gives another result. `geno run` prints
-it before the program's output; in the default lane, only when the program
-succeeds. `geno run --json` leaves its JSON unchanged. `geno.run_path()` issues
-a Python `DeprecationWarning`.
+Until then these commands print one line on standard error when the later rule
+gives another result. `geno run` prints it before the program's output; in the
+default lane, not when an error or a panic ends the run. `geno run --json`
+leaves its JSON unchanged. `geno.run_path()` issues a Python
+`DeprecationWarning`.
 
 ## Backend And Target Parity
 
@@ -85,8 +84,8 @@ The module is chosen before a backend is involved. All use the same choice.
 The warning changes no result and no exit status. A script that treats any text
 on standard error as a failure sees it.
 
-The later rule is **breaking** for a project that gets the warning. Add the
-line it names:
+The later rule is **breaking** for a project that gets the warning. Name the
+module:
 
 ```toml
 # geno.toml
@@ -94,9 +93,8 @@ name = "my-app"
 entrypoint = "Zed"
 ```
 
-A project with `entrypoint`, with a `Main` that has the `main`, or with one
-module that can be started is not affected, unless another module of the
-project imports that one. None of the repository's projects is.
+A project with `entrypoint`, a library, and a project whose only `main` is in
+`Main` or is imported by no module but a test module are not affected. None of the repository's projects is.
 
 ## Security And Resource Limits
 
@@ -105,23 +103,24 @@ None.
 ## Testing And Validation
 
 `geno/tests/test_start_notice.py` covers which projects get the warning, its
-text, that following the advice ends it, and that each command prints it. The
-later release turns the same cases into errors.
+text, that following the advice ends it and keeps the result, and that each
+command prints it. The later release turns the same cases into errors.
 
 ## Rollout And Observability
 
-The warning ships in one minor release at least before the rule changes, as the
+The warning ships in at least one minor release before the rule changes, as the
 compatibility policy asks.
 
 ## Alternatives
 
-- **Keep the rule.** Nothing breaks, but the choice stays invisible and the
-  rule hard to explain.
+- **Keep the rule.** Nothing breaks, but the choice stays invisible.
 - **Stop now.** Simpler to ship, but it skips the notice the compatibility
   policy asks for.
 - **Always require `entrypoint`.** The simplest rule, but it breaks the many
   projects with one obvious module to start.
 - **Pick the first module by name.** Stable, but still a guess.
+- **Stop for a library too.** There is no module that `entrypoint` could name to
+  make such a project start, so the advice would not help.
 
 ## Unresolved Questions
 

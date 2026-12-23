@@ -1044,7 +1044,7 @@ def run_file(
         finally:
             _restore_cli_args_env()
         for notice in notices:
-            print(f"Warning: {notice.message}", file=sys.stderr)
+            print_start_notice(str(notice.message))
         # The envelope keeps the raw result: 258 stays 258 in `value` while the
         # process exits 2, and a normal nonzero result leaves `ok` true with an
         # empty stderr and no diagnostics.

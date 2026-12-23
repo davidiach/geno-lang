@@ -480,19 +480,20 @@ that limit's error.
    describes the rule and the alternatives. The change needs a minor release;
 2. the impact is stated in `docs/spec/v0.7.md` section 5.3.1;
 3. `CHANGELOG.md` carries the migration: correct the example or the function.
-   `geno test` names each false example, in 0.7.0 as well.
+   `geno test .` names each false example, in 0.7.0 as well.
    `geno run --no-check-examples` still runs the program without checking any;
 4. no frozen case is affected, because none imports a module; and
 5. the release owner records it in release evidence.
 
 ### After 0.7.0: an unclear entry module is deprecated
 
-A command given a project whose manifest has no `entrypoint` picks a module by
-its place in the dependency order when neither `Main` nor a single module is
-the obvious one. It now warns, with the line that keeps the module it picked.
-Nothing else changes yet.
+A command given a project without `entrypoint` picks the last module in
+dependency order when several modules have a `main` and none is `Main`, and when
+the only module with a `main` is imported by another. It now warns. Nothing
+else changes yet.
 [Proposal 0032](../proposals/0032-choosing-the-entry-module.md) (Draft)
-describes the later release that stops and asks instead.
+describes the later release, which stops and asks in the first case and starts
+the module in the second. `entrypoint` in `geno.toml` settles both.
 
 ### After 0.7.0: programs the 0.7 specification already excluded
 

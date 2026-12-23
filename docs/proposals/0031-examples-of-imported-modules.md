@@ -48,8 +48,8 @@ Runtime Error: Example verification failed for Lib.bad: expected 99, got 1
 ```
 
 `geno run --no-check-examples` and `check_examples=False` skip all of them, as
-before. `geno test` still runs the examples of every module, those of packages
-and modules that the program does not import included.
+before. `geno test` on a project still runs the examples of every module,
+including those of packages and of modules that the program does not import.
 
 ## Reference Design
 
@@ -59,7 +59,7 @@ and modules that the program does not import included.
   and so not checked.
 - Not checked: modules of installed packages and of the standard library.
   Modules a host passes in `RunConfig.modules` are the host's own, so they are
-  checked.
+  checked, also when they replace one of a package.
 - Imported modules come first, in dependency order, then the entry module. In
   each module, functions come before `impl` methods. The first failure stops
   the run.
@@ -100,14 +100,14 @@ examples.
   it. Raise the limit, or check examples in `geno test` and run with
   `--no-check-examples`.
 
-`geno test` reports the false examples of a project before an upgrade, in
+`geno test .` reports the false examples of a project before an upgrade, in
 0.7.0 as well.
 
 A false example in an installed package no longer stops a program that uses it.
 A program that imports standard modules starts a little sooner.
 
-None of the repository's programs changes: in the six that import modules, the
-same examples were checked before and after, and all hold.
+None of the repository's programs changes: in the eight that import modules,
+the same examples are checked before and after, and all hold.
 
 ## Security And Resource Limits
 
@@ -120,6 +120,11 @@ through its examples.
 `geno/tests/test_imported_examples.py` runs each import form, private
 functions, `impl` methods, packages, the standard library, skipped examples and
 a denied capability in every `geno run` lane, and checks the embedding API.
+
+Checking more modules in one run exposed an older defect: when two modules had
+types of the same name, a generic function of a third could use the wrong
+`impl`, on every backend. It is fixed with this change, because a correct
+example would otherwise have failed.
 
 ## Rollout And Observability
 

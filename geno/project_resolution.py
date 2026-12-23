@@ -18,6 +18,7 @@ from .dependency_graph import (
     _dependency_package_module_maps,
     _parse_module_source,
     _rewrite_dependency_imports,
+    dependency_modules,
 )
 from .module_resolver import (
     CircularImportError,
@@ -46,6 +47,8 @@ class MergedModuleInputs:
     module_sources: dict[str, str] | None
     overlay_graph_keys: dict[str, str]
     module_paths: dict[str, str]
+    # Modules of packages and the standard library that no overlay replaces.
+    dependencies: frozenset[str]
 
 
 def describe_project_resolution_error(exc: Exception) -> str:
@@ -573,7 +576,7 @@ def _merged_module_inputs(
     """Merge overlays and imports introduced by them with diagnostic metadata."""
     merged = dict(graph_module_sources)
     if not overlay_modules:
-        return MergedModuleInputs(merged or None, {}, {})
+        return MergedModuleInputs(merged or None, {}, {}, dependency_modules(file_map))
     overlay_modules = _without_import_aliases(overlay_modules, project)
 
     candidate_files = _overlay_candidate_files(project, file_map)
@@ -620,7 +623,11 @@ def _merged_module_inputs(
         graph_key: str(resolved_file.path)
         for graph_key, (resolved_file, _source) in discovered.items()
     }
-    return MergedModuleInputs(merged or None, overlay_graph_keys, module_paths)
+    files = {key: resolved_file for key, (resolved_file, _) in discovered.items()}
+    dependencies = dependency_modules({**files, **file_map}) - overlay_graph_keys.keys()
+    return MergedModuleInputs(
+        merged or None, overlay_graph_keys, module_paths, dependencies
+    )
 
 
 def _merged_graph_module_sources(
@@ -738,7 +745,7 @@ class ResolvedProjectContext:
     module_sources: dict[str, str]
     graph_module_sources: dict[str, str]
     parsed_modules: dict[str, Program]
-    # The warning when a later release will start another module (proposal
+    # The warning when a later release will not start the same module (proposal
     # 0032); a path that names a module has none.
     start_notice: str | None = None
 
@@ -1219,7 +1226,9 @@ def _resolve_project_context_unlocked(
     else:
         entrypoint = dependency_graph.start_module
     start_notice = (
-        dependency_graph.start_notice if requested_module_name is None else None
+        dependency_graph.start_notice(entrypoint)
+        if requested_module_name is None
+        else None
     )
     project, dependency_graph, entrypoint = _maybe_expand_single_file_project(
         requested_path,

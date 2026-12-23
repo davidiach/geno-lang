@@ -1317,7 +1317,7 @@ def run_path(path: str, config: RunConfig | None = None) -> RunResult:
         _module_name=resolved.entrypoint,
         _declared_entrypoint=resolved.project.entrypoint is not None,
         _module_policies=resolved.dependency_example_policies,
-        _dependencies=resolved.dependency_graph.dependencies,
+        _dependencies=merged_inputs.dependencies,
         filename=resolved.filename,
         config=replace(
             cfg,
@@ -1787,7 +1787,7 @@ def _plain_host_value(value: Any) -> Any:
     if isinstance(value, ConstructorValue):
         fields = {k: _plain_host_value(v) for k, v in value.fields.items()}
         if any(fields[k] is not v for k, v in value.fields.items()):
-            return ConstructorValue(value.constructor, fields)
+            return ConstructorValue(value.constructor, fields, value.scope)
     return value
 
 

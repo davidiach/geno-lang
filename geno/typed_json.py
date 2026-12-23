@@ -85,7 +85,9 @@ class InterpreterJsonOps:
         self, scope: str, constructor: str, fields: tuple, values: list[Any]
     ) -> ConstructorValue:
         return ConstructorValue(
-            constructor, {field[0]: value for field, value in zip(fields, values)}
+            constructor,
+            {field[0]: value for field, value in zip(fields, values)},
+            scope,
         )
 
     def default_value(self, scope: str, constructor: str, field_name: str) -> Any:

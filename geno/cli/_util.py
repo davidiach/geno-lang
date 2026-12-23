@@ -86,8 +86,9 @@ def _print_warning(diagnostic: Diagnostic, file: TextIO | None = None) -> None:
 
 
 def print_start_notice(notice: str | None) -> None:
-    """Warn that a later release will start another module (proposal 0032)."""
-    if notice is not None:
+    """Warn that a later release will not start the same module (proposal 0032)."""
+    # Without a standard error, `print` would write to the program's output.
+    if notice is not None and sys.stderr is not None:
         print(f"Warning: {notice}", file=sys.stderr)
 
 

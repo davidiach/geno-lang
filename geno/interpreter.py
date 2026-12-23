@@ -369,7 +369,7 @@ def _unshared_part(value: Any) -> Any:
     rebuilds it around its one element on the path (``_put_tuple_element``).
     """
     if isinstance(value, ConstructorValue):
-        return ConstructorValue(value.constructor, dict(value.fields))
+        return ConstructorValue(value.constructor, dict(value.fields), value.scope)
     if isinstance(value, list):
         return list(value)
     if isinstance(value, dict):
@@ -523,7 +523,7 @@ def _promote_fields(
         return value
     itself = ("@", len(enclosing))
     enclosing = (*enclosing, shape)
-    copy = ConstructorValue(value.constructor, dict(value.fields))
+    copy = ConstructorValue(value.constructor, dict(value.fields), value.scope)
     pending = [copy]
     while pending:
         item = pending.pop()
@@ -533,7 +533,9 @@ def _promote_fields(
             if part != itself:
                 fields[name] = _promote_to_float_shape(field, part, enclosing)
             elif field.constructor in parts:
-                fields[name] = ConstructorValue(field.constructor, dict(field.fields))
+                fields[name] = ConstructorValue(
+                    field.constructor, dict(field.fields), field.scope
+                )
                 pending.append(fields[name])
         object.__setattr__(item, "_fields", MappingProxyType(fields))
     return copy
@@ -715,6 +717,9 @@ class Interpreter:
 
         # Trait support: (trait_name, type_name) -> {method_name: Closure}
         self.trait_impls: dict[tuple[str, str], dict[str, Closure]] = {}
+        # The same by the target's constructor scope: two modules may each
+        # have a type of the name.
+        self._scoped_impls: dict[tuple[str, str], dict[str, Closure]] = {}
 
         self._register_builtin_types()
         self._init_builtins()
@@ -2106,6 +2111,8 @@ class Interpreter:
                 for method in defn.methods
             }
             self.trait_impls[(defn.trait_name, defn.target_type)] = closures
+            if defn._target_scope:
+                self._scoped_impls[(defn.trait_name, defn._target_scope)] = closures
             if own:
                 # The names `geno test` reports for the same methods.
                 prefix = f"{defn.target_type}.{defn.trait_name}"
@@ -2117,11 +2124,12 @@ class Interpreter:
                 type_def = self.type_defs.get(defn.target_type)
                 variants = type_def.variants if type_def is not None else []
                 constructors = tuple(variant.name for variant in variants)
+            receivers = (defn._target_scope, *constructors)
             for name, closure in closures.items():
                 own_names = [param.name for param in closure.params]
                 names = signatures.get((defn.trait_name, name), own_names)
                 entry = self._declare_trait_method(env, defn.trait_name, name, names)
-                entry.impls.update(dict.fromkeys(constructors, closure))
+                entry.impls.update(dict.fromkeys(receivers, closure))
                 bare = env.lookup(name)
                 if isinstance(bare, TraitMethod):
                     if not any(known is entry for known in bare.traits):
@@ -2738,7 +2746,7 @@ class Interpreter:
         for type_def in (*self._scoped_type_defs.values(), *self.type_defs.values()):
             for variant in type_def.variants:
                 if variant.name == ctor_name and not variant.fields:
-                    return ConstructorValue(ctor_name, {})
+                    return ConstructorValue(ctor_name, {}, expr._constructor_scope)
 
         raise RuntimeError(f"Unknown constructor: {expr.name}", expr.location)
 
@@ -2947,12 +2955,22 @@ class Interpreter:
         """The implementation a call of *method* with *args* runs, if any."""
         if not args or not isinstance(args[0], ConstructorValue):
             return None
+        # The type's own scope first: another module's type or constructor may
+        # have the same name. Then by name, for a value that has no scope. A
+        # bound of an imported generic function names its trait: the impl may
+        # be the calling module's, so not only this module's impls count.
+        if scope := args[0].scope:
+            for entry in method.traits:
+                if scope in entry.impls:
+                    return entry.impls[scope]
+            for entry in method.traits:
+                impls = self._scoped_impls.get((entry.trait, scope), {})
+                if method.name in impls:
+                    return impls[method.name]
         constructor = args[0].constructor
         for entry in method.traits:
             if constructor in entry.impls:
                 return entry.impls[constructor]
-        # A bound of an imported generic function names its trait: the impl
-        # may be the calling module's.
         type_name = self._constructor_to_type.get(constructor, constructor)
         for entry in method.traits:
             impls = self.trait_impls.get((entry.trait, type_name), {})
@@ -3912,7 +3930,7 @@ class Interpreter:
         for field_name, value_expr in expr.updates:
             new_fields[field_name] = self._eval_stored(value_expr, env)
 
-        return ConstructorValue(target.constructor, new_fields)
+        return ConstructorValue(target.constructor, new_fields, target.scope)
 
     def _eval_list_comprehension(
         self, expr: ListComprehension, env: Environment
@@ -4176,7 +4194,7 @@ class Interpreter:
                         else:
                             fields[field_name] = values[index]
 
-                    return ConstructorValue(ctor_name, fields)
+                    return ConstructorValue(ctor_name, fields, expr._constructor_scope)
 
         raise RuntimeError(f"Unknown constructor: {expr.constructor}", expr.location)
 

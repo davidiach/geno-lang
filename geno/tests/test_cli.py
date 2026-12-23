@@ -3438,6 +3438,22 @@ class TestGenoDevServerBuild:
         assert "Test App" in html
 
     @pytest.mark.parametrize("target", [".", "Main.geno"])
+    def test_build_helper_compiles_what_the_check_resolved(self, tmp_path, target):
+        """One module was parsed again: named constructor arguments failed."""
+        from geno.__main__ import _build_dev_server_html
+
+        (tmp_path / "Main.geno").write_text(
+            "type State = State(x: Int, y: Int)\n"
+            "func init() -> State\n    return State(y: 2, x: 1)\nend func\n"
+            "func update(s: State, dt: Float) -> State\n    return s\nend func\n"
+            "func render(s: State) -> Unit\nend func\n"
+        )
+
+        _html, build_error = _build_dev_server_html(tmp_path / target)
+
+        assert build_error is None
+
+    @pytest.mark.parametrize("target", [".", "Main.geno"])
     def test_build_helper_follows_the_projects_example_policy(self, tmp_path, target):
         from geno.__main__ import _build_dev_server_html
 

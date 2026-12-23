@@ -2050,9 +2050,9 @@ class BaseCompiler(ABC):
         if self._shared_impl_table is not None:
             for method_name, impls in self.trait_dispatch.items():
                 for trait_name, type_name in impls:
-                    for constructor in self._impl_constructors(trait_name, type_name):
+                    for receiver in self._impl_receivers(trait_name, type_name):
                         self._emit_shared_impl(
-                            f"{trait_name}.{method_name}.{constructor}",
+                            f"{trait_name}.{method_name}.{receiver}",
                             f"{trait_name}_{method_name}_{type_name}",
                         )
         for method_name, impls in self.trait_dispatch.items():
@@ -2079,24 +2079,43 @@ class BaseCompiler(ABC):
         self._writeln()
         self._open_dispatcher(dispatcher)
         self._indent()
+        receiver = self._emit_receiver_name()
         for i, (trait_name, type_name) in enumerate(impls):
             self._emit_dispatcher_arm(
+                receiver,
                 is_first=(i == 0),
-                constructor_names=self._impl_constructors(trait_name, type_name),
+                receivers=self._impl_receivers(trait_name, type_name),
                 mangled=f"{trait_name}_{method_name}_{type_name}",
             )
-        self._emit_dispatcher_else(first_trait, method_name, has_arms=bool(impls))
+        self._emit_dispatcher_else(
+            receiver, first_trait, method_name, has_arms=bool(impls)
+        )
         self._close_dispatcher()
 
-    def _impl_constructors(self, trait_name: str, type_name: str) -> tuple[str, ...]:
-        """The constructors of the values an impl's methods take."""
+    def _impl_receivers(self, trait_name: str, type_name: str) -> tuple[str, ...]:
+        """The names a dispatcher knows the values of an impl's type by.
+
+        They are the type's constructors, after its constructor scope if the
+        project has a table of impls: another module's type may have
+        constructors of the same names."""
         impl = self.impl_defs.get((trait_name, type_name))
         if impl is not None and impl._target_constructors is not None:
+            if self._shared_impl_table is not None and impl._target_scope:
+                return (impl._target_scope, *impl._target_constructors)
             return impl._target_constructors
         type_def = self.type_defs.get(type_name)
         if type_def is None:
             return (type_name,)
         return tuple(variant.name for variant in type_def.variants)
+
+    @abstractmethod
+    def _emit_receiver_name(self) -> str:
+        """Return an expression for the name a dispatcher knows its receiver by.
+
+        That is its constructor. With a table of impls it is the constructor
+        scope which the table has for the receiver's type, if any: this emits
+        a variable for it.
+        """
 
     @abstractmethod
     def _emit_shared_impl(self, key: str, mangled: str) -> None:
@@ -2116,21 +2135,22 @@ class BaseCompiler(ABC):
     @abstractmethod
     def _emit_dispatcher_arm(
         self,
+        receiver: str,
         *,
         is_first: bool,
-        constructor_names: tuple[str, ...],
+        receivers: tuple[str, ...],
         mangled: str,
     ) -> None:
         """Emit one ``if`` / ``elif`` arm of the dispatcher.
 
         Python form::
 
-            if/elif type(self_arg).__name__ in (...):
+            if/elif {receiver} in (...):
                 return {mangled}(self_arg, *_args)
 
         JS form::
 
-            if/} else if ([...].includes(self_arg._tag)) {
+            if/} else if ([...].includes({receiver})) {
                 return {mangled}(self_arg, ...args);
 
         Subclasses manage arm-local block-open / dedent punctuation;
@@ -2141,7 +2161,7 @@ class BaseCompiler(ABC):
 
     @abstractmethod
     def _emit_dispatcher_else(
-        self, first_trait: str, method_name: str, *, has_arms: bool
+        self, receiver: str, first_trait: str, method_name: str, *, has_arms: bool
     ) -> None:
         """Emit the final ``else`` branch, the whole body without *has_arms*.
 

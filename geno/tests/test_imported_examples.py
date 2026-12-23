@@ -211,3 +211,38 @@ def test_an_imported_example_needs_the_capabilities_it_uses(
     result = _geno("run", *options, str(root / "App.geno"))
     assert result.returncode == 1
     assert "'env_get' requires the 'env' capability" in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("path", ["", "App.geno"])
+def test_modules_a_host_passes_are_checked_and_packages_they_import_are_not(
+    tmp_path: Path, path: str
+) -> None:
+    root = _project(
+        tmp_path,
+        {
+            "geno.toml": 'name = "app"\nentrypoint = "App"\n\n[dependencies]\n'
+            'zoo = { git = "https://example.invalid/zoo", tag = "v1" }\n',
+            "geno_modules/zoo/geno.toml": 'name = "zoo"\n',
+            "geno_modules/zoo/Zoo.geno": "export " + GOOD + "\n" + FALSE_EXAMPLE,
+            "Lib.geno": GOOD,
+            "App.geno": MAIN.format(
+                imports="import Lib as L\nimport Math as M", call="L.good(1)"
+            ),
+        },
+    )
+
+    def outcome(modules: dict[str, str]) -> str:
+        config = RunConfig(capabilities={"print"}, modules=modules)
+        result = run_path(str(root / path), config)
+        return result.output if result.ok else result.diagnostics[0].message
+
+    through_zoo = (
+        "import Zoo\n"
+        + GOOD.replace("good", "mine")
+        + "\n"
+        + GOOD.replace("return n", "return Zoo.good(n)")
+    )
+    assert outcome({"Lib": through_zoo}) == "1\n"
+    false = GOOD + "\n" + FALSE_EXAMPLE
+    assert "failed for Math.bad" in outcome({"Math": false})
+    assert "failed for Zoo.bad" in outcome({"Zoo": false, "Lib": through_zoo})

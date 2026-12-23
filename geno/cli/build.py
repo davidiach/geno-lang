@@ -273,6 +273,7 @@ def bundle_project(config_path: str, output: str | None = None):
                     f"Entrypoint module '{entrypoint}' not found in project files"
                 )
             _require_imported_modules(graph, config_file)
+            print_start_notice(graph.start_notice(entrypoint))
             modules = {
                 name: graph.normalized_sources[name] for name in graph.sorted_modules
             }

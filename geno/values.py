@@ -251,7 +251,8 @@ class TraitImpls:
 
     trait: str
     param_names: list[str]  # of the trait's signature, for named arguments
-    impls: dict[str, Closure]  # by the receiver's constructor
+    # By the constructor scope of the receiver's type and by its constructors.
+    impls: dict[str, Closure]
 
 
 @dataclass
@@ -313,16 +314,21 @@ class ConstructorValue:
     ``@dataclass(frozen=True)`` used on the compiler side.
     """
 
-    __slots__ = ("_fields", "_limits_checked", "constructor")
+    __slots__ = ("_fields", "_limits_checked", "constructor", "scope")
     constructor: str
+    # The type's constructor scope, as ``Models.Config``: two modules may name
+    # a type or a constructor alike. Empty for a builtin type's value and in a
+    # program that was not checked. Not part of the value's equality.
+    scope: str
     _fields: MappingProxyType[str, Any]
     # The (collection size, integer bits) limits this value and everything
     # it reaches are known to satisfy; see Interpreter._check_collection_limits.
     # A field assignment, which replaces ``_fields`` in place, clears it.
     _limits_checked: tuple[int, int] | None
 
-    def __init__(self, constructor: str, fields: dict[str, Any]):
+    def __init__(self, constructor: str, fields: dict[str, Any], scope: str = ""):
         object.__setattr__(self, "constructor", constructor)
+        object.__setattr__(self, "scope", scope)
         from types import MappingProxyType
 
         object.__setattr__(self, "_fields", MappingProxyType(dict(fields)))

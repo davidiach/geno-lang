@@ -479,11 +479,7 @@ class DependencyGraph:
     @cached_property
     def dependencies(self) -> frozenset[str]:
         """The modules of installed packages and of the standard library."""
-        return frozenset(
-            name
-            for name, resolved_file in self.file_map.items()
-            if not _is_application_file(resolved_file)
-        )
+        return dependency_modules(self.file_map)
 
     @cached_property
     def start_module(self) -> str:
@@ -500,32 +496,27 @@ class DependencyGraph:
         ]
         return (own_modules or self.sorted_modules)[-1]
 
-    @cached_property
-    def start_notice(self) -> str | None:
+    def start_notice(self, picked: str) -> str | None:
         """The warning for a project that proposal 0032 will treat differently.
 
-        A later release picks ``Main`` or the only candidate, and stops when
-        there is neither. The candidates are the modules with a ``main`` or an
-        app; without any, the modules other than test modules."""
-        if self.project.entrypoint:
+        *picked* is the module that the command starts now. A later release
+        starts the only module that can, or stops when several can and none is
+        ``Main``. A project in which none can is a library, and stays as is."""
+        starts = [name for name, start in self._start_functions.items() if start]
+        if self.entry_module is not None or not starts:
             return None
-        candidates = [name for name, start in self._start_functions.items() if start]
-        candidates = (
-            candidates
-            or [m for m in self._start_functions if not _is_test_module(self.parsed[m])]
-            or list(self._start_functions)
-        )
-        later = "Main" if "Main" in candidates else None
-        if len(candidates) == 1:
-            later = candidates[0]
-        now = self.start_module
-        if later == now:
-            return None
-        change = f"pick {later}" if later else "stop and ask for one"
+        notice = f"No `entrypoint` is set, so Geno picked {picked}"
+        if len(starts) == 1:
+            return (
+                f"{notice}; a later release will pick {starts[0]}, the only module "
+                "that can start. Set `entrypoint` in geno.toml to choose."
+            )
+        names = starts if len(starts) < 5 else [*starts[:3], f"{len(starts) - 3} more"]
+        example = picked if picked in starts else starts[0]
         return (
-            f"No `entrypoint` is set, so Geno picked {now}; a later release will "
-            f'{change}. To keep {now}, add `entrypoint = "{now}"` to geno.toml '
-            f"or pass {self.file_map[now].path.name}."
+            f"{notice}, but {', '.join(names[:-1])} and {names[-1]} can start; a later "
+            "release will stop and ask. Choose one in geno.toml, for example "
+            f'`entrypoint = "{example}"`.'
         )
 
     @classmethod
@@ -622,6 +613,15 @@ def _is_application_file(resolved_file: ResolvedFile) -> bool:
     return (
         not resolved_file.is_dependency
         and resolved_file.path.parent.resolve() != STDLIB_DIR
+    )
+
+
+def dependency_modules(file_map: Mapping[str, ResolvedFile]) -> frozenset[str]:
+    """The modules in *file_map* of packages and of the standard library."""
+    return frozenset(
+        name
+        for name, resolved_file in file_map.items()
+        if not _is_application_file(resolved_file)
     )
 
 

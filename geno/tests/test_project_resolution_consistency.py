@@ -2341,6 +2341,57 @@ def test_every_command_agrees_on_the_entry_module(tmp_path, capsys, mains, entry
         assert "Entrypoint module 'Main' not found" in capsys.readouterr().err
 
 
+SHOW_BOUND = """trait Show
+    func show(self) -> String
+end trait
+@no_example
+export func describe[T: Show](x: T) -> String
+    return "<" + show(x) + ">"
+end func
+"""
+NAMED_ALIKE = """import Show
+trait Show
+    func show(self) -> String
+end trait
+type P = P(n: Int) | Zero
+type R = R(n: Int)
+impl Show for P
+    func show(self) -> String
+        example Zero -> "{0}"
+        return "{0}"
+    end func
+end impl
+impl Show for R
+    func show(self) -> String
+        example R(1) -> "{0}"
+        return "{0}"
+    end func
+end impl
+export func {0}(n: Int) -> String
+    example 1 -> "<{0}><{0}><{0}><{0}>"
+    let decoded: R = result_unwrap(json_decode[R]("{{\\"n\\": 1}}"))
+    let written = describe(P(n)) + describe(Zero)
+    return written + describe(R(n) with (n: 2)) + describe(decoded)
+end func
+"""
+
+
+@pytest.mark.parametrize(
+    "imports", ["import One\nimport Two", "import Two\nimport One"]
+)
+def test_types_of_one_name_keep_their_own_impl(tmp_path, imports):
+    """A bound in another module used the impl of the module loaded last."""
+    main = "\nfunc main() -> Unit\n    print(one(1) + two(1))\nend func\n"
+    for name, source in {
+        "Show": SHOW_BOUND,
+        "One": NAMED_ALIKE.format("one"),
+        "Two": NAMED_ALIKE.format("two"),
+        "Main": imports + main,
+    }.items():
+        (tmp_path / f"{name}.geno").write_text(source, encoding="utf-8")
+    assert _outputs_of_every_run(tmp_path) == {"<one>" * 4 + "<two>" * 4 + "\n"}
+
+
 def test_a_main_module_without_main_is_not_chosen_before_modules_with_one(tmp_path):
     """Running it would print nothing: the last module runs, as in 0.7.0."""
     (tmp_path / "Main.geno").write_text(APP_MATH, encoding="utf-8")

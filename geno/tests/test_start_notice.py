@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from geno.api import RunConfig, check_path, run_path
+from geno.api import RunConfig, RunResult, check_path, run_path
 
 HELPER = (
     "export func twice(n: Int) -> Int\n    example 2 -> 4\n    return n * 2\nend func\n"
@@ -23,8 +23,6 @@ APP = (
     "export func render(s: State) -> Unit\nend func\n"
 )
 TESTS = 'import Lib\ntest "twice"\n    assert twice(2) == 4\nend test\n'
-
-STOP = "stop and ask for one"
 
 
 def _project(root: Path, files: dict[str, str], manifest: str = "") -> Path:
@@ -40,66 +38,113 @@ def _geno(*args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def _notice(now: str, change: str) -> str:
+def _stop(picked: str, names: str, example: str) -> str:
     return (
-        f"No `entrypoint` is set, so Geno picked {now}; a later release will {change}. "
-        f'To keep {now}, add `entrypoint = "{now}"` to geno.toml or pass {now}.geno.'
+        f"No `entrypoint` is set, so Geno picked {picked}, but {names} can start; a "
+        "later release will stop and ask. Choose one in geno.toml, for example "
+        f'`entrypoint = "{example}"`.'
     )
+
+
+def _change(picked: str, later: str) -> str:
+    return (
+        f"No `entrypoint` is set, so Geno picked {picked}; a later release will pick "
+        f"{later}, the only module that can start. Set `entrypoint` in geno.toml to "
+        "choose."
+    )
+
+
+def _run(root: Path) -> RunResult:
+    return run_path(str(root), RunConfig(capabilities={"print"}))
 
 
 def _deprecations(root: Path) -> list[str]:
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        run_path(str(root), RunConfig(capabilities={"print"}))
+        _run(root)
     return [str(item.message) for item in caught]
+
+
+ORDINARY_MAIN = (
+    "export func main(n: Int) -> Int\n    example 1 -> 1\n    return n\nend func\n"
+)
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        pytest.param({"App": MAIN, "Lib": HELPER}, id="one main"),
+        pytest.param({"App": MAIN, "Main": MAIN}, id="Main among several"),
+        pytest.param({"App": APP, "Lib": HELPER}, id="one app"),
+        pytest.param({"Lib": HELPER, "Other": HELPER}, id="a library"),
+        pytest.param({"Lib": HELPER, "ZTests": TESTS}, id="a tested library"),
+        pytest.param({"Lib": HELPER, "Main": TESTS}, id="tests in Main"),
+        pytest.param({"Lib": ORDINARY_MAIN, "Use": "import Lib\n" + HELPER}, id="an ordinary main"),
+        pytest.param({"Model": "export func init() -> Int\n    return 1\nend func\n", "View": HELPER}, id="part of an app"),
+    ],
+)  # fmt: skip
+def test_a_project_with_a_clear_choice_or_nothing_to_start_has_no_notice(
+    tmp_path: Path, files: dict[str, str]
+) -> None:
+    assert _deprecations(_project(tmp_path, files)) == []
 
 
 @pytest.mark.parametrize(
     ("files", "notice"),
     [
-        pytest.param({"App": MAIN, "Lib": HELPER}, None, id="one main"),
-        pytest.param({"App": MAIN, "Main": MAIN}, None, id="Main among several"),
-        pytest.param({"Main": HELPER, "Lib": HELPER}, None, id="a library with Main"),
-        pytest.param({"Lib": HELPER, "LibTest": HELPER}, STOP, id="a library"),
-        pytest.param({"Lib": HELPER}, None, id="one module"),
-        pytest.param({"LibTest": 'test "t"\n    assert true\nend test\n'}, None, id="one test"),
-        pytest.param({"App": MAIN, "Zed": MAIN}, ("Zed", STOP), id="several mains"),
-        pytest.param({"Lib": HELPER, "ZTests": TESTS}, ("ZTests", "pick Lib"), id="tests"),
+        pytest.param(
+            {"App": MAIN, "Zed": MAIN}, _stop("Zed", "App and Zed", "Zed"), id="two mains"
+        ),
+        pytest.param(
+            {"App": APP, "Tool": MAIN}, _stop("Tool", "App and Tool", "Tool"), id="an app and a main"
+        ),
+        pytest.param(
+            {"App": MAIN, "Tool": MAIN, "Zlib": HELPER},
+            _stop("Zlib", "App and Tool", "App"),
+            id="picks one that cannot start",
+        ),
+        pytest.param(
+            dict.fromkeys("ABCDE", MAIN),
+            _stop("E", "A, B, C and 2 more", "E"),
+            id="a folder of programs",
+        ),
+        pytest.param(
+            {"App": MAIN, "Main": HELPER, "Zed": MAIN},
+            _stop("Zed", "App and Zed", "Zed"),
+            id="Main cannot start",
+        ),
         pytest.param(
             {"Tool": HELPER + MAIN, "Use": "import Tool\n" + HELPER.replace("twice", "f")},
-            ("Use", "pick Tool"),
+            _change("Use", "Tool"),
             id="an imported main",
         ),
-        pytest.param(
-            {"Lib": "export func main(n: Int) -> Int\n    example 1 -> 1\n    return n\nend func\n",
-             "Use": "import Lib\n" + HELPER},
-            None,
-            id="a main that is an ordinary function",
-        ),
-        pytest.param({"App": APP, "Lib": HELPER}, None, id="one app"),
-        pytest.param({"App": APP, "Tool": MAIN}, STOP, id="an app and a main"),
     ],
 )  # fmt: skip
-def test_the_notice_says_what_will_change(
-    tmp_path: Path, files: dict[str, str], notice: tuple[str, str] | str | None
+def test_the_notice_says_what_will_change_and_its_advice_works(
+    tmp_path: Path, files: dict[str, str], notice: str
 ) -> None:
     root = _project(tmp_path, files)
-    if notice is None:
-        expected = []
-    else:
-        now, change = (sorted(files)[-1], notice) if notice == STOP else notice
-        expected = [_notice(now, change)]
-    assert _deprecations(root) == expected
-    # Following the advice, either way, ends it.
-    if expected:
-        assert _deprecations(root / f"{now}.geno") == []
-        _project(root, {}, f'entrypoint = "{now}"\n')
+    assert _deprecations(root) == [notice]
+    before = _run(root)
+    for name, text in files.items():
+        if text is HELPER:
+            continue
+        _project(root, {}, f'entrypoint = "{name}"\n')
         assert _deprecations(root) == []
+        result = _run(root)
+        assert result.ok, result.diagnostics
+        if f"picked {name}" in notice:
+            assert result.output == before.output
+
+
+def test_a_file_has_no_notice(tmp_path: Path) -> None:
+    root = _project(tmp_path, {"App": MAIN, "Zed": MAIN})
+    assert _deprecations(root / "App.geno") == []
 
 
 def test_every_command_that_starts_a_module_warns(tmp_path: Path) -> None:
     root = _project(tmp_path, {"App": MAIN, "Zed": MAIN})
-    warning = f"Warning: {_notice('Zed', STOP)}\n"
+    warning = f"Warning: {_stop('Zed', 'App and Zed', 'Zed')}\n"
     out = str(tmp_path / "out")
     for command, output in (
         (["run"], "Zed\n"),
@@ -116,6 +161,28 @@ def test_every_command_that_starts_a_module_warns(tmp_path: Path) -> None:
     assert (result.returncode, result.stderr) == (0, warning)
     payload = json.loads(result.stdout)
     assert (payload["output"], payload["diagnostics"]) == ("Zed\n", [])
+
+
+def test_bundle_warns_when_it_falls_back_to_main(tmp_path: Path) -> None:
+    root = _project(tmp_path, {"App": MAIN, "Main": HELPER, "Zed": MAIN})
+    result = _geno("bundle", "--config", str(root / "geno.toml"))
+    assert json.loads(result.stdout)["entrypoint"] == "Main"
+    assert result.stderr == f"Warning: {_stop('Main', 'App and Zed', 'App')}\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="closes standard error in sh")
+@pytest.mark.parametrize("command", [["run", "--json", "--cap", "print"], ["compile"]])
+def test_the_notice_never_reaches_standard_output(
+    tmp_path: Path, command: list[str]
+) -> None:
+    root = _project(tmp_path, {"App": MAIN, "Zed": MAIN})
+    closed = subprocess.run(
+        ["sh", "-c", 'exec "$@" 2>&-', "sh", sys.executable, "-m", "geno", *command, str(root)],
+        capture_output=True,
+        text=True,
+    )  # fmt: skip
+    assert closed.returncode == 0
+    assert "No `entrypoint`" not in closed.stdout
 
 
 def test_commands_that_start_nothing_do_not_warn(tmp_path: Path) -> None:
@@ -135,4 +202,4 @@ def test_the_dev_server_warns(
 
     root = _project(tmp_path, {"App": APP, "Zed": APP})
     _build_dev_server_html(root)
-    assert capsys.readouterr().err == f"Warning: {_notice('Zed', STOP)}\n"
+    assert capsys.readouterr().err == f"Warning: {_stop('Zed', 'App and Zed', 'Zed')}\n"

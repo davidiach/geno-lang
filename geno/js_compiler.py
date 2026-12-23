@@ -1886,6 +1886,13 @@ class JSCompiler(BaseCompiler):
                     f"_GENO_JSON_CTORS.set({_json.dumps(scope + '.' + variant.name)}, "
                     f"{self._mangle_name(variant.name)});"
                 )
+        if self._shared_impl_table is not None:
+            # A value carries its type's formatter (``_withGenoFormatter``).
+            for formatter_name in formatter_names.values():
+                self._writeln(
+                    f"{self._shared_impl_table}.set({formatter_name}, "
+                    f"{_json.dumps(scope)});"
+                )
         for variant in defn.variants:
             if not variant.field_defaults:
                 continue
@@ -2017,6 +2024,16 @@ class JSCompiler(BaseCompiler):
     # backends share the iterate-and-chain scaffolding.  This subclass
     # only provides the JS-specific emission hooks below (#622).
 
+    def _emit_receiver_name(self) -> str:
+        if self._shared_impl_table is None:
+            return "self_arg._tag"
+        receiver = self._fresh_temp()
+        self._writeln(
+            f"const {receiver} = {self._shared_impl_table}.get("
+            "self_arg[_GENO_FORMATTER]) ?? self_arg._tag;"
+        )
+        return receiver
+
     def _emit_shared_impl(self, key: str, mangled: str) -> None:
         self._writeln(f"{self._shared_impl_table}.set({key!r}, {mangled});")
 
@@ -2025,20 +2042,21 @@ class JSCompiler(BaseCompiler):
 
     def _emit_dispatcher_arm(
         self,
+        receiver: str,
         *,
         is_first: bool,
-        constructor_names: tuple[str, ...],
+        receivers: tuple[str, ...],
         mangled: str,
     ) -> None:
-        names_js = ", ".join(f"{cn!r}" for cn in constructor_names)
+        names_js = ", ".join(f"{name!r}" for name in receivers)
         cond = "if" if is_first else "} else if"
-        self._writeln(f"{cond} ([{names_js}].includes(self_arg._tag)) {{")
+        self._writeln(f"{cond} ([{names_js}].includes({receiver})) {{")
         self._indent()
         self._writeln(f"return {mangled}(self_arg, ...args);")
         self._dedent()
 
     def _emit_dispatcher_else(
-        self, first_trait: str, method_name: str, *, has_arms: bool
+        self, receiver: str, first_trait: str, method_name: str, *, has_arms: bool
     ) -> None:
         self._writeln("} else {" if has_arms else "{")
         self._indent()
@@ -2046,7 +2064,7 @@ class JSCompiler(BaseCompiler):
             impl = self._fresh_temp()
             self._writeln(
                 f"const {impl} = {self._shared_impl_table}.get("
-                f"`{first_trait}.{method_name}.${{self_arg._tag}}`);"
+                f"`{first_trait}.{method_name}.${{{receiver}}}`);"
             )
             self._writeln(f"if ({impl}) return {impl}(self_arg, ...args);")
         self._writeln(
