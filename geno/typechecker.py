@@ -10402,6 +10402,14 @@ class TypeChecker(ExhaustivenessMixin):
         elem_types = [self._check_expression(e, env) for e in expr.elements]
         if any(isinstance(t, NeverType) for t in elem_types):
             return NeverType()
+        if sum(map(self._has_type_vars, elem_types)) > 1:
+            # As in a call, two elements' variables are not the same one.
+            elem_types = [
+                self._freshen_type_vars(
+                    t, f"__arg{i}_", self._placeholder_identity_mapping(t)
+                )
+                for i, t in enumerate(elem_types)
+            ]
         return TupleType(tuple(elem_types))
 
     def _check_match_expr(self, expr: MatchExpr, env: TypeEnv) -> Type:

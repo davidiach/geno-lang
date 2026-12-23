@@ -620,6 +620,9 @@ end func
         ("halver()(5.0)", "2.5"),
         ("halver()(5)", "2"),
         ("nested(4.0)", "4.04.0"),
+        # A tuple's elements do not share a type parameter: halver takes a Num.
+        ('(to_string, halver()).0("a")', "a"),
+        ('same((halver(), to_string)).1("a")', "a"),
         # Each of the calls settles one of the type parameters.
         ("curried()(4.0)(2.0)", "4.0 2.0"),
         ("same(curried)()(4)(2.0)", "4 2.0"),
