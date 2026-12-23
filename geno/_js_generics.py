@@ -17,7 +17,7 @@ passes one through a type parameter compiles exactly as before.
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -116,16 +116,15 @@ def substitute_type_params(type_: Type, subst: Mapping[str, Type]) -> Type:
     return map_type(type_, lambda child: substitute_type_params(child, subst))
 
 
-def _detach_type_params(type_: Type) -> Type:
-    """Rename the type parameters left in *type_*, a copy's type argument.
+def _erase_shared_parts(type_: Type) -> Type:
+    """Make each part of *type_* opaque that its ``representation_key`` omits.
 
-    They belong to the erased body that asks for the copy. Under their own
-    names the copy would take them for its parameters and replace them again.
+    Instantiations that differ only in such parts share one copy, which must
+    not be compiled for the parts of the one that asked for it first.
     """
-    if isinstance(type_, TypeParam):
-        name = type_.name if type_.name.endswith("$") else type_.name + "$"
-        return TypeParam(name, type_.bounds)
-    return map_type(type_, _detach_type_params)
+    if representation_key(type_) == _ERASED:
+        return TypeParam("$")
+    return map_type(type_, _erase_shared_parts)
 
 
 @dataclass
@@ -211,8 +210,9 @@ class SpecializationPlan:
         spec = Specialization(
             export_name=f"{defn.name}$g{self._copies[defn.name]}",
             subst={
-                param: _detach_type_params(substitute_type_params(arg, subst))
-                for param, arg in zip(defn.type_params, instance.type_args)
+                param: _erase_shared_parts(substitute_type_params(arg, subst))
+                for param, arg, part in zip(defn.type_params, instance.type_args, key)
+                if part != _ERASED
             },
         )
         specs[key] = spec
@@ -274,7 +274,9 @@ def plan_specializations(
     if not plan._generic_defs:
         return plan
 
-    work: list[tuple[str | None, FunctionDef, Specialization]] = []
+    # First come, first served: a call that recurs at ever larger types must not
+    # use up the copies of the function that other calls need.
+    work: deque[tuple[str | None, FunctionDef, Specialization]] = deque()
     refs_cache: dict[int, tuple[GenericInstance, ...]] = {}
 
     def visit(node: Any, subst: Mapping[str, Type], module: str | None) -> None:
@@ -298,6 +300,6 @@ def plan_specializations(
                 visit(defn.methods, {}, module)
 
     while work:
-        module, defn, spec = work.pop()
+        module, defn, spec = work.popleft()
         visit(defn, spec.subst, module)
     return plan
