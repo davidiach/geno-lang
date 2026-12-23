@@ -2368,6 +2368,31 @@ class TestGenoTestJson:
         "end func\n"
     )
 
+    @pytest.mark.parametrize(
+        ("argv", "error"),
+        [
+            ([], "No .geno files found in '.'"),
+            (["--backend", "all"], "No .geno files found in '.'"),
+            (["--watch"], "Error: --json cannot be combined with --watch"),
+        ],
+    )
+    def test_nothing_run_is_still_a_json_report(
+        self, tmp_path, monkeypatch, capsys, argv, error
+    ):
+        import json
+
+        monkeypatch.chdir(tmp_path)
+        assert _exit_status(["test", "--json", *argv, "."]) == 1
+        captured = capsys.readouterr()
+        report = json.loads(captured.out)
+        assert captured.err == ""
+        assert not report["success"]
+        assert report["files"][0]["error"] == error
+
+        if "--watch" not in argv:
+            assert _exit_status(["test", *argv, "."]) == 1
+            assert capsys.readouterr().err == f"{error}\n"
+
     def test_plain_geno_test_output_is_unchanged_by_property_checks(self, tmp_path):
         import re
 

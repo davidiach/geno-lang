@@ -20,6 +20,10 @@ if TYPE_CHECKING:
     from ..test_runner import SuiteResult
 
 
+class NoTestFilesError(Exception):
+    """The path to test holds no ``.geno`` file."""
+
+
 def _run_test_suite_once(
     path: str,
     filter_pattern: str | None = None,
@@ -89,8 +93,7 @@ def _run_test_suite_once(
     else:
         files = discover_files(target)
         if not files:
-            print(f"No .geno files found in '{path}'", file=sys.stderr)
-            sys.exit(1)
+            raise NoTestFilesError(f"No .geno files found in '{path}'")
         suite_result = run_test_suite(
             files,
             filter_pattern=filter_pattern,
@@ -428,6 +431,10 @@ def run_tests(
             print(message, file=sys.stderr)
         sys.exit(1)
 
+    if watch and json_output:
+        _json_error_result("Error: --json cannot be combined with --watch")
+        sys.exit(1)
+
     target = Path(path)
     if not target.exists():
         if json_output:
@@ -470,10 +477,11 @@ def run_tests(
             backend=backend,
         )
     except Exception as e:
+        message = str(e) if isinstance(e, NoTestFilesError) else f"Project Error: {e}"
         if json_output:
-            _json_error_result(f"Project Error: {e}")
+            _json_error_result(message)
         else:
-            print(f"Project Error: {e}", file=sys.stderr)
+            print(message, file=sys.stderr)
         sys.exit(1)
 
     if json_output:
