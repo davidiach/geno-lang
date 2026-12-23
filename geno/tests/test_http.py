@@ -1444,3 +1444,14 @@ def test_a_failing_handler_is_logged_as_a_geno_report(tmp_path, lane, switch):
         assert header and host.startswith("Traceback (most recent call last):\n")
     else:
         assert not header
+
+
+@pytest.mark.parametrize("lane", ["unsafe", "python"])
+def test_a_request_line_without_a_version_is_a_bad_request(tmp_path, lane):
+    with _listening(tmp_path, lane, _SERVE_PROGRAM) as server:
+        host = f"Host: 127.0.0.1:{server.port}\r\n\r\n".encode()
+        response = server.send(b"GET /ok\r\n" + host)
+        assert response.startswith(b"HTTP/1.0 400 Bad Request\r\n"), response
+        assert response.endswith(b"\r\n\r\nRequest line has no HTTP version")
+        assert server.exchange("GET", "/ok") == (200, b"fine")
+        assert server.stderr.read_bytes() == b""

@@ -446,6 +446,10 @@ def dev_server(
             active_server = self.server
             assert isinstance(active_server, _BoundedDevHTTPServer)
             active_server.complete_request_headers(self.connection)
+            if self.request_version == "HTTP/0.9":  # no version, so no headers
+                self.request_version = ""  # gives the answer a status line
+                self.send_error(400)
+                return
             header_error = _dev_request_header_error(
                 self.headers, int(active_server.server_address[1])
             )

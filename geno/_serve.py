@@ -1973,6 +1973,12 @@ def install_serve_callbacks(interpreter):
                 _plain_response(self, 404, "Not Found")
 
             def do_GET(self):
+                if self.request_version == "HTTP/0.9":
+                    # No version, so no headers to check either. Answer with a
+                    # status line, as http.server does for a malformed request.
+                    self.request_version = ""
+                    _plain_response(self, 400, "Request line has no HTTP version")
+                    return
                 self._handle()
 
             def do_POST(self):

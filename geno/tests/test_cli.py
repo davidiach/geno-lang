@@ -3505,6 +3505,29 @@ class TestGenoDevServerBuild:
 
         assert _dev_request_header_error(headers, 3210) == 403
 
+    def test_dev_rejects_a_request_line_without_a_version(self, tmp_path):
+        import socket
+
+        app = tmp_path / "App.geno"
+        app.write_text("func main() -> Unit\n    print(1)\nend func\n")
+        server = subprocess.Popen(
+            [sys.executable, "-u", "-m", "geno", "dev", str(app), "--port", "0"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert server.stdout is not None
+            port = int(server.stdout.readline().rstrip().rpartition(":")[2])
+            with socket.create_connection(("127.0.0.1", port), timeout=30) as client:
+                client.sendall(b"GET /\r\n\r\n")
+                response = client.recv(65536)
+        finally:
+            server.kill()
+            _, stderr = server.communicate(timeout=30)
+        assert response.startswith(b"HTTP/1.0 400 Bad Request\r\n"), response
+        assert stderr == ""
+
     def test_dev_header_completion_and_expiry_have_single_winner(self):
         import socket
         import threading
