@@ -2429,6 +2429,87 @@ def test_build_starts_the_app_of_a_project_without_entrypoint(
     assert "// App mode: game loop" in page.read_text(encoding="utf-8")
 
 
+class TestAnImportOfTheEntryModule:
+    """A project may hold modules that import the one it runs, such as tests."""
+
+    @pytest.fixture(
+        params=[None, 'name = "x"\n', 'entrypoint = "App"\n'],
+        ids=["no manifest", "no entrypoint", "entrypoint"],
+    )
+    def project(self, request, tmp_path):
+        if request.param is not None:
+            (tmp_path / "geno.toml").write_text(request.param, encoding="utf-8")
+        (tmp_path / "App.geno").write_text(
+            "export type Size = Size(side: Int)\n"
+            "export func area(s: Size) -> Int\n    example Size(2) -> 4\n"
+            "    return s.side * s.side\nend func\n"
+            "func main() -> Unit\n    print(area(Size(3)))\nend func\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "AppTest.geno").write_text(
+            'import App\n\nlet label: String = "test"\n\n'
+            "func main_area(x: Int) -> Int\n    example 1 -> 1\n"
+            "    return App.area(Size(x))\nend func\n\n"
+            'test "area"\n    print(label)\n    assert main_area(5) == 25\nend test\n',
+            encoding="utf-8",
+        )
+        return tmp_path
+
+    def test_it_is_checked_and_does_not_run(self, project):
+        from geno.mcp_server import GenoMcpServer, McpServerConfig
+
+        assert _run_cli("check", str(project)).returncode == 0
+        assert check_path(str(project)).diagnostics == []
+        server = GenoMcpServer(McpServerConfig(root=project))
+        assert server._tool_check({"path": "."})["diagnostics"] == []
+
+        config = RunConfig(capabilities={"print"})
+        assert run_path(str(project), config).output == "9\n"
+        ran = _run_cli("run", "--json", "--cap", "print", str(project))
+        assert json.loads(ran.stdout)["output"] == "9\n"
+        for flags in ([], ["--unsafe"]):
+            assert _run_cli("run", *flags, str(project)).stdout == "9\n"
+
+    def test_its_errors_are_reported(self, project):
+        tests = project / "AppTest.geno"
+        tests.write_text(
+            tests.read_text(encoding="utf-8").replace("Size(x)", '"x"'),
+            encoding="utf-8",
+        )
+        [checked] = check_path(str(project)).diagnostics
+        [ran] = run_path(str(project)).diagnostics
+        assert checked.location == ran.location
+        assert (checked.location.filename, checked.location.line) == (str(tests), 7)
+        assert checked.message in _run_cli("check", str(project)).stderr
+
+    @pytest.mark.skipif(not HAS_PYGLS, reason="pygls not installed")
+    def test_the_editor_checks_it(self, project, monkeypatch):
+        server = create_server()
+        server.lsp._workspace = Workspace(
+            None, sync_kind=types.TextDocumentSyncKind.Full
+        )
+        published: dict[str, list[types.Diagnostic]] = {}
+        monkeypatch.setattr(
+            server,
+            "publish_diagnostics",
+            lambda uri, diagnostics: published.update({uri: list(diagnostics)}),
+        )
+        did_open = server.lsp._get_handler(types.TEXT_DOCUMENT_DID_OPEN)
+        opened = [project / "App.geno", project / "AppTest.geno"]
+        for path in opened:
+            did_open(
+                types.DidOpenTextDocumentParams(
+                    text_document=types.TextDocumentItem(
+                        uri=path.as_uri(),
+                        language_id="geno",
+                        version=1,
+                        text=path.read_text(encoding="utf-8"),
+                    )
+                )
+            )
+        assert {path.as_uri(): [] for path in opened}.items() <= published.items()
+
+
 def test_a_project_check_chooses_the_entry_module_once(tmp_path, monkeypatch):
     from geno import dependency_graph
 

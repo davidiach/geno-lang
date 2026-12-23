@@ -683,12 +683,15 @@ def _parse_modules(modules: dict[str, str]) -> dict[str, Program]:
 
 
 def _check_modules(
-    parsed_modules: dict[str, Program],
+    parsed_modules: Mapping[str, Program],
     target_profile: Any,
     example_policy: str | None,
     module_policies: Mapping[str, str] | None = None,
+    *,
+    entrypoint: str | None = None,
+    declared_entrypoint: bool = True,
 ) -> Mapping[str, Any]:
-    """Check each imported module's body; return what the entry check imports.
+    """Check each module's body; return what a program that imports them needs.
 
     Modules are checked dependencies first, each against the summaries of the
     modules checked before it, as ``check_project_graph`` does for a project,
@@ -696,6 +699,7 @@ def _check_modules(
     3.5). When the imports form a cycle, every module is checked against the
     others' unchecked programs instead, which reports the cycle.
     ``module_policies`` holds the example policy of installed dependencies.
+    ``entrypoint`` names the module that is the program, if it is one of them.
     """
     from .dependency_graph import _extract_imports, _topological_sort
     from .typechecker import TypeChecker
@@ -723,7 +727,8 @@ def _check_modules(
             mod_ast,
             # Even empty: the first module's own imports must still resolve.
             modules=dict(summaries),
-            is_entrypoint=False,
+            is_entrypoint=mod_name == entrypoint,
+            declared_entrypoint=declared_entrypoint,
             module_name=mod_name,
         )
         summaries[mod_name] = mod_checker._build_module_import_summary(
@@ -866,6 +871,7 @@ def run(
     filename: Union[str, RunConfig] = "<api>",
     config: RunConfig | None = None,
     *,
+    _module_name: str | None = None,
     _declared_entrypoint: bool = True,
     _module_policies: Mapping[str, str] | None = None,
 ) -> RunResult:
@@ -897,7 +903,6 @@ def run(
         TimeoutError,
     )
     from .target_profile import TargetProfile
-    from .typechecker import TypeChecker
     from .types import TypeError as GenoTypeError
     from .types import TypeErrors as GenoTypeErrors
     from .values import RuntimeError as GenoRuntimeError
@@ -989,17 +994,15 @@ def run(
     t_tc = time.perf_counter()
     try:
         target_profile = TargetProfile.load(cfg.target) if cfg.target else None
-        checker = TypeChecker(
-            target_profile=target_profile, example_policy=cfg.example_policy
-        )
-        # Check imported modules' bodies too (not just the entrypoint),
-        # so type errors in them are caught before execution.
-        checked_modules = _check_modules(
-            parsed_modules, target_profile, cfg.example_policy, _module_policies
-        )
-        checker.check_program(
-            program,
-            modules=checked_modules,
+        # Check the other modules' bodies too (not just the entrypoint), so
+        # type errors in them are caught before execution. A module that the
+        # entrypoint does not reach, such as its tests, may import it.
+        _check_modules(
+            {**parsed_modules, _module_name or "": program},
+            target_profile,
+            cfg.example_policy,
+            _module_policies,
+            entrypoint=_module_name or "",
             declared_entrypoint=_declared_entrypoint,
         )
     except (ValueError, RuntimeError) as e:
@@ -1274,6 +1277,7 @@ def run_path(path: str, config: RunConfig | None = None) -> RunResult:
         for target_name in target_names:
             check_result = check(
                 resolved.source,
+                _module_name=resolved.entrypoint,
                 _declared_entrypoint=resolved.project.entrypoint is not None,
                 _module_policies=resolved.dependency_example_policies,
                 filename=resolved.filename,
@@ -1304,6 +1308,7 @@ def run_path(path: str, config: RunConfig | None = None) -> RunResult:
     effective_target = target_names[0] if target_names else None
     result = run(
         resolved.source,
+        _module_name=resolved.entrypoint,
         _declared_entrypoint=resolved.project.entrypoint is not None,
         _module_policies=resolved.dependency_example_policies,
         filename=resolved.filename,
@@ -1360,7 +1365,6 @@ def check(
         validate_default_run_lowering_for_program,
         validate_program_collection_for_target,
     )
-    from .typechecker import TypeChecker
     from .types import TypeError, TypeErrors
 
     diagnostics: list[Diagnostic] = []
@@ -1439,16 +1443,13 @@ def check(
     t_tc = time.perf_counter()
     try:
         target_profile = TargetProfile.load(target) if target else None
-        checker = TypeChecker(
-            target_profile=target_profile, example_policy=example_policy
-        )
-        # Check imported modules' bodies too (not just the entrypoint)
-        checked_modules = _check_modules(
-            parsed_modules, target_profile, example_policy, _module_policies
-        )
-        checker.check_program(
-            program,
-            modules=checked_modules,
+        # Check the other modules' bodies too (not just the entrypoint)
+        _check_modules(
+            {**parsed_modules, _module_name or "": program},
+            target_profile,
+            example_policy,
+            _module_policies,
+            entrypoint=_module_name or "",
             declared_entrypoint=_declared_entrypoint,
         )
         entrypoint_name = _module_name
