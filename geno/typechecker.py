@@ -3590,9 +3590,22 @@ class TypeChecker(ExhaustivenessMixin):
 
         with self._allow_trait_self_type():
             for method_sig in defn.methods:
-                for param in method_sig.params:
-                    self._resolve_type(param.param_type)
+                param_types = [
+                    self._resolve_type(param.param_type) for param in method_sig.params
+                ]
                 self._resolve_type(method_sig.return_type)
+                # A call dispatches on its first argument, so a method whose
+                # first parameter no `impl` type fits could never be called.
+                if not param_types or not isinstance(
+                    param_types[0], (UserType, AnyType)
+                ):
+                    self._error(
+                        f"Trait method '{method_sig.name}' has no receiver: a call "
+                        "picks the implementation by its first argument, so write "
+                        f"'self' first, as in func {method_sig.name}(self"
+                        f"{', ...' if method_sig.params else ''})",
+                        method_sig.location,
+                    )
 
         # Register each method name for trait dispatch lookup
         for method_sig in defn.methods:
@@ -3706,8 +3719,29 @@ class TypeChecker(ExhaustivenessMixin):
                 with self._allow_trait_self_type():
                     sig_type = self._resolve_type(sig_param.param_type)
                 expected_type = self._substitute_trait_self(sig_type, impl_self_type)
+                if (
+                    i == 0
+                    and isinstance(expected_type, UserType)
+                    and expected_type != impl_self_type
+                ):
+                    # Reported here, not on the trait: the type named first can
+                    # still implement it.
+                    self._error(
+                        f"Trait '{defn.trait_name}' cannot be implemented for "
+                        f"'{defn.target_type}': method '{sig.name}' takes "
+                        f"{expected_type} first, and a call picks the "
+                        "implementation by its first argument",
+                        impl_param.location,
+                    )
+                    continue
                 impl_type = self._resolve_type(impl_param.param_type)
-                if not self._types_strictly_compatible(expected_type, impl_type):
+                # The impl must take every value the trait promises to take, and
+                # a dispatched call converts none of them, so an Int parameter
+                # cannot stand for a Float one, nor the reverse.
+                if not (
+                    self._types_strictly_compatible(expected_type, impl_type)
+                    and self._types_strictly_compatible(impl_type, expected_type)
+                ):
                     self._error(
                         f"Method '{sig.name}' parameter {i + 1} type mismatch: "
                         f"expected {expected_type}, got {impl_type}",

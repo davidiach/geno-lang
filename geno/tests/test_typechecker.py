@@ -1382,6 +1382,66 @@ class TestTraitSelfSubstitution:
         assert "expected List[Point], got List[Int]" in str(error)
 
 
+class TestImplSignatures:
+    """An impl must take what its trait promises, and a call must reach it."""
+
+    @staticmethod
+    def _impl(trait_param, impl_param, argument):
+        return f"""
+        trait Sc
+            func scale(self, k: {trait_param}) -> Float
+        end trait
+        type C = C(x: Int)
+        impl Sc for C
+            func scale(self, k: {impl_param}) -> Float
+                example C(1), {argument} -> 1.0
+                return 1.0
+            end func
+        end impl
+        """
+
+    @pytest.mark.parametrize(
+        "trait_param, impl_param, argument",
+        [
+            ("Float", "Int", "1"),
+            ("List[Float]", "List[Int]", "[1]"),
+            ("(Int) -> Float", "(Int) -> Int", "fn(n: Int) -> n"),
+            ("() -> Unit with io", "() -> Unit", "fn() -> ()"),
+            # Sound, but a dispatched call would pass the Int on unconverted.
+            ("Int", "Float", "1"),
+        ],
+    )
+    def test_parameter_type_must_match(self, trait_param, impl_param, argument):
+        error = expect_type_error(self._impl(trait_param, impl_param, argument))
+        assert "parameter 2 type mismatch" in error.message
+        check_program(self._impl(trait_param, trait_param, argument))
+
+    @pytest.mark.parametrize("params", ["", "n: Int", "xs: List[Self], me: Self"])
+    def test_trait_method_needs_a_receiver(self, params):
+        error = expect_type_error(f"trait A\n    func mk({params}) -> Int\nend trait\n")
+        assert "Trait method 'mk' has no receiver" in error.message
+
+    def test_receiver_of_another_type_cannot_be_reached(self):
+        def source(target):
+            return f"""
+            trait Area
+                func area(shape: Circle) -> Int
+            end trait
+            type Circle = Circle(r: Int)
+            type Square = Square(s: Int)
+            impl Area for {target}
+                func area(shape: Circle) -> Int
+                    example Circle(1) -> 1
+                    return shape.r
+                end func
+            end impl
+            """
+
+        check_program(source("Circle"))
+        error = expect_type_error(source("Square"))
+        assert "'area' takes Circle first" in error.message
+
+
 class TestUserTypeVariance:
     """Variance soundness for user-defined generic types (#616)."""
 
