@@ -8270,9 +8270,12 @@ class TypeChecker(ExhaustivenessMixin):
         chosen = types[0]
         for candidate in types[1:]:
             narrows = self._has_type_vars(chosen) and not self._has_type_vars(candidate)
-            if (
-                narrows or not self._types_compatible(chosen, candidate)
-            ) and self._types_compatible(candidate, chosen):
+            if not narrows and self._types_compatible(chosen, candidate):
+                continue
+            instantiated = self._instantiated_beside(chosen, candidate)
+            if instantiated is not None:
+                chosen = instantiated
+            elif self._types_compatible(candidate, chosen):
                 chosen = candidate
         if not any(self._placeholder_identity_mapping(t) for t in types):
             return chosen
@@ -11048,6 +11051,9 @@ class TypeChecker(ExhaustivenessMixin):
             return left
         if self._types_strictly_compatible(right, left):
             return right
+        instantiated = self._instantiated_beside(left, right)
+        if instantiated is not None:
+            return instantiated
         # Arms that build different variants of one generic type each leave
         # the other parameter as an inference placeholder: `Err("zero")` is
         # `Result[_, String]` and `Ok(n)` is `Result[Int, _]`.  Fill each
@@ -11056,6 +11062,24 @@ class TypeChecker(ExhaustivenessMixin):
         # `Ok(1)`, `Err("x")`, `Ok(2.5)` gives `Result[Float, String]` in any
         # arm order.
         return _fill_fresh_placeholders(left, right, self._common_arm_type)
+
+    def _instantiated_beside(self, left: Type, right: Type) -> Type | None:
+        """The type of a generic function value beside a function value.
+
+        ``show: (T) -> Int with io`` beside ``fn(x: X) -> 1`` is used as an
+        ``(X) -> Int with io``, which is a type of the other one as well.
+        """
+        if self._has_type_vars(right):
+            left, right = right, left
+        if (
+            not isinstance(left, FuncType)
+            or not isinstance(right, FuncType)
+            or not self._has_type_vars(left)
+            or self._has_type_vars(right)
+        ):
+            return None
+        joined = dataclasses.replace(right, effects=left.effects | right.effects)
+        return joined if self._types_strictly_compatible(joined, left) else None
 
     def _common_arm_type(self, left: Type, right: Type) -> Type | None:
         if self._types_strictly_compatible(left, right):

@@ -2349,6 +2349,21 @@ class TestEffectsOfAnImportedBound:
     def test_a_callback_type_may_declare_them(self) -> None:
         assert _check_shop("return with_loud(Prices.price)", clause="io").ok
 
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "[Prices.price, fn(x: Loud) -> 1][0]",
+            "[fn(x: Loud) -> 1, Prices.price][0]",
+            "if n > 1 then Prices.price else fn(x: Loud) -> 1 end if",
+            "if n > 1 then fn(x: Loud) -> 1 else Prices.price end if",
+        ],
+    )
+    def test_a_function_value_may_stand_beside_a_pure_one(self, value: str) -> None:
+        body = f"let f = {value}\n    return f(Loud(n))"
+        assert _check_shop(body, clause="io").ok
+        (error,) = _check_shop(body).diagnostics
+        assert "Function 'sell' performs undeclared effects: io" in error.message
+
     def test_an_impl_of_a_third_module_counts(self) -> None:
         from geno import check
 
