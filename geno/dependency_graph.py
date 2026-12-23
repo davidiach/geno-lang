@@ -513,17 +513,29 @@ class DependencyGraph:
         if "Main" in starts or starts == [picked]:
             return None
         notice = f"No `entrypoint` is set, so Geno picked {picked}"
+        # `entrypoint` takes a PascalCase name, as an import does.
+        named = [name for name in starts if name[0].isupper()]
+        if not named:
+            advice = (
+                "Pass the file to start, or give it a PascalCase name and set "
+                f"`entrypoint` in {manifest}."
+            )
+        elif len(starts) == 1:
+            advice = f"Set `entrypoint` in {manifest} to choose."
+        else:
+            example = picked if picked in named else named[0]
+            advice = (
+                f'Choose one in {manifest}, for example `entrypoint = "{example}"`.'
+            )
         if len(starts) == 1:
             return (
                 f"{notice}; a later release will pick {starts[0]}, the only module "
-                f"that can start. Set `entrypoint` in {manifest} to choose."
+                f"that can start. {advice}"
             )
         names = starts if len(starts) < 5 else [*starts[:3], f"{len(starts) - 3} more"]
-        example = picked if picked in starts else starts[0]
         return (
             f"{notice}, but {', '.join(names[:-1])} and {names[-1]} can start; a later "
-            f"release will stop and ask. Choose one in {manifest}, for example "
-            f'`entrypoint = "{example}"`.'
+            f"release will stop and ask. {advice}"
         )
 
     @classmethod

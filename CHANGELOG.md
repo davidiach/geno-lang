@@ -192,12 +192,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   // before: in Lib.geno, reached only by `import Lib as L`
   func half(n: Int) -> Int
       example 4 -> 3
-      return n // 2
+      return n / 2
   end func
   // after
   func half(n: Int) -> Int
       example 4 -> 2
-      return n // 2
+      return n / 2
   end func
   ```
 
@@ -282,24 +282,23 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 
 ### Deprecated
 
-- Starting a project that does not say which module to start. When several
-  modules can start (they have a `main` or are browser apps), none of them is
-  `Main` and `geno.toml` has no `entrypoint`, Geno picks the last module in
-  dependency order. When only one can and it is not `Main`, Geno passes it over
-  if a module other than a test module imports it. `geno run`, `compile`,
-  `build` and `dev` now warn in both cases, `geno bundle` warns when it falls
-  back to a `Main` that cannot start, and `geno.run_path()` issues a
-  `DeprecationWarning`. A later release will stop and ask in the first case and
-  start the module in the second
-  ([proposal 0032](docs/proposals/0032-choosing-the-entry-module.md)). Name the
-  module in `geno.toml`, as in `entrypoint = "App"`.
+- Starting a project whose `geno.toml` has no `entrypoint` when Geno has to
+  guess the module. A later release will start the only module that can start,
+  or `Main` if several can, and otherwise stop and ask
+  ([proposal 0032](docs/proposals/0032-choosing-the-entry-module.md)). A module
+  can start if it is a browser app or has a `main` without parameters. Until
+  then `geno run`, `compile`, `build`, `bundle` and `dev` warn when they pick
+  another module, such as the last one in dependency order, and
+  `geno.run_path()` issues a `DeprecationWarning`. Name the module in
+  `geno.toml`, as in `entrypoint = "App"`, or pass the file.
 
 ### Fixed
 
-- A generic function with a trait bound, such as `describe[T: Show](x: T)`, uses
-  the `impl` of the value's own type when two modules of a project have types or
-  constructors of the same name. It used the one of the module loaded last, on
-  every backend, so a program could print the wrong text without an error.
+- A trait method runs the `impl` of the value's own type when two modules of a
+  project have types or constructors of the same name. It could run the other
+  type's, on every backend, so a program printed the wrong text without an
+  error. In JavaScript, two types of one name could also stop the compiled
+  program from loading.
 - `geno check --fix` applies a lexer error's fix. It printed the fix for
   `&&`, `||`, `!`, `=>` and `#` but never applied it, so the file was left
   unchanged; only the embedding API's `geno.fix` applied them.

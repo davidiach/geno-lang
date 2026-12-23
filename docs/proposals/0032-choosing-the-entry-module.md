@@ -93,9 +93,14 @@ name = "my-app"
 entrypoint = "Zed"
 ```
 
-A project with `entrypoint`, a library, and a project whose only `main` is in
-`Main` or is imported by no module but a test module are not affected. None of
-the repository's projects is.
+`entrypoint` takes a PascalCase name, as an import does. For a folder of
+scripts with lowercase names, such as `hello.geno`, the messages say to pass
+the file.
+
+A project without the warning is not affected. That includes every project with
+`entrypoint`, every library, and every project with a single `main`, no browser
+app and no module but a test module that imports the one with `main`. No project
+of the repository is affected; folders of scripts, such as `examples/`, are.
 
 ## Security And Resource Limits
 

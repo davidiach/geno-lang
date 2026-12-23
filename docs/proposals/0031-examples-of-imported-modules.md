@@ -85,12 +85,12 @@ examples.
   // before: Lib.geno, reached only by `import Lib as L`
   func half(n: Int) -> Int
       example 4 -> 3
-      return n // 2
+      return n / 2
   end func
   // after
   func half(n: Int) -> Int
       example 4 -> 2
-      return n // 2
+      return n / 2
   end func
   ```
 

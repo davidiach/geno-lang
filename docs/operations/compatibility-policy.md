@@ -487,14 +487,13 @@ that limit's error.
 
 ### After 0.7.0: an unclear entry module is deprecated
 
-A command given a project without `entrypoint` picks the last module in
-dependency order in two cases: several modules have a `main` and none is
-`Main`; or a single one has it, is not `Main`, and is imported by a module that
-is not a test module. `geno bundle` takes `Main` in both. They now warn.
-Nothing else changes yet.
+A later release will start the only module of a project that can start, or
+`Main` if several can, and otherwise stop and ask for `entrypoint`. A module can
+start if it is a browser app or has a `main` without parameters.
 [Proposal 0032](../proposals/0032-choosing-the-entry-module.md) (Draft)
-describes the later release, which stops and asks in the first case and starts
-the module in the second. `entrypoint` in `geno.toml` settles both.
+describes the rule. Until then a command given a project without `entrypoint`
+warns when it picks another module than that rule would. To choose, set
+`entrypoint` in `geno.toml` or pass the file.
 
 ### After 0.7.0: programs the 0.7 specification already excluded
 

@@ -144,6 +144,25 @@ def test_the_notice_says_what_will_change_and_its_advice_works(
             assert result.output == before.output
 
 
+def test_scripts_are_started_by_passing_the_file(tmp_path: Path) -> None:
+    """`entrypoint` takes a PascalCase name, so it cannot name one of them."""
+    root = _project(tmp_path, {"bye": MAIN, "hello": MAIN})
+    notice = (
+        "No `entrypoint` is set, so Geno picked hello, but bye and hello can start; "
+        "a later release will stop and ask. Pass the file to start, or give it a "
+        "PascalCase name and set `entrypoint` in geno.toml."
+    )
+    result = _geno("run", str(root))
+    assert (result.stdout, result.stderr) == ("hello\n", f"Warning: {notice}\n")
+    result = _geno("run", str(root / "bye.geno"))
+    assert (result.stdout, result.stderr) == ("bye\n", "")
+
+    (root / "App.geno").write_text(MAIN.format("App"), encoding="utf-8")
+    result = _geno("run", str(root))
+    assert result.stdout == "hello\n"
+    assert _stop("hello", "App, bye and hello", "App") in result.stderr
+
+
 def test_a_file_has_no_notice(tmp_path: Path) -> None:
     root = _project(tmp_path, {"App": MAIN, "Zed": MAIN})
     assert _deprecations(root / "App.geno") == []
