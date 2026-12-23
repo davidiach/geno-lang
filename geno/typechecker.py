@@ -415,6 +415,10 @@ class _ModuleImportSummary:
     module_symbols: dict[str, Type]
     module_param_names: dict[str, list[str]]
     module_default_counts: dict[str, int]
+    # The module defining each exported function, and its name there.
+    function_origins: dict[str, tuple[str, str]] = dataclasses.field(
+        default_factory=dict
+    )
     # The exported generic functions, recorded with no defining module; the
     # importer fills that in when it applies the summary.
     generic_functions: dict[str, GenericSignature] = dataclasses.field(
@@ -2533,7 +2537,10 @@ class TypeChecker(ExhaustivenessMixin):
         modules: Mapping[str, Union[Program, _ModuleImportSummary]] | None,
         import_summaries: Mapping[str, _ModuleImportSummary] | None = None,
     ) -> dict[str, tuple[str, ...]]:
-        """Map each function name two unaliased imports both export to them.
+        """Map each name unaliased imports give to two functions to those.
+
+        The functions are named as an importer qualifies them, ``Module.name``.
+        One function reached by two paths is not ambiguous.
 
         The compilers drop such a name from the importer's unqualified scope
         (``Compiler.compile_project``), so a bare use must be rejected here
@@ -2552,7 +2559,7 @@ class TypeChecker(ExhaustivenessMixin):
         for defn in program.definitions:
             if isinstance(defn, (TraitDef, ImplDef)):
                 local_names.update(method.name for method in defn.methods)
-        sources: dict[str, list[str]] = {}
+        sources: dict[str, dict[tuple[str, str], str]] = {}
         for defn in program.definitions:
             if not isinstance(defn, ImportStatement) or defn.alias:
                 continue
@@ -2567,7 +2574,7 @@ class TypeChecker(ExhaustivenessMixin):
             if defn.items is not None:
                 if isinstance(entry, _ModuleImportSummary):
                     names = [
-                        item.local_name
+                        (item.local_name, item.name)
                         for item in defn.items
                         if item.name in entry.module_param_names
                     ]
@@ -2580,27 +2587,37 @@ class TypeChecker(ExhaustivenessMixin):
                         and (fn.exported or not has_exports)
                     }
                     names = [
-                        item.local_name
+                        (item.local_name, item.name)
                         for item in defn.items
                         if item.name in exported_funcs
                     ]
             elif isinstance(entry, _ModuleImportSummary):
-                names = list(entry.functions)
+                names = [(name, name) for name in entry.functions]
             else:
                 has_exports = self._program_has_explicit_exports(entry)
                 names = [
-                    item.name
+                    (item.name, item.name)
                     for item in entry.definitions
                     if isinstance(item, FunctionDef)
                     and (item.exported or not has_exports)
                     and binds_unqualified(entry, item.name)
                 ]
-            for name in names:
-                owners = sources.setdefault(name, [])
-                if name not in local_names and defn.module_name not in owners:
-                    owners.append(defn.module_name)
+            origins = (
+                entry.function_origins
+                if isinstance(entry, _ModuleImportSummary)
+                else {}
+            )
+            for name, exported in names:
+                if name in local_names:
+                    continue
+                origin = origins.get(exported, (defn.module_name, exported))
+                sources.setdefault(name, {}).setdefault(
+                    origin, f"{defn.module_name}.{exported}"
+                )
         return {
-            name: tuple(owners) for name, owners in sources.items() if len(owners) > 1
+            name: tuple(owners.values())
+            for name, owners in sources.items()
+            if len(owners) > 1
         }
 
     def _reject_ambiguous_import_use(
@@ -2615,15 +2632,21 @@ class TypeChecker(ExhaustivenessMixin):
             scope = scope.parent
         if scope is not self.global_env:
             return False  # A local binding shadows the imports.
-        qualified = " or ".join(f"{owner}.{name}" for owner in owners)
-        modules_text = (
-            f"both {owners[0]} and {owners[1]}"
-            if len(owners) == 2
-            else ", ".join(owners)
+        qualified = " or ".join(owners)
+        if all(owner.endswith(f".{name}") for owner in owners):
+            described = [owner[: -len(name) - 1] for owner in owners]
+            relation, advice = "is exported by", ""
+        else:
+            described = list(owners)
+            relation, advice = "stands for", ", or import it under another name"
+        described_text = (
+            f"both {described[0]} and {described[1]}"
+            if len(described) == 2
+            else ", ".join(described)
         )
         self._error(
-            f"'{name}' is ambiguous: it is exported by {modules_text}. "
-            f"Qualify it as {qualified}",
+            f"'{name}' is ambiguous: it {relation} {described_text}. "
+            f"Qualify it as {qualified}{advice}",
             location,
             ErrorCode.TYPE_UNDEFINED_FUNC,
         )
@@ -2653,6 +2676,7 @@ class TypeChecker(ExhaustivenessMixin):
         module_symbols: dict[str, Type] = {}
         module_param_names: dict[str, list[str]] = {}
         module_default_counts: dict[str, int] = {}
+        function_origins: dict[str, tuple[str, str]] = {}
         generic_functions: dict[str, GenericSignature] = {}
         private_names: set[str] = set()
         reexported_constructors: dict[str, tuple[str, str, TypeDefInfo]] = {}
@@ -2702,6 +2726,7 @@ class TypeChecker(ExhaustivenessMixin):
                             module_param_names[pname] = list(pnames)
                         for dname, dcount in src.module_default_counts.items():
                             module_default_counts[dname] = dcount
+                        function_origins.update(src.function_origins)
                         for gname, gsig in src.generic_functions.items():
                             generic_functions[gname] = dataclasses.replace(
                                 gsig, module=gsig.module or defn.module_name
@@ -2720,6 +2745,7 @@ class TypeChecker(ExhaustivenessMixin):
                                 module_param_names[exp] = list(
                                     src.module_param_names[orig]
                                 )
+                                function_origins[exp] = src.function_origins[orig]
                                 if orig in src.module_default_counts:
                                     func_default_counts[exp] = (
                                         src.module_default_counts[orig]
@@ -2845,6 +2871,7 @@ class TypeChecker(ExhaustivenessMixin):
                         module_default_counts[defn.name] = num_defaults
                     module_symbols[defn.name] = func_type
                     module_param_names[defn.name] = param_names
+                    function_origins[defn.name] = (module_name, defn.name)
                     generic = self._generic_signature(defn, None)
                     if generic is not None:
                         generic_functions[defn.name] = generic
@@ -2861,6 +2888,7 @@ class TypeChecker(ExhaustivenessMixin):
             module_symbols=module_symbols,
             module_param_names=module_param_names,
             module_default_counts=module_default_counts,
+            function_origins=function_origins,
             generic_functions=generic_functions,
             private_names=frozenset(private_names),
             reexported_constructors=reexported_constructors,
