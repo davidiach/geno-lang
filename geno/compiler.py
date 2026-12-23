@@ -3952,6 +3952,17 @@ class Compiler(BaseCompiler, ASTVisitor):
 
     def _compile_pipeline(self, expr: Pipeline) -> str:
         """Compile a pipeline expression."""
+        if _awaits_directly(argument for s in expr.stages for argument in s.arguments):
+            # _bind_match_value puts what is piped into such a stage in a
+            # position where Python rejects assignment expressions.
+            self._in_comprehension_iterable += 1
+            try:
+                return self._compile_pipeline_stages(expr)
+            finally:
+                self._in_comprehension_iterable -= 1
+        return self._compile_pipeline_stages(expr)
+
+    def _compile_pipeline_stages(self, expr: Pipeline) -> str:
         current_expr: Expression | None = expr.initial
         current = self._compile_expr(expr.initial)
 
@@ -3979,7 +3990,12 @@ class Compiler(BaseCompiler, ASTVisitor):
                 self._trace_callee(func), stage.location or expr.location
             )
             self._trace_indirect_call(stage.function, stage.location or expr.location)
-            current = f"(lambda {current_temp}: {func}({arg_str}))({current})"
+            current = self._bind_match_value(
+                current_temp,
+                current,
+                f"{func}({arg_str})",
+                _awaits_directly(stage.arguments),
+            )
 
             current_expr = None
 
@@ -4148,7 +4164,9 @@ class Compiler(BaseCompiler, ASTVisitor):
     # ``_compile_with_expr`` lives on ``BaseCompiler``; Python's
     # emission goes through ``_with_expr_emit`` below.  #622 slice.
 
-    def _with_expr_emit(self, target: str, updates: list[tuple[str, str]]) -> str:
+    def _with_expr_emit(
+        self, target: str, updates: list[tuple[str, str]], awaits: bool = False
+    ) -> str:
         updates_str = ", ".join(f"{name}={value}" for name, value in updates)
         return f"_dataclasses_replace({target}, {updates_str})"
 

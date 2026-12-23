@@ -4169,15 +4169,20 @@ class JSCompiler(BaseCompiler):
                     else None
                 )
                 elem = self._compile_expr(expr.element_expr)
-            if expr.condition is not None:
-                return (
-                    f"(({iter_temp}) => {{ const {result_temp} = []; "
+            awaits = _awaits_directly([expr.element_expr, expr.condition])
+            if expr.condition is not None or awaits:
+                guard = f"if ({cond}) " if cond is not None else ""
+                loop = (
+                    f"{{ const {result_temp} = []; "
                     f"for (const {var} of {iter_temp}) {{ "
-                    f"if ({cond}) {{ const {item_temp} = {elem}; "
+                    f"{guard}{{ const {item_temp} = {elem}; "
                     f"{self._list_growth_guard(result_temp)} "
                     f"{result_temp}.push({item_temp}); }} }} "
-                    f"return _checkCollectionSize({result_temp}); }})({iterable})"
+                    f"return _checkCollectionSize({result_temp}); }}"
                 )
+                if awaits:
+                    return f"(await (async ({iter_temp}) => {loop})({iterable}))"
+                return f"(({iter_temp}) => {loop})({iterable})"
             return f"_checkCollectionSize(({iterable}).map(({var}) => {elem}))"
 
         if isinstance(expr, AwaitExpr):
@@ -4452,6 +4457,7 @@ class JSCompiler(BaseCompiler):
             list_type = getattr(call_args[0].value, "_resolved_type", None)
             if isinstance(list_type, ListType):
                 value = self._compile_expr(call_args[0].value)
+                items_var = self._fresh_temp()
                 groups_var = self._fresh_temp()
                 item_var = self._fresh_temp()
                 key_var = self._fresh_temp()
@@ -4465,9 +4471,9 @@ class JSCompiler(BaseCompiler):
                 )
                 formatted_key = f"_checkCollectionSize({formatted_key})"
                 return (
-                    "(() => { "
+                    f"(({items_var}) => {{ "
                     f"const {groups_var} = []; "
-                    f"for (const {item_var} of ({value})) {{ "
+                    f"for (const {item_var} of {items_var}) {{ "
                     f"const {key_var} = {formatted_key}; "
                     f"let {bucket_var} = null; "
                     f"for (const {group_var} of {groups_var}) {{ "
@@ -4482,7 +4488,7 @@ class JSCompiler(BaseCompiler):
                     "} "
                     "} "
                     f"return _checkCollectionSize({groups_var}); "
-                    "})()"
+                    f"}})({value})"
                 )
 
         if (
@@ -4550,6 +4556,7 @@ class JSCompiler(BaseCompiler):
             map_type = getattr(call_args[0].value, "_resolved_type", None)
             if isinstance(map_type, MapType):
                 value = self._compile_expr(call_args[0].value)
+                map_var = self._fresh_temp()
                 result_var = self._fresh_temp()
                 key_var = self._fresh_temp()
                 value_var = self._fresh_temp()
@@ -4561,12 +4568,12 @@ class JSCompiler(BaseCompiler):
                 )
                 formatted = f"_checkCollectionSize({formatted})"
                 return (
-                    "(() => { "
+                    f"(({map_var}) => {{ "
                     f"const {result_var} = new _GENO_MAP(); "
-                    f"for (const [{key_var}, {value_var}] of ({value})) "
+                    f"for (const [{key_var}, {value_var}] of {map_var}) "
                     f"_mapSet({result_var}, {key_var}, {formatted}); "
                     f"return {result_var}; "
-                    "})()"
+                    f"}})({value})"
                 )
 
         if builtin_name == LENGTH_FAST_PATH_BUILTIN and len(call_args) == 1:
@@ -4697,7 +4704,12 @@ class JSCompiler(BaseCompiler):
                 self._trace_callee(func), stage.location or expr.location
             )
             self._trace_indirect_call(stage.function, stage.location or expr.location)
-            current = f"(({current_temp}) => {func}({arg_str}))({current})"
+            current = self._bind_match_value(
+                current_temp,
+                current,
+                f"{func}({arg_str})",
+                _awaits_directly(stage.arguments),
+            )
 
             current_expr = None
 
@@ -4923,7 +4935,9 @@ class JSCompiler(BaseCompiler):
     # ``_compile_with_expr`` lives on ``BaseCompiler``; JS's emission
     # goes through ``_with_expr_emit`` below.  #622 slice.
 
-    def _with_expr_emit(self, target: str, updates: list[tuple[str, str]]) -> str:
+    def _with_expr_emit(
+        self, target: str, updates: list[tuple[str, str]], awaits: bool = False
+    ) -> str:
         for field_name, _ in updates:
             _validate_js_record_field_name(
                 field_name,
@@ -4936,10 +4950,10 @@ class JSCompiler(BaseCompiler):
                 f"{target}[_GENO_FORMATTER])"
             )
         temp = self._fresh_temp()
-        return (
-            f"(({temp}) => _withGenoFormatter("
-            f"{{...{temp}, {updates_str}}}, {temp}[_GENO_FORMATTER]))({target})"
+        updated = (
+            f"_withGenoFormatter({{...{temp}, {updates_str}}}, {temp}[_GENO_FORMATTER])"
         )
+        return self._bind_match_value(temp, target, updated, awaits)
 
     def _compile_match_expr(self, expr: MatchExpr) -> str:
         scrutinee = self._compile_expr(expr.scrutinee)

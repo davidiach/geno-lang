@@ -69,6 +69,7 @@ from .ast_nodes import (
 )
 from .builtin_registry import all_builtin_names, builtin_param_name_lists
 from .copy_elision import CopyElisionPlan
+from .entrypoint import _awaits_directly
 from .host_names import HOST_NAME_SUFFIX, geno_runtime_names
 from .parser_patterns import pattern_bound_names
 from .stdlib_scope import binds_unqualified
@@ -1919,13 +1920,17 @@ class BaseCompiler(ABC):
         """
         target = self._compile_expr(expr.target)
         updates = [(name, self._compile_expr(value)) for name, value in expr.updates]
-        return self._with_expr_emit(target, updates)
+        awaits = _awaits_directly(value for _name, value in expr.updates)
+        return self._with_expr_emit(target, updates, awaits)
 
     @abstractmethod
-    def _with_expr_emit(self, target: str, updates: list[tuple[str, str]]) -> str:
+    def _with_expr_emit(
+        self, target: str, updates: list[tuple[str, str]], awaits: bool = False
+    ) -> str:
         """Emit the final ``with`` expression given a pre-compiled
         *target* string and a list of ``(field_name, compiled_value)``
-        pairs.  See ``_compile_with_expr`` for the per-backend shape."""
+        pairs, some of which await if *awaits*.  See ``_compile_with_expr``
+        for the per-backend shape."""
 
     # =========================================================================
     # Syntax token hooks — override in subclasses
