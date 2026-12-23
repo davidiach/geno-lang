@@ -449,3 +449,41 @@ def test_unknown_methods_cause_no_errors_about_their_results() -> None:
         f"Type List[Row] has no method '{name}'"
         for name in ("is_sorted", "select", "numbers")
     ]
+
+
+@pytest.mark.parametrize(
+    ("statement", "message"),
+    [
+        (
+            'print([Left(1), Right("a"), Right(3)])',
+            "List element type mismatch: expected Either[Int, String], "
+            "got Either[_, Int]",
+        ),
+        ("n = None", "Type mismatch in assignment: expected Int, got Option[_]"),
+        ("let y: Int = []", "declared type Int, but the value has type List[_]"),
+        ("let (a, b): (Int, Int) = (None, 1)", "has type (Option[_], Int)"),
+        ('print({"a": None, "b": 1})', "expected Option[_], got Int"),
+        ("if None then print(1) end if", "must be Bool, got Option[_]"),
+        ("print(None.foo)", "Unknown field 'foo' on type Option[_]"),
+        ('print(None["a"])', "Cannot index into Option[_]"),
+        ("for i in None do print(i) end for", "requires List or Array, got Option[_]"),
+        ("return None", "Return type mismatch: expected Unit, got Option[_]"),
+    ],
+)
+def test_messages_hide_the_type_names_the_checker_makes_up(
+    statement: str, message: str
+) -> None:
+    source = (
+        "type Either[L, R] = Left(value: L) | Right(value: R)\n"
+        f"func main() -> Unit\n    var n = 1\n    {statement}\n    print(n)\nend func\n"
+    )
+    (error,) = geno.check(source).diagnostics
+    assert message in error.message
+
+
+def test_the_unknown_part_of_a_tuple_type_is_shown_as_unknown() -> None:
+    source = "func main() -> Unit\n    print((nope(1), 1).bar)\nend func\n"
+    assert [error.message for error in geno.check(source).diagnostics] == [
+        "Undefined function: nope",
+        "Unknown field 'bar' on type (_, Int)",
+    ]

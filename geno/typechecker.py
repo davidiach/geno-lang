@@ -264,9 +264,6 @@ _METHOD_PREFIXES: dict[type, str] = {
 
 
 _FRESH_TYPE_VAR_PREFIX = "__fresh_"
-_FRESH_TYPE_VAR_NAME = re.compile(r"__fresh_[A-Za-z]+_\d+")
-# What `_freshen_type_vars` puts before a renamed variable: `__arg0_T`.
-_FRESHENED_PREFIX = re.compile(r"\b(?:__(?!fresh_)[a-z]+(?:_arg)?\d*_)+(?=\w)")
 
 
 def _is_fresh_placeholder(type_: Type) -> bool:
@@ -336,18 +333,13 @@ def _fill_fresh_placeholder_fields(
     return dataclasses.replace(left, **combined)
 
 
-def _display_type(type_: Type) -> str:
-    """Render a type for a diagnostic, hiding names the checker made up."""
-    return _FRESH_TYPE_VAR_NAME.sub("_", _FRESHENED_PREFIX.sub("", str(type_)))
-
-
 def _annotation_example(keyword: str, name: str, inferred: Type) -> str:
     """``, as in var v: Vec[Int] = ...`` for a value whose elements are unknown.
 
     Each unknown part of ``inferred`` is shown as Int: the example shows where
     the annotation goes, not which element type the program needs.
     """
-    text = _display_type(inferred)
+    text = str(inferred)
     example = re.sub(r"\b(?:[A-Z]|_|__\w+)\b", "Int", text)
     if example == text or "Int" not in example:
         return ""
@@ -6117,7 +6109,7 @@ class TypeChecker(ExhaustivenessMixin):
             ):
                 self._error(
                     f"Cannot infer a concrete type for 'let {stmt.name}' from "
-                    f"{_display_type(actual_type)}; add an explicit type annotation"
+                    f"{actual_type}; add an explicit type annotation"
                     + _annotation_example("let", stmt.name, actual_type),
                     stmt.location,
                 )
@@ -6167,7 +6159,7 @@ class TypeChecker(ExhaustivenessMixin):
             ):
                 self._error(
                     f"Cannot infer a concrete type for 'let {defn.name}' from "
-                    f"{_display_type(actual_type)}; add an explicit type annotation"
+                    f"{actual_type}; add an explicit type annotation"
                     + _annotation_example("let", defn.name, actual_type),
                     defn.location,
                 )
@@ -6211,7 +6203,7 @@ class TypeChecker(ExhaustivenessMixin):
             ):
                 self._error(
                     f"Cannot infer a concrete type for 'var {stmt.name}' from "
-                    f"{_display_type(actual_type)}; add an explicit type annotation"
+                    f"{actual_type}; add an explicit type annotation"
                     + _annotation_example("var", stmt.name, actual_type),
                     stmt.location,
                 )
@@ -6231,7 +6223,7 @@ class TypeChecker(ExhaustivenessMixin):
                 ):
                     self._error(
                         "Cannot infer the element types of this tuple "
-                        f"destructuring from {_display_type(actual_type)}; add a "
+                        f"destructuring from {actual_type}; add a "
                         "type annotation, as in `let (a, b): (Int, String) = ...`",
                         stmt.location,
                     )
@@ -6291,7 +6283,7 @@ class TypeChecker(ExhaustivenessMixin):
                 ):
                     self._error(
                         "Cannot infer the type of this record destructuring "
-                        f"from {_display_type(actual_type)}; add an explicit "
+                        f"from {actual_type}; add an explicit "
                         "type annotation",
                         stmt.location,
                     )
@@ -6933,7 +6925,7 @@ class TypeChecker(ExhaustivenessMixin):
             if not hint and isinstance(self.current_return_type, UnitType):
                 hint = (
                     ". This function declares no result: write 'return' alone, "
-                    f"or declare one, as in -> {_display_type(value_type)}"
+                    f"or declare one, as in -> {value_type}"
                 )
             self._error(
                 f"Return type mismatch: expected {self.current_return_type}, got {value_type}"
@@ -7394,7 +7386,7 @@ class TypeChecker(ExhaustivenessMixin):
                 else:
                     hint = _bound_hint(bound, arg)
                 self._error(
-                    f"Type {_display_type(arg)} does not satisfy the bound "
+                    f"Type {arg} does not satisfy the bound "
                     f"'{bound}' on type parameter {param} of '{target.name}'{hint}",
                     location,
                     ErrorCode.TYPE_UNSATISFIED_BOUND,
@@ -8034,7 +8026,7 @@ class TypeChecker(ExhaustivenessMixin):
             member = ("mutable_map_contains", container_type.key_type)
         if member is None:
             self._error(
-                f"Cannot test membership in {_display_type(container_type)}: "
+                f"Cannot test membership in {container_type}: "
                 "'in' tests an element of a List or Set, a substring of a "
                 "String, or a key of a Map",
                 expr.location,
@@ -8043,8 +8035,7 @@ class TypeChecker(ExhaustivenessMixin):
         builtin, member_type = member
         if not self._types_compatible(member_type, element_type):
             self._error(
-                f"'in' on {_display_type(container_type)} needs "
-                f"{_display_type(member_type)}, got {_display_type(element_type)}",
+                f"'in' on {container_type} needs {member_type}, got {element_type}",
                 expr.location,
             )
         elif builtin != "contains" and self._has_type_vars(member_type):
@@ -8075,8 +8066,8 @@ class TypeChecker(ExhaustivenessMixin):
             result = right
         else:
             self._error(
-                f"Cannot concatenate {_display_type(left)} and "
-                f"{_display_type(right)}: both lists need the same element type",
+                f"Cannot concatenate {left} and "
+                f"{right}: both lists need the same element type",
                 expr.location,
             )
             return left
@@ -8134,13 +8125,13 @@ class TypeChecker(ExhaustivenessMixin):
             bound_type = self._check_expression(bound, env)
             if not isinstance(bound_type, (IntType, AnyType, NeverType)):
                 self._error(
-                    f"Slice {name} must be Int, got {_display_type(bound_type)}",
+                    f"Slice {name} must be Int, got {bound_type}",
                     bound.location,
                 )
         if isinstance(target_type, (ListType, StringType, BytesType, AnyType)):
             return target_type
         self._error(
-            f"Cannot slice {_display_type(target_type)}: a slice takes part of "
+            f"Cannot slice {target_type}: a slice takes part of "
             "a List, a String, or Bytes",
             expr.location,
         )
@@ -8305,7 +8296,7 @@ class TypeChecker(ExhaustivenessMixin):
                     )
                     missing = "None" if isinstance(wrapper, OptionType) else "an Err"
                     hint = (
-                        f". The {_display_type(wrapper)} may be {missing}: take its "
+                        f". The {wrapper} may be {missing}: take its "
                         "value first, with value.unwrap_or(default) or a match"
                     )
                 self._error(
@@ -8818,7 +8809,7 @@ class TypeChecker(ExhaustivenessMixin):
                         ):
                             resolved = self._apply_substitutions(expected_type, subs)
                             self._error(
-                                f"Argument '{param_names[i]}' type mismatch: expected {_display_type(resolved)}, got {_display_type(arg_type)}"
+                                f"Argument '{param_names[i]}' type mismatch: expected {resolved}, got {arg_type}"
                                 + self._lambda_effect_cause(
                                     resolved, arg_type, ca.value, env
                                 ),
@@ -8827,7 +8818,7 @@ class TypeChecker(ExhaustivenessMixin):
                     else:
                         if not self._types_compatible(expected_type, arg_type):
                             self._error(
-                                f"Argument '{param_names[i]}' type mismatch: expected {_display_type(expected_type)}, got {_display_type(arg_type)}"
+                                f"Argument '{param_names[i]}' type mismatch: expected {expected_type}, got {arg_type}"
                                 + self._lambda_effect_cause(
                                     expected_type, arg_type, ca.value, env
                                 ),
@@ -8885,7 +8876,7 @@ class TypeChecker(ExhaustivenessMixin):
                         else expected_type
                     )
                     self._error(
-                        f"{label} type mismatch: expected {_display_type(resolved)}, got {_display_type(arg_type)}"
+                        f"{label} type mismatch: expected {resolved}, got {arg_type}"
                         + self._lambda_effect_cause(resolved, arg_type, arg.value, env)
                         + self._mismatch_hint(resolved, arg_type),
                         arg.value.location,
@@ -9125,7 +9116,7 @@ class TypeChecker(ExhaustivenessMixin):
                 if special is not None:
                     hint, fixes = special, ()
                 self._error(
-                    f"Type {_display_type(receiver_type)} has no method "
+                    f"Type {receiver_type} has no method "
                     f"'{method_name}'{'.' if hint else ''}{hint}",
                     name_location,
                     ErrorCode.TYPE_UNKNOWN_FIELD,
@@ -9477,7 +9468,7 @@ class TypeChecker(ExhaustivenessMixin):
             if not 0 <= position < arity:
                 self._error(
                     f"Tuple index {position} is out of range for "
-                    f"{_display_type(target_type)}, which has {arity} elements",
+                    f"{target_type}, which has {arity} elements",
                     expr.location,
                 )
                 return _ANY_TYPE
@@ -10046,7 +10037,7 @@ class TypeChecker(ExhaustivenessMixin):
                     return as_call
                 resolved = self._apply_substitutions(expected_piped_type, subs)
                 self._error(
-                    f"Pipeline type mismatch: function expects {_display_type(resolved)}, got {_display_type(current_type)}"
+                    f"Pipeline type mismatch: function expects {resolved}, got {current_type}"
                     + self._lambda_effect_cause(
                         resolved, current_type, piped_value, env
                     ),
@@ -10086,7 +10077,7 @@ class TypeChecker(ExhaustivenessMixin):
             if not accepted:
                 resolved = self._apply_substitutions(expected_type, subs)
                 self._error(
-                    f"Pipeline argument type mismatch: expected {_display_type(resolved)}, got {_display_type(arg_type)}"
+                    f"Pipeline argument type mismatch: expected {resolved}, got {arg_type}"
                     + self._lambda_effect_cause(resolved, arg_type, arg_expr, env),
                     stage.location,
                 )
@@ -10505,8 +10496,8 @@ class TypeChecker(ExhaustivenessMixin):
                         )
                         self._error(
                             f"Constructor argument {i + 1} type mismatch: "
-                            f"expected {_display_type(expected_type)}, "
-                            f"got {_display_type(arg_type)}"
+                            f"expected {expected_type}, "
+                            f"got {arg_type}"
                             + self._lambda_effect_cause(
                                 expected_type, arg_type, field_arg, env
                             ),
@@ -10515,7 +10506,7 @@ class TypeChecker(ExhaustivenessMixin):
                 elif not self._types_strictly_compatible(field_type, arg_type):
                     self._error(
                         f"Constructor argument {i + 1} type mismatch: "
-                        f"expected {field_type}, got {_display_type(arg_type)}"
+                        f"expected {field_type}, got {arg_type}"
                         + self._lambda_effect_cause(
                             field_type, arg_type, field_arg, env
                         ),
@@ -10613,7 +10604,7 @@ class TypeChecker(ExhaustivenessMixin):
         if expr.from_if and not isinstance(scrutinee_type, (BoolType, AnyType)):
             if not isinstance(scrutinee_type, NeverType):
                 self._error(
-                    f"If condition must be Bool, got {_display_type(scrutinee_type)}",
+                    f"If condition must be Bool, got {scrutinee_type}",
                     expr.scrutinee.location,
                 )
             scrutinee_type = _BOOL_TYPE
@@ -10654,8 +10645,7 @@ class TypeChecker(ExhaustivenessMixin):
                         "If branch" if expr.from_if or expr.from_if_let else "Match arm"
                     )
                     self._error(
-                        f"{what} type mismatch: expected "
-                        f"{_display_type(result_type)}, got {_display_type(arm_type)}",
+                        f"{what} type mismatch: expected {result_type}, got {arm_type}",
                         arm.location,
                     )
                 else:
@@ -11788,5 +11778,5 @@ def infer_return_types(program: Program) -> dict[int, str]:
             if isinstance(annotation, InferredType) and isinstance(
                 annotation._inferred, Type
             ):
-                inferred[id(annotation)] = _display_type(annotation._inferred)
+                inferred[id(annotation)] = str(annotation._inferred)
     return inferred
