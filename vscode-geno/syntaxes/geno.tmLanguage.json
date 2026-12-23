@@ -4,6 +4,7 @@
   "scopeName": "source.geno",
   "patterns": [
     { "include": "#comments" },
+    { "include": "#multiline-strings" },
     { "include": "#fstrings" },
     { "include": "#strings" },
     { "include": "#numbers" },
@@ -26,10 +27,16 @@
         {
           "name": "comment.block.geno",
           "begin": "/\\*",
-          "end": "\\*/",
-          "patterns": [
-            { "include": "#comments" }
-          ]
+          "end": "\\*/"
+        }
+      ]
+    },
+    "multiline-strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.triple.geno",
+          "begin": "f?\"\"\"",
+          "end": "\"\"\""
         }
       ]
     },
@@ -38,7 +45,7 @@
         {
           "name": "string.quoted.double.geno",
           "begin": "(?<!f)\"",
-          "end": "\"",
+          "end": "\"|$",
           "patterns": [
             {
               "name": "constant.character.escape.geno",
@@ -53,7 +60,7 @@
         {
           "name": "string.interpolated.geno",
           "begin": "f\"",
-          "end": "\"",
+          "end": "\"|$",
           "patterns": [
             {
               "name": "constant.character.escape.geno",
