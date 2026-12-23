@@ -270,3 +270,24 @@ func main() -> Unit
 end func
 """
     assert backend(source) == "2\n"
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_append_snapshots_the_appended_record(backend):
+    source = """
+type R = R(x: Float, n: Int)
+func main() -> Unit
+    var v = R(1.0, 1)
+    let xs = [v]
+    for item in append([], v) do
+        v.x = 2.0
+        print(item)
+    end for
+    match append(xs, v) with
+        | both ->
+            v.x = 3.0
+            print(both)
+    end match
+end func
+"""
+    assert backend(source) == "R(x: 1.0, n: 1)\n[R(x: 1.0, n: 1), R(x: 2.0, n: 1)]\n"

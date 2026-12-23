@@ -4630,7 +4630,7 @@ class JSCompiler(BaseCompiler):
             item_expr = call_args[1].value
             if is_list_type(list_expr):
                 list_value = self._compile_expr(list_expr)
-                item_value = self._compile_expr(item_expr)
+                item_value = self._compile_call_argument(item_expr)
                 if is_simple_fast_path_expr(list_expr) and is_simple_fast_path_expr(
                     item_expr
                 ):
