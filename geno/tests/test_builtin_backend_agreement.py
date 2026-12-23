@@ -14,6 +14,7 @@ import pytest
 
 from geno.api import RunConfig, run
 from geno.compiler import compile_to_python
+from geno.diagnostics import ErrorCode
 from geno.js_compiler import compile_to_js
 from geno.tests._script_runner import run_node_code, run_python_code
 from geno.tests.test_backend_parity import HAS_NODE
@@ -208,3 +209,48 @@ end func
     for lane, stdout in _file_system_runs(source, tmp_path):
         expected = 'true\nfalse\nfalse\ntrue\nOk(value: "")\n'
         assert stdout == expected, lane
+
+
+@pytest.mark.parametrize(
+    "expression, operation",
+    [
+        ("deep(6000) == deep(6000)", "'=='"),
+        ("deep(6000) != deep(6000)", "'!='"),
+        ("length(set_from_list([deep(6000)]))", "set_from_list"),
+        ('f"{deep(20000)}"', "an f-string"),
+    ],
+)
+def test_a_value_nested_too_deeply_is_a_located_limit(
+    expression: str, operation: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    source = f"""
+type T = Leaf | Node(l: T, v: Int)
+
+@untested("builds a deep value")
+func build(n: Int, acc: T) -> T
+    if n == 0 then
+        return acc
+    end if
+    return build(n - 1, Node(acc, n))
+end func
+
+@untested("builds a deep value")
+func deep(n: Int) -> T
+    return build(n, Leaf)
+end func
+
+func main() -> Unit with io
+    print({expression})
+end func
+"""
+    result = run(
+        source,
+        config=RunConfig(timeout=30.0, capabilities={"print"}, max_recursion_depth=500),
+    )
+    [diagnostic] = result.diagnostics
+    assert diagnostic.code == ErrorCode.SANDBOX_RECURSION_LIMIT
+    assert diagnostic.message.startswith(
+        f"Maximum recursion depth exceeded in {operation}."
+    )
+    assert diagnostic.location is not None and diagnostic.location.line == 18
+    assert "Internal error" not in caplog.text

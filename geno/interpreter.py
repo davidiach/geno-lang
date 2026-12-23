@@ -2480,7 +2480,7 @@ class Interpreter:
         for part in expr.parts:
             if not isinstance(part, str):
                 value = self.eval_expr(part, env)
-                part = self._builtin_stringify_value(value)
+                part = self._interpolated_text(value, expr.location)
             size += len(part)
             if size > limit:
                 raise RuntimeLimitError(
@@ -2491,6 +2491,12 @@ class Interpreter:
             if part:
                 parts.append(part)
         return "".join(parts)
+
+    def _interpolated_text(self, value: Any, location: SourceLocation | None) -> str:
+        try:
+            return self._builtin_stringify_value(value)
+        except RecursionError:
+            raise self._value_depth_error("an f-string", location) from None
 
     def _eval_list_literal(self, expr: ListLiteral, env: Environment) -> list:
         self._check_collection_size("List", len(expr.elements), expr.location)
@@ -2570,7 +2576,7 @@ class Interpreter:
             spec_text = cast(StringLiteral, expr.right).value
             kind = expr._resolved_builtin_name or runtime_kind(spec_text, value)
             if kind == "text" and not isinstance(value, str):
-                value = self._builtin_stringify_value(value)
+                value = self._interpolated_text(value, expr.location)
             try:
                 return format_value(value, spec_text, kind)
             except ValueError as error:
@@ -2615,6 +2621,8 @@ class Interpreter:
 
         try:
             result = op_func(self, expr, left, right)
+        except RecursionError:
+            raise self._value_depth_error(f"'{operator}'", expr.location) from None
         except ZeroDivisionError:
             raise RuntimeError(
                 f"Division by zero: cannot compute {self._format_value(left)} {operator} {self._format_value(right)}",
@@ -3290,6 +3298,8 @@ class Interpreter:
                 # (proposal 0013).
                 self._locate_builtin_failure(e, location)
                 raise
+            except RecursionError:
+                raise self._value_depth_error(func.name, location) from None
             except _EXPECTED_BUILTIN_ERRORS as e:
                 # Ordinary user-facing error from a builtin (bad argument,
                 # arithmetic, lookup): surface as a Geno runtime error with no
@@ -3425,6 +3435,22 @@ class Interpreter:
         error = RecursionLimitError(
             f"Maximum recursion depth exceeded ({self.max_recursion_depth}). "
             f"Check for infinite recursion or increase the limit."
+        )
+        error.location = location
+        return error
+
+    @staticmethod
+    def _value_depth_error(
+        operation: str, location: SourceLocation | None
+    ) -> RecursionLimitError:
+        """The limit error for an *operation* that ran out of host stack.
+
+        Comparing, hashing and formatting recurse into a value, which can be
+        nested deeper than any call was.
+        """
+        error = RecursionLimitError(
+            f"Maximum recursion depth exceeded in {operation}. "
+            "A value may be nested too deeply."
         )
         error.location = location
         return error
