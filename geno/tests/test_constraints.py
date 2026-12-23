@@ -17,12 +17,19 @@ from geno.constraints import (
     KEYWORDS,
     TOKEN_TYPE_TO_KEYWORD,
     AllowedNext,
+    ConstraintViolation,
+    allowed_next,
     allowed_next_for_prefix,
     get_unclosed_blocks,
     start_state,
+    step_with_end_check,
     validate_prefix,
 )
+from geno.lexer import Lexer
+from geno.module_resolver import _STD_DIR as STD_DIR
+from geno.parser import Parser
 from geno.tokens import KEYWORDS as LEXER_KEYWORDS
+from geno.tokens import Token, TokenType
 
 
 class TestConstraintState:
@@ -120,6 +127,119 @@ func foo() -> Int
         """Match block tracked."""
         allowed = allowed_next_for_prefix("func main() -> Int\n    match x with\n")
         assert "match" in allowed.expected_end_stack
+
+
+TYPE_START = AllowedNext(
+    allow_type_identifier=True, allow_punct=["("], expected_end_stack=["func"]
+)
+
+HEADERS = """
+type Pairs[T] = Pairs(items: List[(Int, T)], run: (T) -> Unit with io, clock: Int)
+
+trait Named
+    func name(self, prefix: String = "a") -> String
+end trait
+
+impl Named for Pairs
+    func name(self, prefix: String = "a") -> String
+        return prefix
+    end func
+end impl
+
+extern func now(zone: String) -> Float with ffi
+    python "time:now"
+end func
+
+func nothing() -> ()
+    return ()
+end func
+
+func table[K: Hash + Eq, V](rows: List[(K, V)], width: Int = f(1, [2, 3]), sep: Map[String, Int] = {"a": 1, "b": 2}) -> Map[K, V]
+    return map_new()
+end func
+
+func call(f: () -> Int with io, clock = now_ms, g: ((Int) -> Unit with io, String) = pair, h: (() -> (Int, Int)) -> Bool with io = both, x: Int = 1) -> (Int) -> Unit with io, clock
+    let y: () -> () = f
+    return fn(a, b: Int) -> xs[1:2] ** ~a & b ^ 1 << 2 >> 3
+end func
+
+export async func later(self: Self) -> ((), Int)
+    match self?.x with
+        | Named(name: _, ..) -> return ?todo: Int
+    end match
+end func
+"""
+
+
+def _is_allowed(allowed: AllowedNext, token: Token) -> bool:
+    kinds = {
+        TokenType.IDENTIFIER: allowed.allow_identifier,
+        TokenType.TYPE_IDENTIFIER: allowed.allow_type_identifier,
+        TokenType.INTEGER: allowed.allow_int,
+        TokenType.FLOAT: allowed.allow_float,
+        TokenType.STRING: allowed.allow_string,
+        TokenType.FSTRING: allowed.allow_string,
+        TokenType.TRUE: allowed.allow_bool,
+        TokenType.FALSE: allowed.allow_bool,
+    }
+    if token.type in kinds:
+        return kinds[token.type]
+    if token.type in TOKEN_TYPE_TO_KEYWORD:
+        return TOKEN_TYPE_TO_KEYWORD[token.type] in allowed.keywords
+    return token.value in allowed.allow_punct
+
+
+class TestMaskIsComplete:
+    """The mask names every token a valid program goes on with."""
+
+    def _check(self, source: str) -> None:
+        Parser(Lexer(source).tokenize()).parse_program()
+        state = start_state()
+        previous = None
+        for token in Lexer(source).tokenize()[:-1]:
+            assert _is_allowed(allowed_next(state), token), (
+                f"line {token.location.line}: {token.value!r}"
+            )
+            result = step_with_end_check(state, previous, token)
+            assert not isinstance(result, ConstraintViolation), result
+            state, previous = result, token
+        assert state.open_blocks == []
+
+    def test_function_headers(self) -> None:
+        self._check(HEADERS)
+
+    @pytest.mark.parametrize(
+        "path", sorted(STD_DIR.glob("*.geno")), ids=lambda p: p.stem
+    )
+    def test_standard_library(self, path) -> None:
+        self._check(path.read_text(encoding="utf-8"))
+
+    @pytest.mark.parametrize(
+        "prefix",
+        [
+            "func main() -> ",
+            "func f(x: ",
+            "func f(x: Int, ys: List[",
+            "func f(g: (Int, ",
+            "func f(g: (Int) -> ",
+        ],
+    )
+    def test_only_a_type_follows(self, prefix) -> None:
+        assert allowed_next_for_prefix(prefix) == TYPE_START
+
+    def test_a_type_name_can_start_an_expression(self) -> None:
+        prefix = "func f() -> Option[Int]\n    return "
+        assert allowed_next_for_prefix(prefix).allow_type_identifier
+
+    def test_a_function_name_is_followed_by_its_parameters(self) -> None:
+        assert allowed_next_for_prefix("func add").allow_punct == ["(", "["]
+        assert allowed_next_for_prefix("func add[T]").allow_punct == ["("]
+
+    def test_a_second_arrow_is_a_violation(self) -> None:
+        assert validate_prefix("func main() -> ->") == (
+            False,
+            "unexpected '->' after '->'",
+        )
 
 
 class TestValidatePrefix:

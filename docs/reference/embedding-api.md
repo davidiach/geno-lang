@@ -83,7 +83,13 @@ runtimes to guide code generation.
 result = geno.constrain_prefix("func main() -> ")
 print(result.valid)  # True
 print(result.unclosed_blocks)  # ("func",)
+print(result.allowed_next)
+# AllowedNext(TYPE_IDENT, punct=['('], need_to_close=['func'])
 ```
+
+`allowed_next` names the kinds of token that can follow the last complete token
+of the prefix. It is approximate in one direction only: it may allow a token
+that cannot follow, and it never leaves out one that can.
 
 ## Configuration: RunConfig
 

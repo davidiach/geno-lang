@@ -83,6 +83,17 @@ OPERATORS = {
     ")",
     "[",
     "]",
+    "{",
+    "}",
+    ".",
+    "?",
+    "@",
+    "**",
+    "&",
+    "^",
+    "~",
+    "<<",
+    ">>",
     "_",
 }
 
@@ -111,8 +122,14 @@ class ConstraintState:
     expecting_return_type: bool = False
     expecting_block_body: bool = False
     in_parameter_list: bool = False
+    in_default_value: bool = False
+    in_effect_list: bool = False
     paren_depth: int = 0
     bracket_depth: int = 0
+    brace_depth: int = 0
+
+    # The type of the last token stepped over.
+    previous: TokenType | None = None
 
     # For match expressions
     in_match: bool = False
@@ -229,6 +246,7 @@ def step(
         state.paren_depth = max(0, state.paren_depth - 1)
         if state.in_parameter_list and state.paren_depth == 0:
             state.in_parameter_list = False
+            state.in_default_value = False
             state.expecting_return_type = True
 
     # Handle return type: after -> and type, we're in function body
@@ -236,8 +254,11 @@ def step(
         state.expecting_type_annotation = True
         return state
 
-    # If we see a type identifier while expecting type annotation, we're done with return type
-    if token.type == TokenType.TYPE_IDENTIFIER and state.expecting_type_annotation:
+    # After a type identifier, or the `)` of `()`, the return type may be complete
+    if (
+        token.type in (TokenType.TYPE_IDENTIFIER, TokenType.RPAREN)
+        and state.expecting_type_annotation
+    ):
         state.expecting_type_annotation = False
         state.expecting_return_type = False
         state.expecting_block_body = True
@@ -248,6 +269,16 @@ def step(
         state.bracket_depth += 1
     elif token.type == TokenType.RBRACKET:
         state.bracket_depth = max(0, state.bracket_depth - 1)
+    elif token.type == TokenType.LBRACE:
+        state.brace_depth += 1
+    elif token.type == TokenType.RBRACE:
+        state.brace_depth = max(0, state.brace_depth - 1)
+
+    if state.in_parameter_list and _between_parameters(state):
+        if token.type == TokenType.ASSIGN:
+            state.in_default_value = True
+        elif token.type == TokenType.COMMA:
+            state.in_default_value = False
 
     # Handle import: after 'import', expect module name then done
     if state.expecting_module_name:
@@ -317,12 +348,26 @@ def step(
     return state
 
 
+def _between_parameters(state: ConstraintState) -> bool:
+    """Whether no bracket is open inside the parameter list."""
+    return (state.paren_depth, state.bracket_depth, state.brace_depth) == (1, 0, 0)
+
+
 def step_with_end_check(
     state: ConstraintState, prev_token: Token | None, token: Token
 ) -> Union[ConstraintState, ConstraintViolation]:
     """
     Step with special handling for 'end X' sequences.
     """
+    state.previous = token.type
+    if token.type == TokenType.WITH:
+        state.in_effect_list = True
+    elif token.type not in (TokenType.IDENTIFIER, TokenType.COMMA):
+        state.in_effect_list = False
+
+    if token.type == TokenType.ARROW and prev_token and prev_token.type == token.type:
+        return ConstraintViolation("unexpected '->' after '->'", "->")
+
     # If previous token was 'end', this should be the block type
     if prev_token and prev_token.type == TokenType.END:
         keyword_value = get_keyword_value(token)
@@ -378,6 +423,55 @@ def step_with_end_check(
     return result
 
 
+def _allowed_type(expected_end_stack: List[str]) -> AllowedNext:
+    """The tokens a type starts with: `Int`, `(Int) -> Int`."""
+    return AllowedNext(
+        allow_type_identifier=True,
+        allow_punct=["("],
+        expected_end_stack=expected_end_stack,
+    )
+
+
+def _allowed_parameter(
+    state: ConstraintState, expected_end_stack: List[str]
+) -> AllowedNext:
+    """The tokens that follow ``state.previous`` in a parameter outside its default."""
+    allowed = AllowedNext(expected_end_stack=expected_end_stack)
+    if state.previous in (TokenType.LPAREN, TokenType.COMMA):
+        if _between_parameters(state):
+            allowed.allow_identifier = True
+        else:
+            allowed = _allowed_type(expected_end_stack)
+            # `(() -> Unit with io, clock)`: the comma may go on with the effects.
+            allowed.allow_identifier = state.in_effect_list
+        if state.previous == TokenType.LPAREN:
+            allowed.allow_punct.append(")")
+    elif state.previous in (TokenType.COLON, TokenType.LBRACKET, TokenType.ARROW):
+        allowed = _allowed_type(expected_end_stack)
+    elif state.previous == TokenType.WITH:
+        allowed.allow_identifier = True
+    else:
+        # After a name, an effect or a type.
+        after_name = state.previous == TokenType.IDENTIFIER
+        allowed.allow_punct = [","]
+        if state.bracket_depth:
+            allowed.allow_punct.append("]")
+        if state.paren_depth > 1 or not state.bracket_depth:
+            allowed.allow_punct.append(")")
+        if _between_parameters(state):
+            if after_name:
+                allowed.allow_punct.append(":")
+            if not after_name or state.in_effect_list:
+                allowed.allow_punct.append("=")
+        if not after_name:
+            allowed.keywords = ["with"]
+        if state.previous == TokenType.TYPE_IDENTIFIER:
+            allowed.allow_punct.append("[")
+        elif state.previous == TokenType.RPAREN:
+            allowed.allow_punct.append("->")
+    return allowed
+
+
 def allowed_next(state: ConstraintState) -> AllowedNext:
     """
     Compute what tokens are allowed next given the current state.
@@ -395,7 +489,14 @@ def allowed_next(state: ConstraintState) -> AllowedNext:
     if state.expecting_func_name and state.bracket_depth > 0:
         return AllowedNext(
             allow_type_identifier=True,
-            allow_punct=[",", "]"],
+            allow_punct=[",", ":", "+", "]"],
+            expected_end_stack=expected_end_stack,
+        )
+
+    # After the function's name or its type parameters
+    if state.expecting_func_name and state.previous != TokenType.FUNC:
+        return AllowedNext(
+            allow_punct=["(", "["] if state.previous == TokenType.IDENTIFIER else ["("],
             expected_end_stack=expected_end_stack,
         )
 
@@ -407,15 +508,17 @@ def allowed_next(state: ConstraintState) -> AllowedNext:
         )
 
     # If in parameter list
-    if state.in_parameter_list:
-        return AllowedNext(
-            keywords=["fn"],  # For function type parameters
-            allow_identifier=True,
-            allow_punct=[":", ",", ")"],
-            expected_end_stack=expected_end_stack,
-        )
+    if state.in_parameter_list and not state.in_default_value:
+        return _allowed_parameter(state, expected_end_stack)
 
-    # If expecting return type (after parameter list)
+    # If expecting a type (after the arrow of a function header)
+    if state.expecting_type_annotation:
+        allowed = _allowed_type(expected_end_stack)
+        if state.previous == TokenType.LPAREN:
+            allowed.allow_punct.append(")")
+        return allowed
+
+    # If expecting the arrow (after parameter list)
     if state.expecting_return_type:
         return AllowedNext(
             allow_punct=["->"],
@@ -441,6 +544,7 @@ def allowed_next(state: ConstraintState) -> AllowedNext:
     return AllowedNext(
         keywords=sorted(keywords),
         allow_identifier=True,
+        allow_type_identifier=True,
         allow_int=True,
         allow_float=True,
         allow_string=True,
@@ -464,7 +568,7 @@ def allowed_next_for_prefix(prefix: str) -> AllowedNext:
     Example:
         >>> allowed = allowed_next_for_prefix("func add(x: Int, y: Int) ->")
         >>> print(allowed)
-        AllowedNext(IDENT, keywords=['Int', 'Bool', 'String', ...])
+        AllowedNext(TYPE_IDENT, punct=['('], need_to_close=['func'])
 
     Args:
         prefix: Partial Geno source code
