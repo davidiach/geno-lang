@@ -3,7 +3,7 @@
 import pytest
 
 from geno.ast_nodes import FunctionDef
-from geno.parser import parse
+from geno.parser import ParseError, parse
 from geno.typechecker import TypeChecker
 from geno.types import FuncType
 
@@ -105,6 +105,49 @@ end func run_with_log
         func_def = program.definitions[1]
         assert isinstance(func_def, FunctionDef)
         assert func_def.effects == ["io"]
+
+    def test_effect_list_ends_before_the_next_parameter_or_field(self):
+        program = _parse("""
+type Handler = Handler(run: (Int) -> Unit with io, clock, clock: Int, name: String,)
+
+@untested("effect parsing")
+func apply(f: (Int) -> Int with io, xs: List[Int]) -> Int with io
+    return f(1)
+end func apply
+""")
+        handler, apply = program.definitions
+        (run, clock, name) = handler.variants[0].fields
+        assert run[1].effects == ["io", "clock"]
+        assert (clock[0], name[0]) == ("clock", "name")
+        assert apply.params[0].param_type.effects == ["io"]
+        assert apply.params[1].name == "xs"
+
+    def test_effect_list_ends_before_the_next_type(self):
+        program = _parse("""
+type Pair = ((Int) -> Int with io, Int)
+type Step = Result[() -> Int with io, clock, String]
+""")
+        pair, step = program.definitions
+        assert [type(t).__name__ for t in pair.target_type.type_params] == [
+            "FunctionType",
+            "SimpleType",
+        ]
+        assert step.target_type.type_params[0].effects == ["io", "clock"]
+        assert step.target_type.type_params[1].name == "String"
+
+    def test_effect_list_ends_before_an_untyped_lambda_parameter(self):
+        program = _parse("""
+func main() -> Unit
+    let g = fn(f: (Int) -> Int with io, clock, x) -> f(x)
+end func
+""")
+        lambda_expr = program.definitions[0].body[0].value
+        assert lambda_expr.params[0].param_type.effects == ["io", "clock"]
+        assert [param.name for param in lambda_expr.params] == ["f", "x"]
+
+    def test_removed_throw_effect_in_a_function_type(self):
+        with pytest.raises(ParseError, match="'throw' effect was removed"):
+            _parse("type Callback = (Int) -> Int with io, throw\n")
 
 
 # ---------------------------------------------------------------------------

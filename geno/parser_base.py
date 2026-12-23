@@ -14,6 +14,7 @@ from collections.abc import Callable, Collection, Sequence
 from typing import TYPE_CHECKING, TypeVar
 
 from .ast_nodes import BinaryOp, StringLiteral
+from .builtin_registry import VALID_EFFECTS
 from .diagnostics import ErrorCode, Fix, TextEdit, insert_fix, replace_fix
 from .lexer import _NUMBER_RE, Lexer, LexerError, string_literal_end
 from .runtime_report import CLAUSE_TEXT_LIMIT, truncate_display
@@ -465,6 +466,8 @@ class ParserBase:
         # Inside a trait or impl, the type a method's untyped `self` has:
         # `Self` in a trait, the implementing type in an impl.
         self._self_type: str | None = None
+        # While the type of a lambda parameter is parsed.
+        self._in_lambda_params = False
         # Where an impl writes that type; a trait's `Self` is written nowhere.
         self._self_type_location: SourceLocation | None = None
         # "Needs a return type" errors, with the annotation that stands in for
@@ -1972,8 +1975,13 @@ class ParserBase:
     ) -> MatchExpr:
         raise NotImplementedError
 
-    def _parse_effect_list(self) -> list[str]:
-        """Parse a comma-separated list of effect names."""
+    def _parse_effect_list(self, *, in_type: bool = False) -> list[str]:
+        """Parse a comma-separated list of effect names.
+
+        The effects of a function type (*in_type*) may stand before another
+        parameter, field, tuple element or type argument, so there the list
+        ends at a comma that no effect name follows.
+        """
         effects: list[str] = []
         while True:
             tok = self._current()
@@ -1984,8 +1992,23 @@ class ParserBase:
                 raise self._error(f"Expected effect name after {after}")
             self._advance()
             effects.append(tok.value)
+            if in_type and not self._comma_continues_effects():
+                return effects
             if not self._match(TokenType.COMMA):
                 return effects
+
+    def _comma_continues_effects(self) -> bool:
+        """Whether the current comma, if any, starts another effect name."""
+        name = self._peek(1)
+        if name.type is TokenType.THROW:
+            return True  # reported as the removed effect
+        if name.type is not TokenType.IDENTIFIER:
+            return False
+        # `with io, name: T` starts a parameter or field. A lambda's parameter
+        # may stand without a type: `fn(f: () -> Int with io, x)`.
+        if self._peek(2).type is TokenType.COLON:
+            return False
+        return not self._in_lambda_params or name.value in VALID_EFFECTS
 
     def _parse_function_def(self, is_async: bool = False) -> FunctionDef:
         raise NotImplementedError

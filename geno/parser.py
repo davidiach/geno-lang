@@ -1073,7 +1073,11 @@ class Parser(
                     (insert_fix("Insert ':'", [(end, ":")]),),
                 )
             self._expect(TokenType.COLON)
-            param_type = self._parse_type()
+            self._in_lambda_params = allow_inferred_type
+            try:
+                param_type = self._parse_type()
+            finally:
+                self._in_lambda_params = False
         default_value = None
         if self._match(TokenType.ASSIGN):
             default_value = self._parse_expression()
