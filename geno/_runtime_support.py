@@ -8500,7 +8500,7 @@ def _open_http_url(request, *, timeout: int, fn_name: str):
             # whole value of the first header, and also expects chunks after a
             # status that never has a body.
             codings = ",".join(
-                v for name, v in fields if name.lower() == "transfer-encoding"
+                v for name, v in fields if v and name.lower() == "transfer-encoding"
             )
             last_coding = codings.rpartition(",")[2].strip(" \t").lower()
             bodyless = self.status in (101, 204, 304)

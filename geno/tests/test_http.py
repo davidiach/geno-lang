@@ -1040,6 +1040,8 @@ _RAW_RESPONSES = {
     b"Transfer-Encoding: gzip\r\n\r\nabc",
     b"/chunked-length": b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n"
     b"Transfer-Encoding: gzip, chunked" + _ONE_CHUNK,
+    b"/chunked-empty-line": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+    b"Transfer-Encoding:" + _ONE_CHUNK,
     b"/chunked-204": b"HTTP/1.1 204 None\r\nTransfer-Encoding: chunked \r\n\r\n",
     b"/chunked-304": b"HTTP/1.1 304 Same\r\nTransfer-Encoding: chunked\r\n\r\n",
     b"/chunked-101": b"HTTP/1.1 101 Up\r\nTransfer-Encoding: gzip, chunked"
@@ -1362,11 +1364,12 @@ def test_response_header_values_have_no_surrounding_blanks(tmp_path, lane):
 
 
 @pytest.mark.parametrize("lane", ["unsafe", "python"])
-def test_chunks_go_before_a_length(tmp_path, lane):
-    """Node refuses a response with both."""
+@pytest.mark.parametrize("path", ["/chunked-length", "/chunked-empty-line"])
+def test_chunks_that_node_refuses_are_decoded(tmp_path, lane, path):
+    """A Content-Length or an empty Transfer-Encoding does not frame the body."""
     with _raw_http_server() as port:
         source = f"""func main() -> Unit
-    print(http_fetch("http://127.0.0.1:{port}/chunked-length"))
+    print(http_fetch("http://127.0.0.1:{port}{path}"))
 end func
 """
         (tmp_path / "c.geno").write_text(source, encoding="utf-8")
