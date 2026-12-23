@@ -40,7 +40,8 @@ from geno.ast_nodes import (
     WildcardPattern,
 )
 from geno.diagnostics import ErrorCode, apply_fix
-from geno.parser import ParseError, ParseErrors, parse
+from geno.lexer import Lexer
+from geno.parser import ParseError, ParseErrors, Parser, parse
 
 
 def parse_source(source: str) -> Program:
@@ -979,6 +980,20 @@ class TestParserErrors:
         program = parse_source(source)
         assert len(program.definitions) == 1
 
+    @pytest.mark.parametrize(
+        "definition",
+        [
+            "func inc(x: Int) -> Int\n    return x\nend func area\n",
+            'extern func inc(x: Int) -> Int with ffi\n    python "m:f"\nend func area\n',
+        ],
+    )
+    def test_wrong_closing_name_is_located_at_the_name(self, definition):
+        source = definition + "\nfunc main() -> Unit\n    print(1)\nend func\n"
+        with pytest.raises(ParseError, match="Function closing name 'area'") as caught:
+            parse_source(source)
+        location = caught.value.location
+        assert (location.line, location.column) == (3, 10)
+
 
 class TestParserErrorRecovery:
     """Tests for parser error recovery."""
@@ -1407,3 +1422,74 @@ class TestFStringInterpolationLocations:
             error = error.errors[0]
         assert (error.location.line, error.location.column) == (3, 34)
         assert "f-string" in error.message
+
+
+class _CountedTokens(list):
+    """A token list that counts how often a token is looked up."""
+
+    lookups = 0
+
+    def __getitem__(self, index):  # type: ignore[no-untyped-def]
+        self.lookups += 1
+        return super().__getitem__(index)
+
+
+def _token_lookups(source: str) -> int:
+    tokens = _CountedTokens(Lexer(source).tokenize())
+    try:
+        Parser(tokens, source).parse_program()
+    except ParseErrors:
+        pass
+    return tokens.lookups
+
+
+@pytest.mark.parametrize(
+    "source_with",
+    [
+        # Each missing `end` asks for the declarations around it.
+        lambda count: (
+            "func f(x: Int) -> Unit\n    while x == 1 do\n        g()\nend func\n"
+            * count
+        ),
+        # Each `?` asks whether a ternary's `:` follows on the line.
+        lambda count: (
+            "func f() -> Unit\n    let k = fn() do " + "g(x)? " * count + "end fn\n"
+            "end func\n"
+        ),
+    ],
+    ids=["missing-ends", "propagations-on-one-line"],
+)
+def test_parsing_time_grows_with_the_source(source_with) -> None:
+    assert _token_lookups(source_with(200)) < 3 * _token_lookups(source_with(100))
+
+
+def test_nested_map_literals_after_else_are_not_parsed_twice_per_level() -> None:
+    def nested(depth: int) -> str:
+        value = "1"
+        for _level in range(depth):
+            value = (
+                "{1: fn() do\n if c then\n f()\n else\n"
+                f" {value}\n end if\n return 1\n end fn}}"
+            )
+        return f"func main() -> Unit\n    let m = {value}\nend func\n"
+
+    assert _token_lookups(nested(12)) < 6 * _token_lookups(nested(6))
+
+
+def test_a_missing_then_after_a_string_reads_only_that_line(monkeypatch) -> None:
+    read: list[int] = []
+
+    def counted_lexer(text: str, *args: str) -> Lexer:
+        read.append(len(text))
+        return Lexer(text, *args)
+
+    monkeypatch.setattr("geno.parser_base.Lexer", counted_lexer)
+    source = (
+        'func f(x: String) -> Unit\n    if x == "a"\n        g()\n    end if\nend func\n'
+        * 50
+    )
+    with pytest.raises(ParseErrors) as caught:
+        parse(source)
+    assert all(error.fixes for error in caught.value.errors)
+    assert len(read) == 50
+    assert sum(read) < len(source)

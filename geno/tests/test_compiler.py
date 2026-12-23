@@ -3939,7 +3939,7 @@ def test_python_compiler_allows_declared_builtin_without_typecheck():
 
 
 @pytest.mark.parametrize(
-    "field_name", ["class", "__slots__", "__annotations__", "__module__"]
+    "field_name", ["class", "__slots__", "__annotations__", "__module__", "__x"]
 )
 def test_python_compiler_rejects_unsafe_record_field(field_name):
     source = (

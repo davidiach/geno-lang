@@ -1038,6 +1038,20 @@ end func
         id="negative_exponent",
     ),
     pytest.param(
+        # --- A small power of a large exponent is within the integer limit ---
+        """\
+func main() -> Unit
+    print(1 ** 100000)
+    print((0 - 1) ** 100001)
+    print((0 - 1) ** 100000)
+    print(0 ** 100000)
+    print(0.5 ** 100000)
+    return ()
+end func
+""",
+        id="large_exponent_small_result",
+    ),
+    pytest.param(
         # --- Integer comparisons and conditionals ---
         """\
 func main() -> Unit
@@ -2532,16 +2546,44 @@ class TestBackendParity:
 
         result = run(source, config=RunConfig(timeout=10.0, capabilities={"random"}))
         assert not result.ok
-        assert any("empty range" in d.message for d in result.diagnostics)
+        message = "random_int: lower bound must be <= upper bound"
+        assert [d.message for d in result.diagnostics] == [message]
+        for compiled_output in (_compiled_python_output, _compiled_js_output):
+            with pytest.raises(RuntimeError, match=f"Runtime Error: {message}"):
+                compiled_output(source, capabilities={"random"})
 
-        with pytest.raises(RuntimeError, match="empty range"):
-            _compiled_python_output(source, capabilities={"random"})
+    @pytest.mark.skipif(not HAS_NODE, reason="Node.js not available")
+    def test_clock_parse_and_json_escape_edge_cases_agree(self):
+        """Digits other than 0-9 and a trailing newline are no match; compact JSON escapes U+007F like every non-printable character."""
+        source = """
+        @untested("prints")
+        func show(text: String, fmt: String) -> Unit
+            match clock_parse(text, fmt) with
+                | Some(at) -> print(at)
+                | None -> print("None")
+            end match
+        end func
 
-        with pytest.raises(
-            RuntimeError,
-            match="random_int: lower bound must be <= upper bound",
-        ):
-            _compiled_js_output(source, capabilities={"random"})
+        func main() -> Unit
+            show("2024", "%Y")
+            show(from_char_code(1634) + "024", "%Y")
+            show("2024\\n", "%Y")
+            show("2024\\n", "%Y\\n")
+            print(json_stringify(JsonString(from_char_code(127) + "~")))
+        end func
+        """
+        capabilities = {"print", "clock"}
+        result = run(source, config=RunConfig(timeout=10.0, capabilities=capabilities))
+        assert result.ok, [d.message for d in result.diagnostics]
+        year, none = "1704067200.0\n", "None\n"
+        _assert_expected_backend_outputs(
+            label="clock_parse and json_stringify edge cases",
+            context=source,
+            expected=year + none * 2 + year + '"\\u007f~"\n',
+            interp_out=cast(str, result.output),
+            py_out=_compiled_python_output(source, capabilities=capabilities),
+            js_out=_compiled_js_output(source, capabilities=capabilities),
+        )
 
     @pytest.mark.skipif(not HAS_NODE, reason="Node.js not available")
     @pytest.mark.parametrize("chunk_size", [0, -1])
@@ -2593,7 +2635,7 @@ class TestBackendParity:
         )
 
     @pytest.mark.skipif(not HAS_NODE, reason="Node.js not available")
-    def test_stdlib_math_random_int_rejects_inverted_range_in_js(self):
+    def test_stdlib_math_random_int_rejects_inverted_range_when_compiled(self):
         main_source = (
             "import Math\n"
             '@untested("entry point")\n'
@@ -2602,14 +2644,13 @@ class TestBackendParity:
             "end func\n"
         )
 
-        with pytest.raises(RuntimeError, match="empty range"):
-            _compiled_python_project_output(main_source, {}, capabilities={"random"})
-
-        with pytest.raises(
-            RuntimeError,
-            match="math_random_int: lower bound must be <= upper bound",
+        message = "math_random_int: lower bound must be <= upper bound"
+        for project_output in (
+            _compiled_python_project_output,
+            _compiled_js_project_output,
         ):
-            _compiled_js_project_output(main_source, {}, capabilities={"random"})
+            with pytest.raises(RuntimeError, match=message):
+                project_output(main_source, {}, capabilities={"random"})
 
     @pytest.mark.skipif(not HAS_NODE, reason="Node.js not available")
     def test_path_join_uses_posix_join_rules_across_backends(self):
@@ -5175,3 +5216,37 @@ func main() -> Unit with io
 end func
 """
     assert backend(source) == "true\n" * 10
+
+
+def test_unit_block_lambda_and_never_operand_parity() -> None:
+    """A Unit block lambda may return early; a skipped panic operand is inert."""
+    source = """
+@untested("test")
+func positive(n: Int) -> Bool
+    return n > 0 or panic("not positive")
+end func
+
+func main() -> Unit
+    let show = fn(n: Int) do
+        if n < 0 then
+            return
+        end if
+        print(n)
+    end fn
+    show(-1)
+    print(show(2))
+    let fail: (Int) -> Int = fn(n) do
+        panic("never called")
+    end fn
+    print(positive(1))
+end func
+"""
+    expected = "2\n()\ntrue\n"
+    _assert_expected_backend_outputs(
+        label="early return and Never operand",
+        context=source,
+        expected=expected,
+        interp_out=_interpreter_output(source),
+        py_out=_compiled_python_output(source),
+        js_out=_compiled_js_output(source) if HAS_NODE else expected,
+    )

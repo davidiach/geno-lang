@@ -597,8 +597,10 @@ property interpreter loads the module before any trial; if loading fails (rare,
 since module constants are literals), every function of the module is skipped
 with the reason.
 
-Trial `i` of `T` has size `s = round(64 * i / max(1, T - 1))`. Discarded
-attempts regenerate at the same size.
+Trial `i` of `T` has size `s = round(64 * i / max(1, T - 1))`, plus 1 for every
+10 inputs the run has discarded so far, at most 64. (Discarded attempts first
+regenerated at the same size. A `requires` that excludes the smallest inputs,
+such as `length(l) > 1`, then used up every attempt on trial 0.)
 
 | Type | Generation | Rendering |
 | --- | --- | --- |
@@ -737,10 +739,8 @@ is `null`. Contract messages do not carry clause text yet; F3 may supersede
 this helper.
 
 A call stopped by a wall-clock deadline is never a failure (5.4). A step-limit
-failure is reported as "Step limit exceeded (200000 steps)", without the
-interpreter's " at <file>:<line>:<column>" suffix, whose filename is the
-module's resolved path (corrected during integration: the JSON message
-otherwise depended on where the checkout is).
+failure is reported as "Step limit exceeded (200000 steps)", the interpreter's
+message, which has no location.
 
 #### 5.4 Budgets
 

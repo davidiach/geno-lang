@@ -1,9 +1,13 @@
-"""An index, field or `?` after a pipeline stage applies to its result (#138)."""
+"""Pipeline stages: what one calls, and what follows it.
+
+An index, field or `?` after a stage applies to its result (#138).
+"""
 
 from __future__ import annotations
 
 import pytest
 
+from geno import check
 from geno.ast_nodes import FieldAccess, FunctionCall, IndexAccess, Pipeline
 from geno.parser import parse
 from geno.tests.test_backend_parity import (
@@ -122,3 +126,142 @@ def test_selfhost_parser_applies_the_index(tmp_path) -> None:
     result = _run_selfhost_cli("run", str(program))
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.strip().splitlines()[-2:] == ["6", "6"]
+
+
+CALLS = [
+    pytest.param(
+        """trait D
+    func describe(self) -> String
+end trait
+type C = C(x: Int)
+impl D for C
+    func describe(self: C) -> String
+        example C(1) -> "c"
+        return "c"
+    end func
+end impl
+func main() -> Unit
+    print(C(1) |> describe(_))
+end func
+""",
+        "c\n",
+        id="trait_method",
+    ),
+    pytest.param(
+        """@untested("t")
+func add(x: Int, n: Int = 1) -> Int
+    return x + n
+end func
+@untested("t")
+func more(x: Int, n: Int = 10, m: Int = 0) -> Int
+    return x + n + m
+end func
+func main() -> Unit
+    print(5 |> add(_))
+    print(5 |> add(2))
+    print(5 |> more())
+end func
+""",
+        "6\n7\n15\n",
+        id="omitted_defaults",
+    ),
+    pytest.param(
+        """trait D
+    func describe(self) -> String
+    func join(self, other: Self) -> String
+end trait
+trait N
+    func scaled(self, by: Int) -> Int
+end trait
+type C = C(x: Int)
+impl D for C
+    func describe(self: C) -> String
+        example C(1) -> "c1"
+        return f"c{self.x}"
+    end func
+    func join(self: C, other: C) -> String
+        example (C(1), C(2)) -> "c1 c2"
+        return self.describe() + " " + other.describe()
+    end func
+end impl
+impl N for C
+    func scaled(self: C, by: Int) -> Int
+        example (C(1), 2) -> 2
+        return self.x * by
+    end func
+end impl
+@untested("t")
+func any_of[T: D](t: T) -> String
+    return t |> describe()
+end func
+func main() -> Unit
+    print(C(2) |> join(C(1), _))
+    print(C(4) |> describe() |> replace("c", "x"))
+    print(3 |> scaled(C(3), _))
+    print(any_of(C(1)))
+end func
+""",
+        "c1 c2\nx4\n9\nc1\n",
+        id="trait_method_receivers",
+    ),
+]
+
+
+@pytest.mark.parametrize(("source", "expected"), CALLS)
+def test_stage_is_a_call_with_the_piped_value(source: str, expected: str) -> None:
+    """`x |> f(_, a)` calls trait methods and takes defaults as `f(x, a)` does."""
+    outputs = {
+        "interpreter": _interpreter_output(source),
+        "python": _compiled_python_output(source),
+    }
+    if HAS_NODE:
+        outputs["javascript"] = _compiled_js_output(source)
+    assert outputs == dict.fromkeys(outputs, expected)
+
+
+STAGE_ERRORS = [
+    pytest.param(
+        """
+@untested("t")
+func add(x: Int, n: Int = 1) -> Int
+    return x + n
+end func
+
+func main() -> Unit
+    print(5 |> add(_, 1, 2))
+end func
+""",
+        "Pipeline stage expects 1 to 2 arguments, got 3",
+        id="too_many_arguments",
+    ),
+    pytest.param(
+        """
+trait D
+    func show_it(self) -> Unit
+end trait
+
+type C = C(x: Int)
+
+impl D for C
+    func show_it(self: C) -> Unit with io
+        example C(1) -> ()
+        print(self.x)
+        return ()
+    end func
+end impl
+
+@untested("t")
+func quiet(c: C) -> Unit with mutation
+    c |> show_it()
+end func
+""",
+        "Function 'quiet' performs undeclared effects: io",
+        id="effect_of_the_impl",
+    ),
+]
+
+
+@pytest.mark.parametrize(("source", "message"), STAGE_ERRORS)
+def test_stage_is_checked_as_a_call(source: str, message: str) -> None:
+    result = check(source)
+    assert any(message in diagnostic.message for diagnostic in result.diagnostics)

@@ -5,17 +5,19 @@ holding ``2`` are the same runtime value. The JS backend therefore formats a
 number by its static type, which the Python backend and the interpreter never
 need to. Inside the body of ``func show[T](x: T)`` the static type of ``x`` is
 the opaque ``T``, so a single compiled body would print ``show(2.0)`` as
-``2`` where every other backend prints ``2.0``.
+``2`` where every other backend prints ``2.0``. A tuple and a ``List`` are the
+same JavaScript array in the same way.
 
 This module plans one extra copy of a generic function for each distinct way
-its type arguments involve ``Float``, and the backend compiles each copy with
-the type parameters replaced by those arguments. Instantiations that involve
-no ``Float`` share the ordinary, erased definition, so a program that never
-passes a ``Float`` through a type parameter compiles exactly as before.
+its type arguments involve ``Float`` or a tuple, and the backend compiles each
+copy with the type parameters replaced by those arguments. Instantiations that
+involve neither share the ordinary, erased definition, so a program that never
+passes one through a type parameter compiles exactly as before.
 """
 
 from __future__ import annotations
 
+from collections import Counter, deque
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -33,8 +35,10 @@ from .types import (
     FloatType,
     FuncType,
     GenericInstance,
+    TupleType,
     Type,
     TypeParam,
+    UserType,
     map_type,
     type_children,
 )
@@ -43,12 +47,21 @@ from .types import (
 # (``f[T]`` calling ``f[List[T]]``) would otherwise plan copies forever.
 # Instantiations past this many per function use the erased definition.
 MAX_SPECIALIZATIONS_PER_FUNCTION = 32
+# So does an instantiation at a type of more than this many parts: calling
+# ``f[(T, T)]`` doubles the type at every step.
+MAX_TYPE_PARTS = 256
+
+# So would a type that recurs at ever larger arguments (``N[A]`` holding an
+# ``N[List[A]]``) ask for display code forever. Values nested past this many
+# growing instances are formatted without their static types. The limit is
+# lower because arguments can double each time (``N[(A, A)]``).
+MAX_GROWING_TYPE_INSTANCES = 8
 
 _ERASED = "_"
 
 
-def float_key(type_: Type) -> str:
-    """Describe where *type_* holds a ``Float``, or ``"_"`` if nowhere.
+def representation_key(type_: Type) -> str:
+    """Describe where *type_* holds a ``Float`` or a tuple, or ``"_"`` if nowhere.
 
     Function and async types are opaque inside a generic body: it can pass
     such a value along but never call or await it, so what they return does
@@ -61,11 +74,37 @@ def float_key(type_: Type) -> str:
     parts = type_children(type_)
     if parts is None:
         return _ERASED
-    children = [float_key(child) for child in parts[0]]
-    if all(child == _ERASED for child in children):
+    children = [representation_key(child) for child in parts[0]]
+    if not isinstance(type_, TupleType) and all(child == _ERASED for child in children):
         return _ERASED
-    label = type(type_).__name__ + str(getattr(type_, "name", ""))
+    # Two modules can each define a type of one name.
+    name = getattr(type_, "definition_scope", "") or getattr(type_, "name", "")
+    label = type(type_).__name__ + str(name)
     return f"{label}[{','.join(children)}]"
+
+
+def _type_size(type_: Type) -> int:
+    parts = type_children(type_)
+    return 1 if parts is None else 1 + sum(map(_type_size, parts[0]))
+
+
+def outgrows_instances(type_: UserType, active: Iterable[UserType]) -> bool:
+    """Whether *type_* is the next step of an endless growth through *active*,
+    the instances whose fields are being described."""
+    size = _type_size(type_)
+    smaller = sum(t.name == type_.name and _type_size(t) < size for t in active)
+    return smaller >= MAX_GROWING_TYPE_INSTANCES
+
+
+def _is_small(type_: Type) -> bool:
+    stack = [type_]
+    for _ in range(MAX_TYPE_PARTS):
+        parts = type_children(stack.pop())
+        if parts is not None:
+            stack.extend(parts[0])
+        if not stack:
+            return True
+    return False
 
 
 def substitute_type_params(type_: Type, subst: Mapping[str, Type]) -> Type:
@@ -75,6 +114,17 @@ def substitute_type_params(type_: Type, subst: Mapping[str, Type]) -> Type:
     if isinstance(type_, TypeParam):
         return subst.get(type_.name, type_)
     return map_type(type_, lambda child: substitute_type_params(child, subst))
+
+
+def _erase_shared_parts(type_: Type) -> Type:
+    """Make each part of *type_* opaque that its ``representation_key`` omits.
+
+    Instantiations that differ only in such parts share one copy, which must
+    not be compiled for the parts of the one that asked for it first.
+    """
+    if representation_key(type_) == _ERASED:
+        return TypeParam("$")
+    return map_type(type_, _erase_shared_parts)
 
 
 @dataclass
@@ -98,19 +148,12 @@ class SpecializationPlan:
     _generic_defs: dict[tuple[str | None, str], FunctionDef] = field(
         default_factory=dict
     )
+    # Copies planned so far of all functions of a name. A module can reach
+    # copies from several modules, so their names differ project-wide.
+    _copies: Counter[str] = field(default_factory=Counter)
 
     def specializations(self, module: str | None, name: str) -> list[Specialization]:
         return list(self.by_function.get((module, name), {}).values())
-
-    def export_names(self, module: str | None, names: Iterable[str]) -> list[str]:
-        """Exported names for the copies of the functions in *names*."""
-        exported = set(names)
-        return [
-            spec.export_name
-            for (spec_module, name), specs in self.by_function.items()
-            if spec_module == module and name in exported
-            for spec in specs.values()
-        ]
 
     def lookup(
         self,
@@ -139,9 +182,10 @@ class SpecializationPlan:
     def _key(
         instance: GenericInstance, subst: Mapping[str, Type]
     ) -> tuple[str, ...] | None:
-        key = tuple(
-            float_key(substitute_type_params(arg, subst)) for arg in instance.type_args
-        )
+        args = [substitute_type_params(arg, subst) for arg in instance.type_args]
+        if not all(_is_small(arg) for arg in args):
+            return None
+        key = tuple(representation_key(arg) for arg in args)
         return None if all(part == _ERASED for part in key) else key
 
     def _request(
@@ -162,11 +206,13 @@ class SpecializationPlan:
         if len(specs) >= MAX_SPECIALIZATIONS_PER_FUNCTION:
             return None
         defn = self._generic_defs[target]
+        self._copies[defn.name] += 1
         spec = Specialization(
-            export_name=f"{defn.name}$g{len(specs) + 1}",
+            export_name=f"{defn.name}$g{self._copies[defn.name]}",
             subst={
-                param: substitute_type_params(arg, subst)
-                for param, arg in zip(defn.type_params, instance.type_args)
+                param: _erase_shared_parts(substitute_type_params(arg, subst))
+                for param, arg, part in zip(defn.type_params, instance.type_args, key)
+                if part != _ERASED
             },
         )
         specs[key] = spec
@@ -212,7 +258,7 @@ def plan_specializations(
     *,
     examples: bool = False,
 ) -> SpecializationPlan:
-    """Plan every Float-dependent copy the compiled program can reach.
+    """Plan every copy the compiled program can reach.
 
     That is every copy named by non-generic code or by a generic function's
     erased body, and then by the copies those need. With *examples* (a
@@ -228,7 +274,9 @@ def plan_specializations(
     if not plan._generic_defs:
         return plan
 
-    work: list[tuple[str | None, FunctionDef, Specialization]] = []
+    # First come, first served: a call that recurs at ever larger types must not
+    # use up the copies of the function that other calls need.
+    work: deque[tuple[str | None, FunctionDef, Specialization]] = deque()
     refs_cache: dict[int, tuple[GenericInstance, ...]] = {}
 
     def visit(node: Any, subst: Mapping[str, Type], module: str | None) -> None:
@@ -246,12 +294,12 @@ def plan_specializations(
         for defn in program.definitions:
             if isinstance(defn, FunctionDef):
                 # A generic function's erased body is compiled too, and it may
-                # call another generic function at concrete Float types.
+                # call another generic function at concrete types.
                 visit(defn, {}, module)
             elif isinstance(defn, ImplDef):
                 visit(defn.methods, {}, module)
 
     while work:
-        module, defn, spec = work.pop()
+        module, defn, spec = work.popleft()
         visit(defn, spec.subst, module)
     return plan

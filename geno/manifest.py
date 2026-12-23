@@ -59,6 +59,16 @@ def pascal_to_kebab(name: str) -> str:
     return "".join(result)
 
 
+def package_import_name(name: str, entry_module: str) -> str:
+    """The module name a project imports the package ``name`` by.
+
+    A name that does not convert to PascalCase (``my_lib``, ``utf8``) leaves
+    the package's entry module under the name of its file.
+    """
+    pascal = kebab_to_pascal(name)
+    return pascal if pascal != name else entry_module
+
+
 def can_map_to_pascal(name: str) -> bool:
     """Check whether a package name can be cleanly mapped to PascalCase."""
     pascal = kebab_to_pascal(name)
@@ -81,7 +91,17 @@ _DEPENDENCY_NAME_RE = re.compile(
 )
 _MODULE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _MAX_PROJECT_CONFIG_BYTES = 1024 * 1024
+# Strictest first.
 VALID_EXAMPLE_POLICIES: tuple[str, ...] = ("all", "exported", "off")
+
+
+def module_example_policy(policy: str | None, own_policy: str | None) -> str:
+    """The example policy for one module of a project checked under ``policy``.
+
+    A dependency's own manifest (``own_policy``) may relax the requirement,
+    since the project cannot add examples to it, but never tightens it.
+    """
+    return max(policy or "all", own_policy or "all", key=VALID_EXAMPLE_POLICIES.index)
 
 
 def _read_bounded_regular_text(
@@ -306,9 +326,20 @@ def parse_manifest(path: Path, *, allow_symlink: bool = False) -> Manifest:
     )
 
 
+# Everything a TOML basic string cannot hold as written.
+_TOML_ESCAPES = {
+    **{code: f"\\u{code:04X}" for code in (*range(0x20), 0x7F)},
+    ord("\t"): "\\t",
+    ord("\n"): "\\n",
+    ord("\r"): "\\r",
+    ord('"'): '\\"',
+    ord("\\"): "\\\\",
+}
+
+
 def _toml_escape(value: str) -> str:
     """Escape a string for use in a TOML quoted value."""
-    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    return value.translate(_TOML_ESCAPES)
 
 
 _BARE_TOML_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -381,6 +412,17 @@ def _append_toml_table(
             lines.append("")
 
 
+def _unknown_keys(table: object, known: set[str]) -> list[str]:
+    """The lines for the keys of a parsed *table* that Geno does not read."""
+    if not isinstance(table, dict):
+        return []
+    return [
+        f"{_serialize_toml_key(key)} = {_serialize_toml_value(value)}"
+        for key, value in table.items()
+        if key not in known
+    ]
+
+
 def atomic_write_text(path: Path, text: str) -> None:
     """Write ``text`` to ``path`` atomically.
 
@@ -421,7 +463,7 @@ def atomic_write_text(path: Path, text: str) -> None:
 def save_manifest(manifest: Manifest, path: Path) -> None:
     """Write a Manifest back to geno.toml (TOML format).
 
-    Unknown top-level keys from the original file are preserved.
+    Keys that Geno does not read are preserved; comments are not.
     """
     if manifest.entrypoint is not None:
         validate_manifest_entrypoint(manifest.entrypoint)
@@ -452,13 +494,16 @@ def save_manifest(manifest: Manifest, path: Path) -> None:
         if key not in _KNOWN_TOP_LEVEL_KEYS and not isinstance(value, dict):
             lines.append(f"{_serialize_toml_key(key)} = {_serialize_toml_value(value)}")
 
-    if manifest.exports:
+    other_exports = _unknown_keys(manifest._raw.get("exports"), {"modules"})
+    if manifest.exports or other_exports:
         lines.append("")
         lines.append("[exports]")
-        lines.append("modules = [")
-        for m in manifest.exports:
-            lines.append(f'    "{_toml_escape(m)}",')
-        lines.append("]")
+        if manifest.exports:
+            lines.append("modules = [")
+            for m in manifest.exports:
+                lines.append(f'    "{_toml_escape(m)}",')
+            lines.append("]")
+        lines.extend(other_exports)
 
     raw_checks = manifest._raw.get("checks")
     if manifest.checks_examples != "all" or isinstance(raw_checks, dict):
@@ -469,13 +514,17 @@ def save_manifest(manifest: Manifest, path: Path) -> None:
 
     if manifest.dependencies:
         lines.append("")
+        raw_dependencies = manifest._raw.get("dependencies", {})
         for dep_name, dep in manifest.dependencies.items():
             lines.append(f"[dependencies.{_serialize_toml_key(dep_name)}]")
             lines.append(f'git = "{_toml_escape(dep.git)}"')
             if dep.tag:
                 lines.append(f'tag = "{_toml_escape(dep.tag)}"')
-            elif dep.branch != "main":
+            if dep.branch != "main":
                 lines.append(f'branch = "{_toml_escape(dep.branch)}"')
+            lines.extend(
+                _unknown_keys(raw_dependencies.get(dep_name), {"git", "branch", "tag"})
+            )
             lines.append("")
 
     for key, value in manifest._raw.items():

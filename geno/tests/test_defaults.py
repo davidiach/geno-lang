@@ -199,6 +199,19 @@ end func
         result = check(source)
         assert not result.ok
 
+    def test_required_before_optional_in_an_f_string(self):
+        """An error recorded inside an interpolation is not dropped."""
+        call = "(fn(x: Int = 1, y: Int) -> x + y)(1, 2)"
+        messages = []
+        for value in (call, f'f"{{{call}}}"', f'f"{{f"{{{call}}}"}}"'):
+            result = check(f"func main() -> Unit\n    print({value})\nend func\n")
+            assert not result.ok
+            (diagnostic,) = result.diagnostics
+            messages.append(diagnostic.message)
+        assert set(messages) == {
+            "Required parameter 'y' cannot follow a parameter with a default value"
+        }
+
     def test_compiled_python_contains_defaults(self):
         """Compiled Python should initialize defaults inside the function body."""
         source = """

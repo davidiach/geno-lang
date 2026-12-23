@@ -29,7 +29,34 @@ limit (33,219 bits by default). Keep values inside the portable range when the
 same program must run on every backend.
 
 Ordered comparisons with a `nan` Float operand (`<`, `<=`, `>`, and `>=`)
-are always `false`, including comparisons between two NaN values.
+are always `false`, including comparisons between two NaN values. `nan` equals
+nothing, itself included, and neither does a collection, tuple or constructor
+value that contains one: `xs == xs` is `false` for `[nan]`, and `contains`,
+`list_index_of` and `in` on a list do not find it.
+
+`sort`, `sort_by`, `list_max`, `list_min` and the display order of a `Set` place
+`nan` after every other number.
+
+`math_min(a, b)` and `math_max(a, b)` return `a` unless `b` is strictly smaller
+or larger, so with a `nan` operand they return `a`. `min(a, b)` and `max(a, b)`
+return `b` in that case. `clamp` and `math_clamp` turn a `nan` value into the
+upper bound. `math_sin` and `math_cos` of an infinity are runtime errors.
+
+As a `Set` element or `Map` key, `0.0` and `-0.0` are equal, and `inf`, `-inf`
+and `nan` are three distinct values. Two exceptions depend on the backend, so
+do not rely on them: whether a lookup finds a `nan` element or key, and the
+sign of a `-0.0` Map key, which JavaScript stores as `0.0`.
+
+## Strings and UTF-8
+
+A `String` is a sequence of Unicode code points. `from_char_code` and a JSON
+escape such as `\ud800` can put an unpaired surrogate in one, which UTF-8
+cannot encode. `print` of such a String and `bytes_from_utf8` are runtime
+errors that name the code point, and `fs_write_text` returns `Err`. Inside a
+quoted String, as in `print([s])` or JSON text, it is written as an escape.
+A high surrogate followed by a low one becomes a single character in
+JavaScript only, so build characters above U+FFFF with one `from_char_code`
+call.
 
 ## Values and copies
 
@@ -41,6 +68,12 @@ destructuring bindings and function arguments, including records nested inside
 immutable collections.
 A `with` expression also creates an independent value, and its result may be
 bound with `var` and mutated.
+
+On every backend, two positions still share a record that a `var` holds
+instead of copying it. A pattern, loop or comprehension variable bound to the
+whole record shows later field writes through the `var`. So does an element of
+a literal, or an argument of a constructor, if evaluating a later one writes
+the field. Bind the record with `let` first to keep its current value.
 
 `Array`, `Vec`, `Set`, and `MutableMap` are explicit mutable reference types.
 Assignments of these collections share their underlying storage. Construct a
@@ -56,7 +89,8 @@ by `let x = 2` makes subsequent assignment to `x` invalid. If an existing closur
 writes that binding, the immutable redeclaration is rejected because it would
 invalidate the closure's checked assignment.
 
-A declaration in a nested block creates a separate binding. Module constants
+A declaration in a nested block creates a separate binding; a closure created
+earlier in that block keeps the outer variable it refers to. Module constants
 may be shadowed by function parameters and local bindings; initializers and
 parameter defaults resolve names in their enclosing scope before introducing
 the new binding.
@@ -170,6 +204,12 @@ collection retain the canonical quoted representation.
 Non-finite `Float` values use `inf`, `-inf`, and `nan` in text output and
 `to_string`, including when nested in collections. These display strings do not
 change the separate JSON serialization rules for non-finite numbers.
+
+A function value is written `<function>`.
+
+`json_to_string` writes a `Map` key that is not a `String`, `Bool`, `Int` or
+`Float` as the text `to_string` returns for it: `{(1, "a"): 2}` becomes
+`{"(1, \"a\")":2}`.
 
 ## Entrypoint results and imports
 

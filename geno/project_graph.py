@@ -30,6 +30,10 @@ class ProjectGraphError(Exception):
     """Error raised during project discovery or resolution."""
 
 
+class ProjectResolutionError(Exception):
+    """Raised when a path cannot be resolved to an executable Geno project."""
+
+
 def _resolve_contained_path(path: Path, root: Path) -> Path | None:
     """Return the resolved path when it stays within *root*, else None."""
     resolved = path.resolve()
@@ -49,6 +53,13 @@ def _validated_module_name(name: str, *, source: str) -> str:
     return name
 
 
+def _source_files_in(directory: Path) -> List[Path]:
+    """The ``.geno`` files of *directory*; a folder may end in ``.geno`` too.
+
+    A dangling link is kept, so that it is reported and not passed over."""
+    return sorted(path for path in directory.glob("*.geno") if not path.is_dir())
+
+
 def _file_entry_to_path(root: Path, file_name: str) -> Path:
     """Resolve a manifest file entry to its candidate ``.geno`` path."""
     if not file_name.endswith(".geno"):
@@ -65,6 +76,7 @@ class ResolvedFile:
     is_dependency: bool = False
     package_name: str | None = None  # Set for dependency files
     graph_name: str | None = None  # Internal unique graph key when needed
+    example_policy: str | None = None  # A dependency's own [checks] examples
 
     @property
     def graph_key(self) -> str:
@@ -142,7 +154,7 @@ class ProjectGraph:
                 )
             if start_path.is_dir():
                 # Look for .geno files in the directory
-                geno_files = sorted(start_path.glob("*.geno"))
+                geno_files = _source_files_in(start_path)
                 if geno_files:
                     files = []
                     for geno_file in geno_files:
@@ -173,7 +185,7 @@ class ProjectGraph:
             )
 
         # Parse manifest
-        from .manifest import kebab_to_pascal, parse_manifest
+        from .manifest import kebab_to_pascal, package_import_name, parse_manifest
 
         manifest_path = manifest_path or root / "geno.toml"
         manifest = parse_manifest(manifest_path)
@@ -190,7 +202,7 @@ class ProjectGraph:
                     raise ProjectGraphError(
                         f"File '{file_name}' escapes the project root"
                     )
-                if not file_path.exists():
+                if not file_path.is_file():
                     raise ProjectGraphError(
                         f"File '{file_name}' declared in geno.toml not found "
                         f"at {file_path}"
@@ -203,7 +215,7 @@ class ProjectGraph:
                 )
         else:
             # No explicit files: discover all .geno files in root
-            for geno_file in sorted(root.glob("*.geno")):
+            for geno_file in _source_files_in(root):
                 resolved = _resolve_contained_path(geno_file, root)
                 if resolved is None:
                     raise ProjectGraphError(
@@ -248,11 +260,9 @@ class ProjectGraph:
             registered_stems: set[str] = set()
             registered_paths: set[Path] = set()
             if dep_entry is not None:
-                entry_mod_name = (
-                    pascal_name if pascal_name != dep_name else dep_entry.stem
-                )
                 entry_mod_name = _validated_module_name(
-                    entry_mod_name, source=str(dep_entry)
+                    package_import_name(dep_name, dep_entry.stem),
+                    source=str(dep_entry),
                 )
                 resolved_files.append(
                     ResolvedFile(
@@ -274,7 +284,7 @@ class ProjectGraph:
                             f"Dependency '{dep_name}' file '{file_name}' escapes "
                             "the package root"
                         )
-                    if not file_path.exists():
+                    if not file_path.is_file():
                         raise ProjectGraphError(
                             f"File '{file_name}' declared in dependency "
                             f"'{dep_name}' geno.toml not found at {file_path}"
@@ -299,7 +309,7 @@ class ProjectGraph:
                     registered_paths.add(resolved_file)
 
             # Pull in sibling .geno files so intra-dependency imports resolve
-            for sibling in sorted(resolved_dep_dir.glob("*.geno")):
+            for sibling in _source_files_in(resolved_dep_dir):
                 if sibling.stem not in registered_stems:
                     resolved_sibling = _resolve_contained_path(
                         sibling, resolved_dep_dir
@@ -327,6 +337,11 @@ class ProjectGraph:
                     )
                     registered_stems.add(sibling.stem)
                     registered_paths.add(resolved_sibling)
+
+            if dep_manifest is not None:
+                for resolved_dep in resolved_files:
+                    if resolved_dep.package_name == dep_name:
+                        resolved_dep.example_policy = dep_manifest.checks_examples
 
         # Check for module name collisions
         seen_modules: Dict[str, ResolvedFile] = {}
@@ -381,13 +396,11 @@ def _parse_dependency_manifest(dep_dir: Path) -> Manifest | None:
         from .manifest import parse_manifest
 
         return parse_manifest(dep_manifest, allow_symlink=True)
-    except (OSError, ValueError, RuntimeError):
+    except (OSError, ValueError, RuntimeError) as exc:
         # A corrupt dependency manifest otherwise surfaces as a misleading
         # 'module not found'; WARNING is visible via Python's default handler
         # even without explicit logging config (M-15).
-        _logger.warning(
-            "Failed to parse dependency manifest %s", dep_manifest, exc_info=True
-        )
+        _logger.warning("Failed to parse dependency manifest %s: %s", dep_manifest, exc)
         return None
 
 
@@ -404,7 +417,7 @@ def _resolve_dependency_entry(
         ("default entrypoint", dep_dir / f"{pascal_name}.geno"),
         ("package-name entrypoint", dep_dir / f"{dep_name}.geno"),
     ):
-        if candidate.exists():
+        if candidate.is_file():
             resolved = _resolve_contained_path(candidate, dep_root)
             if resolved is not None:
                 return resolved
@@ -425,7 +438,7 @@ def _resolve_dependency_entry(
                 dep_manifest.entrypoint,
             )
             return None
-        if candidate.exists():
+        if candidate.is_file():
             return resolved
 
     return None

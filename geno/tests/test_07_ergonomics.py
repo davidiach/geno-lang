@@ -15,10 +15,12 @@ import pytest
 
 import geno
 from geno.ast_nodes import ImportStatement
+from geno.cli.check import check_file
 from geno.dependency_graph import DependencyGraph
 from geno.formatter import format_source
 from geno.lexer import Lexer, LexerError
 from geno.manifest import parse_manifest, save_manifest
+from geno.mcp_server import GenoMcpServer, McpServerConfig
 from geno.parser import ParseError, ParseErrors, parse
 from geno.project_graph import ProjectGraph
 from geno.symbol_table import SymbolTableBuilder
@@ -594,9 +596,12 @@ class TestSelectiveImportsAndReexports:
             main, filename="Main.geno", modules={"Core": core, "Api": api}
         )
         inc_refs = [ref for ref in table.references if ref.name == "inc"]
-        assert len(inc_refs) == 1
-        assert inc_refs[0].definition.name == "leaf"
-        assert inc_refs[0].definition.location.filename == "Core.geno"
+        assert [ref.location.line for ref in inc_refs] == [1, 3]
+        for ref in inc_refs:
+            # The alias is a name of its own, which stands for `leaf`.
+            assert ref.definition.location.filename == "Api.geno"
+            assert ref.definition.origin.name == "leaf"
+            assert ref.definition.origin.location.filename == "Core.geno"
 
 
 # =============================================================================
@@ -687,6 +692,94 @@ end func
         assert pg.example_policy == "off"
         dg = DependencyGraph.resolve(pg)
         TypeChecker().check_project_graph(dg)
+
+    @pytest.mark.parametrize("imports", [False, True])
+    @pytest.mark.parametrize("path", ["", "Main.geno"])
+    def test_manifest_example_policy_holds_however_the_project_is_named(
+        self, tmp_path, imports, path
+    ):
+        helper = "func next(x: Int) -> Int\n    return x + 1\nend func\n"
+        main = "func main() -> Int\n    return next(1)\nend func\n"
+        files = (
+            {"Lib.geno": f"export {helper}", "Main.geno": f"import Lib (next)\n{main}"}
+            if imports
+            else {"Main.geno": helper + main}
+        )
+        manifest = 'name = "demo"\nentrypoint = "Main"\n[checks]\nexamples = "off"\n'
+        _write_project(tmp_path, files, manifest)
+        target = str(tmp_path / path)
+
+        check_file(target)  # exits on an error
+        checked = geno.check_path(target)
+        assert checked.ok, checked.diagnostics
+        server = GenoMcpServer(McpServerConfig(root=tmp_path))
+        assert server._tool_check({"path": path or "."})["ok"]
+        ran = geno.run_path(target)
+        assert ran.ok, ran.diagnostics
+        assert ran.value == 2
+        # The policy a caller names still wins over the project's.
+        assert not geno.run_path(target, geno.RunConfig(example_policy="all")).ok
+
+        for name, source in files.items():
+            (tmp_path / name).write_text(source.replace("return x + 1", "return x"))
+        targets = 'targets = ["python-cli", "node-cli"]\n'
+        (tmp_path / "geno.toml").write_text(targets + manifest, encoding="utf-8")
+        assert geno.check_path(target).ok
+        assert geno.run_path(target).value == 1
+
+    @pytest.mark.parametrize(
+        ("project", "dependency", "accepted"),
+        [
+            ("all", "off", True),
+            ("all", "exported", False),
+            ("exported", "all", False),
+            ("off", "all", True),
+            ("all", None, False),
+        ],
+    )
+    def test_dependency_is_checked_under_the_laxer_policy(
+        self, tmp_path, project, dependency, accepted
+    ):
+        import geno
+
+        _write_project(
+            tmp_path,
+            {
+                "Main.geno": (
+                    "import Dep\nfunc main() -> Int\n    return api(4)\nend func\n"
+                )
+            },
+            f'entrypoint = "Main"\n[checks]\nexamples = "{project}"\n'
+            '[dependencies.dep]\ngit = "https://example.invalid/dep"\n',
+        )
+        package = tmp_path / "geno_modules" / "dep"
+        package.mkdir(parents=True)
+        manifest = 'entrypoint = "Dep"\n'
+        if dependency is not None:
+            manifest += f'[checks]\nexamples = "{dependency}"\n'
+        # The functions without examples are in a private module too.
+        _write_project(
+            package,
+            {
+                "Dep.geno": (
+                    "import Inner\n"
+                    "export func api(x: Int) -> Int\n    return inner(x)\nend func\n"
+                ),
+                "Inner.geno": (
+                    "export func inner(x: Int) -> Int\n    return x\nend func\n"
+                ),
+            },
+            manifest,
+        )
+        graph = DependencyGraph.resolve(ProjectGraph.discover(tmp_path))
+        if accepted:
+            TypeChecker().check_project_graph(graph)
+        else:
+            with pytest.raises(GenoTypeError, match="must have at least one example"):
+                TypeChecker().check_project_graph(graph)
+        if project == "all":
+            assert geno.check_path(str(tmp_path)).ok is accepted
+            assert geno.run_path(str(tmp_path)).ok is accepted
 
     def test_manifest_checks_invalid_value_and_save_roundtrip(self, tmp_path):
         bad_toml = tmp_path / "geno.toml"

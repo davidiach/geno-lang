@@ -13,7 +13,7 @@ let result: String = replace("hello world", "world", "geno")
 
 ```
 // Fix: use parameter names
-let result: String = replace("hello world", old: "world", new: "geno")
+let result: String = replace(text: "hello world", old: "world", new: "geno")
 ```
 
 **Why:** Named arguments prevent argument-order bugs in functions with many
@@ -394,9 +394,10 @@ end func
 
 Only an f-string interpolates. `geno check` reports W301 when a plain string
 contains `{name}`, `{name.field}` or `{name.method()}` and `name` is a
-parameter or a local of the function. The fix inserts the `f`. Strings passed
-to a text search such as `replace("{name}", name)` do not warn, nor do `{}`,
-doubled braces or examples.
+parameter or a local of the function. The fix inserts the `f`; there is none
+for a triple-quoted string, which has no f-string form, or when the string
+holds another `{` that may be text. Strings passed to a text search such as
+`replace("{name}", name)` do not warn, nor do `{}`, doubled braces or examples.
 
 ## 15. `//` Starts a Comment, Not a Floor Division
 
@@ -416,7 +417,8 @@ end func
 `geno check` reports W302 when the code before a `//` ends with an operand
 and the comment is only a divisor: a number, a parenthesized expression, or a
 name the file uses as code. A comment in words, such as `// seconds` or
-`// 1-based`, does not warn.
+`// 1-based`, does not warn, nor does one after an import, a type, a signature
+or an example.
 
 ## 16. Writing the Function Name in an Example
 

@@ -55,6 +55,45 @@ from .parser_base import REMOVED_THROW, ParseError, ParserBase
 from .parser_patterns import first_await
 from .tokens import SourceLocation, Token, TokenType, token_type_to_str
 
+# Tokens an expression can start with.
+_OPERAND_STARTS = frozenset(
+    {
+        TokenType.IDENTIFIER,
+        TokenType.TYPE_IDENTIFIER,
+        TokenType.INTEGER,
+        TokenType.FLOAT,
+        TokenType.STRING,
+        TokenType.FSTRING,
+        TokenType.TRUE,
+        TokenType.FALSE,
+        TokenType.LPAREN,
+        TokenType.LBRACKET,
+        TokenType.LBRACE,
+        TokenType.MINUS,
+        TokenType.TILDE,
+        TokenType.IF,
+        TokenType.MATCH,
+        TokenType.FN,
+        TokenType.AWAIT,
+    }
+)
+
+_OPENING_BRACKETS = frozenset({TokenType.LPAREN, TokenType.LBRACKET, TokenType.LBRACE})
+_CLOSING_BRACKETS = frozenset({TokenType.RPAREN, TokenType.RBRACKET, TokenType.RBRACE})
+# The keyword a block's condition or value follows, and what ends one.
+_HEADER_KEYWORDS = frozenset(
+    {TokenType.IF, TokenType.WHILE, TokenType.FOR, TokenType.MATCH}
+)
+_BLOCK_OPENERS = frozenset(
+    {TokenType.THEN, TokenType.DO, TokenType.WITH, TokenType.LBRACE}
+)
+_HEADER_ENDS = _BLOCK_OPENERS | {
+    TokenType.ELSE,
+    TokenType.ARROW,
+    TokenType.RETURN,
+    TokenType.END,
+}
+
 
 def _format_spec_start(expr_text: str) -> int | None:
     """Where an interpolation's format spec starts, or None without one.
@@ -438,6 +477,12 @@ class ExpressionParserMixin(ParserBase):
                 break
         return expr
 
+    def _shorthand_value(self, name: Token) -> Identifier:
+        """The value of the shorthand ``name:``, whose ``:`` was just read."""
+        value = Identifier(location=name.location, name=name.value)
+        value._shorthand_end = self._token_end(self.tokens[self.pos - 1])
+        return value
+
     def _parse_function_call(
         self, callee: Expression, type_argument: TypeAnnotation | None = None
     ) -> FunctionCall:
@@ -453,9 +498,7 @@ class ExpressionParserMixin(ParserBase):
                     name = name_tok.value
                     self._expect(TokenType.COLON)
                     if self._current_type in (TokenType.COMMA, TokenType.RPAREN):
-                        value: Expression = Identifier(
-                            location=name_tok.location, name=name
-                        )
+                        value: Expression = self._shorthand_value(name_tok)
                     else:
                         if self._current_type is TokenType.BAR:
                             self._reject_closure_bars()
@@ -463,12 +506,17 @@ class ExpressionParserMixin(ParserBase):
                         value = self._parse_expression()
                         if self._current_type is TokenType.ARROW:
                             self._reject_arrow_lambda(value_start)
-                    args.append(CallArg(value=value, name=name))
+                    arg = CallArg(value=value, name=name)
+                    arg._name_location = name_tok.location
+                    args.append(arg)
                 else:
                     if self._current_type is TokenType.BAR:
                         self._reject_closure_bars()
                     argument_start = self.pos
-                    args.append(CallArg(value=self._parse_expression()))
+                    first_token = self._current_token
+                    argument = CallArg(value=self._parse_expression())
+                    argument._start = self._token_start(first_token)
+                    args.append(argument)
                     if self._current_type is TokenType.ARROW:
                         self._reject_arrow_lambda(argument_start)
                 if self._current_type is not TokenType.COMMA:
@@ -564,23 +612,25 @@ class ExpressionParserMixin(ParserBase):
         self._expect(TokenType.WITH)
         self._expect(TokenType.LPAREN)
         updates: list[tuple[str, Expression]] = []
+        name_locations: list[SourceLocation] = []
         if not self._check(TokenType.RPAREN):
             while True:
                 field_tok = self._expect(TokenType.IDENTIFIER)
                 self._expect(TokenType.COLON)
                 if self._current_type in (TokenType.COMMA, TokenType.RPAREN):
-                    value: Expression = Identifier(
-                        location=field_tok.location, name=field_tok.value
-                    )
+                    value: Expression = self._shorthand_value(field_tok)
                 else:
                     value = self._parse_expression()
                 updates.append((field_tok.value, value))
+                name_locations.append(field_tok.location)
                 if not self._match(TokenType.COMMA):
                     break
                 if self._check(TokenType.RPAREN):
                     break
         self._expect(TokenType.RPAREN)
-        return WithExpr(location=target.location, target=target, updates=updates)
+        update = WithExpr(location=target.location, target=target, updates=updates)
+        update._field_name_locations = tuple(name_locations)
+        return update
 
     def _parse_fstring(self) -> FStringExpr:
         """Parse an f-string token into an FStringExpr node."""
@@ -636,7 +686,9 @@ class ExpressionParserMixin(ParserBase):
             tokens = lexer.tokenize()
         except LexerError as e:
             raise ParseError(
-                f"Invalid expression in f-string: {e.message}", e.location
+                f"Invalid expression in f-string: {e.message}",
+                e.location,
+                fixes=e.fixes,
             ) from e
         # Import here to avoid circular import; at runtime the final Parser class exists.
         from .parser import Parser
@@ -652,6 +704,9 @@ class ExpressionParserMixin(ParserBase):
             expr = sub_parser._parse_expression()
         except ParseError as e:
             raise ParseError(e.message, e.location, e.error_code, e.fixes) from e
+        finally:
+            for error in sub_parser.errors:
+                self._record_error(error)
         if not sub_parser._check(TokenType.EOF):
             current = sub_parser._current()
             raise ParseError(
@@ -832,12 +887,14 @@ class ExpressionParserMixin(ParserBase):
             if (
                 self._current_type is TokenType.LBRACE
                 and self._current().location.line == location.line
+                and not self._brace_opens_block()
             ):
                 self._reject_struct_literal(name_token)
             if self._current_type is TokenType.LPAREN:
                 self._advance()
                 args: list[Expression] = []
                 arg_names: list[str | None] = []
+                name_locations: list[SourceLocation | None] = []
                 if self._current_type is not TokenType.RPAREN:
                     while True:
                         if (
@@ -846,20 +903,18 @@ class ExpressionParserMixin(ParserBase):
                         ):
                             name_tok = self._advance()
                             arg_names.append(name_tok.value)
+                            name_locations.append(name_tok.location)
                             self._expect(TokenType.COLON)
                             if self._current_type in (
                                 TokenType.COMMA,
                                 TokenType.RPAREN,
                             ):
-                                args.append(
-                                    Identifier(
-                                        location=name_tok.location, name=name_tok.value
-                                    )
-                                )
+                                args.append(self._shorthand_value(name_tok))
                             else:
                                 args.append(self._parse_expression())
                         else:
                             arg_names.append(None)
+                            name_locations.append(None)
                             args.append(self._parse_expression())
                         if self._current_type is not TokenType.COMMA:
                             break
@@ -867,14 +922,13 @@ class ExpressionParserMixin(ParserBase):
                         if self._current_type is TokenType.RPAREN:
                             break
                 self._expect(TokenType.RPAREN)
-                return ConstructorCall(
-                    location=location,
-                    constructor=name,
-                    arguments=args,
-                    argument_names=(
-                        arg_names if any(n is not None for n in arg_names) else None
-                    ),
+                construction = ConstructorCall(
+                    location=location, constructor=name, arguments=args
                 )
+                if any(n is not None for n in arg_names):
+                    construction.argument_names = arg_names
+                    construction._argument_name_locations = tuple(name_locations)
+                return construction
             # Known zero-argument constructors are constructor calls without parens
             if name in ("None",):
                 return ConstructorCall(
@@ -922,6 +976,7 @@ class ExpressionParserMixin(ParserBase):
             # Check for list comprehension: [expr for var: Type in iterable]
             if self._current_type is TokenType.FOR:
                 self._advance()  # consume 'for'
+                variable_location = self._current().location
                 variable, var_type, pattern = self._parse_loop_binding()
                 self._expect(TokenType.IN)
                 iterable = self._parse_expression()
@@ -947,7 +1002,7 @@ class ExpressionParserMixin(ParserBase):
                         condition = self._unpack_loop_value(
                             variable, pattern, condition
                         )
-                return ListComprehension(
+                comprehension = ListComprehension(
                     location=location,
                     element_expr=first_expr,
                     variable=variable,
@@ -955,6 +1010,9 @@ class ExpressionParserMixin(ParserBase):
                     iterable=iterable,
                     condition=condition,
                 )
+                if pattern is None:
+                    comprehension._name_location = variable_location
+                return comprehension
 
             # Regular list literal
             elements: list[Expression] = [first_expr]
@@ -1048,20 +1106,28 @@ class ExpressionParserMixin(ParserBase):
                 self._expect(TokenType.RPAREN)
                 return first
 
-        current = self._current()
-        previous = self.tokens[self.pos - 1] if self.pos > 0 else None
-        if (
-            current.type is TokenType.PLUS
-            and previous is not None
-            and previous.type is TokenType.PLUS
-            and previous.location.line == current.location.line
-            and previous.location.column + 1 == current.location.column
-        ):
+        infix = self.pos > 0 and self._at_double_plus(-1)
+        if infix or self._at_double_plus(0):
+            operator = self._peek(-1 if infix else 0).location
+            operand = self._peek(1)
+            # At the start or end of its line it may be `++i` or `i++`.
+            if (
+                infix
+                and self._peek(-2).location.line == operator.line
+                and operand.type in _OPERAND_STARTS
+                and operand.location.line == operator.line
+            ):
+                raise ParseError(
+                    "Geno concatenates with '+'; '++' is not an operator",
+                    operator,
+                    ErrorCode.PARSE_INVALID_SYNTAX,
+                    (replace_fix(operator, "++", "+"),),
+                )
             raise ParseError(
-                "Geno concatenates with '+'; '++' is not an operator",
-                previous.location,
+                "Geno has no '++': add 1 in a statement of its own, i += 1, or "
+                "concatenate with '+'",
+                operator,
                 ErrorCode.PARSE_INVALID_SYNTAX,
-                (replace_fix(previous.location, "++", "+"),),
             )
         raise self._error(
             f"Expected expression (e.g., a value, variable, or function call), "
@@ -1080,7 +1146,7 @@ class ExpressionParserMixin(ParserBase):
             self._reject_braced_record_update(location, spread=True)
         entries: list[MapEntry] = []
         while not self._check(TokenType.RBRACE):
-            key_start = self._current().location
+            key_start = self._token_start(self._current())
             key = self._parse_expression()
             if not entries and self._check(TokenType.WITH):
                 self._reject_braced_record_update(location, target_start=key_start)
@@ -1110,7 +1176,7 @@ class ExpressionParserMixin(ParserBase):
         if spread or target_start is None:
             for _dot in range(3):
                 self._advance()
-            target_start = self._current().location
+            target_start = self._token_start(self._current())
             self._parse_expression()
             target_end = self._current().location
             self._match(TokenType.COMMA)
@@ -1132,6 +1198,47 @@ class ExpressionParserMixin(ParserBase):
             ErrorCode.PARSE_INVALID_SYNTAX,
             self._rewrite_fix("Write it with 'with (...)'", open_location, close, text),
         )
+
+    def _brace_opens_block(self) -> bool:
+        """The ``{`` after a type name opens the block of ``if x == Done {``.
+
+        That is, it ends the condition or value of an `if`, `while`, `for` or
+        `match`, outside brackets. ``{ field: value`` and ``{ ..base`` start no
+        block, and neither does a ``{`` whose ``}`` the block's opening follows.
+        """
+        first, second = self._peek(1).type, self._peek(2).type
+        if (first is TokenType.IDENTIFIER and second is TokenType.COLON) or (
+            first is TokenType.DOT and second is TokenType.DOT
+        ):
+            return False
+        depth = 0
+        for index in range(self.pos, self._tokens_len):
+            kind = self.tokens[index].type
+            if kind is TokenType.LBRACE:
+                depth += 1
+            elif kind is TokenType.RBRACE:
+                depth -= 1
+                if depth == 0:
+                    if self.tokens[index + 1].type in _BLOCK_OPENERS:
+                        return False
+                    break
+        depth = 0
+        for index in range(self.pos - 1, -1, -1):
+            kind = self.tokens[index].type
+            if kind in _CLOSING_BRACKETS:
+                depth += 1
+            elif kind in _OPENING_BRACKETS:
+                depth -= 1
+                if depth < 0:
+                    return False
+            elif depth == 0:
+                if kind in _HEADER_KEYWORDS:
+                    return index == 0 or self.tokens[index - 1].type is not (
+                        TokenType.END
+                    )
+                if kind in _HEADER_ENDS:
+                    return False
+        return False
 
     def _reject_struct_literal(self, name: Token) -> NoReturn:
         """``Point { x: 1, y: 2 }`` (Rust, Swift) builds a record; Geno calls

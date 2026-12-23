@@ -64,6 +64,17 @@ MAX_DEEP_STACK_BYTES = 1024 * 1024 * 1024
 
 T = TypeVar("T")
 
+
+def deep_nesting_message(filename: str) -> str:
+    """What every entry point says when the toolchain itself recursed too deep."""
+    return (
+        f"expression nesting is too deep to process in {filename} "
+        "(exceeded the interpreter's recursion limit). Simplify deeply nested "
+        "expressions such as very long operator chains, and very long "
+        "`else if` chains."
+    )
+
+
 _stack_size_lock = threading.Lock()
 
 

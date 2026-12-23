@@ -10,7 +10,7 @@ Geno targets four application classes. Each lane has a defined runtime, compilat
 
 **Target:** `python-cli`
 **Runtime:** Python interpreter
-**Commands:** `geno run`, `geno compile -o app.py`
+**Commands:** `geno run`, `geno compile Main.geno -o app.py`
 
 **Success criteria:**
 - Multi-module projects compile to a single runnable Python file
@@ -22,7 +22,7 @@ Geno targets four application classes. Each lane has a defined runtime, compilat
 
 **Target:** `node-cli`
 **Runtime:** Node.js
-**Commands:** `geno compile --target js -o app.js`
+**Commands:** `geno compile Main.geno --target js -o app.js`
 
 **Success criteria:**
 - Multi-module projects compile to a single runnable JS file
@@ -34,7 +34,7 @@ Geno targets four application classes. Each lane has a defined runtime, compilat
 
 **Target:** `browser`
 **Runtime:** Browser (static HTML/JS artifacts)
-**Commands:** `geno build -o dist/`
+**Commands:** `geno build Main.geno -o dist/`
 
 **Success criteria:**
 - App-mode programs (init/update/render) compile to static browser artifacts with canvas

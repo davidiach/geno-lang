@@ -6,16 +6,17 @@ Runtime interpreter for Geno programs.
 Executes AST nodes and manages program state.
 """
 
+import builtins as _python
 import logging
 import math
 import sys
 import threading
 import time
-from collections.abc import Callable, Collection, Generator, Sequence
+from collections.abc import Callable, Collection, Generator, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
-from types import MappingProxyType
+from types import MappingProxyType, MethodType
 from typing import Any, TypeVar, cast
 
 from . import builtins as _builtins
@@ -73,6 +74,7 @@ from .ast_nodes import (  # Types; Expressions; Patterns; Statements; Specificat
     SimpleType,
     Statement,
     StringLiteral,
+    TraitDef,
     TupleDestructureStatement,
     TupleExpr,
     TuplePattern,
@@ -103,7 +105,7 @@ from .diagnostics import ErrorCode
 from .execution_limits import DEFAULT_MAX_RECURSION_DEPTH, call_with_recursion_room
 from .extern import python_binding
 from .float_promotion import float_shape
-from .format_spec import format_value, runtime_kind
+from .format_spec import INT_TOO_LARGE_FOR_FLOAT, format_value, runtime_kind
 from .harness import example_call_args, example_numbers_match
 from .panic_outcome import evaluate_panics_call
 from .runtime_report import (
@@ -112,10 +114,10 @@ from .runtime_report import (
     TEST_ORIGIN,
     CapturedStack,
     contract_message,
-    format_position,
 )
 from .sandbox import (
     RecursionLimitError,
+    ResourceLimitExceeded,
     SandboxConfig,
     SandboxError,
     StepLimitExceeded,
@@ -142,13 +144,17 @@ from .values import (
     ContractViolationError,
     Environment,
     GenoRuntimeError,
+    ModuleEnvironment,
     MutableMapValue,
+    PromotedFunction,
     PropagateException,
     ReturnException,
     RuntimeError,
     RuntimeLimitError,
     SetValue,
     TailCallException,
+    TraitImpls,
+    TraitMethod,
     VecValue,
 )
 
@@ -289,8 +295,8 @@ _COLLECTION_LIMITED_BUILTINS = frozenset(
 # builtin-call catch-all is an internal toolchain defect, not user error, so
 # it is logged with its traceback before being surfaced. Base classes only —
 # subclasses (KeyError/IndexError ⊂ LookupError, ZeroDivisionError ⊂
-# ArithmeticError) are covered transitively; RuntimeError subclasses such as
-# NotImplementedError are handled by the earlier RuntimeError re-raise.
+# ArithmeticError) are covered transitively. Python's own RuntimeError has its
+# own arm there, because of its subclass RecursionError.
 _EXPECTED_BUILTIN_ERRORS = (
     ValueError,
     TypeError,
@@ -299,6 +305,12 @@ _EXPECTED_BUILTIN_ERRORS = (
     LookupError,
     OSError,
 )
+
+
+# How many ``sort`` calls may run inside one another's comparators. Each holds
+# about 6 KiB of C stack in ``sorted``, which Python's recursion limits do not
+# account for: unbounded nesting would overflow the stack and kill the process.
+_MAX_NESTED_COMPARATOR_SORTS = 500
 
 
 class _ModuleNamespace:
@@ -394,6 +406,26 @@ def _put_tuple_element(
     put_parent((*items[:position], value, *items[position + 1 :]))
 
 
+def _widened(value: Any) -> Any:
+    """An Int as the Float it is used as; any other value as it is."""
+    if type(value) is not int:
+        return value
+    try:
+        return float(value)
+    except OverflowError:
+        raise RuntimeError(INT_TOO_LARGE_FOR_FLOAT) from None
+
+
+def _promote_value_of(source: Any, value: Any, shape: Any) -> Any:
+    """Promote the *value* of *source* along *shape*, locating a failure there."""
+    try:
+        return _promote_to_float_shape(value, shape)
+    except RuntimeError as error:
+        if error.location is None:
+            error.location = getattr(source, "location", None)
+        raise
+
+
 def _promote_int_to_expected_float(
     value: Any, expected_type: Any, source: Any = None
 ) -> Any:
@@ -406,38 +438,51 @@ def _promote_int_to_expected_float(
     positions whose static type is not already ``Float``.
     """
     if type(value) is int and _expected_runtime_type_is_float(expected_type):
-        return float(value)
+        return _promote_value_of(source, value, "F")
     shape = getattr(source, "_float_promotion", FLOAT_PROMOTION_UNKNOWN)
     if shape is FLOAT_PROMOTION_UNKNOWN:
         shape = float_shape(expected_type)
     if shape is None or shape == "F":
         return value
-    return _promote_to_float_shape(value, shape)
+    return _promote_value_of(source, value, shape)
 
 
-def _promote_to_float_shape(value: Any, shape: Any) -> Any:
+def _promote_stored(value: Any, source: Expression) -> Any:
+    """Widen *value*, which *source* gave, for the type it is stored as."""
+    return _promote_int_to_expected_float(value, source._expected_runtime_type, source)
+
+
+def _promote_to_float_shape(
+    value: Any, shape: Any, enclosing: tuple[Any, ...] = ()
+) -> Any:
+    """Promote along *shape*; see ``geno.float_promotion``.
+
+    *enclosing* holds the shapes of the user types around it, outermost first.
+    """
     if shape is None:
         return value
     if shape == "F":
-        return float(value) if type(value) is int else value
+        return _widened(value)
     kind = shape[0]
+    if kind == "L" and isinstance(value, ArrayValue):
+        value = value._elements  # an array only gets here to be iterated over
     if kind == "L" and isinstance(value, list):
-        return [_promote_to_float_shape(item, shape[1]) for item in value]
+        return [_promote_to_float_shape(item, shape[1], enclosing) for item in value]
     if kind == "T" and isinstance(value, tuple):
         return tuple(
-            _promote_to_float_shape(item, item_shape)
+            _promote_to_float_shape(item, item_shape, enclosing)
             for item, item_shape in zip(value, shape[1])
         )
     if kind == "M" and isinstance(value, dict):
         return {
-            _promote_to_float_shape(key, shape[1]): _promote_to_float_shape(
-                item, shape[2]
+            _promote_to_float_shape(key, shape[1], enclosing): _promote_to_float_shape(
+                item, shape[2], enclosing
             )
             for key, item in value.items()
         }
     if isinstance(value, ConstructorValue):
         if kind == "O" and value.constructor == "Some":
-            inner = _promote_to_float_shape(value.fields["value"], shape[1])
+            inner = _promote_to_float_shape(value.fields["value"], shape[1], enclosing)
             return ConstructorValue("Some", {"value": inner})
         if kind == "R" and value.constructor in ("Ok", "Err"):
             field, part = (
@@ -445,14 +490,47 @@ def _promote_to_float_shape(value: Any, shape: Any) -> Any:
                 if value.constructor == "Ok"
                 else ("error", shape[2])
             )
-            inner = _promote_to_float_shape(value.fields[field], part)
+            inner = _promote_to_float_shape(value.fields[field], part, enclosing)
             return ConstructorValue(value.constructor, {field: inner})
+        if kind == "@":
+            outer = enclosing[: shape[1]]
+            return _promote_fields(value, enclosing[shape[1]], outer)
+        if kind == "U":
+            return _promote_fields(value, shape, enclosing)
+    if kind == "C":
+        return PromotedFunction(value, shape[1], shape[2], enclosing)
+    if kind == "A":
+        return AsyncValue(PromotedFunction(None, (), shape[1], enclosing), [value])
     return value
 
 
-def _promote_list_element(value: Any, expected_type: Any) -> Any:
-    """Copy nested Float lists when their existing Int values need widening."""
-    return _promote_int_to_expected_float(value, expected_type)
+def _promote_fields(
+    value: ConstructorValue, shape: Any, enclosing: tuple[Any, ...]
+) -> ConstructorValue:
+    """Copy a value of a user type with its fields promoted along *shape*.
+
+    A field of the same type is followed without recursion: a linked list
+    can be longer than the recursion limit.
+    """
+    parts = shape[1]
+    if value.constructor not in parts:
+        return value
+    itself = ("@", len(enclosing))
+    enclosing = (*enclosing, shape)
+    copy = ConstructorValue(value.constructor, dict(value.fields))
+    pending = [copy]
+    while pending:
+        item = pending.pop()
+        fields = dict(item.fields)
+        for name, part in parts[item.constructor]:
+            field = fields[name]
+            if part != itself:
+                fields[name] = _promote_to_float_shape(field, part, enclosing)
+            elif field.constructor in parts:
+                fields[name] = ConstructorValue(field.constructor, dict(field.fields))
+                pending.append(fields[name])
+        object.__setattr__(item, "_fields", MappingProxyType(fields))
+    return copy
 
 
 _REJECTION_CONSTRUCTORS = ("Err", "None")
@@ -563,7 +641,7 @@ class Interpreter:
             capabilities: Granted runtime capabilities. Omitted uses the CLI-style
                 direct interpreter default; None is fail-closed.
         """
-        self.global_env = Environment()
+        self.global_env: Environment = ModuleEnvironment()
         self.type_defs: dict[str, TypeDef] = {}
         self._scoped_type_defs: dict[str, TypeDef] = {}
         self._field_default_entries: dict[
@@ -587,6 +665,7 @@ class Interpreter:
             or self.MAX_RECURSION_DEPTH
         )
         self.call_depth = 0
+        self._comparator_sorts = 0
         # One (display name, call site) entry per active Geno call; the name is
         # None for a lambda, which reports do not show as a frame (0018).
         self._call_stack: list[tuple[str | None, SourceLocation | None]] = []
@@ -607,6 +686,9 @@ class Interpreter:
 
         # Output capture for sandboxed execution
         self.output_buffer: list[str] = []
+        # Called with each piece of program output as it is printed. Example
+        # output never reaches it.
+        self.output_sink: Callable[[str], None] | None = None
         self._output_length = 0
         # Output the last example check printed before it was discarded. The
         # isolated `geno run` lane charges it to `main` (one budget per run).
@@ -625,9 +707,6 @@ class Interpreter:
 
         # Trait support: (trait_name, type_name) -> {method_name: Closure}
         self.trait_impls: dict[tuple[str, str], dict[str, Closure]] = {}
-        # Set of method names that are trait methods (for dispatch detection)
-        self.trait_method_names: set[str] = set()
-        self.trait_method_param_names: dict[tuple[str, str], list[str]] = {}
 
         self._register_builtin_types()
         self._init_builtins()
@@ -1623,25 +1702,33 @@ class Interpreter:
         def comparator(a, b):
             return self._call_function(cmp, [a, b])
 
-        return sorted(lst, key=functools.cmp_to_key(comparator))
+        if self._comparator_sorts >= _MAX_NESTED_COMPARATOR_SORTS:
+            raise RecursionLimitError(
+                f"Maximum depth of nested sorts exceeded "
+                f"({_MAX_NESTED_COMPARATOR_SORTS}). Check for infinite recursion."
+            )
+        self._comparator_sorts += 1
+        try:
+            return sorted(lst, key=functools.cmp_to_key(comparator))
+        finally:
+            self._comparator_sorts -= 1
 
     def _builtin_sort_by(self, lst: Any, key_fn: Any) -> list:
         if not isinstance(lst, list):
             raise RuntimeError(f"sort_by expects list, got {type(lst).__name__}")
-        return sorted(
-            lst,
-            key=lambda x: _builtins._geno_sort_key(self._call_function(key_fn, [x])),
-        )
+        # Keys first: a callback inside sorted() recurses through its C frame.
+        keys = [_builtins._geno_sort_key(self._call_function(key_fn, [x])) for x in lst]
+        return [lst[i] for i in sorted(range(len(lst)), key=keys.__getitem__)]
 
     def _builtin_print(self, value: Any) -> None:
-        """Print a value, capturing to output buffer only.
+        """Print a value to the output buffer, and to ``output_sink`` if set.
 
-        Output is NOT written to host stdout — callers that want visible
-        output (e.g. the REPL) should read ``get_output()`` and print it
-        themselves.  This avoids duplicate output in ``--unsafe`` mode and
-        keeps ``--json`` output clean.
+        Output is NOT written to host stdout: a caller that wants visible
+        output reads ``get_output()`` afterwards (the REPL, ``--json``) or
+        sets ``output_sink`` to get it as it is printed (``--unsafe``).
         """
         output = self.format_display_value(value) + "\n"
+        _builtins.require_utf8_text("print", output)
 
         # Check output limit
         self._output_length += len(output)
@@ -1652,6 +1739,8 @@ class Interpreter:
             )
 
         self.output_buffer.append(output)
+        if self.output_sink is not None:
+            self.output_sink(output)
         return None
 
     def _format_value(self, value: Any) -> str:
@@ -1701,9 +1790,12 @@ class Interpreter:
             SandboxTimeout: If execution exceeds timeout
             RuntimeError: For runtime errors
         """
-        return self.run_with_recursion_room(
-            lambda: self._run_program(program, modules, execute_main)
-        )
+        try:
+            return self.run_with_recursion_room(
+                lambda: self._run_program(program, modules, execute_main)
+            )
+        except MemoryError:
+            raise self._memory_limit_error() from None
 
     def run_with_recursion_room(self, body: Callable[[], _T]) -> _T:
         """Run ``body`` with the Python stack this interpreter's depth needs.
@@ -1797,27 +1889,7 @@ class Interpreter:
                     self._function_closures[defn.name] = closure
 
             # Second pass: process trait impls
-            for defn in program.definitions:
-                if isinstance(defn, ImplDef):
-                    method_closures: dict[str, Closure] = {}
-                    for method in defn.methods:
-                        method_closures[method.name] = Closure(
-                            params=method.params,
-                            body=method.body,
-                            env=self.global_env,
-                            name=method.name,
-                            specs=method.specs,
-                            display_name=f"{defn.target_type}.{method.name}",
-                        )
-                    self.trait_impls[(defn.trait_name, defn.target_type)] = (
-                        method_closures
-                    )
-                    # Register each trait method name for dispatch
-                    for method in defn.methods:
-                        self.trait_method_names.add(method.name)
-                        self.trait_method_param_names[
-                            (defn.trait_name, method.name)
-                        ] = [param.name for param in method.params]
+            self._bind_trait_methods(program, self.global_env)
 
             # Verify examples if enabled. Steps spent verifying examples
             # count against the same max_steps budget as `main` so the
@@ -1825,9 +1897,11 @@ class Interpreter:
             # adversarial example clauses could do up to max_steps work
             # in verification *and* another max_steps in `main`.
             if self.check_examples:
+                output_sink, self.output_sink = self.output_sink, None
                 try:
                     self._verify_examples()
                 finally:
+                    self.output_sink = output_sink
                     # Example output is never program output, even when
                     # verification fails and callers report what was
                     # printed so far (#130).
@@ -1879,7 +1953,7 @@ class Interpreter:
         # can shadow a builtin the module calls.
         if self._module_parent_env is None:
             self._module_parent_env = self._prelude_environment()
-        module_env = self._module_parent_env.child()
+        module_env = ModuleEnvironment(parent=self._module_parent_env)
 
         # Recursively resolve imports within the module
         for defn in mod_program.definitions:
@@ -1933,7 +2007,10 @@ class Interpreter:
         # the namespace and unqualified bindings offered to the importer.
         module_ns: dict[str, Closure] = {}
         module_functions: dict[str, FunctionDef] = {}
-        for defn in mod_program.definitions:
+        # The module's own functions win over its re-exports.
+        for defn in sorted(
+            mod_program.definitions, key=lambda d: not isinstance(d, ImportStatement)
+        ):
             if isinstance(defn, ImportStatement) and defn.exported:
                 src_import = module_imports.get(defn.module_name)
                 if src_import is None:
@@ -1969,28 +2046,72 @@ class Interpreter:
 
         # Trait methods called by imported functions must also capture their
         # defining module's constants, helpers and imported namespaces.
-        for defn in mod_program.definitions:
-            if isinstance(defn, ImplDef):
-                method_closures: dict[str, Closure] = {}
-                for method in defn.methods:
-                    method_closures[method.name] = Closure(
-                        params=method.params,
-                        body=method.body,
-                        env=module_env,
-                        name=method.name,
-                        specs=method.specs,
-                        display_name=f"{defn.target_type}.{method.name}",
-                    )
-                self.trait_impls[(defn.trait_name, defn.target_type)] = method_closures
-                for method in defn.methods:
-                    self.trait_method_names.add(method.name)
-                    self.trait_method_param_names[(defn.trait_name, method.name)] = [
-                        param.name for param in method.params
-                    ]
+        self._bind_trait_methods(mod_program, module_env)
 
         module_import = (module_ns, module_functions)
         module_imports[name] = module_import
         self._apply_module_import(import_stmt, module_import, import_env)
+
+    def _bind_trait_methods(self, program: Program, env: Environment) -> None:
+        """Register *program*'s impls and bind its trait methods in scope *env*.
+
+        A method is bound under ``Trait.method``, which the typechecker's
+        resolution names, and under its own name for a program that was not
+        checked, unless a function of the module has that name.
+        """
+        signatures = {
+            (defn.name, method.name): [param.name for param in method.params]
+            for defn in program.definitions
+            if isinstance(defn, TraitDef)
+            for method in defn.methods
+        }
+        for (trait_name, method_name), names in signatures.items():
+            self._declare_trait_method(env, trait_name, method_name, names)
+        for defn in program.definitions:
+            if not isinstance(defn, ImplDef):
+                continue
+            closures = {
+                method.name: Closure(
+                    params=method.params,
+                    body=method.body,
+                    env=env,
+                    name=method.name,
+                    specs=method.specs,
+                    display_name=f"{defn.target_type}.{method.name}",
+                )
+                for method in defn.methods
+            }
+            self.trait_impls[(defn.trait_name, defn.target_type)] = closures
+            constructors = defn._target_constructors
+            if constructors is None:
+                type_def = self.type_defs.get(defn.target_type)
+                variants = type_def.variants if type_def is not None else []
+                constructors = tuple(variant.name for variant in variants)
+            for name, closure in closures.items():
+                own_names = [param.name for param in closure.params]
+                names = signatures.get((defn.trait_name, name), own_names)
+                entry = self._declare_trait_method(env, defn.trait_name, name, names)
+                entry.impls.update(dict.fromkeys(constructors, closure))
+                bare = env.lookup(name)
+                if isinstance(bare, TraitMethod):
+                    if not any(known is entry for known in bare.traits):
+                        bare.traits.append(entry)
+                elif not isinstance(bare, Closure):
+                    fallback = None if bare is _UNBOUND else bare
+                    env.bind(name, TraitMethod(name, [entry], fallback))
+
+    @staticmethod
+    def _declare_trait_method(
+        env: Environment, trait_name: str, method_name: str, param_names: list[str]
+    ) -> TraitImpls:
+        """The impls of one trait method in *env*, binding the method if new."""
+        key = f"{trait_name}.{method_name}"
+        method = env.bindings.get(key)
+        if isinstance(method, TraitMethod):
+            return method.traits[0]
+        entry = TraitImpls(trait_name, param_names, {})
+        env.bind(key, TraitMethod(method_name, [entry]))
+        return entry
 
     def _apply_module_import(
         self,
@@ -2083,11 +2204,8 @@ class Interpreter:
         if time.perf_counter() <= self._deadline:
             return
 
-        # ``format_position`` shows a standard-library file as ``std/...``, so
-        # the message never names the installed library's host path.
-        loc_str = f" at {format_position(location)}" if location else ""
         error = SandboxTimeout(
-            f"Execution timed out after {self.sandbox_config.timeout} seconds{loc_str}"
+            f"Execution timed out after {self.sandbox_config.timeout} seconds"
         )
         error.location = location
         raise error
@@ -2103,6 +2221,18 @@ class Interpreter:
         with self._execution_deadline(timeout):
             return self._call_function(func, args, location)
 
+    def call_example(self, func: Any, args: list[Any]) -> Any:
+        """Make an example's call. An ``Async`` it returns is awaited: an
+        example states the value a call resolves to."""
+        return self._execute_async_value(self._call_function(func, args), None)
+
+    def expected_value(self, example: ExampleClause, env: Environment) -> Any:
+        """The value *example* expects, awaited as ``call_example`` awaits."""
+        assert example.output_expr is not None  # a panics example has none
+        return self._execute_async_value(
+            self.eval_expr(example.output_expr, env), example.location
+        )
+
     def get_output(self) -> str:
         """Get captured output."""
         return "".join(self.output_buffer)
@@ -2112,37 +2242,51 @@ class Interpreter:
         self.output_buffer.clear()
         self._output_length = 0
 
+    def eval_example_input(self, example: ExampleClause, env: Environment) -> Any:
+        """Evaluate an example's inputs, widened as a call's arguments are."""
+        return self._eval_stored(example.input_expr, env)
+
+    def _callables_with_examples(self) -> Iterator[tuple[str, FunctionDef | Closure]]:
+        """Every function, then every impl method, with the name errors give it."""
+        yield from self.functions.items()
+        for (trait, target), methods in self.trait_impls.items():
+            for method_name, closure in methods.items():
+                # The name `geno test` reports for the same method.
+                yield f"{target}.{trait}.{method_name}", closure
+
     def _verify_examples(self) -> None:
-        """Verify all example clauses in function definitions."""
-        for name, func_def in self.functions.items():
-            for example in func_def.specs.examples:
+        """Verify all example clauses of functions and impl methods."""
+        for name, definition in list(self._callables_with_examples()):
+            for example in definition.specs.examples if definition.specs else ():
                 try:
                     # Examples resolve names in the defining module, just like
                     # the function body and its default arguments.
-                    func = self._function_closures.get(name)
-                    if func is None:
-                        func = self.global_env.lookup(name)
+                    func: Any = definition
+                    if isinstance(definition, FunctionDef):
+                        func = self._function_closures.get(name)
+                        if func is None:
+                            func = self.global_env.lookup(name)
                     example_env = (
                         func.env if isinstance(func, Closure) else self.global_env
                     )
-                    input_val = self.eval_expr(example.input_expr, example_env)
+                    input_val = self.eval_example_input(example, example_env)
                     call_args = example_call_args(
                         input_val,
-                        param_count=len(func_def.params),
+                        param_count=len(definition.params),
                         required_count=sum(
                             1
-                            for param in func_def.params
+                            for param in definition.params
                             if param.default_value is None
                         ),
                     )
                     if example.output_expr is None:
                         self._verify_panics_example(name, func, call_args, example)
                         continue
-                    expected = self.eval_expr(example.output_expr, example_env)
+                    expected = self.expected_value(example, example_env)
 
                     # Call function with input
                     try:
-                        actual = self._call_function(func, call_args)
+                        actual = self.call_example(func, call_args)
                     except ContractViolationError as violation:
                         explained = _explain_rejection_example(
                             name, expected, violation
@@ -2217,7 +2361,7 @@ class Interpreter:
         E412). A call that returns, or panics with another message, is E409.
         """
         reason = evaluate_panics_call(
-            lambda: self._call_function(func, call_args),
+            lambda: self.call_example(func, call_args),
             example.panic_message,
             render=self._format_value,
             reraise_unsatisfying=True,
@@ -2320,7 +2464,7 @@ class Interpreter:
                 for x, y in zip(a, b)
             )
         if isinstance(a, dict):
-            if a.keys() != b.keys():
+            if a.keys() != b.keys() or _builtins.holds_nan(list(a)):
                 return False
             return all(
                 self._values_equal(
@@ -2329,7 +2473,7 @@ class Interpreter:
                 for k in a
             )
         if isinstance(a, MutableMapValue):
-            if a._data.keys() != b._data.keys():
+            if a._data.keys() != b._data.keys() or _builtins.holds_nan(list(a._data)):
                 return False
             return all(
                 self._values_equal(
@@ -2344,7 +2488,7 @@ class Interpreter:
             if len(a) != len(b):
                 return False
             if not approximate_floats:
-                return bool(a == b)
+                return bool(a == b) and not _builtins.holds_nan(a)
             left_items = list(a._data)
             right_items = list(b._data)
             edges: list[list[int]] = []
@@ -2380,11 +2524,19 @@ class Interpreter:
                     return False
             return True
         if isinstance(a, ConstructorValue):
-            return a.constructor == b.constructor and self._values_equal(
-                list(a.fields.values()),
-                list(b.fields.values()),
-                _visited,
-                approximate_floats=approximate_floats,
+            # Compare the fields themselves: _visited must never hold the id of
+            # a temporary, which the next temporary may reuse.
+            fields, other_fields = a.fields, b.fields
+            if a.constructor != b.constructor or fields.keys() != other_fields.keys():
+                return False
+            return all(
+                self._values_equal(
+                    fields[name],
+                    other_fields[name],
+                    _visited,
+                    approximate_floats=approximate_floats,
+                )
+                for name in fields
             )
         return bool(a == b)
 
@@ -2416,10 +2568,7 @@ class Interpreter:
         if self._interrupted:
             raise KeyboardInterrupt
         if self.max_steps is not None and self.steps > self.max_steps:
-            loc_str = f" at {format_position(location)}" if location else ""
-            error = StepLimitExceeded(
-                f"Step limit exceeded ({self.max_steps} steps){loc_str}"
-            )
+            error = StepLimitExceeded(f"Step limit exceeded ({self.max_steps} steps)")
             error.location = location
             raise error
 
@@ -2479,7 +2628,7 @@ class Interpreter:
         for part in expr.parts:
             if not isinstance(part, str):
                 value = self.eval_expr(part, env)
-                part = self._builtin_stringify_value(value)
+                part = self._interpolated_text(value, expr.location)
             size += len(part)
             if size > limit:
                 raise RuntimeLimitError(
@@ -2491,31 +2640,25 @@ class Interpreter:
                 parts.append(part)
         return "".join(parts)
 
+    def _interpolated_text(self, value: Any, location: SourceLocation | None) -> str:
+        try:
+            return self._builtin_stringify_value(value)
+        except RecursionError:
+            raise self._host_depth_error("an f-string", location) from None
+
     def _eval_list_literal(self, expr: ListLiteral, env: Environment) -> list:
         self._check_collection_size("List", len(expr.elements), expr.location)
         list_result = [self.eval_expr(e, env) for e in expr.elements]
         self._check_collection_limits([list_result], expr.location)
         # Widen evaluated Int expressions as well as literals. Check the
         # original values first so conversion cannot bypass integer limits.
-        return [
-            _promote_list_element(
-                value, getattr(element, "_expected_runtime_type", None)
-            )
-            for value, element in zip(list_result, expr.elements)
-        ]
+        return list(map(_promote_stored, list_result, expr.elements))
 
     def _eval_map_literal(self, expr: MapLiteral, env: Environment) -> dict:
         result: dict[Any, Any] = {}
         for entry in expr.entries:
-            key = _promote_int_to_expected_float(
-                self.eval_expr(entry.key, env),
-                getattr(entry.key, "_expected_runtime_type", None),
-                entry.key,
-            )
-            value = _promote_list_element(
-                self.eval_expr(entry.value, env),
-                getattr(entry.value, "_expected_runtime_type", None),
-            )
+            key = self._eval_stored(entry.key, env)
+            value = self._eval_stored(entry.value, env)
             if key not in result:
                 self._check_collection_size("Map", len(result) + 1, expr.location)
             result[key] = value
@@ -2526,10 +2669,24 @@ class Interpreter:
 
     def _eval_identifier(self, expr: Identifier, env: Environment) -> Any:
         """Evaluate an identifier."""
+        if expr._trait is not None:
+            value = self._module_scope(env).lookup(f"{expr._trait}.{expr.name}")
+            if value is not _UNBOUND:
+                if expr._trait_result_promotion is not None:
+                    value = replace(value, result_shape=expr._trait_result_promotion)
+                return value
+        elif expr._global_callee:
+            env = self._module_scope(env)
         value = env.lookup(expr.name)
         if value is _UNBOUND:
             raise RuntimeError(f"Undefined variable: {expr.name}", expr.location)
         return value
+
+    def _module_scope(self, env: Environment) -> Environment:
+        """The top-level scope of the module whose code runs in *env*."""
+        while env.parent is not None and env.parent is not self._module_parent_env:
+            env = env.parent
+        return env
 
     def _eval_type_identifier(self, expr: TypeIdentifier, env: Environment) -> Any:
         """Evaluate a type identifier (nullary constructor)."""
@@ -2569,7 +2726,7 @@ class Interpreter:
             spec_text = cast(StringLiteral, expr.right).value
             kind = expr._resolved_builtin_name or runtime_kind(spec_text, value)
             if kind == "text" and not isinstance(value, str):
-                value = self._builtin_stringify_value(value)
+                value = self._interpolated_text(value, expr.location)
             try:
                 return format_value(value, spec_text, kind)
             except ValueError as error:
@@ -2614,6 +2771,8 @@ class Interpreter:
 
         try:
             result = op_func(self, expr, left, right)
+        except RecursionError:
+            raise self._host_depth_error(f"'{operator}'", expr.location) from None
         except ZeroDivisionError:
             raise RuntimeError(
                 f"Division by zero: cannot compute {self._format_value(left)} {operator} {self._format_value(right)}",
@@ -2663,94 +2822,6 @@ class Interpreter:
 
     def _eval_function_call(self, expr: FunctionCall, env: Environment) -> Any:
         """Evaluate a function call."""
-        # Trait method dispatch: check if this is a trait method call.
-        # When dispatch matches we call the impl directly. When it does not
-        # (first positional argument is not an ADT), we fall through to the
-        # generic path while reusing the already-evaluated first argument so
-        # its side effects run only once.
-        trait_first_arg: Any = _UNFILLED
-        trait_named_evaluated_args: list[tuple[str | None, Any]] | None = None
-        # trait_method_names is empty for most programs — test it first so
-        # the common case skips the (ABC-slow) isinstance probe.
-        if (
-            self.trait_method_names
-            and expr.arguments
-            and isinstance(expr.function, Identifier)
-            and expr.function.name in self.trait_method_names
-        ):
-            method_name = expr.function.name
-            has_named_args = any(arg.name for arg in expr.arguments)
-            if has_named_args:
-                trait_named_evaluated_args = [
-                    (arg.name, self._eval_argument(arg.value, env))
-                    for arg in expr.arguments
-                ]
-                resolved_type_name: str | None = None
-                for (trait_name, target_type), methods in self.trait_impls.items():
-                    if method_name not in methods:
-                        continue
-                    param_names = self.trait_method_param_names.get(
-                        (trait_name, method_name)
-                    )
-                    if param_names is None:
-                        continue
-                    try:
-                        dispatch_args = self._reorder_evaluated_args(
-                            trait_named_evaluated_args,
-                            param_names,
-                            expr.location,
-                        )
-                    except RuntimeError:
-                        continue
-                    if dispatch_args and isinstance(dispatch_args[0], ConstructorValue):
-                        # Find which type this constructor belongs to (O(1) lookup)
-                        resolved_type_name = self._constructor_to_type.get(
-                            dispatch_args[0].constructor
-                        )
-                        if resolved_type_name == target_type:
-                            impl_closure = methods[method_name]
-                            return self._call_function(
-                                impl_closure,
-                                dispatch_args,
-                                expr.location,
-                                self._bound_arguments[-1],
-                            )
-                if resolved_type_name is not None:
-                    raise RuntimeError(
-                        f"No trait implementation of '{method_name}' "
-                        f"for type '{resolved_type_name}'",
-                        expr.location,
-                    )
-            else:
-                type_name: str | None = None
-                trait_first_arg = self._eval_argument(expr.arguments[0].value, env)
-                if isinstance(trait_first_arg, ConstructorValue):
-                    # Find which type this constructor belongs to (O(1) lookup)
-                    type_name = self._constructor_to_type.get(
-                        trait_first_arg.constructor
-                    )
-
-                if type_name is not None:
-                    # Search trait_impls for a matching implementation
-                    for (_tn, tt), methods in self.trait_impls.items():
-                        if tt == type_name and method_name in methods:
-                            impl_closure = methods[method_name]
-                            remaining_args = [
-                                self._eval_argument(arg.value, env)
-                                for arg in expr.arguments[1:]
-                            ]
-                            return self._call_function(
-                                impl_closure,
-                                [trait_first_arg] + remaining_args,
-                                expr.location,
-                                self._bound_arguments[-1],
-                            )
-                    raise RuntimeError(
-                        f"No trait implementation of '{method_name}' "
-                        f"for type '{type_name}'",
-                        expr.location,
-                    )
-
         if expr._json_codec is not None:
             return self._eval_typed_json(expr, env)
 
@@ -2766,28 +2837,26 @@ class Interpreter:
         if has_named_args:
             if isinstance(func, Closure):
                 param_names = [p.name for p in func.params]
-                if trait_named_evaluated_args is not None:
-                    args = self._reorder_evaluated_args(
-                        trait_named_evaluated_args,
-                        param_names,
-                        expr.location,
-                    )
-                else:
-                    args = self._reorder_named_args(
-                        expr.arguments, param_names, env, expr.location
-                    )
+                args = self._reorder_named_args(
+                    expr.arguments, param_names, env, expr.location
+                )
             elif isinstance(func, BuiltinFunction):
                 param_names = func.param_names
-                if trait_named_evaluated_args is not None:
-                    args = self._reorder_evaluated_args(
-                        trait_named_evaluated_args,
-                        param_names,
-                        expr.location,
-                    )
-                else:
-                    args = self._reorder_named_args(
-                        expr.arguments, param_names, env, expr.location
-                    )
+                args = self._reorder_named_args(
+                    expr.arguments, param_names, env, expr.location
+                )
+                # A builtin sees an omitted optional parameter as a shorter
+                # argument list.
+                while args and args[-1] is _UNFILLED:
+                    args.pop()
+                for name, arg in zip(param_names, args):
+                    if arg is _UNFILLED:
+                        raise RuntimeError(
+                            f"Missing argument for parameter '{name}'",
+                            expr.location,
+                        )
+            elif isinstance(func, TraitMethod):
+                func, args = self._named_trait_call(func, expr, env)
             else:
                 # Named args not supported for other callable types
                 raise RuntimeError(
@@ -2795,12 +2864,6 @@ class Interpreter:
                     "not for lambda expressions or function values",
                     expr.location,
                 )
-        elif trait_first_arg is not _UNFILLED:
-            # Trait dispatch was probed but did not match. Reuse the
-            # already-evaluated first argument so its side effects run once.
-            args = [trait_first_arg] + [
-                self._eval_argument(arg.value, env) for arg in expr.arguments[1:]
-            ]
         else:
             args = [self._eval_argument(arg.value, env) for arg in expr.arguments]
 
@@ -2809,6 +2872,55 @@ class Interpreter:
             # arguments (proposal 0022); see _call_function.
             raise TailCallException(args, expr.location)
         return self._call_function(func, args, expr.location, self._bound_arguments[-1])
+
+    def _named_trait_call(
+        self, method: TraitMethod, expr: FunctionCall, env: Environment
+    ) -> tuple[Any, list[Any]]:
+        """The function and arguments of a trait method call that names some.
+
+        The names are those of the trait's signature; an impl may rename its
+        parameters.
+        """
+        written = [
+            (arg.name, self._eval_argument(arg.value, env)) for arg in expr.arguments
+        ]
+        for entry in method.traits:
+            try:
+                args = self._reorder_evaluated_args(
+                    written, entry.param_names, expr.location
+                )
+            except RuntimeError:
+                continue
+            candidate = TraitMethod(method.name, [entry])
+            impl = self._find_trait_impl(candidate, args[:1])
+            if impl is not None:
+                return impl, args
+        fallback = method.fallback
+        if isinstance(fallback, (Closure, BuiltinFunction)):
+            names = (
+                [param.name for param in fallback.params]
+                if isinstance(fallback, Closure)
+                else fallback.param_names
+            )
+            return fallback, self._reorder_evaluated_args(written, names, expr.location)
+        return method, [value for _, value in written]
+
+    def _find_trait_impl(self, method: TraitMethod, args: list[Any]) -> Closure | None:
+        """The implementation a call of *method* with *args* runs, if any."""
+        if not args or not isinstance(args[0], ConstructorValue):
+            return None
+        constructor = args[0].constructor
+        for entry in method.traits:
+            if constructor in entry.impls:
+                return entry.impls[constructor]
+        # A bound of an imported generic function names its trait: the impl
+        # may be the calling module's.
+        type_name = self._constructor_to_type.get(constructor, constructor)
+        for entry in method.traits:
+            impls = self.trait_impls.get((entry.trait, type_name), {})
+            if method.name in impls:
+                return impls[method.name]
+        return None
 
     def _eval_typed_json(self, expr: FunctionCall, env: Environment) -> Any:
         """`json_decode`, `json_encode` or `json_encode_pretty` (proposal 0021).
@@ -2881,12 +2993,16 @@ class Interpreter:
         ]
         return self._reorder_evaluated_args(evaluated, param_names, location)
 
+    def _eval_stored(self, expr: Expression, env: Environment) -> Any:
+        """Evaluate a value for a field or an item, widened for its type."""
+        return _promote_stored(self.eval_expr(expr, env), expr)
+
     def _eval_argument(self, expr: Expression, env: Environment) -> Any:
         """Snapshot a value argument and widen Ints bound to Float slots (#137)."""
         value = self.eval_expr(expr, env)
         shape = expr._float_promotion
         if shape is not None and shape is not FLOAT_PROMOTION_UNKNOWN:
-            value = _promote_to_float_shape(value, shape)
+            value = _promote_value_of(expr, value, shape)
         return _snapshot_call_argument(value, expr._resolved_type)
 
     def _reorder_evaluated_args(
@@ -3182,8 +3298,11 @@ class Interpreter:
 
                         # Execute body
                         try:
+                            block_env = call_env
                             for stmt in func.body:
-                                self.exec_stmt(stmt, call_env)
+                                self.exec_stmt(stmt, block_env)
+                                while block_env.rest is not None:
+                                    block_env = block_env.rest
                             result = ()  # No explicit return (Unit)
                         except ReturnException as ret:
                             result = ret.value
@@ -3272,8 +3391,15 @@ class Interpreter:
                 )
             ]
             self._step()
+            implementation = func.func
             try:
-                result = func.func(*args)
+                # Python runs a bound method called as ``method(*args)`` in a
+                # new C frame, and its C recursion limit would stop nested
+                # callbacks far short of ``max_recursion_depth``.
+                if type(implementation) is MethodType:
+                    result = implementation.__func__(implementation.__self__, *args)
+                else:
+                    result = implementation(*args)
                 if result is None:
                     result = ()
             # These arms run only once a builtin has failed, so a successful
@@ -3289,6 +3415,16 @@ class Interpreter:
                 # (proposal 0013).
                 self._locate_builtin_failure(e, location)
                 raise
+            except RecursionError:
+                # A limit, not a panic: Python's own stack ran out first, in a
+                # callback or in the builtin itself.
+                raise self._host_depth_error(func.name, location) from None
+            except MemoryError:
+                raise self._memory_limit_error(location) from None
+            except _python.RuntimeError as e:
+                # How a host callback (geno/_serve.py, an embedder's) reports
+                # a refusal or a failure. Chained for GENO_TRACEBACK=host.
+                raise RuntimeError(str(e), location) from e
             except _EXPECTED_BUILTIN_ERRORS as e:
                 # Ordinary user-facing error from a builtin (bad argument,
                 # arithmetic, lookup): surface as a Geno runtime error with no
@@ -3311,6 +3447,30 @@ class Interpreter:
             self._check_collection_limits(result_roots, location, unchanged)
             self._check_timeout(location)
             return result
+
+        elif isinstance(func, TraitMethod):
+            impl = self._find_trait_impl(func, args) or func.fallback
+            if impl is None:
+                receiver = args[0] if args else None
+                if isinstance(receiver, ConstructorValue):
+                    constructor = receiver.constructor
+                    type_name = self._constructor_to_type.get(constructor, constructor)
+                else:
+                    type_name = type(receiver).__name__
+                raise RuntimeError(
+                    f"No trait implementation of '{func.name}' for type '{type_name}'",
+                    location,
+                )
+            result = self._call_function(impl, args, location, known)
+            return _promote_to_float_shape(result, func.result_shape)
+
+        elif isinstance(func, PromotedFunction):
+            args = [
+                _promote_to_float_shape(arg, shape, func.enclosing)
+                for arg, shape in zip(args, func.parameters)
+            ]
+            result = self._call_function(func.function, args, location, known)
+            return _promote_to_float_shape(result, func.result, func.enclosing)
 
         else:
             raise RuntimeError(
@@ -3428,6 +3588,31 @@ class Interpreter:
         error.location = location
         return error
 
+    @staticmethod
+    def _host_depth_error(
+        operation: str, location: SourceLocation | None
+    ) -> RecursionLimitError:
+        """The limit error for an *operation* that ran out of host stack.
+
+        Comparing, hashing and formatting recurse into a value, which can be
+        nested deeper than any call was, and a builtin's callback can recurse.
+        """
+        error = RecursionLimitError(
+            f"Maximum recursion depth exceeded in {operation}. "
+            "A value or the calls it makes may be nested too deeply."
+        )
+        error.location = location
+        return error
+
+    @staticmethod
+    def _memory_limit_error(
+        location: SourceLocation | None = None,
+    ) -> ResourceLimitExceeded:
+        """The limit error for memory that ran out at *location*."""
+        error = ResourceLimitExceeded("Memory limit exceeded")
+        error.location = location
+        return error
+
     def _locate_builtin_failure(
         self, error: GenoRuntimeError | SandboxError, location: SourceLocation | None
     ) -> None:
@@ -3448,7 +3633,14 @@ class Interpreter:
                 error.location = location
         captured = error.geno_stack
         if isinstance(captured, CapturedStack):
-            captured.locate_entry(len(self._call_stack), location)
+            depth = len(self._call_stack)
+            captured.locate_entry(depth, location)
+            if captured.location is None and all(
+                name is None for name, _site in captured.entries[depth:]
+            ):
+                # A lambda is not a report frame, so the innermost frame is the
+                # one that called the builtin.
+                captured.location = location
 
     def _check_requires(self, func: Closure, env: Environment, args: list[Any]) -> None:
         """Check all requires (precondition) clauses."""
@@ -3471,7 +3663,11 @@ class Interpreter:
         """Check all ensures (postcondition) clauses."""
         assert func.specs is not None
         # Create environment with 'result' bound to the return value
-        ensures_env = env.child()
+        # The clauses see the parameters, not the body's own variables.
+        ensures_env = Environment(
+            {param.name: env.bindings[param.name] for param in func.params},
+            parent=func.env,
+        )
         ensures_env.bind("result", result)
 
         for index, ens in enumerate(func.specs.ensures):
@@ -3597,7 +3793,7 @@ class Interpreter:
         elif isinstance(target, dict):
             if index not in target:
                 raise RuntimeError(
-                    f"Key not found: {_builtins._scalar_text(index)}", expr.location
+                    f"Key not found: {_builtins.stringify_value(index)}", expr.location
                 )
             return target[index]
         elif isinstance(target, tuple) and isinstance(index, int):
@@ -3648,7 +3844,9 @@ class Interpreter:
         elif value.constructor == "Ok":
             return value.fields["value"]
         elif value.constructor == "Err":
-            raise PropagateException(value)
+            raise PropagateException(
+                _promote_to_float_shape(value, expr._propagated_promotion)
+            )
         else:
             raise RuntimeError(
                 f"'?' requires Option or Result value, got {value.constructor}(...)",
@@ -3667,7 +3865,7 @@ class Interpreter:
 
         new_fields = dict(target.fields)
         for field_name, value_expr in expr.updates:
-            new_fields[field_name] = self.eval_expr(value_expr, env)
+            new_fields[field_name] = self._eval_stored(value_expr, env)
 
         return ConstructorValue(target.constructor, new_fields)
 
@@ -3675,7 +3873,7 @@ class Interpreter:
         self, expr: ListComprehension, env: Environment
     ) -> Any:
         """Evaluate a list comprehension."""
-        iterable = self.eval_expr(expr.iterable, env)
+        iterable = self._eval_stored(expr.iterable, env)
         if not isinstance(iterable, list):
             raise RuntimeError(
                 f"List comprehension requires a list, got {type(iterable).__name__}",
@@ -3693,7 +3891,7 @@ class Interpreter:
                 self._check_collection_size("List", len(result) + 1, expr.location)
             item = self.eval_expr(expr.element_expr, comp_env)
             self._check_collection_limits([item], expr.element_expr.location)
-            result.append(item)
+            result.append(_promote_stored(item, expr.element_expr))
         return result
 
     def _eval_await(self, expr: AwaitExpr, env: Environment) -> Any:
@@ -3741,6 +3939,9 @@ class Interpreter:
         way (proposal 0018).
         """
         func = value.closure
+        if isinstance(func, PromotedFunction):
+            result = self._execute_async_value(value.args[0], location)
+            return _promote_to_float_shape(result, func.result, func.enclosing)
         if self.call_depth >= self.max_recursion_depth:
             # See _call_function for why this is a RecursionLimitError.
             raise self._recursion_limit_error(location)
@@ -3753,8 +3954,11 @@ class Interpreter:
             if func.specs:
                 self._check_requires(func, call_env, value.args)
             try:
+                block_env = call_env
                 for stmt in func.body:
-                    self.exec_stmt(stmt, call_env)
+                    self.exec_stmt(stmt, block_env)
+                    while block_env.rest is not None:
+                        block_env = block_env.rest
                 result = ()
             except ReturnException as ret:
                 result = ret.value
@@ -3789,14 +3993,21 @@ class Interpreter:
             has_placeholder = any(
                 isinstance(arg, PlaceholderExpr) for arg in stage.arguments
             )
+            promotions = stage._piped_promotions
             args = (
                 []
                 if has_placeholder
-                else [_snapshot_call_argument(current, current_type)]
+                else [
+                    _snapshot_call_argument(
+                        _promote_to_float_shape(current, promotions.get(0)),
+                        current_type,
+                    )
+                ]
             )
             for arg_expr in stage.arguments:
                 if isinstance(arg_expr, PlaceholderExpr):
-                    args.append(_snapshot_call_argument(current, current_type))
+                    piped = _promote_to_float_shape(current, promotions.get(len(args)))
+                    args.append(_snapshot_call_argument(piped, current_type))
                 else:
                     args.append(self._eval_argument(arg_expr, env))
 
@@ -3821,6 +4032,10 @@ class Interpreter:
             if expected is not None:
                 return_stmt._expected_runtime_type = expected
             body = [return_stmt]
+        scope: Environment | None = env
+        while scope is not None and not scope.captured:
+            scope.captured = True
+            scope = scope.parent
         return Closure(
             params=expr.params,
             body=body,
@@ -3888,7 +4103,7 @@ class Interpreter:
                         except ValueError as exc:
                             raise RuntimeError(str(exc), expr.location) from None
                     # Evaluate supplied arguments in source order, then place by field.
-                    values = [self.eval_expr(arg, env) for arg in expr.arguments]
+                    values = [self._eval_stored(arg, env) for arg in expr.arguments]
                     scope = (
                         expr._constructor_scope
                         or type_def._json_constructor_scope
@@ -3914,7 +4129,7 @@ class Interpreter:
         self._check_collection_size("Tuple", len(expr.elements), expr.location)
         result = tuple(self.eval_expr(e, env) for e in expr.elements)
         self._check_collection_limits([result], expr.location)
-        return result
+        return tuple(map(_promote_stored, result, expr.elements))
 
     def _eval_match_expr(self, expr: MatchExpr, env: Environment) -> Any:
         """Evaluate a match expression."""
@@ -4209,7 +4424,7 @@ class Interpreter:
             stmt.value,
         )
         value = self._deep_copy_value(value)
-        env.bind(stmt.name, value, mutable=False)
+        env.declare(stmt.name, value, mutable=False)
 
     def _bind_module_constants(self, program: Program, env: Environment) -> None:
         """Bind every module-level constant of *program* into *env*."""
@@ -4240,7 +4455,7 @@ class Interpreter:
             stmt.value,
         )
         value = self._deep_copy_value(value)
-        env.bind(stmt.name, value, mutable=True)
+        env.declare(stmt.name, value, mutable=True)
 
     def _exec_tuple_destructure(
         self, stmt: TupleDestructureStatement, env: Environment
@@ -4257,7 +4472,7 @@ class Interpreter:
                 stmt.location,
             )
         for name, elem in zip(stmt.names, value):
-            env.bind(name, self._deep_copy_value(elem), mutable=stmt.mutable)
+            env = env.declare(name, self._deep_copy_value(elem), mutable=stmt.mutable)
 
     def _exec_pattern_destructure(
         self, stmt: PatternDestructureStatement, env: Environment
@@ -4275,7 +4490,9 @@ class Interpreter:
                 stmt.location,
             )
         for name, bound_val in bindings.items():
-            env.bind(name, self._deep_copy_value(bound_val), mutable=stmt.mutable)
+            env = env.declare(
+                name, self._deep_copy_value(bound_val), mutable=stmt.mutable
+            )
 
     def _exec_assign(self, stmt: AssignStatement, env: Environment) -> None:
         """Execute an assignment."""
@@ -4293,8 +4510,8 @@ class Interpreter:
     def _exec_index_assign(self, stmt: IndexAssignStatement, env: Environment) -> None:
         """Execute an index assignment: arr[i] = value."""
         target = self.eval_expr(stmt.target, env)
-        index = self.eval_expr(stmt.index, env)
-        value = self._deep_copy_value(self.eval_expr(stmt.value, env))
+        index = self._eval_stored(stmt.index, env)
+        value = self._deep_copy_value(self._eval_stored(stmt.value, env))
         self._check_collection_limits([index, value], stmt.location)
 
         if isinstance(target, ArrayValue):
@@ -4392,7 +4609,7 @@ class Interpreter:
     def _exec_field_assign(self, stmt: FieldAssignStatement, env: Environment) -> None:
         """Execute a field assignment: obj.field = value."""
         target = self._eval_write_target(stmt.target, env)
-        value = self._deep_copy_value(self.eval_expr(stmt.value, env))
+        value = self._deep_copy_value(self._eval_stored(stmt.value, env))
         # Like an index assignment, check what the write adds: the value it
         # lands in may be one a call's binding no longer walks. The value the
         # field holds, put back, or an argument the running call was bound
@@ -4431,10 +4648,14 @@ class Interpreter:
             block_env = env.child()
             for s in stmt.then_body:
                 self.exec_stmt(s, block_env)
+                while block_env.rest is not None:
+                    block_env = block_env.rest
         else:
             block_env = env.child()
             for s in stmt.else_body:
                 self.exec_stmt(s, block_env)
+                while block_env.rest is not None:
+                    block_env = block_env.rest
 
     def _exec_while(self, stmt: WhileStatement, env: Environment) -> None:
         """Execute a while loop."""
@@ -4443,6 +4664,8 @@ class Interpreter:
             try:
                 for s in stmt.body:
                     self.exec_stmt(s, body_env)
+                    while body_env.rest is not None:
+                        body_env = body_env.rest
             except BreakException:
                 break
             except ContinueException:
@@ -4470,6 +4693,8 @@ class Interpreter:
             try:
                 for s in stmt.body:
                     self.exec_stmt(s, body_env)
+                    while body_env.rest is not None:
+                        body_env = body_env.rest
             except BreakException:
                 break
             except ContinueException:
@@ -4494,6 +4719,8 @@ class Interpreter:
 
                 for s in arm.body:
                     self.exec_stmt(s, arm_env)
+                    while arm_env.rest is not None:
+                        arm_env = arm_env.rest
                 return
 
         raise RuntimeError(
@@ -4609,9 +4836,10 @@ def _binop_pow(interp: "Interpreter", expr: BinaryOp, a: Any, b: Any) -> Any:
     if isinstance(b, int):
         if b < 0:
             pass  # Negative exponent produces float, not a bomb
-        elif isinstance(a, int) and a != 0 and b > 0:
-            # Estimate result bits: roughly |a|.bit_length() * b
-            est_bits = max(a.bit_length(), 1) * b
+        elif isinstance(a, int) and a not in (-1, 0, 1) and b > 0:
+            # The least the result can take, and at least half of what it does;
+            # the caller checks the exact size.
+            est_bits = (a.bit_length() - 1) * b + 1
             if est_bits > interp.sandbox_config.max_integer_bits:
                 raise RuntimeLimitError(
                     "Exponentiation result too large (estimated "

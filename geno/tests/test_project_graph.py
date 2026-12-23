@@ -12,6 +12,8 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
 
 from geno.project_graph import ProjectGraph, ProjectGraphError
+from geno.project_resolution import resolve_project_context
+from geno.test_runner import discover_files
 from geno.tests.project_resolution_fixture_helpers import (
     write_dependency_private_collision_fixture,
     write_dependency_private_package_name_collision_fixture,
@@ -271,6 +273,65 @@ class TestDependencyResolution:
         assert {f.package_name for f in private_utils} == {"foo-bar", "foo_bar"}
         assert all(f.graph_name is not None for f in private_utils)
         assert len({f.graph_name for f in private_utils}) == 2
+
+
+class TestFoldersNamedLikeSources:
+    """A folder may be called ``foo.geno``; it is not a module."""
+
+    @pytest.mark.parametrize("manifest", [None, 'entrypoint = "Main"\n'])
+    def test_folder_is_not_a_project_module(self, tmp_path, manifest):
+        (tmp_path / "Main.geno").write_text(
+            "func main() -> Int\n  return 0\nend func\n"
+        )
+        (tmp_path / "foo.geno").mkdir()
+        if manifest is not None:
+            (tmp_path / "geno.toml").write_text(manifest)
+
+        assert ProjectGraph.discover(tmp_path).module_names == ["Main"]
+
+    @pytest.mark.parametrize("manifest", [None, 'entrypoint = "Main"\n'])
+    def test_a_dangling_link_is_an_error(self, tmp_path, manifest):
+        """Only folders are passed over: a file that is gone must be reported."""
+        (tmp_path / "Main.geno").write_text(
+            "func main() -> Int\n  return 0\nend func\n"
+        )
+        _symlink_or_skip(tmp_path / "Util.geno", tmp_path / "gone.geno")
+        if manifest is not None:
+            (tmp_path / "geno.toml").write_text(manifest)
+
+        with pytest.raises(FileNotFoundError):
+            resolve_project_context(tmp_path)
+        assert tmp_path / "Util.geno" in discover_files(tmp_path)
+
+    @pytest.mark.parametrize("manifest", [None, 'entrypoint = "Main"\n'])
+    def test_folder_does_not_hide_a_standard_module(self, tmp_path, manifest):
+        main = tmp_path / "Main.geno"
+        main.write_text("import Math\n\nfunc main() -> Int\n  return 0\nend func\n")
+        (tmp_path / "Math.geno").mkdir()
+        if manifest is not None:
+            (tmp_path / "geno.toml").write_text(manifest)
+
+        for target in (tmp_path, main):
+            graph = resolve_project_context(target).dependency_graph
+            assert graph.sorted_modules == ["Math", "Main"]
+
+    def test_folder_is_not_a_dependency_module(self, tmp_path):
+        (tmp_path / "geno.toml").write_text(
+            '[dependencies.my-dep]\ngit = "https://example.test/dep"\n'
+        )
+        package = tmp_path / "geno_modules" / "my-dep"
+        (package / "MyDep.geno").mkdir(parents=True)
+        (package / "foo.geno").mkdir()
+        (package / "my-dep.geno").write_text("func f() -> Int\n  return 0\nend func\n")
+
+        assert ProjectGraph.discover(tmp_path).file_paths == [package / "my-dep.geno"]
+
+    def test_manifest_file_entry_must_be_a_file(self, tmp_path):
+        (tmp_path / "geno.toml").write_text('files = ["Main"]\n')
+        (tmp_path / "Main.geno").mkdir()
+
+        with pytest.raises(ProjectGraphError, match=r"'Main' declared in geno\.toml"):
+            ProjectGraph.discover(tmp_path)
 
 
 class TestPathContainment:

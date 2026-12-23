@@ -315,7 +315,7 @@ class _GenoFString {
             return;
         }
         if (typeof value !== "object") {
-            this.append(_GENO_STRING(value));
+            this.append(typeof value === "function" ? "<function>" : _GENO_STRING(value));
             return;
         }
         if (value instanceof globalThis.Uint8Array) {
@@ -622,8 +622,36 @@ function array_to_list(arr) {
 // Value Equality (Structural)
 // =============================================================================
 
-function _valuesEqual(a, b) {
-    if (a === b) return true;
+// Whether `value` contains a nan, so that it does not even equal itself.
+function _holdsNan(value) {
+    const pending = [value];
+    const seen = new _GENO_SET();
+    while (pending.length > 0) {
+        const item = pending.pop();
+        if (typeof item === 'number') {
+            if (_GENO_NUMBER.isNaN(item)) return true;
+            continue;
+        }
+        if (item === null || typeof item !== 'object' || seen.has(item)) continue;
+        if (item instanceof globalThis.Uint8Array) continue;
+        seen.add(item);
+        let children;
+        if (Array.isArray(item)) children = item;
+        else if (item instanceof GenoArray || item instanceof GenoVec) children = item._elements;
+        else if (item instanceof GenoSet) children = item._data.values();
+        else if (item instanceof _GENO_MAP || item instanceof GenoMutableMap) {
+            children = [];
+            for (const [k, v] of item instanceof _GENO_MAP ? item : item._data) children.push(k, v);
+        } else children = Object.values(item);
+        for (const child of children) pending.push(child);
+    }
+    return false;
+}
+
+// `nanFree` tells that the static type has no Float, so that one shared part is
+// equal without a look inside.
+function _valuesEqual(a, b, nanFree = false) {
+    if (a === b) return nanFree || a === None_ || typeof a !== 'object' || !_holdsNan(a);
     // Unit is `null`, but a function that ends without a `return` yields
     // `undefined`: both are the one Unit value.
     if (a === undefined) a = null;
@@ -633,7 +661,7 @@ function _valuesEqual(a, b) {
     if (a instanceof GenoArray && b instanceof GenoArray) {
         if (a.length !== b.length) return false;
         for (let i = 0; i < a.length; i++) {
-            if (!_valuesEqual(a._elements[i], b._elements[i])) return false;
+            if (!_valuesEqual(a._elements[i], b._elements[i], nanFree)) return false;
         }
         return true;
     }
@@ -647,7 +675,7 @@ function _valuesEqual(a, b) {
     if (Array.isArray(a) && Array.isArray(b)) {
         if (a.length !== b.length) return false;
         for (let i = 0; i < a.length; i++) {
-            if (!_valuesEqual(a[i], b[i])) return false;
+            if (!_valuesEqual(a[i], b[i], nanFree)) return false;
         }
         return true;
     }
@@ -655,7 +683,7 @@ function _valuesEqual(a, b) {
         if (a.size !== b.size) return false;
         for (const [k, v] of a) {
             const other = _mapGetValue(b, k);
-            if (other === _MAP_MISSING || !_valuesEqual(v, other)) return false;
+            if (other === _MAP_MISSING || (!nanFree && _holdsNan(k)) || !_valuesEqual(v, other, nanFree)) return false;
         }
         return true;
     }
@@ -663,14 +691,14 @@ function _valuesEqual(a, b) {
         if (a._data.size !== b._data.size) return false;
         for (const [k, v] of a._data) {
             const other = _mapGetValue(b._data, k);
-            if (other === _MAP_MISSING || !_valuesEqual(v, other)) return false;
+            if (other === _MAP_MISSING || (!nanFree && _holdsNan(k)) || !_valuesEqual(v, other, nanFree)) return false;
         }
         return true;
     }
     if (a instanceof GenoVec && b instanceof GenoVec) {
         if (a._elements.length !== b._elements.length) return false;
         for (let i = 0; i < a._elements.length; i++) {
-            if (!_valuesEqual(a._elements[i], b._elements[i])) return false;
+            if (!_valuesEqual(a._elements[i], b._elements[i], nanFree)) return false;
         }
         return true;
     }
@@ -679,7 +707,7 @@ function _valuesEqual(a, b) {
         for (const left of a._data.values()) {
             let matched = false;
             for (const right of b._data.values()) {
-                if (_valuesEqual(left, right)) {
+                if (_valuesEqual(left, right, nanFree)) {
                     matched = true;
                     break;
                 }
@@ -694,7 +722,7 @@ function _valuesEqual(a, b) {
         const keysB = Object.keys(b).filter(k => k !== '_tag');
         if (keysA.length !== keysB.length) return false;
         for (const key of keysA) {
-            if (!_valuesEqual(a[key], b[key])) return false;
+            if (!_valuesEqual(a[key], b[key], nanFree)) return false;
         }
         return true;
     }
@@ -758,7 +786,8 @@ function _genoSortKey(value, seen) {
 
     if (value === null || value === undefined) return [0];
     if (typeof value === 'boolean') return [1, value];
-    if (typeof value === 'number') return [2, value];
+    // nan sorts after every other number: nothing compares less or greater.
+    if (typeof value === 'number') return _GENO_NUMBER.isNaN(value) ? [3] : [2, value];
     if (typeof value === 'string') return [4, value];
     if (Array.isArray(value)) {
         return [5, value.map(item => _genoSortKey(item, seen))];
@@ -931,6 +960,7 @@ function _formatBytes(value) {
 function _formatValue(value) {
     if (value === null || value === undefined) return '()';
     if (typeof value === 'boolean') return _GENO_STRING(value);
+    if (typeof value === 'function') return "<function>";
     if (typeof value === 'string') return _reprString(value);
     if (typeof value === 'number') {
         return _GENO_NUMBER.isFinite(value) ? _GENO_STRING(value) : _formatFloat(value);
@@ -965,6 +995,18 @@ function _formatValue(value) {
     return _GENO_STRING(value);
 }
 
+// Reject text that has no UTF-8 encoding: the host would write U+FFFD for it.
+function _requireUtf8Text(funcName, text) {
+    const lone = /[\ud800-\udfff]/u.exec(text);
+    if (lone !== null) {
+        throw new Error(
+            funcName + ": text contains the unpaired surrogate U+" +
+            lone[0].charCodeAt(0).toString(16).toUpperCase() +
+            ", which UTF-8 cannot encode"
+        );
+    }
+}
+
 function _reprString(value) {
     return _GENO_JSON.stringify(value);
 }
@@ -988,6 +1030,7 @@ function _stringifyValue(value, seen, topLevel = true) {
     if (value === null || value === undefined) return "()";
     if (typeof value === 'string') return topLevel ? value : _reprString(value);
     if (typeof value === 'boolean') return _GENO_STRING(value);
+    if (typeof value === 'function') return "<function>";
     if (typeof value === 'number') {
         return _GENO_NUMBER.isFinite(value) ? _GENO_STRING(value) : _formatFloat(value);
     }
@@ -1168,7 +1211,15 @@ function _float_div(a, b) {
     return a / b;
 }
 
+function _float_add(a, b) { return a + b; }
+function _float_sub(a, b) { return a - b; }
+function _float_mul(a, b) { return a * b; }
+
 function _float_power(a, b) {
+    if (!_GENO_NUMBER.isFinite(a) || !_GENO_NUMBER.isFinite(b)) {
+        // IEEE pow, which JavaScript's ** follows except for a base of 1.
+        return a === 1 || (a === -1 && !_GENO_NUMBER.isNaN(b)) ? 1 : a ** b;
+    }
     if (b < 0 && a === 0) _divZero();
     return _checkPowerNumberResult(a ** b);
 }
@@ -1235,8 +1286,9 @@ function _safe_power(a, b) {
         if (a === 0) _divZero();
         return _checkPowerNumberResult(a ** b);
     }
-    if (typeof b === 'number' && b > _MAX_INTEGER_BITS) throw new Error("Exponent too large (" + b + " bits)");
     if (_GENO_NUMBER.isInteger(a) && _GENO_NUMBER.isInteger(b)) {
+        // Only -1, 0 and 1 have small powers of every exponent.
+        if (_GENO_MATH.abs(a) > 1 && b > _MAX_INTEGER_BITS) throw new Error("Exponent too large (" + b + " bits)");
         const result = _toSafeJsBigInt(a, "Exponentiation operand")
             ** _toSafeJsBigInt(b, "Exponentiation operand");
         return _fromSafeJsBigInt(result, "Exponentiation result");
@@ -1290,7 +1342,9 @@ function _safe_neg(a) {
     return -a;
 }
 
-function _safe_index(target, index) {
+// `showKey` formats a Map key by its static type: a number alone does not say
+// that it is a Float.
+function _safe_index(target, index, showKey = _stringifyValue) {
     // An out-of-bounds message names the index as written, as the other
     // backends do: `xs[-5]` is "Index -5", not the position it counted to.
     if (Array.isArray(target)) {
@@ -1320,7 +1374,7 @@ function _safe_index(target, index) {
     }
     if (target instanceof _GENO_MAP) {
         const value = _mapGetValue(target, index);
-        if (value === _MAP_MISSING) throw new Error("Key not found: " + index);
+        if (value === _MAP_MISSING) throw new Error("Key not found: " + showKey(index));
         return value;
     }
     throw new Error("Cannot index into " + typeof target);
@@ -1540,11 +1594,11 @@ function set_at(lst, index, value) {
 }
 
 function filter_(lst, pred) {
-    return lst.filter(pred);
+    return lst.filter((x) => pred(x));
 }
 
 function map_(lst, func) {
-    const result = lst.map(func);
+    const result = lst.map((x) => func(x));
     _checkCollectionSize(result);
     return result;
 }
@@ -1627,7 +1681,7 @@ function take_while(lst, pred) {
 }
 
 function all_(lst, pred) {
-    return lst.every(pred);
+    return lst.every((x) => pred(x));
 }
 
 function sort(lst, cmp) {
@@ -1794,7 +1848,7 @@ function unique(lst) {
     for (const x of lst) {
         const kind = typeof x;
         if (kind === 'number' || kind === 'string' || kind === 'boolean') {
-            if (seen.has(x)) continue;
+            if (seen.has(x) && !_GENO_NUMBER.isNaN(x)) continue;
             seen.add(x);
         } else if (result.some(y => _valuesEqual(x, y))) {
             continue;
@@ -1804,6 +1858,8 @@ function unique(lst) {
     return result;
 }
 function abs_(x) { return _GENO_MATH.abs(x); }
+// The compiler calls _float_add and its siblings where it knows the operands
+// are Floats; these treat whole numbers as Ints.
 function add(a, b) { return _safe_add(a, b); }
 function subtract(a, b) { return _safe_sub(a, b); }
 function multiply(a, b) { return _safe_mul(a, b); }
@@ -2528,7 +2584,9 @@ function map_get(m, key) {
 
 function print_(value) {
     _requireCap("print", "print");
-    console.log(typeof value === 'string' ? value : _formatValue(value));
+    const text = typeof value === 'string' ? value : _formatValue(value);
+    _requireUtf8Text("print", text);
+    console.log(text);
 }
 
 // =============================================================================
@@ -2925,7 +2983,14 @@ class GenoSet {
 function _setKey(item) {
     // Unit is `null`, but a function that ends without a `return` yields
     // `undefined`: normalize both to `null` so Set matches `_valuesEqual`.
-    return _GENO_JSON.stringify(item, (_key, value) => (value === undefined ? null : value));
+    // JSON writes inf, -inf and nan as null too: wrap their names.
+    return _GENO_JSON.stringify(item, (_key, value) => {
+        if (value === undefined) return null;
+        if (typeof value === "number" && !_GENO_NUMBER.isFinite(value)) {
+            return { float: _GENO_STRING(value) };
+        }
+        return value;
+    });
 }
 
 function set_new() {
@@ -2936,10 +3001,10 @@ function set_from_list(lst) {
     if (!Array.isArray(lst)) throw new Error("set_from_list expects list");
     const data = new _GENO_MAP();
     for (const item of lst) {
+        // Of equal elements the first is kept, so 0.0 is not replaced by -0.0.
         const key = _setKey(item);
-        if (!data.has(key)) {
-            _checkCollectionKind("Set", data.size + 1);
-        }
+        if (data.has(key)) continue;
+        _checkCollectionKind("Set", data.size + 1);
         data.set(key, _deepCopy(item));
     }
     return new GenoSet(data);
@@ -2950,8 +3015,8 @@ function set_add(s, item) {
     const key = _setKey(item);
     if (!s._data.has(key)) {
         _checkCollectionKind("Set", s._data.size + 1);
+        s._data.set(key, _deepCopy(item));
     }
-    s._data.set(key, _deepCopy(item));
     return null;
 }
 
@@ -2990,7 +3055,9 @@ function set_union(a, b) {
     }
     _checkCollectionKind("Set", expected);
     const result = new _GENO_MAP(a._data);
-    for (const [k, v] of b._data) result.set(k, v);
+    for (const [k, v] of b._data) {
+        if (!result.has(k)) result.set(k, v);
+    }
     return new GenoSet(result);
 }
 
@@ -3036,6 +3103,25 @@ function _validateClockFmt(funcName, fmt) {
     }
 }
 
+// Each directive names one field of the parsed time, so it may occur once.
+function _rejectRepeatedClockDirective(fmt) {
+    const seen = new _GENO_SET();
+    for (let i = 0; i < fmt.length; i++) {
+        if (fmt[i] !== '%') continue;
+        const directive = fmt[++i];
+        if (directive !== '%' && seen.has(directive)) {
+            throw new Error(
+                "clock_parse: directive '%" + directive +
+                "' appears more than once in format string"
+            );
+        }
+        seen.add(directive);
+    }
+}
+
+// The first second of the year 10000.
+const _CLOCK_FORMAT_END = 253402300800;
+
 function _isValidUtcParts(y, mo, d, h, mi, s) {
     if (y < 1 || y > 9999) return false;
     if (mo < 1 || mo > 12) return false;
@@ -3055,8 +3141,11 @@ function clock_format(timestamp, fmt) {
     if (timestamp < 0) {
         throw new Error("clock_format: negative timestamps (pre-1970) are not supported");
     }
+    if (!(timestamp < _CLOCK_FORMAT_END)) {  // nan too
+        throw new Error("clock_format: timestamp must be finite and before the year 10000");
+    }
     _validateClockFmt("clock_format", fmt);
-    const d = new _GENO_DATE(timestamp * 1000);
+    const d = new _GENO_DATE(_GENO_MATH.floor(timestamp) * 1000);
     const pad = (n, w) => _GENO_STRING(n).padStart(w || 2, '0');
     // Handle %% (literal percent) via sentinel to avoid double-replacement
     const sentinel = '\x00PCT\x00';
@@ -3079,6 +3168,7 @@ function clock_parse(text, fmt) {
         throw new Error("clock_parse: text must be a string");
     }
     _validateClockFmt("clock_parse", fmt);
+    _rejectRepeatedClockDirective(fmt);
     // Build regex: replace directives with capture groups, escape the rest
     const directives = {'%Y':'(?<Y>\\d{4})','%m':'(?<m>\\d{2})','%d':'(?<d>\\d{2})',
                         '%H':'(?<H>\\d{2})','%M':'(?<M>\\d{2})','%S':'(?<S>\\d{2})'};
@@ -3278,6 +3368,7 @@ function bytes_from_utf8(text) {
         throw new Error("bytes_from_utf8: text must be a string");
     }
     _checkCollectionKind("Bytes", text.length);
+    _requireUtf8Text("bytes_from_utf8", text);
     const raw = new globalThis.TextEncoder().encode(text);
     _checkCollectionKind("Bytes", raw.length);
     return raw;
@@ -3400,11 +3491,19 @@ function fs_read_text(path) {
         return { _tag: "Err", error: "fs_read_text is not available in browser context" };
     }
     const fs = require("fs");
-    let result;
+    let raw;
     try {
-        result = _genoQuietly(() => fs.readFileSync(path, "utf-8")).replace(/\r\n?/g, "\n");
+        raw = _genoQuietly(() => fs.readFileSync(path));
     } catch (e) {
         return { _tag: "Err", error: e.message };
+    }
+    let result;
+    try {
+        // Reading as "utf-8" would replace invalid bytes with U+FFFD.
+        result = new globalThis.TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+            .decode(raw).replace(/\r\n?/g, "\n");
+    } catch (e) {
+        return Err("fs_read_text: invalid UTF-8 encoding");
     }
     _checkStringResultSize("fs_read_text", _stringLength(result));
     return Ok(result);
@@ -3417,7 +3516,11 @@ function fs_write_text(path, content) {
     }
     const fs = require("fs");
     try {
-        _genoQuietly(() => fs.writeFileSync(path, content, "utf-8"));
+        // As on the Python backends, text that UTF-8 cannot encode leaves the
+        // file empty and returns Err.
+        const encodable = !/[\ud800-\udfff]/u.test(content);
+        _genoQuietly(() => fs.writeFileSync(path, encodable ? content : "", "utf-8"));
+        _requireUtf8Text("fs_write_text", content);
     } catch (e) {
         return { _tag: "Err", error: e.message };
     }
@@ -3729,13 +3832,41 @@ function fs_canonicalize(path) {
 // Request data travels over stdin, never argv. The child is an implementation
 // detail of the http capability and does not grant Geno code process access.
 function _validateHttpScheme(url, fnName) {
-    const match = /^[A-Za-z][A-Za-z0-9+.-]*:/.exec(String(url));
+    // The blanks and line breaks that URL parsers drop.
+    const text = String(url).replace(/^[\0-\x20]+|[\t\r\n]+/g, "");
+    const match = /^[A-Za-z][A-Za-z0-9+.-]*:/.exec(text);
     const scheme = match ? match[0].slice(0, -1).toLowerCase() : "";
     if (scheme !== "http" && scheme !== "https") {
         throw new Error(
             fnName + ": scheme '" + scheme
             + "' is not allowed, only http and https"
         );
+    }
+    const authority = /^[\\/]{2}([^\\/?#]+)/.exec(text.slice(scheme.length + 1));
+    if (!authority) {
+        throw new Error(fnName + ": URL must include a hostname");
+    }
+    if (/^[^@[]*%/.test(authority[1])) {
+        throw new Error(fnName + ": invalid host in URL");
+    }
+}
+
+// Refuse a method or header that would write a malformed request.
+function _validateHttpRequestParts(method, headers, fnName) {
+    const token = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+    if (!token.test(method)) {
+        throw new Error(fnName + ": invalid HTTP method '" + method + "'");
+    }
+    if (method === "CONNECT") {
+        throw new Error(fnName + ": HTTP method 'CONNECT' is not supported");
+    }
+    for (const [name, value] of headers) {
+        if (!token.test(name)) {
+            throw new Error(fnName + ": invalid header name '" + name + "'");
+        }
+        if (!/^[\t\x20-\x7e\x80-\xff]*$/.test(value)) {
+            throw new Error(fnName + ": invalid value for header '" + name + "'");
+        }
     }
 }
 
@@ -3978,11 +4109,22 @@ function _nodeHttpBridgeMain() {
     }
 
     async function validatedAddresses(target, fnName) {
-        const parsed = new URL(target);
+        let parsed;
+        try {
+            parsed = new URL(target);
+        } catch (_error) {
+            throw new Error(fnName + ": invalid host or port in URL");
+        }
         if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
             throw new Error(
                 fnName + ": scheme '" + parsed.protocol.slice(0, -1)
                 + "' is not allowed, only http and https"
+            );
+        }
+        if (parsed.username || parsed.password) {
+            throw new Error(
+                fnName + ": URL must not include credentials,"
+                + " use an Authorization header"
             );
         }
         let hostname = parsed.hostname;
@@ -4029,7 +4171,7 @@ function _nodeHttpBridgeMain() {
             }
             grouped.get(normalized).values.push(value);
         }
-        const headers = {};
+        const headers = Object.create(null);
         for (const {name, values} of grouped.values()) {
             headers[name] = values.length === 1 ? values[0] : values;
         }
@@ -4082,6 +4224,10 @@ function _nodeHttpBridgeMain() {
                 req.destroy(new Error(fnName + ": request timed out"));
             });
             req.on("error", reject);
+            req.on("upgrade", (response, socket) => {
+                socket.destroy();
+                resolve(response);
+            });
             if (body !== null && body !== undefined) req.write(String(body));
             req.end();
         });
@@ -4118,7 +4264,7 @@ function _nodeHttpBridgeMain() {
     }
 
     async function readBody(response) {
-        const decoder = new TextDecoder("utf-8");
+        const decoder = new TextDecoder("utf-8", {ignoreBOM: true});
         const parts = [];
         let size = 0;
         for await (const chunk of response) {
@@ -4179,7 +4325,11 @@ function _nodeHttpBridgeMain() {
                 body,
                 requestEnvelope.builtinName
             );
-            const location = response.headers.location;
+            // Node decodes header bytes as Latin-1.
+            const location = (response.headers.location || "").replace(
+                /[\x80-\xff]/g,
+                char => "%" + char.charCodeAt(0).toString(16).toUpperCase()
+            );
             if (
                 location
                 && [301, 302, 303, 307, 308].includes(response.statusCode)
@@ -4327,6 +4477,13 @@ function http_request(method, url, headers, body) {
         return { _tag: "Err", error: e.message };
     }
     const headerEntries = _normalizeHttpHeaderEntries(headers);
+    try {
+        _validateHttpRequestParts(
+            String(method).toUpperCase(), headerEntries, "http_request"
+        );
+    } catch (e) {
+        return { _tag: "Err", error: e.message };
+    }
     const bodyStr = (body && body._tag === "Some") ? body.value : (typeof body === "string" ? body : null);
     let r;
     try {
@@ -4418,6 +4575,9 @@ function _portableRegexQuantifierEnd(pattern, start) {
     ) return null;
     let end = i + 1;
     if (end < pattern.length && pattern[end] === "?") end++;
+    // Python 3.11 reads a second quantifier as possessive (`a{2}+`); Python
+    // 3.10 and JavaScript refuse it.
+    if (end < pattern.length && "*+?{".includes(pattern[end])) return null;
     return end;
 }
 
@@ -4895,6 +5055,40 @@ function _advanceRegexEmptyMatchIndex(text, index) {
     return index + (codePoint > 0xFFFF ? 2 : 1);
 }
 
+// Calls onMatch(match, index) for every match of `re`, as Python's re.finditer
+// finds them: after an empty match it looks for a non-empty one at the same
+// index before moving on. Only a lazy quantifier (`a??`) prefers the empty
+// match where a non-empty one exists.
+function _forEachRegexMatch(re, text, onMatch) {
+    let atStart = null;
+    let afterStart = null;
+    if (/[*+?}]\?/.test(re.source)) {
+        // The assertion refuses a match that ends where it began: at the
+        // start of the text, or one character after it.
+        const body = "(?:" + re.source + ")";
+        atStart = new RegExp(body + "(?!^)", "uy");
+        afterStart = new RegExp(body + "(?<!^[^])", "uy");
+    }
+    let match;
+    while ((match = re.exec(text)) !== null) {
+        const index = match.index;
+        onMatch(match, index);
+        if (match[0] !== "") continue;
+        re.lastIndex = _advanceRegexEmptyMatchIndex(text, index);
+        if (atStart === null || index >= text.length) continue;
+        // Search from one character before `index`, so that `^` cannot match
+        // there and no more than that character is scanned again.
+        let from = _GENO_MATH.max(index - 1, 0);
+        if (from > 0 && text.codePointAt(from - 1) > 0xFFFF) from -= 1;
+        const nonEmpty = index === 0 ? atStart : afterStart;
+        nonEmpty.lastIndex = index - from;
+        const longer = nonEmpty.exec(text.slice(from));
+        if (longer === null) continue;
+        onMatch(longer, index);
+        re.lastIndex = index + longer[0].length;
+    }
+}
+
 function regex_match(pattern, text) {
     _requireCap("regex", "regex_match");
     _validateRegexPattern(pattern, "regex_match");
@@ -4920,14 +5114,12 @@ function regex_find_all(pattern, text) {
         throw new Error("regex_find_all: invalid pattern: " + e.message);
     }
     const result = [];
-    let match;
-    while ((match = re.exec(text)) !== null) {
+    _forEachRegexMatch(re, text, (match) => {
         const value = match[0];
         _checkStringResultSize("regex_find_all", _stringLength(value));
         _checkCollectionKind("List", result.length + 1);
         result.push(value);
-        if (value === "") re.lastIndex = _advanceRegexEmptyMatchIndex(text, re.lastIndex);
-    }
+    });
     return result;
 }
 
@@ -4945,9 +5137,8 @@ function regex_replace(pattern, replacement, text) {
     const pieces = [];
     let total = 0;
     let lastEnd = 0;
-    let match;
-    while ((match = re.exec(text)) !== null) {
-        const prefix = text.slice(lastEnd, match.index);
+    _forEachRegexMatch(re, text, (match, index) => {
+        const prefix = text.slice(lastEnd, index);
         const prefixSize = _stringLength(prefix);
         _checkStringResultSize("regex_replace", total + prefixSize);
         const expanded = _expandRegexReplacement(
@@ -4956,11 +5147,8 @@ function regex_replace(pattern, replacement, text) {
         pieces.push(prefix);
         pieces.push(expanded.text);
         total += prefixSize + expanded.size;
-        lastEnd = match.index + match[0].length;
-        if (match[0] === "") {
-            re.lastIndex = _advanceRegexEmptyMatchIndex(text, re.lastIndex);
-        }
-    }
+        lastEnd = index + match[0].length;
+    });
     const tail = text.slice(lastEnd);
     const tailSize = _stringLength(tail);
     _checkStringResultSize("regex_replace", total + tailSize);
@@ -4983,8 +5171,13 @@ function _jsonStringLiteral(value) {
     return _escapeJsonAscii(_GENO_JSON.stringify(value));
 }
 
-function _jsonParseError(parser, message) {
-    throw new Error(`json_parse: ${message} at position ${parser.index}`);
+// The errors, their order and their positions (in code points) are those of
+// Python's json module: the text is an `Err` value the program can observe.
+function _jsonParseError(parser, message, index = parser.index) {
+    const before = _stringCodePoints(parser.text.slice(0, index));
+    const line = before.filter((ch) => ch === "\n").length + 1;
+    const column = before.length - before.lastIndexOf("\n");
+    throw new Error(`${message}: line ${line} column ${column} (char ${before.length})`);
 }
 
 function _jsonSkipWhitespace(parser) {
@@ -4997,52 +5190,47 @@ function _jsonSkipWhitespace(parser) {
 
 function _jsonParseLiteral(parser, literal, value) {
     if (!parser.text.startsWith(literal, parser.index)) {
-        _jsonParseError(parser, `expected ${literal}`);
+        _jsonParseError(parser, "Expecting value");
     }
     parser.index += literal.length;
     return value;
 }
 
+function _jsonParseConstant(parser, name) {
+    if (!parser.text.startsWith(name, parser.index)) return;
+    throw new Error("Invalid JSON constant: " + name);
+}
+
 function _jsonParseStringToken(parser) {
+    const text = parser.text;
     const start = parser.index;
-    if (parser.text[start] !== "\"") {
-        _jsonParseError(parser, "expected string");
-    }
-    parser.index += 1;
-    let escaped = false;
-    while (parser.index < parser.text.length) {
-        const ch = parser.text[parser.index];
-        if (escaped) {
-            escaped = false;
-            parser.index += 1;
-            continue;
-        }
-        if (ch === "\\") {
-            escaped = true;
-            parser.index += 1;
-            continue;
-        }
-        if (ch === "\"") {
-            parser.index += 1;
-            const token = parser.text.slice(start, parser.index);
-            try {
-                return _GENO_JSON.parse(token);
-            } catch (error) {
-                throw new Error(
-                    `json_parse: invalid string literal at position ${start}: ${error.message}`,
-                );
+    let i = start + 1;
+    while (i < text.length && text[i] !== "\"") {
+        if (text[i] < " ") _jsonParseError(parser, "Invalid control character at", i);
+        if (text[i] !== "\\") {
+            i += 1;
+        } else if (text[i + 1] === "u") {
+            if (!/^[0-9a-fA-F]{4}$/.test(text.slice(i + 2, i + 6))) {
+                _jsonParseError(parser, "Invalid \\uXXXX escape", i + 1);
             }
+            i += 6;
+        } else if (i + 1 < text.length && !"\"\\/bfnrt".includes(text[i + 1])) {
+            _jsonParseError(parser, "Invalid \\escape", i);
+        } else {
+            i += 2;
         }
-        parser.index += 1;
     }
-    _jsonParseError(parser, "unterminated string");
+    if (i >= text.length) _jsonParseError(parser, "Unterminated string starting at", start);
+    parser.index = i + 1;
+    return _GENO_JSON.parse(text.slice(start, parser.index));
 }
 
 function _jsonParseNumber(parser) {
     const rest = parser.text.slice(parser.index);
     const match = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/.exec(rest);
     if (match === null) {
-        _jsonParseError(parser, "expected number");
+        _jsonParseConstant(parser, "-Infinity");
+        _jsonParseError(parser, "Expecting value");
     }
     const token = match[0];
     parser.index += token.length;
@@ -5074,10 +5262,21 @@ function _jsonParseNumber(parser) {
         };
     }
     const value = _GENO_NUMBER(token);
-    if (!_GENO_NUMBER.isFinite(value)) {
-        throw new Error("json_parse: non-finite JSON number");
-    }
+    if (!_GENO_NUMBER.isFinite(value)) parser.sawNonFinite = true;
     return { _tag: "JsonFloat", value };
+}
+
+// Step over the comma after an array item or object entry.
+function _jsonParseComma(parser, close, kind) {
+    if (parser.text[parser.index] !== ",") {
+        _jsonParseError(parser, "Expecting ',' delimiter");
+    }
+    const comma = parser.index;
+    parser.index += 1;
+    _jsonSkipWhitespace(parser);
+    if (parser.text[parser.index] === close) {
+        _jsonParseError(parser, "Illegal trailing comma before end of " + kind, comma);
+    }
 }
 
 function _jsonParseArray(parser) {
@@ -5098,10 +5297,7 @@ function _jsonParseArray(parser) {
             parser.index += 1;
             return { _tag: "JsonArray", items };
         }
-        if (ch !== ",") {
-            _jsonParseError(parser, "expected ',' or ']'");
-        }
-        parser.index += 1;
+        _jsonParseComma(parser, "]", "array");
     }
 }
 
@@ -5115,11 +5311,14 @@ function _jsonParseObject(parser) {
         return { _tag: "JsonObject", entries };
     }
     while (true) {
+        if (parser.text[parser.index] !== "\"") {
+            _jsonParseError(parser, "Expecting property name enclosed in double quotes");
+        }
         const key = _jsonParseStringToken(parser);
         _checkCollectionKind("String", _stringLength(key));
         _jsonSkipWhitespace(parser);
         if (parser.text[parser.index] !== ":") {
-            _jsonParseError(parser, "expected ':'");
+            _jsonParseError(parser, "Expecting ':' delimiter");
         }
         parser.index += 1;
         const value = _jsonParseValue(parser);
@@ -5136,11 +5335,7 @@ function _jsonParseObject(parser) {
             parser.index += 1;
             return { _tag: "JsonObject", entries };
         }
-        if (ch !== ",") {
-            _jsonParseError(parser, "expected ',' or '}'");
-        }
-        parser.index += 1;
-        _jsonSkipWhitespace(parser);
+        _jsonParseComma(parser, "}", "object");
     }
 }
 
@@ -5158,7 +5353,9 @@ function _jsonParseValue(parser) {
     if (ch === "f") return _jsonParseLiteral(parser, "false", { _tag: "JsonBool", value: false });
     if (ch === "n") return _jsonParseLiteral(parser, "null", { _tag: "JsonNull" });
     if (ch === "-" || (ch >= "0" && ch <= "9")) return _jsonParseNumber(parser);
-    _jsonParseError(parser, "unexpected token");
+    _jsonParseConstant(parser, "NaN");
+    _jsonParseConstant(parser, "Infinity");
+    _jsonParseError(parser, "Expecting value");
 }
 
 const _MAX_JSON_NESTING_DEPTH = 128;
@@ -5180,8 +5377,8 @@ function _ensureJsonNestingLimit(text) {
             depth += 1;
             if (depth > _MAX_JSON_NESTING_DEPTH) {
                 throw new Error(
-                    "json_parse: nested too deeply (max "
-                    + _MAX_JSON_NESTING_DEPTH + " levels)",
+                    "json_parse: input nested too deeply (max "
+                    + _MAX_JSON_NESTING_DEPTH + ")",
                 );
             }
         } else if ((ch === "]" || ch === "}") && depth > 0) {
@@ -5190,23 +5387,12 @@ function _ensureJsonNestingLimit(text) {
     }
 }
 
-function _jsonParseText(text, parser = { text, index: 0 }) {
-    const value = _jsonParseValue(parser);
-    _jsonSkipWhitespace(parser);
-    if (parser.index !== text.length) {
-        _jsonParseError(parser, "unexpected trailing input");
-    }
-    return value;
-}
-
-// An integer literal past the safe range, as json_parse reports one.
-const _GENO_JSON_WIDE_INT_ERROR = "json_parse integer literal exceeds JavaScript safe integer range";
-
-function _genoJsonRejectWideInts(node) {
+// Call visit() on every node of a parsed document.
+function _jsonForEachNode(node, visit) {
     const items = [node];
     while (items.length > 0) {
         const item = items.pop();
-        if (item._genoWideInt) throw new _GenoJsonMismatch(_GENO_JSON_WIDE_INT_ERROR);
+        visit(item);
         // One push per child: spreading a large array into one call would
         // pass more arguments than the engine allows.
         if (item._tag === "JsonArray") {
@@ -5215,6 +5401,34 @@ function _genoJsonRejectWideInts(node) {
             for (const [, child] of item.entries) items.push(child);
         }
     }
+}
+
+function _jsonParseText(text, parser = { text, index: 0 }) {
+    if (text[0] === "\uFEFF") {
+        _jsonParseError(parser, "Unexpected UTF-8 BOM (decode using utf-8-sig)");
+    }
+    const value = _jsonParseValue(parser);
+    _jsonSkipWhitespace(parser);
+    if (parser.index !== text.length) _jsonParseError(parser, "Extra data");
+    // Checked last: a syntax error further on, or a later duplicate key that
+    // drops the number, comes first on the Python backends.
+    if (parser.sawNonFinite) {
+        _jsonForEachNode(value, (node) => {
+            if (node._tag === "JsonFloat" && !_GENO_NUMBER.isFinite(node.value)) {
+                throw new Error("json_parse: non-finite JSON number");
+            }
+        });
+    }
+    return value;
+}
+
+// An integer literal past the safe range, as json_parse reports one.
+const _GENO_JSON_WIDE_INT_ERROR = "json_parse integer literal exceeds JavaScript safe integer range";
+
+function _genoJsonRejectWideInts(node) {
+    _jsonForEachNode(node, (item) => {
+        if (item._genoWideInt) throw new _GenoJsonMismatch(_GENO_JSON_WIDE_INT_ERROR);
+    });
 }
 
 function _jsonValueToString(value, context) {
@@ -5238,37 +5452,13 @@ function _jsonValueToString(value, context) {
         case "JsonArray":
             return "[" + value.items.map((item) => _jsonValueToString(item, context)).join(",") + "]";
         case "JsonObject":
-            return "{" + value.entries.map((entry) => (
-                _jsonStringLiteral(entry[0]) + ":" + _jsonValueToString(entry[1], context)
-            )).join(",") + "}";
+            // The last duplicate key wins, at its first position, as in the
+            // Python serializer.
+            return "{" + [...new _GENO_MAP(value.entries.map((entry) => (
+                [entry[0], _jsonValueToString(entry[1], context)]
+            )))].map(([key, text]) => _jsonStringLiteral(key) + ":" + text).join(",") + "}";
         default:
             throw new Error(`${context}: unknown JsonValue constructor: ${value._tag}`);
-    }
-}
-
-function _jsonValueToPython(value) {
-    if (!value || !value._tag) {
-        throw new Error("json_stringify: expected JsonValue");
-    }
-    switch (value._tag) {
-        case "JsonNull": return null;
-        case "JsonBool": return value.value;
-        case "JsonInt": return _requireSafeJsInt(value.value, "json_stringify JsonInt");
-        case "JsonFloat":
-            if (!_GENO_NUMBER.isFinite(value.value)) {
-                throw new Error("json_stringify: JsonFloat must be finite");
-            }
-            return value.value;
-        case "JsonString": return value.value;
-        case "JsonArray": return value.items.map(_jsonValueToPython);
-        case "JsonObject": {
-            const result = {};
-            for (const entry of value.entries) {
-                result[entry[0]] = _jsonValueToPython(entry[1]);
-            }
-            return result;
-        }
-        default: throw new Error("json_stringify: unknown JsonValue constructor: " + value._tag);
     }
 }
 
@@ -5276,7 +5466,7 @@ function _escapeJsonAscii(text) {
     let result = "";
     for (const ch of _stringCodePoints(text)) {
         const cp = ch.codePointAt(0);
-        if (cp <= 0x7f) {
+        if (cp < 0x7f) {
             result += ch;
         } else if (cp <= 0xffff) {
             result += "\\u" + cp.toString(16).padStart(4, "0");
@@ -5711,7 +5901,7 @@ function _genoJsonStringifyBounded(value, width, pretty, name) {
                 size += 2;
             } else if (code < 0x20 || (code >= 0xd800 && code <= 0xdfff)) {
                 size += 6;
-            } else if (!pretty && code > 0x7f) {
+            } else if (!pretty && code >= 0x7f) {
                 size += code > 0xffff ? 12 : 6;
             } else {
                 size += 1;
@@ -6249,58 +6439,43 @@ async function _genoExternCallAsync(name, binding, args, params, result, types =
     }
 }
 
-function _genoValueToJs(value) {
-    if (value === null || value === undefined) return null;
-    if (typeof value === "number") {
-        if (!_GENO_NUMBER.isFinite(value)) {
-            throw new Error("json_to_string: Float must be finite");
-        }
-        return value;
-    }
-    if (typeof value === "boolean" || typeof value === "string") return value;
-    if (Array.isArray(value)) {
-        // Tuple (array of 2 used for pairs) or list
-        return value.map(_genoValueToJs);
-    }
-    if (value && typeof value === "object" && value._tag !== undefined) {
-        // JsonValue constructors
-        if (["JsonNull","JsonBool","JsonInt","JsonFloat","JsonString","JsonArray","JsonObject"].includes(value._tag)) {
-            return _jsonValueToPython(value);
-        }
-        if (value._tag === "None") return null;
-        if (value._tag === "Some") return _genoValueToJs(value.value);
-        if (value._tag === "Ok") return _genoValueToJs(value.value);
-        if (value._tag === "Err") return { error: _genoValueToJs(value.error) };
-        // Generic ADT
-        const result = { _tag: value._tag };
-        for (const [k, v] of Object.entries(value)) {
-            if (k !== "_tag") result[k] = _genoValueToJs(v);
-        }
-        return result;
-    }
-    if (value instanceof _GENO_MAP) {
-        const result = {};
-        for (const [k, v] of value.entries()) {
-            result[_GENO_STRING(k)] = _genoValueToJs(v);
-        }
-        return result;
-    }
-    if (typeof value === "object") {
-        const result = {};
-        for (const [k, v] of Object.entries(value)) {
-            result[k] = _genoValueToJs(v);
-        }
-        return result;
-    }
-    return _GENO_STRING(value);
+// Shapes describe static types as _compile_fstring_shape writes them: a number
+// alone does not say that it is a Float, nor an array that it is a tuple.
+function _displayShaped(value, shape) {
+    const writer = new _GenoFString();
+    writer.appendValue(value, shape, false);
+    return writer.finish();
 }
 
-function _genoValueToJsonString(value) {
+// A record's [name, shape] fields: from its own shape, or else from its
+// constructor, which knows the types its declaration gives.
+function _recordFields(value, shape) {
+    let fields = shape && shape[0] === "record" ? shape[1][value._tag] : null;
+    const formatter = value[_GENO_FORMATTER];
+    if (!fields && typeof formatter === "function") {
+        formatter(value, undefined, false, {
+            appendValue(_value, own) { fields = own[1][value._tag]; },
+        });
+    }
+    return fields || Object.keys(value).filter((key) => key !== "_tag").map((key) => [key, null]);
+}
+
+function _jsonObjectKey(key, shape) {
+    if (typeof key === "string") return key;
+    if (typeof key === "boolean") return key ? "True" : "False";
+    return _displayShaped(key, shape);
+}
+
+const _JSON_VALUE_TAGS = new _GENO_SET([
+    "JsonNull", "JsonBool", "JsonInt", "JsonFloat", "JsonString", "JsonArray", "JsonObject",
+]);
+
+function _genoValueToJsonString(value, shape = null) {
     if (value === null || value === undefined) return "null";
     if (typeof value === "number") {
-        if (!_GENO_NUMBER.isFinite(value)) {
-            throw new Error("json_to_string: Float must be finite");
-        }
+        const nonFinite = "json_to_string: Float must be finite";
+        if (shape === "float") return _jsonFloatToString(value, nonFinite);
+        if (!_GENO_NUMBER.isFinite(value)) throw new Error(nonFinite);
         return _GENO_JSON.stringify(value);
     }
     if (typeof value === "boolean") return value ? "true" : "false";
@@ -6312,32 +6487,38 @@ function _genoValueToJsonString(value) {
         || value instanceof GenoSet
         || value instanceof globalThis.Uint8Array
     ) {
-        return _jsonStringLiteral(_stringifyValue(value));
+        return _jsonStringLiteral(_displayShaped(value, shape));
     }
+    const kind = shape ? shape[0] : null;
     if (Array.isArray(value)) {
-        return "[" + value.map(_genoValueToJsonString).join(",") + "]";
+        return "[" + value.map((item, index) => _genoValueToJsonString(
+            item, kind === "tuple" ? shape[1][index] : kind === "sequence" ? shape[1] : null,
+        )).join(",") + "]";
     }
     if (value && typeof value === "object" && value._tag !== undefined) {
-        if (["JsonNull","JsonBool","JsonInt","JsonFloat","JsonString","JsonArray","JsonObject"].includes(value._tag)) {
+        if (_JSON_VALUE_TAGS.has(value._tag)) {
             return _jsonValueToString(value, "json_to_string");
         }
         if (value._tag === "None") return "null";
-        if (value._tag === "Some") return _genoValueToJsonString(value.value);
-        if (value._tag === "Ok") return _genoValueToJsonString(value.value);
-        if (value._tag === "Err") {
-            return "{\"error\":" + _genoValueToJsonString(value.error) + "}";
+        const fields = _recordFields(value, shape);
+        if (value._tag === "Some" || value._tag === "Ok") {
+            return _genoValueToJsonString(value.value, fields[0][1]);
         }
-        const entries = [];
-        entries.push(_jsonStringLiteral("_tag") + ":" + _jsonStringLiteral(value._tag));
-        for (const [k, v] of Object.entries(value)) {
-            if (k !== "_tag") entries.push(_jsonStringLiteral(k) + ":" + _genoValueToJsonString(v));
+        // Constructor and field names are ASCII identifiers: nothing to escape.
+        let result = value._tag === "Err" ? "{" : `{"_tag":"${value._tag}"`;
+        for (const [name, fieldShape] of fields) {
+            if (result.length > 1) result += ",";
+            result += `"${name}":` + _genoValueToJsonString(value[name], fieldShape);
         }
-        return "{" + entries.join(",") + "}";
+        return result + "}";
     }
     if (value instanceof _GENO_MAP) {
+        const [keyShape, valueShape] = kind === "map" ? shape.slice(1) : [null, null];
         const entries = [];
         for (const [k, v] of value.entries()) {
-            entries.push(_jsonStringLiteral(_GENO_STRING(k)) + ":" + _genoValueToJsonString(v));
+            entries.push(
+                _jsonStringLiteral(_jsonObjectKey(k, keyShape)) + ":" + _genoValueToJsonString(v, valueShape),
+            );
         }
         return "{" + entries.join(",") + "}";
     }
@@ -6348,12 +6529,12 @@ function _genoValueToJsonString(value) {
         }
         return "{" + entries.join(",") + "}";
     }
-    return _jsonStringLiteral(_GENO_STRING(value));
+    return _jsonStringLiteral(_displayShaped(value, null));
 }
 
-function json_to_string(value) {
+function json_to_string(value, shape = null) {
     _checkCollectionSize(value);
-    const result = _genoValueToJsonString(value);
+    const result = _genoValueToJsonString(value, shape);
     _checkStringResultSize("json_to_string", _stringLength(result));
     return result;
 }
@@ -6361,11 +6542,6 @@ function json_to_string(value) {
 // =============================================================================
 // CSV/TOML Builtins
 // =============================================================================
-
-function _csvAppendFieldChar(funcName, field, ch) {
-    _checkStringResultSize(funcName, _stringLength(field) + _stringLength(ch));
-    return field + ch;
-}
 
 function _csvPushField(funcName, row, field) {
     _checkStringResultSize(funcName, _stringLength(field));
@@ -6376,53 +6552,55 @@ function _csvPushField(funcName, row, field) {
 function _forEachCsvRow(text, funcName, onRow) {
     let row = [];
     let field = "";
+    let fieldSize = 0;
     let inQuotes = false;
     let fieldStarted = false;
     const chars = _stringCodePoints(text);
+    const append = (ch) => {
+        fieldSize += 1;
+        _checkStringResultSize(funcName, fieldSize);
+        field += ch;
+    };
+    const endField = () => {
+        _csvPushField(funcName, row, field);
+        field = "";
+        fieldSize = 0;
+        fieldStarted = false;
+    };
     for (let i = 0; i < chars.length; i++) {
         const ch = chars[i];
         if (inQuotes) {
             if (ch === '"' && i + 1 < chars.length && chars[i + 1] === '"') {
-                field = _csvAppendFieldChar(funcName, field, '"');
+                append('"');
                 i++;
             } else if (ch === '"') {
                 inQuotes = false;
             } else {
-                field = _csvAppendFieldChar(funcName, field, ch);
+                append(ch);
             }
         } else if (ch === '"' && !fieldStarted) {
             fieldStarted = true;
             inQuotes = true;
         } else if (ch === ',') {
-            _csvPushField(funcName, row, field);
-            field = "";
-            fieldStarted = false;
+            endField();
         } else if (ch === '\n' || (ch === '\r' && i + 1 < chars.length && chars[i + 1] === '\n')) {
-            if (fieldStarted || row.length > 0) {
-                _csvPushField(funcName, row, field);
-            }
-            field = "";
-            fieldStarted = false;
+            if (fieldStarted || row.length > 0) endField();
             _checkCollectionKind("List", row.length);
             onRow(row);
             row = [];
             if (ch === '\r') i++;
         } else if (ch === '\r') {
-            if (fieldStarted || row.length > 0) {
-                _csvPushField(funcName, row, field);
-            }
-            field = "";
-            fieldStarted = false;
+            if (fieldStarted || row.length > 0) endField();
             _checkCollectionKind("List", row.length);
             onRow(row);
             row = [];
         } else {
             fieldStarted = true;
-            field = _csvAppendFieldChar(funcName, field, ch);
+            append(ch);
         }
     }
     if (fieldStarted || row.length > 0) {
-        _csvPushField(funcName, row, field);
+        endField();
         _checkCollectionKind("List", row.length);
         onRow(row);
     }
@@ -6771,9 +6949,11 @@ function string_split_once(text, delimiter) {
 }
 
 function math_abs(x) { return _GENO_MATH.abs(x); }
-function math_min(a, b) { return _GENO_MATH.min(a, b); }
-function math_max(a, b) { return _GENO_MATH.max(a, b); }
-function math_clamp(v, lo, hi) { return _GENO_MATH.max(lo, _GENO_MATH.min(hi, v)); }
+// Python's min and max: the first operand unless the second is strictly
+// smaller or larger. Math.min and Math.max differ on nan and on -0.0.
+function math_min(a, b) { return b < a ? b : a; }
+function math_max(a, b) { return b > a ? b : a; }
+function math_clamp(v, lo, hi) { return math_max(lo, math_min(hi, v)); }
 function math_floor(x) { return _requireSafeJsInt(_GENO_MATH.floor(x), "math_floor result"); }
 function math_ceil(x) { return _requireSafeJsInt(_GENO_MATH.ceil(x), "math_ceil result"); }
 function math_round(x) { return _roundNearest(x, "math_round result"); }
@@ -6795,8 +6975,14 @@ function math_log(x) {
     }
     return _GENO_MATH.log(x);
 }
-function math_sin(x) { return _GENO_MATH.sin(x); }
-function math_cos(x) { return _GENO_MATH.cos(x); }
+function _requireNotInfinite(name, x) {
+    if (_GENO_MATH.abs(x) === _GENO_NUMBER.POSITIVE_INFINITY) {
+        throw new Error(name + ": argument must be finite");
+    }
+    return x;
+}
+function math_sin(x) { return _GENO_MATH.sin(_requireNotInfinite("math_sin", x)); }
+function math_cos(x) { return _GENO_MATH.cos(_requireNotInfinite("math_cos", x)); }
 function math_pi() { return _GENO_MATH.PI; }
 function math_e() { return _GENO_MATH.E; }
 function math_random_int(lo, hi) {
@@ -6844,14 +7030,15 @@ function result_unwrap_or(result, defaultVal) {
     return defaultVal;
 }
 
-function result_unwrap(result) {
+// `showError` formats the payload by its static type, as in _safe_index.
+function result_unwrap(result, showError = _stringifyValue) {
     if (result._tag === 'Ok') return result.value;
-    throw new Error("unwrap called on Err: " + _stringifyValue(result.error));
+    throw new Error("unwrap called on Err: " + showError(result.error));
 }
 
-function result_expect(result, message) {
+function result_expect(result, message, showError = _stringifyValue) {
     if (result._tag === 'Ok') return result.value;
-    throw _genoPanicError(message + ": " + _stringifyValue(result.error));
+    throw _genoPanicError(message + ": " + showError(result.error));
 }
 
 function result_is_ok(result) {
@@ -7148,12 +7335,12 @@ function list_group_by(xs, key_fn) {
 
 function list_length(xs) { return _requireSafeJsInt(xs.length, "list_length result"); }
 function list_map(xs, transform) {
-    const result = xs.map(transform);
+    const result = xs.map((x) => transform(x));
     _checkCollectionSize(result);
     return result;
 }
-function list_filter(xs, predicate) { return xs.filter(predicate); }
+function list_filter(xs, predicate) { return xs.filter((x) => predicate(x)); }
 
 function clamp(value, min_val, max_val) {
-    return _GENO_MATH.max(min_val, _GENO_MATH.min(max_val, value));
+    return math_clamp(value, min_val, max_val);
 }

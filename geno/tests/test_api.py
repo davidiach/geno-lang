@@ -196,6 +196,79 @@ class TestRunErrors:
         assert "Invalid module name" in result.diagnostics[0].message
         assert result.timing.total_ms > 0
 
+    IMPL_EXAMPLE = (
+        "trait Dbl\n  func dbl(self: Self) -> Int\nend trait\n"
+        "type Box = Box(n: Int)\n"
+        "impl Dbl for Box\n  func dbl(self: Box) -> Int\n"
+        "    example Box(2) {expected}\n    return self.n * 2\n"
+        "  end func\nend impl\n"
+        "func main() -> Int\n  return Box(2).dbl()\nend func\n"
+    )
+
+    @pytest.mark.parametrize(
+        ("expected", "message"),
+        [
+            ("-> 4", None),
+            ("-> 5", "Example verification failed for Box.Dbl.dbl: expected 5, got 4"),
+            ("panics", "Box.Dbl.dbl"),
+        ],
+    )
+    def test_impl_method_examples_are_verified(self, expected, message):
+        source = self.IMPL_EXAMPLE.replace("{expected}", expected)
+        result = run(source)
+        if message is None:
+            assert (result.value_raw, result.diagnostics) == (4, [])
+        else:
+            (diagnostic,) = result.diagnostics
+            assert diagnostic.code == ErrorCode.RUNTIME_EXAMPLE_FAILED
+            assert message in diagnostic.message
+            assert diagnostic.location.line == 7
+        assert run(source, RunConfig(check_examples=False)).value_raw == 4
+
+    def test_a_program_nested_too_deeply_gets_a_diagnostic(self, tmp_path):
+        chain = "".join(
+            f"  else if x == {i} then\n    return {i}\n" for i in range(1, 2000)
+        )
+        source = (
+            '@untested("x")\nfunc f(x: Int) -> Int\n  if x == 0 then\n    return 0\n'
+            f"{chain}  else\n    return -1\n  end if\nend func\n"
+        )
+        program = tmp_path / "Main.geno"
+        program.write_text(source, encoding="utf-8")
+        importer = "import Big\nfunc main() -> Int\n  return 1\nend func\n"
+
+        for result in (
+            run(source),
+            check(source),
+            run_path(str(program)),
+            check_path(str(program)),
+            run(importer, RunConfig(modules={"Big": source})),
+            check(importer, modules={"Big": source}),
+        ):
+            assert result.ok is False
+            (diagnostic,) = result.diagnostics
+            assert diagnostic.code == ErrorCode.PROJECT_RESOLUTION_ERROR
+            assert "nesting is too deep" in diagnostic.message
+
+    def test_deep_recursion_through_a_callback(self):
+        """Calls made by `map` nest as deeply as direct calls do."""
+        source = (
+            '@untested("x")\nfunc f(n: Int) -> Int\n  if n == 0 then\n    return 0\n'
+            "  end if\n  return 1 + [n - 1].map(fn(x: Int) -> f(x))[0]\nend func\n"
+            "func main() -> Int\n  return f({depth})\nend func\n"
+        )
+        assert run(source.replace("{depth}", "3000")).value_raw == 3000
+        (diagnostic,) = run(source.replace("{depth}", "20000")).diagnostics
+        assert diagnostic.code == ErrorCode.SANDBOX_RECURSION_LIMIT
+
+    def test_a_builtin_size_error_has_one_label(self):
+        result = run(
+            'func main() -> Int\n  let s = "x".repeat(6000000)\n'
+            '  return length(join([s, s], ","))\nend func\n'
+        )
+        (diagnostic,) = result.diagnostics
+        assert diagnostic.message.startswith("join: String size exceeds limit")
+
     def test_runtime_error_keeps_output_printed_before_it(self):
         """A failed run still reports what the program printed (#130)."""
         source = """
@@ -318,6 +391,28 @@ class TestRunErrors:
         """
         result = run(source, RunConfig(max_steps=200))
         assert [d.code for d in result.diagnostics] == [ErrorCode.SANDBOX_STEP_LIMIT]
+
+    @pytest.mark.parametrize(
+        ("limits", "message"),
+        [
+            ({"timeout": 0.2}, "Execution timed out after 0.2 seconds"),
+            ({"max_steps": 300}, "Step limit exceeded (300 steps)"),
+        ],
+    )
+    def test_a_limit_message_never_contains_the_location(self, limits, message):
+        source = """
+        func main() -> Int
+            var x = 0
+            while true do
+                x = x + 1
+            end while
+            return x
+        end func
+        """
+        [diagnostic] = run(source, RunConfig(**limits)).diagnostics
+        assert diagnostic.message == message
+        assert diagnostic.location is not None
+        assert [frame.function for frame in diagnostic.stack.frames] == ["main"]
 
     def test_runtime_error(self):
         source = """
@@ -677,6 +772,23 @@ class TestProjectResolutionApi:
             for diag in result.diagnostics
         )
 
+    def test_paths_accept_a_module_that_exists_only_in_memory(self, tmp_path):
+        app = tmp_path / "App.geno"
+        app.write_text(
+            "import Extra\nfunc main() -> Int\n  return Extra.twice(4)\nend func\n"
+        )
+        extra = (
+            "export func twice(x: Int) -> Int\n"
+            "  example 1 -> 2\n"
+            "  return x * 2\n"
+            "end func\n"
+        )
+
+        assert check_path(str(app), modules={"Extra": extra}).ok is True
+        result = run_path(str(app), RunConfig(modules={"Extra": extra}))
+        assert (result.ok, result.value) == (True, 8)
+        assert check_path(str(app)).ok is False
+
     def test_run_path_missing_file_reports_clear_resolution_error(self):
         result = run_path("/nonexistent/path.geno")
 
@@ -750,6 +862,23 @@ class TestStepCounting:
         result = run(source, config=config)
         assert result.ok is False
         assert any(d.code == ErrorCode.SANDBOX_STEP_LIMIT for d in result.diagnostics)
+
+    @pytest.mark.parametrize(
+        ("body", "config", "code"),
+        [
+            ("while true do\n i = i + 1\n end while", {"max_steps": 5000}, "E503"),
+            ("while i < 1000 do\n i = i + 1\n end while\n i = 1 / 0", {}, "E400"),
+            ("while true do\n i = i + 1\n end while", {"timeout": 0.2}, "E501"),
+        ],
+        ids=["step-limit", "panic", "timeout"],
+    )
+    def test_a_failed_run_reports_the_steps_it_used(self, body, config, code):
+        result = run(
+            f"func main() -> Int\n var i = 0\n {body}\n return i\nend func\n",
+            RunConfig(**config),
+        )
+        assert [d.code.value for d in result.diagnostics] == [code]
+        assert result.steps_used > 1000
 
     def test_positional_run_config_still_applies_capabilities(self):
         source = """
@@ -1776,6 +1905,19 @@ class TestRuntimeStacks:
         ]
         assert "stack_omitted" not in payload
         assert "contract" not in payload
+
+    def test_a_failure_in_a_builtin_callback_locates_every_frame(self) -> None:
+        source = (
+            "func main() -> Int\n"
+            "    let ys = range(0, 300000).map(fn(x: Int) -> x + 1)\n"
+            "    return length(ys)\n"
+            "end func\n"
+        )
+        limits = RunConfig(max_steps=1000), RunConfig(timeout=0.7)
+        for config in limits:
+            (diagnostic,) = run(source, config).diagnostics
+            for frame in diagnostic.to_dict()["stack"]:
+                assert frame["location"]["line"] == 2
 
     def test_a_contract_failure_has_contract_details(self) -> None:
         source = (

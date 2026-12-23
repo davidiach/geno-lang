@@ -12,6 +12,7 @@ import json
 import keyword
 import re
 from contextlib import contextmanager
+from copy import copy
 from dataclasses import dataclass, field, fields, is_dataclass
 from functools import lru_cache
 from io import StringIO
@@ -37,8 +38,10 @@ from ._backend_fastpath import (
     is_numeric_type,
     is_simple_fast_path_expr,
     is_string_type,
+    needs_structural_equality,
 )
 from ._definition_index import collect_definitions
+from ._module_names import resolve_module_names
 from ._prelude_bindings import PRELUDE_BINDING_NAMES, PRELUDE_SOURCE_SHA256
 from .ast_nodes import (  # Types; Expressions; Patterns; Statements; Definitions; Program
     FLOAT_PROMOTION_UNKNOWN,
@@ -145,7 +148,7 @@ from .runtime_report import TRACE_AWAIT_KEY, TRACE_CALL_KEY, TRACE_TABLE_PLACEHO
 from .runtime_report import TraceRecorder as _TraceRecorder
 from .tail_calls import TailCallPlan, plan_tail_calls
 from .tokens import SourceLocation
-from .types import AsyncType, FloatType, ListType, TupleType
+from .types import AsyncType, FloatType, TupleType
 
 
 @dataclass
@@ -370,6 +373,16 @@ _PYTHON_PROJECT_RESERVED_NAMES = (
 ) | _PYTHON_EMITTED_HOST_INTRINSIC_NAMES
 
 
+def _expose_await(comprehension: str) -> str:
+    """Await in the expression around a comprehension that awaits.
+
+    Python 3.10 does not infer from an inner comprehension that the one around
+    it is asynchronous too, and rejects the pair; an await outside the inner
+    one marks both.
+    """
+    return f"(await _awaited({comprehension}))"
+
+
 def is_python_dunder_name(name: str) -> bool:
     """Report whether *name* has the ``__x__`` form Python keeps for itself.
 
@@ -463,6 +476,11 @@ _RAW_INT_LITERAL_MAX_BITS = 63
 # operation, a real growth vector).
 _GROWTH_FREE_ADDEND_MAX_BITS = 32
 
+# The operators of a left-associative chain compiled into one nested Python
+# expression. Each nests up to three parentheses, and CPython's tokenizer
+# rejects more than 200 in all.
+_MAX_NESTED_OPERATORS = 25
+
 
 # ---------------------------------------------------------------------------
 # Runtime trace table (proposal 0018, section 8)
@@ -510,10 +528,16 @@ class Compiler(BaseCompiler, ASTVisitor):
         self._active_loop_vars: list[str] = []
         # Types sharing their name with one of several variants, mapped to the
         # variant names; annotations spell out their Union (#128).
-        self._same_name_union_variants: dict[str, list[str]] = {}
+        # Types whose name a constructor binds: their annotations spell out
+        # the type's own constructors instead.
+        self._constructor_named_types: dict[str, list[str]] = {}
         self._loop_capture_names: list[set[str]] = []
+        # The statements of the function being compiled, and the names bound by
+        # its blocks compiled so far; see `_outlives_its_block`.
+        self._function_statements: Sequence[Statement] = ()
+        self._function_lambda_names: set[str] | None = None
+        self._closed_block_names: set[str] = set()
         self._name_overrides: list[dict[str, str]] = []
-        self._active_module_bindings: dict[str, str] = {}
         # Depth counter: >0 while compiling a comprehension's iterable
         # expression, where Python forbids assignment expressions, so the
         # inline integer guard must fall back to its call form.
@@ -579,6 +603,9 @@ class Compiler(BaseCompiler, ASTVisitor):
 
     def _trace_callee(self, func: str) -> str | None:
         """The host callee a compiled call expression *func* names, if known."""
+        for target, alias in self._global_aliases.items():
+            if alias == func:
+                return target
         if _TRACE_CALLEE.match(func):
             return func
         match = _TRACE_MODULE_CALLEE.match(func)
@@ -621,6 +648,14 @@ class Compiler(BaseCompiler, ASTVisitor):
         saved_loop_captures = self._loop_capture_names
         saved_loop_vars = self._active_loop_vars
         saved_nonlocals = self._nonlocal_param_names
+        saved_function = (
+            self._function_statements,
+            self._function_lambda_names,
+            self._closed_block_names,
+        )
+        self._function_statements = statements
+        self._function_lambda_names = None
+        self._closed_block_names = set()
         self._block_scopes = []
         self._loop_capture_names = []
         self._active_loop_vars = []
@@ -639,6 +674,11 @@ class Compiler(BaseCompiler, ASTVisitor):
             self._loop_capture_names = saved_loop_captures
             self._active_loop_vars = saved_loop_vars
             self._nonlocal_param_names = saved_nonlocals
+            (
+                self._function_statements,
+                self._function_lambda_names,
+                self._closed_block_names,
+            ) = saved_function
 
     @contextmanager
     def _block_scope(
@@ -662,6 +702,7 @@ class Compiler(BaseCompiler, ASTVisitor):
         finally:
             self._name_overrides.pop()
             self._block_scopes.pop()
+            self._closed_block_names |= scope.names
 
     def _initialize_module_constant_shadows(
         self, statements: Sequence[Statement]
@@ -677,6 +718,20 @@ class Compiler(BaseCompiler, ASTVisitor):
                 # the declaration still observe its later same-scope rebind.
                 target = self._declare_block_binding(name)
                 self._writeln(f"{target} = {outer}")
+
+    def _outlives_its_block(self, name: str) -> bool:
+        """Whether a lambda may still read a finished block's binding of *name*.
+
+        A Geno block is no Python scope, so the lambda would read a later
+        binding that had the same Python name.
+        """
+        if name not in self._closed_block_names:
+            return False
+        if self._function_lambda_names is None:
+            self._function_lambda_names = self._loop_lambda_names(
+                self._function_statements
+            )
+        return name in self._function_lambda_names
 
     def _declare_block_binding(self, name: str) -> str:
         """Return the Python name a `let`/`var` in the current block binds.
@@ -701,7 +756,9 @@ class Compiler(BaseCompiler, ASTVisitor):
             self._writeln(f"{cell} = [None]")
             current.overrides[name] = f"{cell}[0]"
             return current.overrides[name]
-        if any(name in overrides for overrides in self._name_overrides[:-1]):
+        if self._outlives_its_block(name) or any(
+            name in overrides for overrides in self._name_overrides[:-1]
+        ):
             renamed: str = self._fresh_temp()
             current.overrides[name] = renamed
             return renamed
@@ -717,10 +774,10 @@ class Compiler(BaseCompiler, ASTVisitor):
             resolved = overrides.get(name)
             if resolved is not None:
                 return resolved
-        module_binding = self._active_module_bindings.get(name)
-        if module_binding is not None:
-            return module_binding
-        return self._mangle_name(name)
+        return self._global_reference(name)
+
+    def _emit_global_alias(self, alias: str, target: str) -> None:
+        self._writeln(f"{alias} = {target}")
 
     @contextmanager
     def _with_name_overrides(self, overrides: dict[str, str]) -> Iterator[None]:
@@ -740,15 +797,35 @@ class Compiler(BaseCompiler, ASTVisitor):
             yield
 
     @contextmanager
-    def _comprehension_scope(self, variable: str) -> Iterator[None]:
-        # Comprehension induction bindings are immutable, so capturing their
-        # values at lambda creation is sufficient; statement loops use cells.
-        self._active_loop_vars.append(variable)
+    def _expression_scope(self, overrides: dict[str, str]) -> Iterator[None]:
+        """Scope names bound inside one Python expression, by Geno name.
+
+        A lambda in that expression may become a `def` ahead of the whole
+        statement, where Python cannot see them. They are immutable, so
+        capturing their values at lambda creation is sufficient; statement
+        loops use cells.
+        """
+        outer_loop_vars = self._active_loop_vars
+        self._active_loop_vars = [*outer_loop_vars, *overrides]
         try:
-            with self._with_shadowed_bindings([variable]):
+            with self._with_name_overrides(overrides):
                 yield
         finally:
-            self._active_loop_vars.pop()
+            self._active_loop_vars = outer_loop_vars
+
+    @contextmanager
+    def _comprehension_scope(self, variable: str) -> Iterator[str]:
+        """Scope a comprehension's variable, yielding its Python name.
+
+        CPython 3.12+ inlines a comprehension into the enclosing function
+        (PEP 709). A lambda beside it that reads an outer variable of the same
+        name then finds the comprehension's, so a shadowing variable is renamed.
+        """
+        name = self._mangle_name(variable)
+        if any(variable in overrides for overrides in self._name_overrides):
+            name = self._fresh_temp()
+        with self._expression_scope({variable: name}):
+            yield name
 
     def _collect_loop_var_refs_in_value(
         self,
@@ -789,7 +866,11 @@ class Compiler(BaseCompiler, ASTVisitor):
         if expr is None:
             return
         if isinstance(expr, Identifier):
-            if expr.name in active and expr.name not in bound:
+            if (
+                expr.name in active
+                and expr.name not in bound
+                and not (expr._global_callee or expr._trait)
+            ):
                 referenced.add(expr.name)
             return
         if isinstance(expr, LambdaExpr):
@@ -1086,7 +1167,7 @@ class Compiler(BaseCompiler, ASTVisitor):
 
         self._compile_module_constants(program)
 
-        self._collect_same_name_union_variants(program)
+        self._collect_constructor_named_types(program)
 
         # Compile all definitions
         for defn in program.definitions:
@@ -1102,9 +1183,9 @@ class Compiler(BaseCompiler, ASTVisitor):
                     self.output.write(f"{alias} = {defn.module_name}\n")
             # A TestBlock is compiled only in a test-harness build, below.
 
-        # Emit trait dispatch wrapper functions
-        self._emit_trait_dispatchers()
         self._register_test_blocks(program)
+        self._emit_trait_dispatchers()
+        self._emit_global_aliases()
 
         # Add main call if 'main' was defined
         if main_defn is not None and self.test_cases is None:
@@ -1119,23 +1200,6 @@ class Compiler(BaseCompiler, ASTVisitor):
             self._trace_end_of_body()
 
         return self._finish_trace(str(self.output.getvalue()), anchor_at)
-
-    @staticmethod
-    def _module_runtime_exports(program: Program) -> tuple[list[str], list[str]]:
-        """Return public and impl helper names a compiled module must expose."""
-        public_exports: list[str] = []
-        impl_exports: list[str] = []
-        for defn in program.definitions:
-            if isinstance(defn, FunctionDef):
-                public_exports.append(defn.name)
-            elif isinstance(defn, TypeDef):
-                public_exports.extend(variant.name for variant in defn.variants)
-            elif isinstance(defn, ImplDef):
-                impl_exports.extend(
-                    f"{defn.trait_name}_{method.name}_{defn.target_type}"
-                    for method in defn.methods
-                )
-        return public_exports, impl_exports
 
     def compile_project(self, dep_graph) -> str:
         """Compile all modules in a DependencyGraph to a single Python file.
@@ -1209,81 +1273,21 @@ class Compiler(BaseCompiler, ASTVisitor):
         )
         self._copy_elision_plan = CopyElisionPlan.analyze(dep_graph.parsed.values())
         main_defn = None
-        module_impl_exports: dict[str, list[str]] = {}
-        module_own_exports: dict[str, list[str]] = {}
-        module_public_exports: dict[str, list[str]] = {}
-        module_runtime_exports: dict[str, list[str]] = {}
-        module_type_variants: dict[str, dict[str, list[str]]] = {}
-        module_reexport_bindings: dict[str, dict[str, tuple[str, str]]] = {}
-
-        for mod_name in dep_graph.sorted_modules:
-            program = dep_graph.parsed[mod_name]
-            self._register_module_param_names(mod_name, program)
-            public_exports, impl_exports = self._module_runtime_exports(program)
-            module_own_exports[mod_name] = public_exports + impl_exports
-            module_type_variants[mod_name] = self._collect_module_type_variants(
-                program, module_type_variants
-            )
-            extra_reexports, reexport_bindings, _ = (
-                self._collect_reexported_runtime_names(
-                    program,
-                    module_public_exports,
-                    module_type_variants,
-                    set(public_exports) | set(impl_exports),
-                )
-            )
-            all_public = public_exports + extra_reexports
-            module_public_exports[mod_name] = all_public
-            module_reexport_bindings[mod_name] = reexport_bindings
-            module_impl_exports[mod_name] = impl_exports
-            module_runtime_exports[mod_name] = all_public + impl_exports
+        if self._shares_trait_names(dep_graph.parsed.values()):
+            self._shared_impl_table = self._fresh_temp()
+            self._writeln(f"{self._shared_impl_table} = {{}}")
+        self._module_names = resolve_module_names(
+            (mod_name, dep_graph.parsed[mod_name])
+            for mod_name in dep_graph.sorted_modules
+        )
 
         # Compile each module in topological order
         for mod_name in dep_graph.sorted_modules:
             program = dep_graph.parsed[mod_name]
-            runtime_exports = module_runtime_exports[mod_name]
-            own_export_names = set(module_own_exports[mod_name])
-            # A module constant is a local top-level name, so an imported name
-            # it collides with must not be re-emitted beside it: the local one
-            # wins, as it does for a locally defined function.
-            own_local_names = own_export_names | {
-                defn.name
-                for defn in program.definitions
-                if isinstance(defn, ModuleConstant)
-            }
-            active_module_bindings = {
-                (defn.alias or defn.module_name): module_bindings[defn.module_name]
-                for defn in program.definitions
-                if isinstance(defn, ImportStatement)
-                and defn.items is None
-                and defn.module_name in module_bindings
-            }
-            export_collisions = own_export_names & active_module_bindings.keys()
-            if export_collisions:
-                collision = min(export_collisions)
-                raise CompileError(
-                    f"Imported module '{collision}' conflicts with a local export"
-                )
-            self._active_module_bindings = active_module_bindings
-
-            imported_runtime_names = self._collect_imported_runtime_bindings(
-                program,
-                dep_graph,
-                module_runtime_exports,
-                module_type_variants,
-                own_local_names,
+            names = self._module_names[mod_name]
+            imported_members = self._open_module_scope(
+                program, names, module_bindings, CompileError
             )
-            for local_name, binding in module_reexport_bindings[mod_name].items():
-                if local_name not in own_local_names:
-                    imported_runtime_names.setdefault(local_name, binding)
-
-            self._validate_reserved_local_names(
-                program,
-                active_module_bindings.keys(),
-                CompileError,
-                imported_names=imported_runtime_names.keys(),
-            )
-            self._validate_renamed_identifiers(program, CompileError)
 
             self.output.write(f"\n\n# === Module: {mod_name} ===\n")
             self._display_module = None if mod_name == entrypoint else mod_name
@@ -1292,20 +1296,12 @@ class Compiler(BaseCompiler, ASTVisitor):
             self._writeln(f"def {factory_name}():")
             self._indent()
 
-            for local_name, (imported_module, src_name) in sorted(
-                imported_runtime_names.items()
-            ):
-                self._writeln(
-                    f"{self._mangle_name(local_name)} = "
-                    f"getattr({module_bindings[imported_module]}, {src_name!r})"
-                )
-
-            # First pass: collect definitions
-            self._register_import_alias_param_names(program)
-            collect_definitions(program, into=self._definition_index)
+            for local_name, (imported_module, name) in sorted(imported_members.items()):
+                member = self._module_member(module_bindings[imported_module], name)
+                self._writeln(f"{self._mangle_name(local_name)} = {member}")
 
             self._compile_module_constants(program)
-            self._collect_same_name_union_variants(program)
+            self._collect_constructor_named_types(program, names.imports)
 
             # Compile definitions
             for defn in program.definitions:
@@ -1319,9 +1315,14 @@ class Compiler(BaseCompiler, ASTVisitor):
                     self._compile_impl_def(defn)
                 # A TestBlock is compiled only in a test-harness build.
             self._register_test_blocks(program)
+            self._emit_trait_dispatchers()
+            self._emit_global_aliases()
 
             # Emit module namespace object for qualified access
-            attrs = ", ".join(f"{n!r}: {self._mangle_name(n)}" for n in runtime_exports)
+            members = self._module_members(
+                mod_name, module_bindings, is_entry=mod_name == entrypoint
+            )
+            attrs = ", ".join(f"{key!r}: {value}" for key, value in members.items())
             self._writeln(
                 f"return _SimpleNamespace(**{{{attrs}}})"
                 if attrs
@@ -1333,20 +1334,10 @@ class Compiler(BaseCompiler, ASTVisitor):
             self._imported_func_param_names = {}
             self._display_module = None
 
-        for mod_name in dep_graph.sorted_modules:
-            for impl_name in module_impl_exports[mod_name]:
-                self._writeln(
-                    f"{self._mangle_name(impl_name)} = "
-                    f"getattr({module_bindings[mod_name]}, {impl_name!r})"
-                )
-
         if main_defn is not None:
             self._writeln(
                 f"_geno_entry_main = get_field({module_bindings[entrypoint]}, 'main')"
             )
-
-        # Emit trait dispatchers
-        self._emit_trait_dispatchers()
 
         # Add main call
         if main_defn is not None and self.test_cases is None:
@@ -1370,6 +1361,9 @@ class Compiler(BaseCompiler, ASTVisitor):
         if location and location.filename:
             filename = str(location.filename).encode("unicode_escape").decode("ascii")
             self._writeln(f"# geno:{filename}:{location.line}")
+
+    def _module_member(self, module_object: str, name: str) -> str:
+        return f"get_field({module_object}, {name!r})"
 
     # -- Syntax token hooks (BaseCompiler) ------------------------------------
 
@@ -1424,7 +1418,8 @@ class Compiler(BaseCompiler, ASTVisitor):
             field_types = dict(variant.fields)
             for field_name, default_expr in variant.field_defaults.items():
                 helper = self._fresh_temp()
-                compiled_default = self._compile_expr(default_expr)
+                with self._naming_scope(default_expr):
+                    compiled_default = self._compile_expr(default_expr)
                 if self._needs_deep_copy(
                     default_expr, field_types[field_name], mutable_binding=True
                 ):
@@ -1446,34 +1441,38 @@ class Compiler(BaseCompiler, ASTVisitor):
         # Emit a Union type alias so the type name resolves in annotations
         variant_names = [v.name for v in defn.variants]
         emitted = [self._mangle_name(name) for name in variant_names]
-        if len(variant_names) == 1:
-            self._writeln(f"{self._mangle_name(defn.name)} = {emitted[0]}")
-        elif defn.name not in variant_names:
-            self._writeln(
-                f"{self._mangle_name(defn.name)} = Union[{', '.join(emitted)}]"
-            )
-        # A variant that shares the type's name (``type Shape = Shape(n: Int)
-        # | Other``) already binds that name to its constructor class; a
-        # Union alias would shadow the constructor and make it uncallable
-        # (#128).  Annotations spell that Union out instead.
+        # A constructor of this or another type with the type's name (``type
+        # Shape = Shape(n: Int) | Other``) already binds that name to its
+        # class; an alias would replace it and make the constructor
+        # uncallable (#128).  Annotations spell the Union out instead.
+        if defn.name not in self._constructor_named_types:
+            if len(variant_names) == 1:
+                self._writeln(f"{self._mangle_name(defn.name)} = {emitted[0]}")
+            else:
+                self._writeln(
+                    f"{self._mangle_name(defn.name)} = Union[{', '.join(emitted)}]"
+                )
         self._writeln()
 
-    def _collect_same_name_union_variants(self, program: Program) -> None:
-        for defn in program.definitions:
-            if not isinstance(defn, TypeDef) or len(defn.variants) < 2:
-                continue
-            variant_names = [v.name for v in defn.variants]
-            if defn.name in variant_names:
-                self._same_name_union_variants[defn.name] = variant_names
+    def _collect_constructor_named_types(
+        self, program: Program, imported_names: Collection[str] = ()
+    ) -> None:
+        types = [defn for defn in program.definitions if isinstance(defn, TypeDef)]
+        bound = {variant.name for defn in types for variant in defn.variants}
+        self._constructor_named_types = {
+            defn.name: [variant.name for variant in defn.variants]
+            for defn in types
+            if (defn.name in bound or defn.name in imported_names)
+            and [variant.name for variant in defn.variants] != [defn.name]
+        }
 
     def _compile_variant(
         self, type_name: str, type_params: list[str], variant: TypeVariant
     ) -> None:
         """Compile a type variant to a Python dataclass with __slots__."""
         for field_name, _field_type in variant.fields:
-            if field_name in _PYTHON_KEYWORDS or (
-                field_name.startswith("__") and field_name.endswith("__")
-            ):
+            # Python renames an attribute `__x` to `_Class__x`.
+            if field_name in _PYTHON_KEYWORDS or field_name.startswith("__"):
                 raise CompileError(
                     f"Record field '{field_name}' cannot be represented safely "
                     "by the Python backend"
@@ -1560,7 +1559,7 @@ class Compiler(BaseCompiler, ASTVisitor):
                     return f"Union[Ok[{ok}], Err[{err}]]"
                 return "Union[Ok, Err]"
 
-            same_name_variants = self._same_name_union_variants.get(type_annot.name)
+            same_name_variants = self._constructor_named_types.get(type_annot.name)
             if same_name_variants is not None:
                 return f"Union[{', '.join(same_name_variants)}]"
 
@@ -1593,8 +1592,11 @@ class Compiler(BaseCompiler, ASTVisitor):
     # backends share the iterate-and-chain scaffolding.  This subclass
     # only provides the Python-specific emission hooks below (#622).
 
-    def _open_dispatcher(self, method_name: str) -> None:
-        self._writeln(f"def {self._mangle_name(method_name)}(self_arg, *_args):")
+    def _emit_shared_impl(self, key: str, mangled: str) -> None:
+        self._writeln(f"{self._shared_impl_table}[{key!r}] = {mangled}")
+
+    def _open_dispatcher(self, dispatcher: str) -> None:
+        self._writeln(f"def {dispatcher}(self_arg, *_args):")
 
     def _emit_dispatcher_arm(
         self,
@@ -1609,9 +1611,21 @@ class Compiler(BaseCompiler, ASTVisitor):
         self._writeln(f"return {mangled}(self_arg, *_args)")
         self._dedent()
 
-    def _emit_dispatcher_else(self, first_trait: str) -> None:
-        self._writeln("else:")
+    def _emit_dispatcher_else(
+        self, first_trait: str, method_name: str, *, has_arms: bool
+    ) -> None:
+        self._writeln("else:" if has_arms else "if True:")
         self._indent()
+        if self._shared_impl_table is not None:
+            impl = self._fresh_temp()
+            self._writeln(
+                f"{impl} = {self._shared_impl_table}.get("
+                f"f'{first_trait}.{method_name}.{{type(self_arg).__name__}}')"
+            )
+            self._writeln(f"if {impl} is not None:")
+            self._indent()
+            self._writeln(f"return {impl}(self_arg, *_args)")
+            self._dedent()
         self._writeln(
             f"raise RuntimeError("
             f"f\"No implementation of trait '{first_trait}' "
@@ -1657,14 +1671,17 @@ class Compiler(BaseCompiler, ASTVisitor):
         self._write(trace.marker("D0", index))
         self._write(trace.marker("S", -1))
         try:
-            with self._trace_function_scope(defn):
-                self._compile_function_def_untraced(defn)
+            self._compile_function_def_untraced(defn)
         finally:
             trace.stack = enclosing
             self._write(trace.marker("D1", index))
         self._register_examples(defn, self._mangle_name(defn.name))
 
     def _compile_function_def_untraced(self, defn: FunctionDef) -> None:
+        with self._naming_scope(defn):
+            self._compile_scoped_function_def(defn)
+
+    def _compile_scoped_function_def(self, defn: FunctionDef) -> None:
         self._writeln()
         self._emit_source_location(defn.location)
 
@@ -1752,12 +1769,13 @@ class Compiler(BaseCompiler, ASTVisitor):
         # Docstring with specs
         if defn.specs.requires or defn.specs.ensures or defn.specs.examples:
             self._writeln('"""')
-            for req in defn.specs.requires:
-                self._writeln(f"Requires: {self._compile_expr(req.condition)}")
-            for ens in defn.specs.ensures:
-                self._writeln(f"Ensures: {self._compile_expr(ens.condition)}")
-            for ex in defn.specs.examples:
-                self._writeln(f"Example: {self._example_docstring(ex)}")
+            with self._naming_scope():  # text: names stay as they are written
+                for req in defn.specs.requires:
+                    self._writeln(f"Requires: {self._compile_expr(req.condition)}")
+                for ens in defn.specs.ensures:
+                    self._writeln(f"Ensures: {self._compile_expr(ens.condition)}")
+                for ex in defn.specs.examples:
+                    self._writeln(f"Example: {self._example_docstring(ex)}")
             self._writeln('"""')
 
         step = ""
@@ -2032,7 +2050,8 @@ class Compiler(BaseCompiler, ASTVisitor):
         """
         if self._example_spreads(defn, example):
             # The tuple the expression yields is the argument list.
-            arguments_thunk = f"lambda: tuple({self._compile_expr(example.input_expr)})"
+            inputs = self._compile_stored_value(example.input_expr)
+            arguments_thunk = f"lambda: tuple({inputs})"
         else:
             arguments = self._example_arguments(defn, example)
             parts = []
@@ -2361,7 +2380,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             target = f"{trail}[-1][0]"
         else:
             target = self._compile_write_target(stmt.target)
-        value = self._snapshot_value(self._compile_expr(stmt.value), stmt.value)
+        value = self._snapshot_value(self._compile_stored_value(stmt.value), stmt.value)
         self._writeln(f"_object_setattr({target}, {stmt.field_name!r}, {value})")
 
     def _snapshot_value(self, value: str, expr: Expression | None = None) -> str:
@@ -2439,11 +2458,14 @@ class Compiler(BaseCompiler, ASTVisitor):
             # declaration hoisting cannot capture earlier lexical references.
             name = self._mangle_name(defn.name)
             identity = self._fresh_temp()
-            rhs = self._promote_expr_to_expected_float(
-                self._compile_expr(defn.value),
-                getattr(defn, "_expected_runtime_type", defn.type_annotation),
-                defn.value,
-            )
+            with self._naming_scope(defn.value):
+                rhs = self._promote_expr_to_expected_float(
+                    self._compile_expr(defn.value),
+                    getattr(defn, "_expected_runtime_type", defn.type_annotation),
+                    defn.value,
+                )
+            # Only builtins, which exist already: define them before use.
+            self._emit_global_aliases()
             self._active_module_bindings[defn.name] = identity
             if defn.type_annotation is not None:
                 ann = self._compile_type_annotation(defn.type_annotation)
@@ -2793,6 +2815,8 @@ class Compiler(BaseCompiler, ASTVisitor):
             # Check constructor name
             if pattern.constructor == "None":
                 cond = f"isinstance({scrutinee}, _None)"
+            elif pattern._constructor_not_in_scope:
+                cond = f"type({scrutinee}).__name__ == {pattern.constructor!r}"
             else:
                 cond = (
                     f"isinstance({scrutinee}, {self._mangle_name(pattern.constructor)})"
@@ -2943,6 +2967,9 @@ class Compiler(BaseCompiler, ASTVisitor):
 
         if expr_type is Identifier:
             identifier = cast(Identifier, expr)
+            chosen = self._callee_reference(identifier)
+            if chosen is not None:
+                return chosen
             return self._compiled_identifier_name(identifier.name)
 
         if expr_type is TypeIdentifier:
@@ -2953,9 +2980,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             if type_identifier.name == "None":
                 return "None_"
             # Check if this is a nullary constructor (type variant with no fields)
-            variant = self._constructor_to_variant.get(
-                type_identifier._resolved_constructor or type_identifier.name
-            )
+            variant = self._constructor_to_variant.get(type_identifier.name)
             name = self._mangle_name(type_identifier.name)
             if variant is not None and not variant.fields:
                 return f"{name}()"
@@ -2966,13 +2991,7 @@ class Compiler(BaseCompiler, ASTVisitor):
 
         if expr_type is ListLiteral:
             list_expr = cast(ListLiteral, expr)
-            elements = ", ".join(
-                self._promote_list_element(
-                    self._compile_expr(element),
-                    getattr(element, "_expected_runtime_type", None),
-                )
-                for element in list_expr.elements
-            )
+            elements = ", ".join(map(self._compile_stored_value, list_expr.elements))
             return f"_check_collection_size([{elements}])"
 
         if expr_type is BinaryOp:
@@ -2989,7 +3008,11 @@ class Compiler(BaseCompiler, ASTVisitor):
 
         if expr_type is FunctionCall:
             return self._run_async_once(
-                expr, self._compile_function_call(cast(FunctionCall, expr))
+                expr,
+                self._promote_trait_result(
+                    self._compile_function_call(cast(FunctionCall, expr)),
+                    cast(FunctionCall, expr).function,
+                ),
             )
 
         if expr_type is IndexAccess:
@@ -3019,7 +3042,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             tuple_expr = cast(TupleExpr, expr)
             if not tuple_expr.elements:
                 return "None"
-            elements = ", ".join(self._compile_expr(e) for e in tuple_expr.elements)
+            elements = ", ".join(map(self._compile_stored_value, tuple_expr.elements))
             if len(tuple_expr.elements) == 1:
                 return f"_check_collection_size(({elements},))"
             return f"_check_collection_size(({elements}))"
@@ -3033,23 +3056,13 @@ class Compiler(BaseCompiler, ASTVisitor):
             return f'_typed_hole("{escaped_name}")'
 
         if expr_type is PropagateExpr:
-            propagate_expr = cast(PropagateExpr, expr)
-            operand = self._compile_expr(propagate_expr.operand)
-            return f"_propagate({operand})"
+            return self._compile_propagate(cast(PropagateExpr, expr))
 
         if expr_type is WithExpr:
             return cast(str, self._compile_with_expr(cast(WithExpr, expr)))
 
         if expr_type is ListComprehension:
-            list_comp = cast(ListComprehension, expr)
-            var = self._mangle_name(list_comp.variable)
-            iterable = self._compile_comprehension_iterable(list_comp.iterable)
-            with self._comprehension_scope(list_comp.variable):
-                elem = self._compile_expr(list_comp.element_expr)
-                if list_comp.condition is not None:
-                    cond = self._compile_expr(list_comp.condition)
-                    return f"_check_collection_size([{elem} for {var} in {iterable} if {cond}])"
-                return f"_check_collection_size([{elem} for {var} in {iterable}])"
+            return self._compile_list_comprehension(cast(ListComprehension, expr))
 
         if expr_type is AwaitExpr:
             await_expr = cast(AwaitExpr, expr)
@@ -3144,9 +3157,7 @@ class Compiler(BaseCompiler, ASTVisitor):
                 return self._active_module_bindings[expr.name]
             if expr.name == "None":
                 return "None_"
-            variant = self._constructor_to_variant.get(
-                expr._resolved_constructor or expr.name
-            )
+            variant = self._constructor_to_variant.get(expr.name)
             name = self._mangle_name(expr.name)
             if variant is not None and not variant.fields:
                 return f"{name}()"
@@ -3156,13 +3167,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             return self._compile_map_literal(expr)
 
         if isinstance(expr, ListLiteral):
-            elements = ", ".join(
-                self._promote_list_element(
-                    self._compile_expr(element),
-                    getattr(element, "_expected_runtime_type", None),
-                )
-                for element in expr.elements
-            )
+            elements = ", ".join(map(self._compile_stored_value, expr.elements))
             return f"_check_collection_size([{elements}])"
 
         if isinstance(expr, BinaryOp):
@@ -3172,7 +3177,10 @@ class Compiler(BaseCompiler, ASTVisitor):
             return self._compile_unary_op(expr)
 
         if isinstance(expr, FunctionCall):
-            return self._run_async_once(expr, self._compile_function_call(expr))
+            call = self._compile_function_call(expr)
+            return self._run_async_once(
+                expr, self._promote_trait_result(call, expr.function)
+            )
 
         if isinstance(expr, IndexAccess):
             target = self._compile_expr(expr.target)
@@ -3195,7 +3203,7 @@ class Compiler(BaseCompiler, ASTVisitor):
         if isinstance(expr, TupleExpr):
             if not expr.elements:
                 return "None"
-            elements = ", ".join(self._compile_expr(e) for e in expr.elements)
+            elements = ", ".join(map(self._compile_stored_value, expr.elements))
             if len(expr.elements) == 1:
                 return f"_check_collection_size(({elements},))"
             return f"_check_collection_size(({elements}))"
@@ -3208,20 +3216,13 @@ class Compiler(BaseCompiler, ASTVisitor):
             return f'_typed_hole("{escaped_name}")'
 
         if isinstance(expr, PropagateExpr):
-            operand = self._compile_expr(expr.operand)
-            return f"_propagate({operand})"
+            return self._compile_propagate(expr)
 
         if isinstance(expr, WithExpr):
             return cast(str, self._compile_with_expr(expr))
 
         if isinstance(expr, ListComprehension):
-            elem = self._compile_expr(expr.element_expr)
-            var = self._mangle_name(expr.variable)
-            iterable = self._compile_comprehension_iterable(expr.iterable)
-            if expr.condition is not None:
-                cond = self._compile_expr(expr.condition)
-                return f"_check_collection_size([{elem} for {var} in {iterable} if {cond}])"
-            return f"_check_collection_size([{elem} for {var} in {iterable}])"
+            return self._compile_list_comprehension(expr)
 
         if isinstance(expr, AwaitExpr):
             inner = self._compile_await_operand(expr.expr)
@@ -3229,10 +3230,35 @@ class Compiler(BaseCompiler, ASTVisitor):
 
         raise CompileError(f"Unsupported expression node: {type(expr).__name__}")
 
+    def _compile_propagate(self, expr: PropagateExpr) -> str:
+        operand = self._promote_to_float_shape(
+            self._compile_expr(expr.operand), expr._propagated_promotion
+        )
+        return f"_propagate({operand})"
+
+    def _compile_list_comprehension(self, expr: ListComprehension) -> str:
+        iterable = self._compile_comprehension_iterable(expr.iterable)
+        if not isinstance(expr.iterable, ListLiteral):
+            # A literal promotes its own elements.
+            iterable = self._promote_expr_to_expected_float(
+                iterable, expr.iterable._expected_runtime_type, expr.iterable
+            )
+        with self._comprehension_scope(expr.variable) as var:
+            elem = self._compile_stored_value(expr.element_expr)
+            condition = (
+                f" if {self._compile_expr(expr.condition)}"
+                if expr.condition is not None
+                else ""
+            )
+        result = f"_check_collection_size([{elem} for {var} in {iterable}{condition}])"
+        if _awaits_directly([expr.element_expr, expr.condition]):
+            return _expose_await(result)
+        return result
+
     def _compile_map_literal(self, expr: MapLiteral) -> str:
         pairs = ", ".join(
-            f"({self._promote_list_element(self._compile_expr(entry.key), getattr(entry.key, '_expected_runtime_type', None))}, "
-            f"{self._promote_list_element(self._compile_expr(entry.value), getattr(entry.value, '_expected_runtime_type', None))})"
+            f"({self._compile_stored_value(entry.key)}, "
+            f"{self._compile_stored_value(entry.value)})"
             for entry in expr.entries
         )
         return f"_map_literal([{pairs}])"
@@ -3267,6 +3293,12 @@ class Compiler(BaseCompiler, ASTVisitor):
             shape = float_shape(expected_type)
         return self._promote_to_float_shape(value, shape)
 
+    def _promote_trait_result(self, call: str, callee: Expression) -> str:
+        """Widen the result of a trait method called through a bound (#137)."""
+        if not isinstance(callee, Identifier):
+            return call
+        return self._promote_to_float_shape(call, callee._trait_result_promotion)
+
     @staticmethod
     def _promote_to_float_shape(value: str, shape: object) -> str:
         if shape is None:
@@ -3287,14 +3319,16 @@ class Compiler(BaseCompiler, ASTVisitor):
             super()._compile_call_argument(value), shape
         )
 
-    def _promote_list_element(self, value: str, expected_type: object) -> str:
-        if isinstance(expected_type, ListType):
-            item: str = self._fresh_temp()
-            promoted = self._promote_list_element(item, expected_type.element_type)
-            if promoted != item:
-                return f"[{promoted} for {item} in {value}]"
-            return value
-        return self._promote_expr_to_expected_float(value, expected_type)
+    def _compile_stored_value(self, item: Expression) -> str:
+        """Compile the value of a field or an item, widened for its type (#137)."""
+        value = self._compile_expr(item)
+        if item._float_promotion is None or isinstance(
+            item, (ListLiteral, MapLiteral, TupleExpr)
+        ):
+            return value  # typed Float already, or widens its own parts
+        return self._promote_expr_to_expected_float(
+            value, item._expected_runtime_type, item
+        )
 
     @staticmethod
     def _is_indexable_type(expr: Expression) -> bool:
@@ -3479,6 +3513,9 @@ class Compiler(BaseCompiler, ASTVisitor):
         """
         if self._is_transient_chain_node(operand):
             binary = cast(BinaryOp, operand)
+            split = self._split_operator_chain(binary)
+            if split is not None:
+                return split
             left = self._compile_addsub_operand(binary.left)
             right = self._compile_addsub_operand(binary.right)
             return f"(({left}) {binary.operator} ({right}))"
@@ -3492,8 +3529,43 @@ class Compiler(BaseCompiler, ASTVisitor):
             return raw_len
         return self._compile_expr(operand)
 
+    def _split_operator_chain(self, expr: BinaryOp) -> str | None:
+        """Compile a chain such as ``a + b + ...`` too long to nest in steps.
+
+        Each step starts from the value the one before it left in a list, so
+        operands and operators still run in order. A chain that awaits keeps
+        the nested form: Python 3.10 has no `await` in a comprehension nested
+        in another.
+        """
+        chain = [expr]
+        while isinstance(chain[-1].left, BinaryOp):
+            chain.append(chain[-1].left)
+        if len(chain) <= _MAX_NESTED_OPERATORS or _awaits_directly([expr]):
+            return None
+        chain.reverse()
+        values = self._fresh_temp()
+        steps = []
+        with self._with_name_overrides({values: f"{values}[-1]"}):
+            for start in range(0, len(chain), _MAX_NESTED_OPERATORS):
+                step = chain[start]
+                if start:
+                    done = step.left
+                    step = copy(step)
+                    step.left = Identifier(done.location, values)
+                    step.left._resolved_type = done._resolved_type
+                    step.left._expected_runtime_type = done._expected_runtime_type
+                    step.left._float_promotion = done._float_promotion
+                for operator in chain[start + 1 : start + _MAX_NESTED_OPERATORS]:
+                    left, step = step, copy(operator)
+                    step.left = left
+                steps.append(f"{values}.append({self._compile_expr(step)})")
+        return f"[({', '.join(steps)}, {values}[-1])[-1] for {values} in ([],)][0]"
+
     def _compile_binary_op(self, expr: BinaryOp) -> str:
         """Compile a binary operation."""
+        split = self._split_operator_chain(expr)
+        if split is not None:
+            return split
         if expr.operator == SLICE_OPERATOR:
             target = self._compile_expr(expr.left)
             start, stop = (
@@ -3560,6 +3632,12 @@ class Compiler(BaseCompiler, ASTVisitor):
         if expr.operator in ("==", "!=", "<", ">", "<=", ">="):
             left = self._compile_addsub_operand(expr.left)
             right = self._compile_addsub_operand(expr.right)
+            if expr.operator in ("==", "!=") and (
+                needs_structural_equality(expr.left, self._copy_elision_plan)
+                and needs_structural_equality(expr.right, self._copy_elision_plan)
+            ):
+                negation = "not " if expr.operator == "!=" else ""
+                return f"({negation}_geno_equal({left}, {right}))"
             return f"({left} {expr.operator} {right})"
 
         left = self._compile_expr(expr.left)
@@ -3934,34 +4012,52 @@ class Compiler(BaseCompiler, ASTVisitor):
 
     def _compile_pipeline(self, expr: Pipeline) -> str:
         """Compile a pipeline expression."""
+        if _awaits_directly(argument for s in expr.stages for argument in s.arguments):
+            # _bind_match_value puts what is piped into such a stage in a
+            # position where Python rejects assignment expressions.
+            self._in_comprehension_iterable += 1
+            try:
+                return self._compile_pipeline_stages(expr)
+            finally:
+                self._in_comprehension_iterable -= 1
+        return self._compile_pipeline_stages(expr)
+
+    def _compile_pipeline_stages(self, expr: Pipeline) -> str:
         current_expr: Expression | None = expr.initial
         current = self._compile_expr(expr.initial)
 
         for stage in expr.stages:
             current_temp = self._fresh_temp()
             func = self._compile_expr(stage.function)
-            argument = self._snapshot_call_value(current_temp, current_expr)
+            piped = self._snapshot_call_value(current_temp, current_expr)
+            promotions = stage._piped_promotions
 
             # Build arguments, handling placeholders
-            args = []
+            args: list[str] = []
             placeholder_found = False
 
             for arg_expr in stage.arguments:
                 if isinstance(arg_expr, PlaceholderExpr):
-                    args.append(argument)
+                    promotion = promotions.get(len(args))
+                    args.append(self._promote_to_float_shape(piped, promotion))
                     placeholder_found = True
                 else:
                     args.append(self._compile_call_argument(arg_expr))
 
             if not placeholder_found:
-                args = [argument] + args
+                args.insert(0, self._promote_to_float_shape(piped, promotions.get(0)))
 
             arg_str = ", ".join(args)
             self._trace_candidate(
                 self._trace_callee(func), stage.location or expr.location
             )
             self._trace_indirect_call(stage.function, stage.location or expr.location)
-            current = f"(lambda {current_temp}: {func}({arg_str}))({current})"
+            current = self._bind_match_value(
+                current_temp,
+                current,
+                self._promote_trait_result(f"{func}({arg_str})", stage.function),
+                _awaits_directly(stage.arguments),
+            )
 
             current_expr = None
 
@@ -4031,6 +4127,7 @@ class Compiler(BaseCompiler, ASTVisitor):
                     body = self._promote_expr_to_expected_float(
                         self._compile_expr(expr.body),
                         getattr(expr.body, "_expected_runtime_type", None),
+                        expr.body,
                     )
                     self._writeln(f"return {body}")
                 elif not expr.block_body:
@@ -4062,6 +4159,7 @@ class Compiler(BaseCompiler, ASTVisitor):
                     body = self._promote_expr_to_expected_float(
                         self._compile_expr(expr.body),
                         getattr(expr.body, "_expected_runtime_type", None),
+                        expr.body,
                     )
                 statements = self.output.getvalue()
             finally:
@@ -4095,7 +4193,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             if not names:
                 return call
             return f"(lambda {', '.join(names)}: {call})({', '.join(values)})"
-        args = ", ".join(self._compile_expr(arg) for arg in expr.arguments)
+        args = ", ".join(map(self._compile_stored_value, expr.arguments))
         return f"{self._mangle_name(expr.constructor)}({args})"
 
     def _compile_fstring_expr(self, expr: FStringExpr) -> str:
@@ -4120,17 +4218,16 @@ class Compiler(BaseCompiler, ASTVisitor):
             + f",)[-1] for {builder} in (_GenoFString(),)][0]"
         )
         if is_async:
-            # Python 3.10 does not infer an outer comprehension is async from
-            # an async inner comprehension alone. Expose an await in this
-            # expression so surrounding comprehension bodies/filters are also
-            # compiled as async, just as with the original interpolation.
+            # As _expose_await does for the other async comprehensions.
             return f"(await ({result}).finish_async())"
         return result
 
     # ``_compile_with_expr`` lives on ``BaseCompiler``; Python's
     # emission goes through ``_with_expr_emit`` below.  #622 slice.
 
-    def _with_expr_emit(self, target: str, updates: list[tuple[str, str]]) -> str:
+    def _with_expr_emit(
+        self, target: str, updates: list[tuple[str, str]], awaits: bool = False
+    ) -> str:
         updates_str = ", ".join(f"{name}={value}" for name, value in updates)
         return f"_dataclasses_replace({target}, {updates_str})"
 
@@ -4155,8 +4252,11 @@ class Compiler(BaseCompiler, ASTVisitor):
                 )
 
             return_stmt = arm.body[0]
-            bound_names = sorted(self._pattern_bound_names(arm.pattern))
-            with self._with_shadowed_bindings(bound_names):
+            bound_names = {
+                name: self._mangle_name(name)
+                for name in sorted(self._pattern_bound_names(arm.pattern))
+            }
+            with self._expression_scope(bound_names):
                 body_expr = self._compile_expr(return_stmt.value)
             awaits_body = awaits_arms and _awaits_directly(arm.body)
             for var_name, var_expr in reversed(bindings):
@@ -4165,7 +4265,7 @@ class Compiler(BaseCompiler, ASTVisitor):
                 )
 
             if arm.guard is not None:
-                with self._with_shadowed_bindings(bound_names):
+                with self._expression_scope(bound_names):
                     guard_code = self._compile_expr(arm.guard)
                 if bindings:
                     # Need bindings available for guard evaluation too

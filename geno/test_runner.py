@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, List, Mapping
 
+from ._serve import install_clock_callbacks
 from .ast_nodes import ExampleClause, FunctionDef, TestBlock
 from .diagnostics import GenoStack, format_labeled_error, location_to_dict
 from .execution_limits import (
@@ -133,6 +134,21 @@ def _test_block_failure_detail(exc: Exception) -> str:
     if isinstance(exc, GenoRuntimeError):
         return _unlocated_text(exc)
     return _test_error_detail(exc)
+
+
+def source_error_message(exc: Exception) -> str:
+    """The error of a file or project whose sources do not read or parse."""
+    from .lexer import LexerError
+    from .parser import ParseError, ParseErrors
+
+    if isinstance(exc, LexerError):
+        return f"Lexer Error: {exc}"
+    if isinstance(exc, (ParseError, ParseErrors)):
+        return f"Parse Error: {exc}"
+    if isinstance(exc, UnicodeError):
+        return f"Module Error: {exc}"
+    # What reading geno.toml raises.
+    return f"Manifest Error: {exc}"
 
 
 def _failure_location(exc: BaseException) -> SourceLocation | None:
@@ -286,8 +302,8 @@ def _run_examples(
                     )
                     continue
                 with interp._execution_deadline(interp.sandbox_config.timeout):
-                    input_val = interp.eval_expr(example.input_expr, interp.global_env)
-                    expected = interp.eval_expr(example.output_expr, interp.global_env)
+                    input_val = interp.eval_example_input(example, interp.global_env)
+                    expected = interp.expected_value(example, interp.global_env)
 
                     call_args = example_call_args(
                         input_val,
@@ -299,7 +315,7 @@ def _run_examples(
                         ),
                     )
                     try:
-                        actual = interp._call_function(func, call_args)
+                        actual = interp.call_example(func, call_args)
                     except ContractViolationError as violation:
                         # This path runs examples itself rather than going
                         # through ``Interpreter._verify_examples``, so the
@@ -378,7 +394,7 @@ def _panics_example_reason(
 
     timeout = interp.sandbox_config.timeout
     with interp._execution_deadline(timeout):
-        input_val = interp.eval_expr(example.input_expr, interp.global_env)
+        input_val = interp.eval_example_input(example, interp.global_env)
     call_args = example_call_args(
         input_val,
         param_count=len(harness.param_names),
@@ -389,7 +405,7 @@ def _panics_example_reason(
 
     def call() -> object:
         with interp._execution_deadline(timeout):
-            return interp._call_function(func, call_args)
+            return interp.call_example(func, call_args)
 
     return evaluate_panics_call(
         call, example.panic_message, render=interp._format_value
@@ -729,7 +745,8 @@ def discover_files(target: Path) -> List[Path]:
         if target.suffix in {".geno", ".gen"}:
             return [target]
         return []
-    return sorted(target.rglob("*.geno"))
+    # A folder may end in .geno too. A dangling link is kept: reading it reports it.
+    return sorted(path for path in target.rglob("*.geno") if not path.is_dir())
 
 
 def _suite_property_config(
@@ -846,6 +863,8 @@ def run_project_test_suite(
     """
     from .dependency_graph import DependencyGraphError
     from .interpreter import Interpreter
+    from .lexer import LexerError
+    from .parser import ParseError, ParseErrors
     from .project_graph import ProjectGraphError
     from .project_resolution import ProjectResolutionError, resolve_project_context
     from .sandbox import SandboxError
@@ -893,23 +912,26 @@ def run_project_test_suite(
     try:
         context = resolve_project_context(project_path)
     except (
-        FileNotFoundError,
+        OSError,
         DependencyGraphError,
         ProjectGraphError,
         ProjectResolutionError,
     ) as e:
         return _project_error_result(_project_error_message(e))
-    pg = context.project
+    except (LexerError, ParseError, ParseErrors, ValueError) as e:
+        return _project_error_result(source_error_message(e))
     dg = context.dependency_graph
-    target_names: list[str] = (
-        [target] if target is not None else resolve_manifest_targets(pg.root)
-    )
-    check_targets: list[str | None] = list(target_names) if target_names else [None]
 
     # Type check all modules for each declared target. Property checks read
     # each module's resolved types from the last target's module checkers.
     module_checkers: dict[str, TypeChecker] = {}
     try:
+        target_names: list[str] = (
+            [target]
+            if target is not None
+            else resolve_manifest_targets(context.project.root)
+        )
+        check_targets: list[str | None] = list(target_names) if target_names else [None]
         for target_name in check_targets:
             target_profile = (
                 TargetProfile.load(target_name) if target_name is not None else None
@@ -943,6 +965,7 @@ def run_project_test_suite(
         # still resolve through their own lexical environments. Carry counters
         # forward so isolation does not grant each module a fresh suite budget.
         interp = Interpreter(check_examples=False, sandbox_config=sandbox_config)
+        install_clock_callbacks(interp)
         interp.steps = suite_steps
         interp._output_length = suite_output_length
         try:
@@ -1046,9 +1069,11 @@ def _test_file(
     """
     import time
 
+    from .dependency_graph import DependencyGraphError
     from .interpreter import Interpreter
     from .lexer import LexerError
     from .parser import ParseError, ParseErrors
+    from .project_graph import ProjectGraphError
     from .project_resolution import ProjectResolutionError, resolve_file_context
     from .target_profile import TargetProfile, resolve_manifest_targets
     from .target_validation import (
@@ -1060,15 +1085,23 @@ def _test_file(
     sandbox_config = sandbox_config or default_test_sandbox_config()
 
     file_start = time.monotonic()
+
+    def _load_error(message: str) -> FileTestResult:
+        return FileTestResult(
+            path=str(filepath),
+            error=message,
+            elapsed_ms=(time.monotonic() - file_start) * 1000,
+        )
+
     try:
         try:
             context = resolve_file_context(filepath)
-        except ProjectResolutionError as e:
-            return FileTestResult(
-                path=str(filepath),
-                error=f"Module Error: {e}",
-                elapsed_ms=(time.monotonic() - file_start) * 1000,
-            )
+        except (ProjectResolutionError, OSError, UnicodeError) as e:
+            return _load_error(f"Module Error: {e}")
+        except (ProjectGraphError, DependencyGraphError) as e:
+            return _load_error(f"Project Error: {e}")
+        except ValueError as e:
+            return _load_error(f"Manifest Error: {e}")
 
         source = context.source
         program = context.program
@@ -1132,6 +1165,7 @@ def _test_file(
         if total_examples > 0 or len(test_blocks) > 0:
             # Load into interpreter (don't auto-verify — we verify per-function)
             interp = Interpreter(check_examples=False, sandbox_config=sandbox_config)
+            install_clock_callbacks(interp)
             # Match project-mode tests: register definitions without running main().
             interp.run(program, modules=parsed_modules, execute_main=False)
 
@@ -1165,10 +1199,9 @@ def _test_file(
         )
 
     except (LexerError, ParseError, ParseErrors) as e:
-        label = "Lexer Error" if isinstance(e, LexerError) else "Parse Error"
         return FileTestResult(
             path=str(filepath),
-            error=f"{label}: {e}",
+            error=source_error_message(e),
             elapsed_ms=(time.monotonic() - file_start) * 1000,
         )
     except TargetValidationError as e:

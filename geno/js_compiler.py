@@ -9,12 +9,12 @@ import base64 as _base64
 import html as _html
 import json as _json
 import re as _re
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
 from io import StringIO
-from typing import TYPE_CHECKING, Optional, Tuple, Union, cast
+from typing import TYPE_CHECKING, Any, Optional, Tuple, Union, cast
 
 from ._backend_fastpath import (
     APPEND_FAST_PATH_BUILTIN,
@@ -24,15 +24,18 @@ from ._backend_fastpath import (
     SUBSTRING_FAST_PATH_BUILTINS,
     has_len_fast_path,
     is_list_type,
+    is_nan_free_structure,
     is_simple_fast_path_expr,
     is_string_type,
 )
 from ._definition_index import collect_definitions
 from ._js_generics import (
     SpecializationPlan,
+    outgrows_instances,
     plan_specializations,
     substitute_type_params,
 )
+from ._module_names import resolve_module_names
 from .ast_nodes import (
     FORMAT_OPERATOR,
     SLICE_OPERATOR,
@@ -166,6 +169,7 @@ from .types import (
     UnitType,
     UserType,
     VecType,
+    map_type,
 )
 
 # ---------------------------------------------------------------------------
@@ -239,6 +243,9 @@ _CORE_NAMES = (
             "_divZero",
             "_safe_div",
             "_float_div",
+            "_float_add",
+            "_float_sub",
+            "_float_mul",
             "_float_power",
             "_safe_add",
             "_safe_sub",
@@ -428,6 +435,7 @@ _JS_RESERVED = frozenset(
         "throw",
         "try",
         "typeof",
+        "null",
         "var",
         "void",
         "while",
@@ -465,6 +473,14 @@ _JS_RECORD_FORBIDDEN_FIELD_NAMES = frozenset(
     }
 )
 
+# Each arithmetic builtin's Int and Float runtime function.
+_ARITHMETIC_FUNCTIONS = {
+    "add": ("_safe_add", "_float_add"),
+    "subtract": ("_safe_sub", "_float_sub"),
+    "multiply": ("_safe_mul", "_float_mul"),
+    "divide": ("_safe_div", "_float_div"),
+}
+
 _JS_EMITTED_LOCAL_HELPER_NAMES = frozenset(
     {
         "_GENO_MAP",
@@ -473,8 +489,6 @@ _JS_EMITTED_LOCAL_HELPER_NAMES = frozenset(
         "_genoContractViolation",
         "_compareGenoValues",
         "_compareOrderedValues",
-        "_jsonFloatToString",
-        "_jsonStringLiteral",
         "_mapSet",
         "_safe_bitnot",
         "_safe_neg",
@@ -484,7 +498,12 @@ _JS_EMITTED_LOCAL_HELPER_NAMES = frozenset(
         "_stringSubstring",
     }
 )
-_JS_HOST_INTRINSIC_NAMES = frozenset(
+# CommonJS module scope. Node loads a file that declares one of these at its
+# top level as an ES module instead, where `require` does not exist.
+_JS_COMMONJS_NAMES = frozenset(
+    {"__dirname", "__filename", "exports", "module", "require"}
+)
+_JS_HOST_INTRINSIC_NAMES = _JS_COMMONJS_NAMES | frozenset(
     {
         "Array",
         "BigInt",
@@ -492,6 +511,7 @@ _JS_HOST_INTRINSIC_NAMES = frozenset(
         "Error",
         "fetch",
         "document",
+        "Infinity",
         "JSON",
         "Map",
         "Math",
@@ -504,13 +524,13 @@ _JS_HOST_INTRINSIC_NAMES = frozenset(
         "Set",
         "String",
         "Symbol",
+        "XMLHttpRequest",
         "console",
         "globalThis",
-        "module",
-        "require",
         "process",
         "undefined",
         "requestAnimationFrame",
+        "window",
     }
 )
 _JS_FIXED_GLOBAL_NAMES = frozenset(
@@ -549,6 +569,9 @@ _JS_LOCAL_RESERVED_NAMES = (
             "_safe_index_set",
             "_safe_div",
             "_float_div",
+            "_float_add",
+            "_float_sub",
+            "_float_mul",
             "_float_power",
             "_safe_add",
             "_safe_mul",
@@ -640,7 +663,9 @@ def _js_host_names() -> frozenset[str]:
     names = (JS_RESERVED_PRELUDE_NAMES | _JS_LOCAL_RESERVED_NAMES) - (
         geno_runtime_names() | _JS_RESERVED
     )
-    return frozenset(name for name in names if not name.startswith("_"))
+    return frozenset(
+        name for name in names if not name.startswith("_") or name in _JS_COMMONJS_NAMES
+    )
 
 
 @lru_cache(maxsize=1)
@@ -706,6 +731,24 @@ class _JSBlockScope:
     overrides: dict[str, str] = field(default_factory=dict)
 
 
+def _type_defs_by_scope(programs: Iterable[Program]) -> dict[str, TypeDef]:
+    return {
+        defn._json_constructor_scope: defn
+        for program in programs
+        for defn in program.definitions
+        if isinstance(defn, TypeDef) and defn._json_constructor_scope
+    }
+
+
+def _bind_type_params(type_: Type, bindings: Mapping[str, Type]) -> Type:
+    """Replace a definition's own type parameters, rigid or not, in *type_*."""
+    if not bindings:
+        return type_
+    if isinstance(type_, (TypeVar, TypeParam)):
+        return bindings.get(type_.name, type_)
+    return map_type(type_, lambda child: _bind_type_params(child, bindings))
+
+
 class JSCompiler(BaseCompiler):
     """Compiles Geno AST to JavaScript source code."""
 
@@ -722,18 +765,23 @@ class JSCompiler(BaseCompiler):
         self._mapping_buffer_depth = 0
         self._deferred_mappings: list[tuple[int, int, int]] = []
         self._emit_function_assignments = False
-        self._active_module_bindings: dict[str, str] = {}
         # Stack of JavaScript block scopes.  JS is block scoped, so nesting
         # needs no help, but it rejects two `const` declarations of one name
         # in a single block -- which is what a same-scope Geno rebind
         # (`let x = 1` then `let x = 2`) used to emit, making the program a
         # SyntaxError that would not run at all.
         self._js_block_scopes: list[_JSBlockScope] = []
-        # Float-dependent copies of generic functions (see _js_generics), the
-        # module being compiled, and while compiling a copy, the types that
+        # Copies of generic functions (see _js_generics), the module
+        # being compiled, and while compiling a copy, the types that
         # replace its type parameters and the name it is emitted under.
         self._spec_plan = SpecializationPlan()
         self._current_module: str | None = None
+        # Every type definition of the program or project, by its scope
+        # (``UserType.definition_scope``): two modules can share a type name.
+        self._scoped_type_defs: dict[str, TypeDef] = {}
+        # After ``compile_project``: the entry module's object and the names
+        # it holds, for the ES module exports.
+        self.entry_module: tuple[str, tuple[str, ...]] | None = None
         self._type_subst: dict[str, Type] = {}
         self._function_name_override: str | None = None
         # Proposal 0022: the self tail calls of the function being compiled,
@@ -886,7 +934,10 @@ class JSCompiler(BaseCompiler):
         for scope in reversed(self._js_block_scopes):
             if name in scope.overrides:
                 return scope.overrides[name]
-        return self._active_module_bindings.get(name, self._mangle_name(name))
+        return self._global_reference(name)
+
+    def _emit_global_alias(self, alias: str, target: str) -> None:
+        self._writeln(f"const {alias} = {target};")
 
     def _compile_for_statement(self, stmt: ForStatement) -> None:
         iterable = self._compile_expr(stmt.iterable)
@@ -1195,6 +1246,7 @@ class JSCompiler(BaseCompiler):
 
         # First pass: collect type, function, trait, and impl definitions
         collect_definitions(program, into=self._definition_index)
+        self._scoped_type_defs = _type_defs_by_scope([program])
         self._spec_plan = plan_specializations(
             [(None, program)], examples=self.test_cases is not None
         )
@@ -1260,9 +1312,9 @@ class JSCompiler(BaseCompiler):
                     self._write(f"const {alias} = {defn.module_name};\n")
             # A TestBlock is compiled only in a test-harness build, below.
 
-        # Emit trait dispatch wrapper functions
-        self._emit_trait_dispatchers()
         self._register_test_blocks(program)
+        self._emit_trait_dispatchers()
+        self._emit_global_aliases()
 
         if testing:
             # A test-harness build calls neither `main` nor the app loop.
@@ -1334,23 +1386,6 @@ class JSCompiler(BaseCompiler):
 
         self._write(user_code)
         return str(self.output.getvalue())
-
-    @staticmethod
-    def _module_runtime_exports(program: Program) -> tuple[list[str], list[str]]:
-        """Return public and impl helper names a compiled module must expose."""
-        public_exports: list[str] = []
-        impl_exports: list[str] = []
-        for defn in program.definitions:
-            if isinstance(defn, FunctionDef):
-                public_exports.append(defn.name)
-            elif isinstance(defn, TypeDef):
-                public_exports.extend(variant.name for variant in defn.variants)
-            elif isinstance(defn, ImplDef):
-                impl_exports.extend(
-                    f"{defn.trait_name}_{method.name}_{defn.target_type}"
-                    for method in defn.methods
-                )
-        return public_exports, impl_exports
 
     def compile_project(
         self,
@@ -1450,118 +1485,30 @@ class JSCompiler(BaseCompiler):
             ),
             examples=self.test_cases is not None,
         )
-        module_impl_exports: dict[str, list[str]] = {}
-        module_own_exports: dict[str, list[str]] = {}
-        module_public_exports: dict[str, list[str]] = {}
-        module_spec_exports: dict[str, list[str]] = {}
-        module_spec_map: dict[str, dict[str, list[str]]] = {}
-        module_runtime_exports: dict[str, list[str]] = {}
-        module_type_variants: dict[str, dict[str, list[str]]] = {}
-        module_reexport_bindings: dict[str, dict[str, tuple[str, str]]] = {}
-        for mod_name in dep_graph.sorted_modules:
-            program = dep_graph.parsed[mod_name]
-            self._register_module_param_names(mod_name, program)
-            public_exports, impl_exports = self._module_runtime_exports(program)
-            own_specs = self._spec_plan.export_names(mod_name, public_exports)
-            own_spec_map: dict[str, list[str]] = {}
-            for exp_name in public_exports:
-                exp_specs = [
-                    spec.export_name
-                    for spec in self._spec_plan.specializations(mod_name, exp_name)
-                ]
-                if exp_specs:
-                    own_spec_map[exp_name] = exp_specs
-            module_own_exports[mod_name] = public_exports + own_specs + impl_exports
-            module_type_variants[mod_name] = self._collect_module_type_variants(
-                program, module_type_variants
-            )
-            extra_reexports, reexport_bindings, reexported_spec_map = (
-                self._collect_reexported_runtime_names(
-                    program,
-                    module_public_exports,
-                    module_type_variants,
-                    set(public_exports) | set(own_specs) | set(impl_exports),
-                    extra_spec_map=module_spec_map,
-                )
-            )
-            reexported_specs = [n for n in extra_reexports if "$g" in n]
-            reexported_public = [n for n in extra_reexports if "$g" not in n]
-            module_public_exports[mod_name] = public_exports + reexported_public
-            module_spec_exports[mod_name] = own_specs + reexported_specs
-            combined_spec_map = dict(reexported_spec_map)
-            combined_spec_map.update(own_spec_map)
-            module_spec_map[mod_name] = combined_spec_map
-            module_reexport_bindings[mod_name] = reexport_bindings
-            module_impl_exports[mod_name] = impl_exports
-            module_runtime_exports[mod_name] = (
-                module_public_exports[mod_name]
-                + module_spec_exports[mod_name]
-                + impl_exports
-            )
+        if self._shares_trait_names(dep_graph.parsed.values()):
+            self._shared_impl_table = self._fresh_temp()
+            self._writeln(f"const {self._shared_impl_table} = new Map();")
+        self._scoped_type_defs = _type_defs_by_scope(dep_graph.parsed.values())
+        self._module_names = resolve_module_names(
+            (mod_name, dep_graph.parsed[mod_name])
+            for mod_name in dep_graph.sorted_modules
+        )
 
         # Compile each module in topological order
         for mod_name in dep_graph.sorted_modules:
             program = dep_graph.parsed[mod_name]
-            runtime_exports = module_runtime_exports[mod_name]
-            own_export_names = set(module_own_exports[mod_name])
-            # A module constant is a local top-level name, so an imported name
-            # it collides with must not be re-emitted beside it: the local one
-            # wins, as it does for a locally defined function.
-            own_local_names = own_export_names | {
-                defn.name
-                for defn in program.definitions
-                if isinstance(defn, ModuleConstant)
-            }
-            active_module_bindings = {
-                (defn.alias or defn.module_name): module_bindings[defn.module_name]
-                for defn in program.definitions
-                if isinstance(defn, ImportStatement)
-                and defn.items is None
-                and defn.module_name in module_bindings
-            }
-            export_collisions = own_export_names & active_module_bindings.keys()
-            if export_collisions:
-                collision = min(export_collisions)
-                raise JSCompileError(
-                    f"Imported module '{collision}' conflicts with a local export"
-                )
-            self._active_module_bindings = active_module_bindings
-
-            imported_runtime_names = self._collect_imported_runtime_bindings(
-                program,
-                dep_graph,
-                module_runtime_exports,
-                module_type_variants,
-                own_local_names,
-                extra_spec_map=module_spec_map,
+            names = self._module_names[mod_name]
+            imported_members = self._open_module_scope(
+                program, names, module_bindings, JSCompileError
             )
-            for local_name, binding in module_reexport_bindings[mod_name].items():
-                if local_name not in own_local_names:
-                    imported_runtime_names.setdefault(local_name, binding)
-
-            self._validate_reserved_local_names(
-                program,
-                active_module_bindings.keys(),
-                JSCompileError,
-                imported_names=imported_runtime_names.keys(),
-            )
-            self._validate_renamed_identifiers(program, JSCompileError)
 
             self._write(f"\n\n// === Module: {mod_name} ===\n")
             self._writeln(f"const {module_bindings[mod_name]} = (() => {{")
             self._indent()
 
-            for local_name, (imported_module, src_name) in sorted(
-                imported_runtime_names.items()
-            ):
-                self._writeln(
-                    f"const {self._mangle_name(local_name)} = "
-                    f"{module_bindings[imported_module]}[{src_name!r}];"
-                )
-
-            # First pass: collect definitions
-            self._register_import_alias_param_names(program)
-            collect_definitions(program, into=self._definition_index)
+            for local_name, (imported_module, name) in sorted(imported_members.items()):
+                member = self._module_member(module_bindings[imported_module], name)
+                self._writeln(f"const {self._mangle_name(local_name)} = {member};")
 
             self._current_module = mod_name
             self._test_module = mod_name
@@ -1579,25 +1526,23 @@ class JSCompiler(BaseCompiler):
                     self._compile_impl_def(defn)
                 # A TestBlock is compiled only in a test-harness build.
             self._register_test_blocks(program)
+            self._emit_trait_dispatchers()
+            self._emit_global_aliases()
             self._current_module = None
             self._display_module = None
 
-            attrs = ", ".join(f"{n}: {self._mangle_name(n)}" for n in runtime_exports)
+            members = self._module_members(
+                mod_name, module_bindings, is_entry=mod_name == entrypoint
+            )
+            if mod_name == entrypoint:
+                exported = tuple(key for key in members if "$" not in key)
+                self.entry_module = (module_bindings[mod_name], exported)
+            attrs = ", ".join(f"{key}: {value}" for key, value in members.items())
             self._writeln(f"return {{{attrs}}};" if attrs else "return {};")
             self._dedent()
             self._writeln("})();")
             self._active_module_bindings = {}
             self._imported_func_param_names = {}
-
-        for mod_name in dep_graph.sorted_modules:
-            for impl_name in module_impl_exports[mod_name]:
-                self._writeln(
-                    f"const {self._mangle_name(impl_name)} = "
-                    f"{module_bindings[mod_name]}[{impl_name!r}];"
-                )
-
-        # Emit trait dispatchers
-        self._emit_trait_dispatchers()
 
         # Add main call from entrypoint module
         entry_binding = module_bindings[entrypoint]
@@ -1726,6 +1671,9 @@ class JSCompiler(BaseCompiler):
 
     def _trace_callee(self, func: str) -> str | None:
         """The host callee a compiled call expression *func* names, if known."""
+        for target, alias in self._global_aliases.items():
+            if alias == func:
+                return target
         if _JS_TRACE_CALLEE.match(func):
             return func
         match = _JS_TRACE_MODULE_CALLEE.match(func)
@@ -1934,7 +1882,8 @@ class JSCompiler(BaseCompiler):
             field_types = dict(variant.fields)
             for field_name, default_expr in variant.field_defaults.items():
                 helper = self._fresh_temp()
-                compiled_default = self._compile_expr(default_expr)
+                with self._naming_scope(default_expr):
+                    compiled_default = self._compile_expr(default_expr)
                 if self._needs_deep_copy(default_expr, field_types[field_name]):
                     compiled_default = f"_deepCopy({compiled_default})"
                 self._writeln(f"function {helper}() {{ return {compiled_default}; }}")
@@ -1991,17 +1940,18 @@ class JSCompiler(BaseCompiler):
         active_type = UserType(
             defn.name,
             tuple(TypeVar(name) for name in defn.type_params),
+            defn._json_constructor_scope,
         )
+        fields = self._variant_fields(variant, bindings)
         field_shapes = ", ".join(
             "["
             + self._js_string_literal(name)
             + ", "
             + self._compile_fstring_shape(
-                self._annotation_to_type(annotation, bindings),
-                active_user_types=frozenset({active_type}),
+                field_type, active_user_types=frozenset({active_type})
             )
             + "]"
-            for name, annotation in variant.fields
+            for name, field_type in fields
         )
         shape = (
             '["record", {'
@@ -2018,11 +1968,10 @@ class JSCompiler(BaseCompiler):
             return
 
         field_parts: list[str] = []
-        for field_name, field_type in variant.fields:
-            resolved_field_type = self._annotation_to_type(field_type, bindings)
+        for field_name, field_type in fields:
             field_value = self._compile_formatted_value(
                 f"value.{field_name}",
-                resolved_field_type,
+                field_type,
                 mode="stringify",
                 top_level=False,
                 active_user_types=frozenset({active_type}),
@@ -2059,10 +2008,11 @@ class JSCompiler(BaseCompiler):
     # backends share the iterate-and-chain scaffolding.  This subclass
     # only provides the JS-specific emission hooks below (#622).
 
-    def _open_dispatcher(self, method_name: str) -> None:
-        self._writeln(
-            f"function {self._mangle_name(method_name)}(self_arg, ...args) {{"
-        )
+    def _emit_shared_impl(self, key: str, mangled: str) -> None:
+        self._writeln(f"{self._shared_impl_table}.set({key!r}, {mangled});")
+
+    def _open_dispatcher(self, dispatcher: str) -> None:
+        self._writeln(f"function {dispatcher}(self_arg, ...args) {{")
 
     def _emit_dispatcher_arm(
         self,
@@ -2078,9 +2028,18 @@ class JSCompiler(BaseCompiler):
         self._writeln(f"return {mangled}(self_arg, ...args);")
         self._dedent()
 
-    def _emit_dispatcher_else(self, first_trait: str) -> None:
-        self._writeln("} else {")
+    def _emit_dispatcher_else(
+        self, first_trait: str, method_name: str, *, has_arms: bool
+    ) -> None:
+        self._writeln("} else {" if has_arms else "{")
         self._indent()
+        if self._shared_impl_table is not None:
+            impl = self._fresh_temp()
+            self._writeln(
+                f"const {impl} = {self._shared_impl_table}.get("
+                f"`{first_trait}.{method_name}.${{self_arg._tag}}`);"
+            )
+            self._writeln(f"if ({impl}) return {impl}(self_arg, ...args);")
         self._writeln(
             f"throw new Error("
             f"`No implementation of trait '{first_trait}' "
@@ -2111,8 +2070,8 @@ class JSCompiler(BaseCompiler):
             if trace is None:
                 self._compile_function_def_untraced(defn, None)
                 if self._function_name_override is None:
-                    # A Float-dependent copy of a generic function is the same
-                    # source function: its examples are registered once.
+                    # A copy of a generic function is the same source
+                    # function: its examples are registered once.
                     self._register_examples(defn, self._mangle_name(defn.name))
                 return
             index = trace.function(
@@ -2122,8 +2081,7 @@ class JSCompiler(BaseCompiler):
             enclosing = trace.stack
             trace.stack = []
             try:
-                with self._trace_function_scope(defn):
-                    self._compile_function_def_untraced(defn, index)
+                self._compile_function_def_untraced(defn, index)
             finally:
                 trace.stack = enclosing
                 self._write(trace.marker("D1", index))
@@ -2133,6 +2091,12 @@ class JSCompiler(BaseCompiler):
             self._in_pure_leaf_function = prev_pure_leaf
 
     def _compile_function_def_untraced(
+        self, defn: FunctionDef, trace_index: int | None
+    ) -> None:
+        with self._naming_scope(defn):
+            self._compile_scoped_function_def(defn, trace_index)
+
+    def _compile_scoped_function_def(
         self, defn: FunctionDef, trace_index: int | None
     ) -> None:
         self._writeln()
@@ -2288,11 +2252,9 @@ class JSCompiler(BaseCompiler):
             expected = f"() => {self._compile_expr(example.output_expr)}"
         if instance is not None:
             bindings = dict(zip(instance.type_params, instance.type_args))
-            result_type = self._annotation_to_type(defn.return_type, bindings)
+            result_type = self._declared_return_type(defn, bindings)
         else:
-            result_type = defn.__dict__.get("_resolved_return_type")
-            if result_type is None:
-                result_type = self._annotation_to_type(defn.return_type)
+            result_type = self._declared_return_type(defn, {})
         shape = self._compile_example_shape(result_type)
         self._writeln(
             f"{TEST_REGISTRY_NAME}.push([{arguments_thunk}, {function_ref}, "
@@ -2475,12 +2437,8 @@ class JSCompiler(BaseCompiler):
                 self._writeln(
                     f"if ({result_name} instanceof _GenoTailCall) return {result_name};"
                 )
-            result_shape = self._contract_display_shape(
-                None
-                if defn.type_params
-                else defn.__dict__.get("_resolved_return_type"),
-                defn.return_type,
-                type_bindings,
+            result_shape = self._compile_fstring_shape(
+                self._declared_return_type(defn, type_bindings)
             )
             shown_result = (result_name, result_shape)
             checked = (
@@ -2723,8 +2681,7 @@ class JSCompiler(BaseCompiler):
         list, so a contract failure renders them through the f-string
         writer with the static shape, as ``to_string`` does (``2.0``,
         ``(1, "x")``). The checked type is used when the checker recorded
-        one (an impl method's rewritten definition has only its
-        annotation).
+        one.
         """
         if checked_type is None:
             checked_type = self._annotation_to_type(annotation, bindings)
@@ -2780,7 +2737,7 @@ class JSCompiler(BaseCompiler):
         return f"_genoContractViolation({', '.join(parts)})"
 
     def _compile_specializations(self, defn: FunctionDef) -> None:
-        """Emit each planned Float-dependent copy of a generic function."""
+        """Emit each planned copy of a generic function."""
         if not defn.type_params:
             return
         for spec in self._spec_plan.specializations(self._current_module, defn.name):
@@ -2791,6 +2748,13 @@ class JSCompiler(BaseCompiler):
                 self._compile_function_def(defn)
             finally:
                 self._type_subst, self._function_name_override = previous
+
+    def _module_member(self, module_object: str, name: str) -> str:
+        return f"{module_object}[{name!r}]"
+
+    def _function_copies(self, module: str, name: str) -> list[str]:
+        specs = self._spec_plan.specializations(module, name)
+        return [spec.export_name for spec in specs]
 
     def _specialized_name(self, expr: Expression) -> str | None:
         """Name of the generic function copy *expr* refers to, if not the base."""
@@ -2824,6 +2788,27 @@ class JSCompiler(BaseCompiler):
         if isinstance(type_, TypeParam):
             return type_.has_bound("Num")
         return isinstance(type_, (IntType, FloatType))
+
+    def _arithmetic_function(self, expr: Identifier) -> str | None:
+        """The runtime function for an arithmetic builtin called or passed as *expr*.
+
+        A JavaScript number does not say whether it is an Int or a Float, so
+        the operand types recorded by the type checker decide.
+        """
+        functions = _ARITHMETIC_FUNCTIONS.get(expr._resolved_builtin_name or "")
+        type_ = self._static_type(expr._expected_runtime_type)
+        if functions is None or not isinstance(type_, FuncType):
+            return None
+        for_int, for_float = functions
+        name = for_int
+        for operand in type_.param_types:
+            if isinstance(operand, FloatType):
+                name = for_float
+            elif not isinstance(operand, IntType) and not (
+                isinstance(operand, TypeParam) and operand.has_bound("Num")
+            ):
+                return None
+        return name
 
     # =========================================================================
     # Statements
@@ -2995,25 +2980,49 @@ class JSCompiler(BaseCompiler):
             }
 
         if isinstance(resolved_type, UserType):
-            type_def = self.type_defs.get(resolved_type.name)
+            type_def = (
+                self._scoped_type_defs.get(resolved_type.definition_scope)
+                if resolved_type.definition_scope
+                else self.type_defs.get(resolved_type.name)
+            )
             if type_def is None:
                 return None
 
-            bindings = {
-                name: resolved_type.type_args[index]
-                for index, name in enumerate(type_def.type_params)
-                if index < len(resolved_type.type_args)
+            bindings = dict(zip(type_def.type_params, resolved_type.type_args))
+            return {
+                variant.name: self._variant_fields(variant, bindings)
+                for variant in type_def.variants
             }
 
-            variants: dict[str, list[tuple[str, Type | None]]] = {}
-            for variant in type_def.variants:
-                variants[variant.name] = [
-                    (field_name, self._annotation_to_type(field_type, bindings))
-                    for field_name, field_type in variant.fields
-                ]
-            return variants
-
         return None
+
+    def _variant_fields(
+        self, variant: TypeVariant, bindings: dict[str, Type]
+    ) -> list[tuple[str, Type | None]]:
+        """The fields of *variant* and their types.
+
+        The checker resolved the types where the variant is defined; its
+        annotations can name other types in the module being compiled.
+        """
+        names = [name for name, _annotation in variant.fields]
+        if variant._field_types is not None:
+            return [
+                (name, _bind_type_params(type_, bindings))
+                for name, type_ in zip(names, variant._field_types)
+            ]
+        return [
+            (name, self._annotation_to_type(annotation, bindings))
+            for name, annotation in variant.fields
+        ]
+
+    def _declared_return_type(
+        self, defn: FunctionDef, bindings: dict[str, Type]
+    ) -> Type | None:
+        """The return type of *defn* with its type parameters bound."""
+        checked = defn.__dict__.get("_resolved_return_type")
+        if isinstance(checked, Type):
+            return _bind_type_params(checked, bindings)
+        return self._annotation_to_type(defn.return_type, bindings)
 
     def _compile_runtime_formatted_value(
         self,
@@ -3297,8 +3306,14 @@ class JSCompiler(BaseCompiler):
 
         variant_active_user_types = active_user_types
         if isinstance(resolved_type, UserType):
+            if outgrows_instances(resolved_type, active_user_types):
+                return self._compile_runtime_formatted_value(
+                    value_ref, mode=mode, top_level=top_level, seen_ref=seen_ref
+                )
             shared_fmt = self._shared_formatters
-            if mode == "stringify" and shared_fmt is not None:
+            if shared_fmt is not None:
+                # One function serves both modes: they differ only at the top
+                # level of a value whose type is not a user type.
                 shared_key = (self._current_module, resolved_type)
                 existing_fmt = shared_fmt.get(shared_key)
                 if existing_fmt is not None:
@@ -3314,7 +3329,7 @@ class JSCompiler(BaseCompiler):
                     body = self._compile_variant_formatted_value(
                         v_var,
                         variants,
-                        mode=mode,
+                        mode="stringify",
                         active_user_types=active_user_types | {resolved_type},
                         seen_ref=ns_var,
                         fallback_seen_ref=s_var,
@@ -3354,6 +3369,34 @@ class JSCompiler(BaseCompiler):
             value_ref, mode=mode, top_level=top_level, seen_ref=seen_ref
         )
 
+    def _formatter_argument(self, type_: Type | None) -> str:
+        """A trailing argument that formats a *type_* value in a runtime error.
+
+        Empty for a type whose values the runtime formats without help.
+        """
+        if type_ is None or isinstance(type_, (IntType, StringType, BoolType)):
+            return ""
+        if isinstance(type_, UserType) and not type_.type_args:
+            return ""  # its constructors carry their formatter
+        value = self._fresh_temp()
+        formatted = self._compile_formatted_value(
+            value, type_, mode="stringify", top_level=True
+        )
+        return f", ({value}) => {formatted}"
+
+    def _err_formatter_argument(self, callee: Expression) -> str:
+        """The `_formatter_argument` for a call that panics with an Err payload."""
+        type_ = self._static_type(callee._expected_runtime_type)
+        if callee._resolved_builtin_name not in (
+            "result_unwrap",
+            "result_expect",
+        ) or not isinstance(type_, FuncType):
+            return ""
+        result_type = type_.param_types[0]
+        if not isinstance(result_type, ResultType):
+            return ""
+        return self._formatter_argument(result_type.err_type)
+
     def _compile_formatted_expr(self, expr: Expression, *, mode: str) -> str:
         value = self._compile_expr(expr)
         temp = self._fresh_temp()
@@ -3368,308 +3411,37 @@ class JSCompiler(BaseCompiler):
         )
         return f"(({temp}) => {formatted})({value})"
 
-    def _compile_json_object_key_value(
-        self, value_ref: str, resolved_type: Type | None
-    ) -> str | None:
-        resolved_type = self._static_type(resolved_type)
-        if resolved_type is None or isinstance(
-            resolved_type, (AnyType, TypeVar, TypeParam)
+    def _compile_formatter_value(self, expr: Identifier) -> str | None:
+        """`to_string`, `print` or `json_to_string` used as a function value.
+
+        Such a function formats by the static type of its argument, so the
+        value is a wrapper for the parameter type its context expects.
+        ``None`` when the runtime function needs no such help.
+        """
+        name = expr._resolved_builtin_name
+        type_ = self._static_type(expr._expected_runtime_type)
+        if name not in ("to_string", "print", "json_to_string") or not isinstance(
+            type_, FuncType
         ):
             return None
-
-        if isinstance(resolved_type, AsyncType):
-            return self._compile_json_object_key_value(
-                value_ref, resolved_type.result_type
-            )
-
-        if isinstance(resolved_type, UnitType):
-            return self._js_string_literal("None")
-
-        if isinstance(resolved_type, BoolType):
-            return f"({value_ref} ? 'True' : 'False')"
-
-        if isinstance(resolved_type, StringType):
-            return value_ref
-
-        if isinstance(resolved_type, BytesType):
-            return f"_formatBytes({value_ref})"
-
-        if isinstance(resolved_type, IntType):
-            return f"_GENO_STRING({value_ref})"
-
-        if isinstance(resolved_type, FloatType):
-            return f"_formatFloat({value_ref})"
-
-        return None
-
-    def _compile_json_display_sequence_string_value(
-        self,
-        values_ref: str,
-        element_type: Type,
-        *,
-        prefix: str,
-        suffix: str,
-    ) -> str:
-        item_var = self._fresh_temp()
-        item_display = self._compile_formatted_value(
-            item_var,
-            element_type,
-            mode="stringify",
-            top_level=False,
-        )
-        display = (
-            f"{self._js_string_literal(prefix)} + "
-            f"{values_ref}.map(({item_var}) => {item_display}).join("
-            f"{self._js_string_literal(', ')}) + "
-            f"{self._js_string_literal(suffix)}"
-        )
-        return f"_jsonStringLiteral({display})"
-
-    def _compile_json_display_mutable_map_string_value(
-        self,
-        value_ref: str,
-        resolved_type: MutableMapType,
-    ) -> str:
-        key_var = self._fresh_temp()
-        value_var = self._fresh_temp()
-        key_display = self._compile_formatted_value(
-            key_var,
-            resolved_type.key_type,
-            mode="stringify",
-            top_level=False,
-        )
-        value_display = self._compile_formatted_value(
-            value_var,
-            resolved_type.value_type,
-            mode="stringify",
-            top_level=False,
-        )
-        entry_display = (
-            f"{key_display} + {self._js_string_literal(': ')} + {value_display}"
-        )
-        display = (
-            f"{self._js_string_literal('MutableMap({')} + "
-            f"[...{value_ref}._data.entries()].map(([{key_var}, {value_var}]) => "
-            f"{entry_display}).join({self._js_string_literal(', ')}) + "
-            f"{self._js_string_literal('})')}"
-        )
-        return f"_jsonStringLiteral({display})"
-
-    def _compile_json_variant_value(
-        self,
-        value_ref: str,
-        variants: dict[str, list[tuple[str, Type | None]]],
-        active_user_types: frozenset[str],
-    ) -> str | None:
-        cases: list[str] = []
-        for variant_name, fields in variants.items():
-            parts = [
-                self._js_string_literal(
-                    f"{_json.dumps('_tag')}:{_json.dumps(variant_name)}"
-                )
-            ]
-            for field_name, field_type in fields:
-                field_json = self._compile_json_string_value(
-                    f"{value_ref}.{field_name}",
-                    field_type,
-                    active_user_types,
-                )
-                if field_json is None:
-                    return None
-                parts.append(
-                    f"{self._js_string_literal(',' + _json.dumps(field_name) + ':')} "
-                    f"+ {field_json}"
-                )
-            rendered = (
-                f"{self._js_string_literal('{')} + "
-                + " + ".join(parts)
-                + f" + {self._js_string_literal('}')}"
-            )
-            cases.append(
-                f"case {self._js_string_literal(variant_name)}: return {rendered};"
-            )
-
-        return (
-            "(() => { "
-            f"switch ({value_ref}._tag) {{ "
-            + " ".join(cases)
-            + f" default: return json_to_string({value_ref}); "
-            + "} })()"
-        )
-
-    def _compile_json_string_value(
-        self,
-        value_ref: str,
-        resolved_type: Type | None,
-        active_user_types: frozenset[str] = frozenset(),
-    ) -> str | None:
-        resolved_type = self._static_type(resolved_type)
-        if resolved_type is None or isinstance(
-            resolved_type, (AnyType, TypeVar, TypeParam)
-        ):
+        param_type = type_.param_types[0]
+        shape = self._compile_fstring_shape(param_type)
+        if shape == "null":
             return None
-
-        if isinstance(resolved_type, AsyncType):
-            return self._compile_json_string_value(
-                value_ref, resolved_type.result_type, active_user_types
-            )
-
-        if isinstance(resolved_type, UnitType):
-            return self._js_string_literal("null")
-
-        if isinstance(resolved_type, BoolType):
-            return f'({value_ref} ? "true" : "false")'
-
-        if isinstance(resolved_type, StringType):
-            return f"_jsonStringLiteral({value_ref})"
-
-        if isinstance(resolved_type, BytesType):
-            return f"_jsonStringLiteral(_formatBytes({value_ref}))"
-
-        if isinstance(resolved_type, IntType):
-            return f"_GENO_STRING({value_ref})"
-
-        if isinstance(resolved_type, FloatType):
-            return (
-                f"_jsonFloatToString({value_ref}, "
-                f"{self._js_string_literal('json_to_string: Float must be finite')})"
-            )
-
-        if isinstance(resolved_type, ArrayType):
-            return self._compile_json_display_sequence_string_value(
-                f"{value_ref}._elements",
-                resolved_type.element_type,
-                prefix="Array([",
-                suffix="])",
-            )
-
-        if isinstance(resolved_type, VecType):
-            return self._compile_json_display_sequence_string_value(
-                f"{value_ref}._elements",
-                resolved_type.element_type,
-                prefix="Vec([",
-                suffix="])",
-            )
-
-        if isinstance(resolved_type, SetType):
-            return self._compile_json_display_sequence_string_value(
-                f"[...{value_ref}._data.values()].sort(_compareGenoValues)",
-                resolved_type.element_type,
-                prefix="Set({",
-                suffix="})",
-            )
-
-        if isinstance(resolved_type, MutableMapType):
-            return self._compile_json_display_mutable_map_string_value(
-                value_ref, resolved_type
-            )
-
-        if isinstance(resolved_type, ListType):
-            item_var = self._fresh_temp()
-            item_json = self._compile_json_string_value(
-                item_var, resolved_type.element_type, active_user_types
-            )
-            if item_json is None:
-                return None
-            return (
-                f"{self._js_string_literal('[')} + "
-                f"{value_ref}.map(({item_var}) => {item_json}).join("
-                f"{self._js_string_literal(',')}) + "
-                f"{self._js_string_literal(']')}"
-            )
-
-        if isinstance(resolved_type, TupleType):
-            if not resolved_type.element_types:
-                return self._js_string_literal("null")
-            elements = [
-                self._compile_json_string_value(
-                    f"{value_ref}[{index}]", element_type, active_user_types
-                )
-                for index, element_type in enumerate(resolved_type.element_types)
-            ]
-            if any(element is None for element in elements):
-                return None
-            return (
-                f"{self._js_string_literal('[')} + "
-                + f" + {self._js_string_literal(',')} + ".join(
-                    element for element in elements if element is not None
-                )
-                + f" + {self._js_string_literal(']')}"
-            )
-
-        if isinstance(resolved_type, MapType):
-            key_var = self._fresh_temp()
-            value_var = self._fresh_temp()
-            key_string = self._compile_json_object_key_value(
-                key_var, resolved_type.key_type
-            )
-            value_json = self._compile_json_string_value(
-                value_var, resolved_type.value_type, active_user_types
-            )
-            if key_string is None or value_json is None:
-                return None
-            return (
-                f"{self._js_string_literal('{')} + "
-                f"[...{value_ref}.entries()].map(([{key_var}, {value_var}]) => "
-                f"_jsonStringLiteral({key_string}) + {self._js_string_literal(':')} + "
-                f"{value_json}).join({self._js_string_literal(',')}) + "
-                f"{self._js_string_literal('}')}"
-            )
-
-        if isinstance(resolved_type, OptionType):
-            some_json = self._compile_json_string_value(
-                f"{value_ref}.value", resolved_type.value_type, active_user_types
-            )
-            if some_json is None:
-                return None
-            return f"({value_ref}._tag === 'Some' ? {some_json} : 'null')"
-
-        if isinstance(resolved_type, ResultType):
-            ok_json = self._compile_json_string_value(
-                f"{value_ref}.value", resolved_type.ok_type, active_user_types
-            )
-            err_json = self._compile_json_string_value(
-                f"{value_ref}.error", resolved_type.err_type, active_user_types
-            )
-            if ok_json is None or err_json is None:
-                return None
-            error_prefix = self._js_string_literal('{"error":')
-            object_suffix = self._js_string_literal("}")
-            return (
-                f"({value_ref}._tag === 'Ok' ? {ok_json} : "
-                f"{error_prefix} + {err_json} + {object_suffix})"
-            )
-
-        if isinstance(resolved_type, UserType) and resolved_type.name == "JsonValue":
-            return f"json_to_string({value_ref})"
-
-        if isinstance(resolved_type, UserType):
-            if resolved_type.name in active_user_types:
-                return None
-            variants = self._variant_field_types(resolved_type)
-            if variants is None:
-                return None
-            return self._compile_json_variant_value(
-                value_ref, variants, active_user_types | frozenset({resolved_type.name})
-            )
-
-        return None
-
-    def _compile_json_string_expr(self, expr: Expression) -> str | None:
-        resolved_type = getattr(expr, "_resolved_type", None)
-        if not isinstance(resolved_type, Type):
-            return None
-        value = self._compile_expr(expr)
-        temp = self._fresh_temp()
-        result = self._fresh_temp()
-        json_string = self._compile_json_string_value(temp, resolved_type)
-        if json_string is None:
-            return None
-        return (
-            f"(({temp}) => (_checkCollectionSize({temp}), "
-            f"(({result}) => _checkCollectionSize({result}))"
-            f"({json_string})))({value})"
+        value = self._fresh_temp()
+        if name == "json_to_string":
+            func = self._global_reference(name)
+            return f"(({value}) => {func}({value}, {shape}))"
+        formatted = self._compile_formatted_value(
+            value,
+            param_type,
+            mode="display" if name == "print" else "stringify",
+            top_level=True,
         )
+        func = (
+            self._global_reference(name) if name == "print" else "_checkCollectionSize"
+        )
+        return f"(({value}) => {func}({formatted}))"
 
     def _compile_module_constants(self, program: Program) -> None:
         """Emit module-level constants ahead of every other definition."""
@@ -3681,7 +3453,10 @@ class JSCompiler(BaseCompiler):
         for defn in program.definitions:
             if not isinstance(defn, ModuleConstant):
                 continue
-            value = self._compile_expr(defn.value)
+            with self._naming_scope(defn.value):
+                value = self._compile_expr(defn.value)
+            # Only builtins, which exist already: define them before use.
+            self._emit_global_aliases()
             # Keep module identities distinct from all local/parameter names,
             # including references evaluated before a local shadow is bound.
             name = self._mangle_name(defn.name)
@@ -4059,27 +3834,22 @@ class JSCompiler(BaseCompiler):
             return "true" if expr.value else "false"
 
         if isinstance(expr, Identifier):
-            expected_type = getattr(expr, "_expected_runtime_type", None)
-            if expr._resolved_builtin_name == "divide" and isinstance(
-                expected_type, FuncType
-            ):
-                params = expected_type.param_types
-                if len(params) == 2 and all(isinstance(p, IntType) for p in params):
-                    return "_safe_div"
-                if len(params) == 2 and all(
-                    isinstance(p, (IntType, FloatType)) for p in params
-                ):
-                    return "_float_div"
-                raise JSCompileError(
-                    "First-class divide requires a concrete Int or Float function type"
-                )
+            arithmetic = self._arithmetic_function(expr)
+            if arithmetic is not None:
+                return arithmetic
             if expr._resolved_builtin_name == "divide":
                 raise JSCompileError(
                     "First-class divide requires a concrete Int or Float function type"
                 )
+            formatter = self._compile_formatter_value(expr)
+            if formatter is not None:
+                return formatter
             specialized = self._specialized_name(expr)
             if specialized is not None:
                 return self._compiled_identifier_name(specialized)
+            chosen = self._callee_reference(expr)
+            if chosen is not None:
+                return chosen
             return self._compiled_identifier_name(expr.name)
 
         if isinstance(expr, TypeIdentifier):
@@ -4087,9 +3857,7 @@ class JSCompiler(BaseCompiler):
                 return self._active_module_bindings[expr.name]
             if expr.name == "None":
                 return "None_"
-            variant = self._constructor_to_variant.get(
-                expr._resolved_constructor or expr.name
-            )
+            variant = self._constructor_to_variant.get(expr.name)
             name = self._mangle_name(expr.name)
             if variant is not None and not variant.fields:
                 return f"{name}()"
@@ -4126,7 +3894,13 @@ class JSCompiler(BaseCompiler):
             target = self._compile_expr(expr.target)
             index = self._compile_expr(expr.index)
             self._trace_candidate("_safe_index", expr.location)
-            return f"_safe_index({target}, {index})"
+            target_type = self._expr_static_type(expr.target)
+            show_key = (
+                self._formatter_argument(target_type.key_type)
+                if isinstance(target_type, MapType)
+                else ""
+            )
+            return f"_safe_index({target}, {index}{show_key})"
 
         if isinstance(expr, FieldAccess):
             target = self._compile_expr(expr.target)
@@ -4174,15 +3948,20 @@ class JSCompiler(BaseCompiler):
                     else None
                 )
                 elem = self._compile_expr(expr.element_expr)
-            if expr.condition is not None:
-                return (
-                    f"(({iter_temp}) => {{ const {result_temp} = []; "
+            awaits = _awaits_directly([expr.element_expr, expr.condition])
+            if expr.condition is not None or awaits:
+                guard = f"if ({cond}) " if cond is not None else ""
+                loop = (
+                    f"{{ const {result_temp} = []; "
                     f"for (const {var} of {iter_temp}) {{ "
-                    f"if ({cond}) {{ const {item_temp} = {elem}; "
+                    f"{guard}{{ const {item_temp} = {elem}; "
                     f"{self._list_growth_guard(result_temp)} "
                     f"{result_temp}.push({item_temp}); }} }} "
-                    f"return _checkCollectionSize({result_temp}); }})({iterable})"
+                    f"return _checkCollectionSize({result_temp}); }}"
                 )
+                if awaits:
+                    return f"(await (async ({iter_temp}) => {loop})({iterable}))"
+                return f"(({iter_temp}) => {loop})({iterable})"
             return f"_checkCollectionSize(({iterable}).map(({var}) => {elem}))"
 
         if isinstance(expr, AwaitExpr):
@@ -4269,10 +4048,11 @@ class JSCompiler(BaseCompiler):
                     f"({left}, {right})"
                 )
             return f"_safe_mod({left}, {right})"
-        if expr.operator == "==":
-            return f"_valuesEqual({left}, {right})"
-        if expr.operator == "!=":
-            return f"!_valuesEqual({left}, {right})"
+        if expr.operator in ("==", "!="):
+            negation = "!" if expr.operator == "!=" else ""
+            nan_free = is_nan_free_structure(expr.left, self._copy_elision_plan)
+            flag = ", true" if nan_free else ""
+            return f"{negation}_valuesEqual({left}, {right}{flag})"
 
         # Bitwise and exponentiation use safe wrappers
         if expr.operator == "**":
@@ -4392,7 +4172,7 @@ class JSCompiler(BaseCompiler):
         self._trace_candidate(self._trace_callee(func), expr.location)
         self._trace_indirect_call(expr.function, expr.location)
 
-        return f"{func}({args})"
+        return f"{func}({args}{self._err_formatter_argument(expr.function)})"
 
     def _compile_builtin_fast_path(
         self, expr: FunctionCall, call_args: list[CallArg]
@@ -4409,13 +4189,15 @@ class JSCompiler(BaseCompiler):
             return f"_checkCollectionSize({formatted})"
 
         if builtin_name == "json_to_string" and len(call_args) == 1:
-            json_fast_path = self._compile_json_string_expr(call_args[0].value)
-            if json_fast_path is not None:
-                return json_fast_path
+            value_expr = call_args[0].value
+            shape = self._compile_fstring_shape(value_expr._resolved_type)
+            if shape != "null":
+                func = self._global_reference("json_to_string")
+                return f"{func}({self._compile_expr(value_expr)}, {shape})"
 
         if builtin_name == "print" and len(call_args) == 1:
             formatted = self._compile_formatted_expr(call_args[0].value, mode="display")
-            return f"print_({formatted})"
+            return f"{self._global_reference('print')}({formatted})"
 
         if builtin_name == "divide" and len(call_args) == 2:
             left_expr = call_args[0].value
@@ -4457,6 +4239,7 @@ class JSCompiler(BaseCompiler):
             list_type = getattr(call_args[0].value, "_resolved_type", None)
             if isinstance(list_type, ListType):
                 value = self._compile_expr(call_args[0].value)
+                items_var = self._fresh_temp()
                 groups_var = self._fresh_temp()
                 item_var = self._fresh_temp()
                 key_var = self._fresh_temp()
@@ -4470,9 +4253,9 @@ class JSCompiler(BaseCompiler):
                 )
                 formatted_key = f"_checkCollectionSize({formatted_key})"
                 return (
-                    "(() => { "
+                    f"(({items_var}) => {{ "
                     f"const {groups_var} = []; "
-                    f"for (const {item_var} of ({value})) {{ "
+                    f"for (const {item_var} of {items_var}) {{ "
                     f"const {key_var} = {formatted_key}; "
                     f"let {bucket_var} = null; "
                     f"for (const {group_var} of {groups_var}) {{ "
@@ -4487,7 +4270,7 @@ class JSCompiler(BaseCompiler):
                     "} "
                     "} "
                     f"return _checkCollectionSize({groups_var}); "
-                    "})()"
+                    f"}})({value})"
                 )
 
         if (
@@ -4555,6 +4338,7 @@ class JSCompiler(BaseCompiler):
             map_type = getattr(call_args[0].value, "_resolved_type", None)
             if isinstance(map_type, MapType):
                 value = self._compile_expr(call_args[0].value)
+                map_var = self._fresh_temp()
                 result_var = self._fresh_temp()
                 key_var = self._fresh_temp()
                 value_var = self._fresh_temp()
@@ -4566,12 +4350,12 @@ class JSCompiler(BaseCompiler):
                 )
                 formatted = f"_checkCollectionSize({formatted})"
                 return (
-                    "(() => { "
+                    f"(({map_var}) => {{ "
                     f"const {result_var} = new _GENO_MAP(); "
-                    f"for (const [{key_var}, {value_var}] of ({value})) "
+                    f"for (const [{key_var}, {value_var}] of {map_var}) "
                     f"_mapSet({result_var}, {key_var}, {formatted}); "
                     f"return {result_var}; "
-                    "})()"
+                    f"}})({value})"
                 )
 
         if builtin_name == LENGTH_FAST_PATH_BUILTIN and len(call_args) == 1:
@@ -4628,7 +4412,7 @@ class JSCompiler(BaseCompiler):
             item_expr = call_args[1].value
             if is_list_type(list_expr):
                 list_value = self._compile_expr(list_expr)
-                item_value = self._compile_expr(item_expr)
+                item_value = self._compile_call_argument(item_expr)
                 if is_simple_fast_path_expr(list_expr) and is_simple_fast_path_expr(
                     item_expr
                 ):
@@ -4702,7 +4486,13 @@ class JSCompiler(BaseCompiler):
                 self._trace_callee(func), stage.location or expr.location
             )
             self._trace_indirect_call(stage.function, stage.location or expr.location)
-            current = f"(({current_temp}) => {func}({arg_str}))({current})"
+            arg_str += self._err_formatter_argument(stage.function)
+            current = self._bind_match_value(
+                current_temp,
+                current,
+                f"{func}({arg_str})",
+                _awaits_directly(stage.arguments),
+            )
 
             current_expr = None
 
@@ -4849,6 +4639,8 @@ class JSCompiler(BaseCompiler):
             return '["tuple", [' + elements + "]]"
         shared = self._shared_fstring_shapes if definitions is None else None
         if isinstance(resolved_type, UserType):
+            if outgrows_instances(resolved_type, active_user_types):
+                return "null"
             if definitions is not None:
                 if resolved_type in definitions:
                     return definitions[resolved_type][0]
@@ -4928,7 +4720,9 @@ class JSCompiler(BaseCompiler):
     # ``_compile_with_expr`` lives on ``BaseCompiler``; JS's emission
     # goes through ``_with_expr_emit`` below.  #622 slice.
 
-    def _with_expr_emit(self, target: str, updates: list[tuple[str, str]]) -> str:
+    def _with_expr_emit(
+        self, target: str, updates: list[tuple[str, str]], awaits: bool = False
+    ) -> str:
         for field_name, _ in updates:
             _validate_js_record_field_name(
                 field_name,
@@ -4941,10 +4735,10 @@ class JSCompiler(BaseCompiler):
                 f"{target}[_GENO_FORMATTER])"
             )
         temp = self._fresh_temp()
-        return (
-            f"(({temp}) => _withGenoFormatter("
-            f"{{...{temp}, {updates_str}}}, {temp}[_GENO_FORMATTER]))({target})"
+        updated = (
+            f"_withGenoFormatter({{...{temp}, {updates_str}}}, {temp}[_GENO_FORMATTER])"
         )
+        return self._bind_match_value(temp, target, updated, awaits)
 
     def _compile_match_expr(self, expr: MatchExpr) -> str:
         scrutinee = self._compile_expr(expr.scrutinee)
@@ -5096,122 +4890,178 @@ def _top_level_js_name(name: str, shadows: frozenset[str]) -> str:
 
 def generate_dts(program: Program) -> str:
     """Generate TypeScript declaration file (.d.ts) from a Geno program."""
-    from .ast_nodes import FunctionDef, TypeDef
-
-    lines: list[str] = []
-    shadows = top_level_runtime_shadows(program)
-
-    for defn in program.definitions:
-        if isinstance(defn, TypeDef):
-            # Emit interface for each variant
-            for variant in defn.variants:
-                if variant.fields:
-                    lines.append(f"export interface {variant.name} {{")
-                    lines.append(f"  readonly _tag: '{variant.name}';")
-                    for fname, ftype in variant.fields:
-                        ts_type = _geno_type_to_ts(ftype)
-                        lines.append(f"  readonly {fname}: {ts_type};")
-                    lines.append("}")
-                else:
-                    lines.append(f"export interface {variant.name} {{")
-                    lines.append(f"  readonly _tag: '{variant.name}';")
-                    lines.append("}")
-                # Constructor function
-                constructor = JSCompiler._target_name(variant.name)
-                if variant.fields:
-                    params = ", ".join(
-                        f"{fn}: {_geno_type_to_ts(ft)}" for fn, ft in variant.fields
-                    )
-                    lines.append(
-                        f"export declare function {constructor}({params}): "
-                        f"{variant.name};"
-                    )
-                else:
-                    lines.append(
-                        f"export declare function {constructor}(): {variant.name};"
-                    )
-                lines.append("")
-
-            # Union type
-            variant_names = [v.name for v in defn.variants]
-            if len(variant_names) > 1:
-                lines.append(f"export type {defn.name} = {' | '.join(variant_names)};")
-                lines.append("")
-
-        elif isinstance(defn, FunctionDef):
-            params = ", ".join(
-                f"{p.name}: {_geno_type_to_ts(p.param_type)}" for p in defn.params
-            )
-            ret = _geno_type_to_ts(defn.return_type)
-            mangled = _top_level_js_name(defn.name, shadows)
-            generics = f"<{', '.join(defn.type_params)}>" if defn.type_params else ""
-            lines.append(
-                f"export declare function {mangled}{generics}({params}): {ret};"
-            )
-            lines.append("")
-
-    return "\n".join(lines) + "\n" if lines else ""
+    return _TypeScriptDeclarations(program).generate()
 
 
-def _geno_type_to_ts(type_annot, *, unit_as_null: bool = False) -> str:
-    """Map a Geno type annotation to a TypeScript type string."""
-    from .ast_nodes import FunctionType, SimpleType
+class _TypeScriptDeclarations:
+    """Writes the TypeScript declarations of a program's top-level definitions."""
 
-    if type_annot is None:
-        return "void"
-    if isinstance(type_annot, SimpleType):
-        name = type_annot.name
-        params = type_annot.type_params
-        type_map = {
-            "Int": "number",
-            "Float": "number",
-            "Bool": "boolean",
-            "String": "string",
-            "Bytes": "Uint8Array",
-            "Unit": "null" if unit_as_null else "void",
+    _TEMPLATES = {
+        "Int": "number",
+        "Float": "number",
+        "Bool": "boolean",
+        "String": "string",
+        "Unit": "null",
+        "Bytes": "{Uint8Array}",
+        "List": "{Array}<{0}>",
+        "Map": "{Map}<{0}, {1}>",
+        # Instances of the runtime's own classes, not of JavaScript's.
+        "Array": "{{ readonly _elements: {Array}<{0}> }}",
+        "Vec": "{{ readonly _elements: {Array}<{0}> }}",
+        "Set": "{{ readonly _data: {Map}<string, {0}> }}",
+        "MutableMap": "{{ readonly _data: {Map}<{0}, {1}> }}",
+        "Async": "{Promise}<{0}>",
+        "Option": (
+            "{{ readonly _tag: 'Some'; readonly value: {0} }}"
+            " | {{ readonly _tag: 'None' }}"
+        ),
+        "Result": (
+            "{{ readonly _tag: 'Ok'; readonly value: {0} }}"
+            " | {{ readonly _tag: 'Err'; readonly error: {1} }}"
+        ),
+    }
+
+    def __init__(self, program: Program) -> None:
+        self._program = program
+        self._shadows = top_level_runtime_shadows(program)
+        self._types = {
+            defn.name
+            for defn in program.definitions
+            if isinstance(defn, (TypeDef, TypeAlias))
         }
-        if name in type_map and not params:
-            return type_map[name]
-        if name == "List":
-            if params:
-                inner = _geno_type_to_ts(params[0], unit_as_null=unit_as_null)
-                return f"Array<{inner}>"
-            return "Array<unknown>"
-        if name == "Tuple":
-            if params:
-                elems = ", ".join(
-                    _geno_type_to_ts(t, unit_as_null=unit_as_null) for t in params
+        # A Geno type may be named like one of TypeScript's.
+        declared = self._types | {
+            variant.name
+            for defn in program.definitions
+            if isinstance(defn, TypeDef)
+            for variant in defn.variants
+        }
+        self._host = {
+            name: f"globalThis.{name}" if name in declared else name
+            for name in ("Array", "Map", "Promise", "Uint8Array")
+        }
+
+    def generate(self) -> str:
+        blocks: list[str] = []
+        for defn in self._program.definitions:
+            if isinstance(defn, TypeDef):
+                blocks.extend(self._type_def(defn))
+            elif isinstance(defn, TypeAlias):
+                scope = frozenset(defn.type_params)
+                blocks.append(
+                    f"export type {self._generic(defn.name, defn.type_params)} = "
+                    f"{self._value(defn.target_type, scope)};"
                 )
-                return f"[{elems}]"
-            return "[unknown, unknown]"
-        if name == "Option":
-            # Unit is stored as null in a Some payload, including collections
-            # nested in it; a standalone Unit-returning function remains void.
-            inner = (
-                _geno_type_to_ts(params[0], unit_as_null=True) if params else "unknown"
+            elif isinstance(defn, FunctionDef):
+                blocks.append(self._function(defn))
+        return "".join(f"{block}\n\n" for block in blocks)
+
+    def _type_def(self, defn: TypeDef) -> Iterator[str]:
+        members: list[str] = []
+        for variant in defn.variants:
+            fields = [
+                (name, self._value(annotation, frozenset(defn.type_params)))
+                for name, annotation in variant.fields
+            ]
+            is_the_type = variant.name == defn.name and len(defn.variants) == 1
+            used = _type_names([annotation for _, annotation in variant.fields])
+            type_params = [
+                name for name in defn.type_params if is_the_type or name in used
+            ]
+            properties = [f"readonly _tag: '{variant.name}';"]
+            properties += [f"readonly {name}: {ts_type};" for name, ts_type in fields]
+            if variant.name in self._types and not is_the_type:
+                # `type Shape = Shape(r: Float) | Dot`: the name is the type's.
+                member = f"{{ {' '.join(properties)} }}"
+            else:
+                member = self._generic(variant.name, type_params)
+                body = "".join(f"  {line}\n" for line in properties)
+                yield f"export interface {member} {{\n{body}}}"
+            constructor = JSCompiler._target_name(variant.name)
+            params = ", ".join(
+                f"{JSCompiler._target_name(name)}: {ts_type}"
+                for name, ts_type in fields
             )
-            return (
-                f"{{ readonly _tag: 'Some'; readonly value: {inner} }}"
-                " | { readonly _tag: 'None' }"
+            yield (
+                f"export declare function {self._generic(constructor, type_params)}"
+                f"({params}): {member};"
             )
-        if name == "Result":
-            return "{ _tag: 'Ok'; value: unknown } | { _tag: 'Err'; error: unknown }"
-        if name == "Map":
-            if len(params) >= 2:
-                k = _geno_type_to_ts(params[0], unit_as_null=unit_as_null)
-                v = _geno_type_to_ts(params[1], unit_as_null=unit_as_null)
-                return f"Map<{k}, {v}>"
-            return "Map<unknown, unknown>"
-        # User-defined type or type variable
-        return cast(str, name)
-    if isinstance(type_annot, FunctionType):
-        fn_params = ", ".join(
-            f"arg{i}: {_geno_type_to_ts(t, unit_as_null=unit_as_null)}"
-            for i, t in enumerate(type_annot.param_types)
+            if not is_the_type:
+                members.append(member)
+        if members:
+            name = self._generic(defn.name, defn.type_params)
+            yield f"export type {name} = {' | '.join(members)};"
+
+    def _function(self, defn: FunctionDef) -> str:
+        scope = frozenset(defn.type_params)
+        params = ", ".join(
+            f"{JSCompiler._target_name(param.name)}"
+            f"{'' if param.default_value is None else '?'}: "
+            f"{self._value(param.param_type, scope)}"
+            for param in defn.params
         )
-        ret = _geno_type_to_ts(type_annot.return_type)
-        return f"({fn_params}) => {ret}"
-    return "unknown"
+        result = self._result(defn.return_type, scope)
+        if is_async_execution_form(defn):
+            result = f"{self._host['Promise']}<{result}>"
+        name = _top_level_js_name(defn.name, self._shadows)
+        return (
+            f"export declare function {self._generic(name, defn.type_params)}"
+            f"({params}): {result};"
+        )
+
+    @staticmethod
+    def _generic(name: str, type_args: Sequence[str]) -> str:
+        return f"{name}<{', '.join(type_args)}>" if type_args else name
+
+    def _result(self, annotation: Any, scope: frozenset[str]) -> str:
+        """A function's result: one that returns Unit may return nothing."""
+        if annotation is None or (
+            isinstance(annotation, SimpleType) and annotation.name == "Unit"
+        ):
+            return "void"
+        return self._value(annotation, scope)
+
+    def _value(self, annotation: Any, scope: frozenset[str]) -> str:
+        """The TypeScript type of a value; *scope* holds the type parameters."""
+        if isinstance(annotation, ASTFunctionType):
+            params = ", ".join(
+                f"arg{index}: {self._value(param, scope)}"
+                for index, param in enumerate(annotation.param_types)
+            )
+            return f"({params}) => {self._result(annotation.return_type, scope)}"
+        if not isinstance(annotation, SimpleType):
+            return "unknown"
+        name = annotation.name
+        args = [self._value(arg, scope) for arg in annotation.type_params]
+        if name in scope:
+            return name
+        if name in self._types:
+            return self._generic(name, args)
+        if name == "Tuple":
+            return f"[{', '.join(args)}]"
+        if name == "Async" and args:
+            args = [self._result(annotation.type_params[0], scope)]
+        if name in self._TEMPLATES:
+            return self._TEMPLATES[name].format(
+                *args, "unknown", "unknown", **self._host
+            )
+        # A builtin record or another module's type, which this file does not
+        # declare.
+        return "unknown"
+
+
+def _type_names(annotations: Iterable[Any]) -> set[str]:
+    """Every type name the annotations mention."""
+    names: set[str] = set()
+    pending = list(annotations)
+    while pending:
+        annotation = pending.pop()
+        if isinstance(annotation, SimpleType):
+            names.add(annotation.name)
+            pending.extend(annotation.type_params)
+        elif isinstance(annotation, ASTFunctionType):
+            pending.extend([*annotation.param_types, annotation.return_type])
+    return names
 
 
 _ESM_NODE_PREAMBLE = (
@@ -5221,15 +5071,23 @@ _ESM_NODE_PREAMBLE = (
 _ESM_SOURCE_MAP_LINE_DELTA = _ESM_NODE_PREAMBLE.count("\n") - 1
 
 
-def _to_esm(js_code: str, program: Program, *, include_node_preamble: bool) -> str:
+def _to_esm(
+    js_code: str,
+    program: Program,
+    *,
+    include_node_preamble: bool,
+    entry_module: tuple[str, tuple[str, ...]] | None = None,
+) -> str:
     """Convert compiled JS to ES module format.
 
     Appends exports for user definitions. Node ESM replaces "use strict" with
     its compatibility preamble; browser ESM retains the harmless directive so
     existing source-map line positions remain stable.
-    """
-    from .ast_nodes import FunctionDef, TypeDef
 
+    A project's definitions live inside its modules' functions, so its entry
+    module *program* is exported through *entry_module*, the module's object
+    and the names in it (``JSCompiler.entry_module``).
+    """
     if include_node_preamble:
         # ESM is implicitly strict; the two-line preamble replaces this line.
         js_code = js_code.replace('"use strict";\n', "", 1)
@@ -5238,6 +5096,18 @@ def _to_esm(js_code: str, program: Program, *, include_node_preamble: bool) -> s
     # Collect exported names
     exports: list[str] = []
     shadows = top_level_runtime_shadows(program)
+    if entry_module is not None:
+        module_object, names = entry_module
+        js_code += "\n"
+        for index, name in enumerate(names):
+            js_code += f"const _geno_export_{index} = {module_object}[{name!r}];\n"
+            exports.append(
+                f"_geno_export_{index} as {_top_level_js_name(name, shadows)}"
+            )
+        if exports:
+            js_code += "export { " + ", ".join(exports) + " };\n"
+        return js_code
+
     for defn in program.definitions:
         if isinstance(defn, FunctionDef):
             exports.append(_top_level_js_name(defn.name, shadows))
@@ -5309,8 +5179,12 @@ def _wrap_html(
     title: str = "Geno App",
     source_map_json: str | None = None,
 ) -> str:
-    """Wrap compiled JS code in a self-contained HTML shell with Canvas."""
-    script_prefix = _browser_canvas_prologue()
+    """Wrap compiled JS code in a self-contained HTML shell with Canvas.
+
+    The program runs in a function: a top-level `const top` or
+    `function location` in a classic script clashes with the page's own.
+    """
+    script_prefix = _browser_canvas_prologue() + "(() => {"
     sm_comment = ""
     if source_map_json:
         source_map_json = _offset_source_map_lines(
@@ -5324,7 +5198,7 @@ def _wrap_html(
         title=title,
         width=width,
         height=height,
-        body_script=f"<script>{script_prefix}{js_code}{sm_comment}</script>",
+        body_script=f"<script>{script_prefix}{js_code}}})();\n{sm_comment}</script>",
     )
 
 

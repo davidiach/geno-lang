@@ -30,6 +30,7 @@ from .lexer import Lexer
 from .module_resolver import _STD_DIR
 from .parser import Parser
 from .project_graph import ProjectGraph, ResolvedFile
+from .source_files import read_source
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
@@ -455,7 +456,7 @@ class DependencyGraph:
             resolved_path = resolved_file.path.resolve()
             override_source = overrides.get(resolved_path)
             if override_source is None:
-                source_text = resolved_path.read_text(encoding="utf-8")
+                source_text = read_source(resolved_path)
                 # A save can land between import discovery and graph expansion.
                 # Reuse the AST only when it describes the source we just read.
                 previous = _preparsed.get(resolved_path) if _preparsed else None
@@ -508,17 +509,26 @@ def _dependency_package_module_maps(
     return package_modules
 
 
-def _rewrite_dependency_import_line(line: str, original: str, rewritten: str) -> str:
-    """Rewrite one dependency-local import line to its graph key."""
-    updated, count = re.subn(
-        rf"(\bimport\s+){re.escape(original)}\b",
-        rf"\1{rewritten}",
-        line,
-        count=1,
-    )
-    if count:
-        return updated
-    return line.replace(f"import {original}", f"import {rewritten}", 1)
+# `import` and whatever the lexer skips before the module name.
+_IMPORT_PREFIX_RE = re.compile(r"import(?:[ \t\r\n]+|//[^\n]*|/\*.*?\*/)*", re.DOTALL)
+
+
+def _splice_import_names(
+    source: str, edits: List[Tuple[_tokens.SourceLocation, str, str]]
+) -> str:
+    """Replace the module name of each import, given as (location, old, new)."""
+    line_starts = [0]
+    for line in source.split("\n"):
+        line_starts.append(line_starts[-1] + len(line) + 1)
+    pieces: List[str] = []
+    copied = 0
+    for location, old, new in edits:
+        start = line_starts[location.line - 1] + location.column - 1
+        prefix = _IMPORT_PREFIX_RE.match(source, start)
+        assert prefix is not None, f"no import at {location}"
+        pieces += [source[copied : prefix.end()], new]
+        copied = prefix.end() + len(old)
+    return "".join(pieces) + source[copied:]
 
 
 def _rewrite_dependency_imports(
@@ -527,8 +537,7 @@ def _rewrite_dependency_imports(
     package_modules: Mapping[str, str],
 ) -> Tuple[Program, List[str], str]:
     """Rewrite same-package dependency imports to unique graph keys."""
-    lines = source_text.splitlines(keepends=True)
-    rewritten_source = False
+    edits: List[Tuple[_tokens.SourceLocation, str, str]] = []
     imports: List[str] = []
     definitions: List[_ast_nodes.Definition] = []
 
@@ -551,20 +560,13 @@ def _rewrite_dependency_imports(
                     )
                 )
                 source_name += f" import {rewritten_name} as {defn.module_name}"
-            line_index = defn.location.line - 1
-            if 0 <= line_index < len(lines):
-                lines[line_index] = _rewrite_dependency_import_line(
-                    lines[line_index],
-                    defn.module_name,
-                    source_name,
-                )
-                rewritten_source = True
+            edits.append((defn.location, defn.module_name, source_name))
             defn.module_name = rewritten_name
         imports.append(defn.module_name)
 
     program.definitions = definitions
-    if rewritten_source:
-        return program, imports, "".join(lines)
+    if edits:
+        source_text = _splice_import_names(source_text, edits)
     return program, imports, source_text
 
 
@@ -593,14 +595,15 @@ def _resolve_std_imports(
     while pending:
         name = heapq.heappop(pending)
         std_path = _STD_DIR / f"{name}.geno"
-        if not std_path.is_file():
+        # Unlike Path.is_file, this is False for a name the file system rejects.
+        if not os.path.isfile(std_path):
             continue
         resolved = ResolvedFile(module_name=name, path=std_path)
         graph.file_map[name] = resolved
 
         override_source = overrides.get(std_path.resolve())
         if override_source is None:
-            source_text = std_path.read_text(encoding="utf-8")
+            source_text = read_source(std_path)
             program, mod_imports = parse_cache.load_or_parse(std_path, source_text)
         else:
             source_text = override_source

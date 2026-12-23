@@ -1,12 +1,15 @@
 """Tests for first-class test blocks (P1-18)."""
 
+import re
 import tempfile
 from pathlib import Path
+
+import pytest
 
 from geno.api import RunConfig, run
 from geno.ast_nodes import AssertStatement, TestBlock
 from geno.lexer import Lexer
-from geno.parser import Parser
+from geno.parser import ParseError, Parser
 from geno.tests._script_runner import run_node_code
 
 
@@ -91,6 +94,28 @@ class TestTestBlockParsing:
         test_blocks = [d for d in program.definitions if isinstance(d, TestBlock)]
         assert len(test_blocks) == 1
         assert len(test_blocks[0].body) == 2  # let + assert
+
+    @pytest.mark.parametrize(
+        ("body", "message"),
+        [
+            ("let x = 1\n    print x", "write print(...)"),
+            ("assert f(1) == 1 print(2)", "Each statement goes on its own line"),
+            ("print(2) assert f(1) == 1", "Each statement goes on its own line"),
+            ("let x = 1 assert f(x) == 1", "Each statement goes on its own line"),
+        ],
+    )
+    def test_a_second_statement_on_a_line_is_an_error(self, body, message):
+        source = (
+            "func f(n: Int) -> Int\n    example 1 -> 1\n    return n\nend func\n"
+            f'test "t"\n    {body}\nend test\n'
+        )
+        with pytest.raises(ParseError, match=re.escape(message)):
+            _parse(source)
+
+    def test_a_block_opened_on_the_line_holds_several_statements(self):
+        source = 'test "t" let x = 1 assert x == 1 end test\n'
+        (block,) = _parse(source).definitions
+        assert len(block.body) == 2
 
 
 class TestTestBlockExecution:

@@ -9,7 +9,11 @@ comment block and the definition orphaned the documentation.
 """
 
 import os
+import re
 import sys
+from html import unescape
+
+import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
 
@@ -393,3 +397,125 @@ def test_geno_doc_documents_a_program_too_deep_for_the_checker(tmp_path, monkeyp
 
     assert [f.name for f in module.functions] == ["total", "bump", "greet"]
     assert all(f.inferred_effects is None for f in module.functions)
+
+
+# ---------------------------------------------------------------------------
+# Expressions, signatures and comments as written
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "written, shown",
+    [
+        ("(x + 1) * 2 > 0", None),
+        ("not (x == 7)", None),
+        ("x - (x - 1) > 0", None),
+        ("s.length() > 0", None),
+        ("[y * 2 for y in [x] if y > 1][0] > 0", None),
+        ("(if x > 0 then true else false end if)", None),
+        (r's != "a\n\"b\""', None),
+        ('f"{x}" != s', None),
+        ('s != f"{x}"', None),
+        ("x > 0 // positive", "x > 0"),
+        ("x > 0 and\n        /* and */ x < 9", "x > 0 and x < 9"),
+        ('s != """a\n"b" \\"""', r's != "a\n\"b\" \\"'),
+    ],
+)
+def test_expressions_are_shown_as_written(written, shown):
+    shown = shown or written
+    source = (
+        f"func f(s: String, x: Int, flag: Bool = {written}\n) -> Bool\n"
+        f"    requires {written}\n"
+        f"    ensures {written}\n"
+        f"    example {written}\n, 1 -> {written}\n"
+        "    return flag\n"
+        "end func\n"
+    )
+    (func,) = parse_module(source, "Main.geno").functions
+
+    assert func.requires == [shown]
+    assert func.ensures == [shown]
+    assert func.defaults == {"flag": shown}
+    assert (func.examples[0].input, func.examples[0].output) == (f"({shown}, 1)", shown)
+
+
+def test_signatures_show_bounds_and_defaults():
+    html = generate_html(
+        [
+            parse_module(
+                "type Cfg = Cfg(host: String, port: Int = 80)\n\n"
+                "func low[T: Ord + Hash, U](x: T, y: U, by: Int = 10) -> T\n"
+                '    example 1, "a" -> 1\n'
+                '    example 1, "b" panics "say \\"no\\""\n'
+                "    return x\n"
+                "end func\n",
+                "Main.geno",
+            )
+        ]
+    )
+    text = unescape(re.sub(r"<[^>]+>", "", html))
+
+    assert "func low[T: Ord + Hash, U](x: T, y: U, by: Int = 10) -> T" in text
+    assert "| Cfg(host: String, port: Int = 80)" in text
+    assert '(1, "b") panics "say \\"no\\""' in text
+
+
+def test_doc_comments_reach_the_definition_below_annotations_and_comments():
+    module = parse_module(
+        '/// a\n@untested("x")\nfunc a(x: Int) -> Int\n    return x\nend func\n\n'
+        '/// J\n@json(\n    unknown: "ignore"\n)\ntype J = J(a: Int)\n\n'
+        "@no_example\n/// b\nfunc b(x: Int) -> Int\n    return x\nend func\n\n"
+        "/// c\n// an ordinary comment\nfunc c(x: Int) -> Int\n"
+        "    /// not a definition's\n    return x\nend func\n\n"
+        "/// Color\ntype Color =\n    /// Red\n    | Red\n"
+        '    /// Green\n    | @json(name: "g") Green\n    | Blue\n\n'
+        "/// Shown\ntrait Shown\n    /// shown\n"
+        "    func shown(self: Self) -> String\nend trait\n\n"
+        "/// impl\nimpl Shown for Color\n    /// method\n"
+        '    func shown(self: Color) -> String\n        return "c"\n    end func\n'
+        "end impl\n",
+        "Main.geno",
+    )
+
+    assert [(f.name, f.doc_comment) for f in module.functions] == [
+        ("a", "a"),
+        ("b", "b"),
+        ("c", "c"),
+    ]
+    assert [(t.name, t.doc_comment) for t in module.types] == [
+        ("J", "J"),
+        ("Color", "Color"),
+    ]
+    assert [
+        (v.name, v.doc_comment) for tdef in module.types for v in tdef.variants
+    ] == [("J", None), ("Red", "Red"), ("Green", "Green"), ("Blue", None)]
+    (trait,), (impl,) = module.traits, module.impls
+    assert (trait.doc_comment, trait.methods[0].doc_comment) == ("Shown", "shown")
+    assert (impl.doc_comment, impl.methods[0].doc_comment) == ("impl", "method")
+
+
+def test_every_entry_has_its_own_id():
+    source = (
+        "trait Shown\n    func shown(self: Self) -> String\nend trait\n\n"
+        "type Side = Left | Right\n\n"
+        "func area(x: Int) -> Int\n    example 1 -> 1\n    return x\nend func\n\n"
+        + "\n".join(
+            f"impl Shown for {name}\n    func shown(self: {name}) -> String\n"
+            f'        example {value} -> "x"\n        return "x"\n    end func\n'
+            "end impl\n"
+            for name, value in (("Int", "1"), ("Side", "Left"))
+        )
+    )
+    paths = ["lib/A.geno", "lib/B.geno", "other/B.geno"]
+    html = generate_html([parse_module(source, path) for path in paths])
+
+    ids = re.findall(r' id="([^"]+)"', html)
+    links = re.findall(r'href="#([^"]+)"', html)
+    assert len(ids) == len(set(ids))
+    # Every link has its own target; only impl methods have no link.
+    assert len(links) == len(set(links)) and set(links) <= set(ids)
+    assert [i for i in ids if i.startswith("fn-")] == [
+        "fn-area",
+        "fn-B-area",
+        "fn-B-area-2",
+    ]

@@ -1,0 +1,593 @@
+"""A trait method call runs the impl of the trait and the type it was checked with.
+
+The trait and its impls are those of the calling module: neither can be
+imported (spec 6.10), so other modules may use the same names.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from geno.tests.test_backend_parity import (
+    HAS_NODE,
+    _compiled_js_output,
+    _compiled_js_project_output,
+    _compiled_python_output,
+    _compiled_python_project_output,
+    _interpreter_output,
+    _interpreter_project_output,
+)
+
+
+def _outputs(program: str | dict[str, str]) -> dict[str, str]:
+    """What *program*, one file or a project with a Main, prints on each backend."""
+    if isinstance(program, str):
+        outputs = {
+            "interpreter": _interpreter_output(program),
+            "python": _compiled_python_output(program),
+        }
+        if HAS_NODE:
+            outputs["javascript"] = _compiled_js_output(program)
+        return outputs
+    modules = dict(program)
+    main = modules.pop("Main")
+    outputs = {
+        "interpreter": _interpreter_project_output(main, modules),
+        "python": _compiled_python_project_output(main, modules),
+    }
+    if HAS_NODE:
+        outputs["javascript"] = _compiled_js_project_output(main, modules)
+    return outputs
+
+
+DISPATCH = [
+    pytest.param(
+        """trait A
+    func go(self: Self) -> Int
+end trait
+type X = X(a: Int)
+impl A for X
+    func go(self: X) -> Int
+        example X(1) -> 1
+        return self.a
+    end func
+end impl
+func main() -> Unit
+    print(go)
+    print(to_string([go]))
+end func
+""",
+        "<function>\n[<function>]\n",
+        id="method_displays_as_a_function",
+    ),
+    pytest.param(
+        """trait A
+    func name(self) -> String
+end trait
+trait B
+    func name(self) -> Int
+end trait
+type X = X(a: Int)
+impl A for X
+    func name(self) -> String
+        example X(1) -> "x"
+        return "x"
+    end func
+end impl
+impl B for X
+    func name(self) -> Int
+        example X(1) -> 2
+        return 2
+    end func
+end impl
+@untested("t")
+func fb[T: B](t: T) -> Int
+    return t.name()
+end func
+func main() -> Unit
+    print(fb(X(1)) + 1)
+end func
+""",
+        "3\n",
+        id="bound_names_the_second_trait",
+    ),
+    pytest.param(
+        """trait A
+    func name(self) -> String
+end trait
+trait B
+    func name(self) -> Int
+end trait
+type X = X(a: Int)
+type Y = Y(a: Int)
+impl B for Y
+    func name(self) -> Int
+        example Y(1) -> 5
+        return 5
+    end func
+end impl
+impl B for X
+    func name(self) -> Int
+        example X(1) -> 2
+        return 2
+    end func
+end impl
+impl A for X
+    func name(self) -> String
+        example X(1) -> "x"
+        return "x"
+    end func
+end impl
+@untested("t")
+func fa[T: A](t: T) -> String
+    return name(t)
+end func
+@untested("t")
+func fb[T: B](t: T) -> Int
+    let name = t.name()
+    return name
+end func
+func main() -> Unit
+    print(fa(X(1)))
+    print(fb(X(1)) + 1)
+    print(X(1).name())
+    print(Y(1).name())
+end func
+""",
+        "x\n3\nx\n5\n",
+        id="each_bound_runs_its_own_trait",
+    ),
+    pytest.param(
+        """trait A
+    func fmt(self, pre: String, post: String) -> String
+end trait
+trait B
+    func fmt(self, left: Int, right: Int) -> Int
+end trait
+type X = X(s: String)
+impl A for X
+    func fmt(self, p: String, q: String) -> String
+        example (X("a"), "[", "]") -> "[a]"
+        return p + self.s + q
+    end func
+end impl
+impl B for X
+    func fmt(self, left: Int, right: Int) -> Int
+        example (X("a"), 1, 2) -> 3
+        return left + right
+    end func
+end impl
+@untested("t")
+func fb[T: B](t: T) -> Int
+    return t.fmt(right: 1, left: 2)
+end func
+func main() -> Unit
+    print(X("a").fmt(post: "]", pre: "["))
+    print(fb(X("a")))
+end func
+""",
+        "[a]\n3\n",
+        id="named_arguments_of_each_trait",
+    ),
+    pytest.param(
+        """trait A
+    func go(self) -> Int
+end trait
+type X = X(a: Int)
+impl A for X
+    func go(self) -> Int
+        example X(1) -> 1
+        return self.a
+    end func
+end impl
+@untested("t")
+func app(go: (X) -> Int) -> Int
+    return go(X(5))
+end func
+func main() -> Unit
+    print(app(fn(x: X) -> 99))
+end func
+""",
+        "99\n",
+        id="parameter_named_like_a_method",
+    ),
+    pytest.param(
+        """trait A
+    func scale(self, amount: Int) -> Int
+end trait
+type X = X(a: Int)
+impl A for X
+    func scale(self, n: Int) -> Int
+        example (X(1), 2) -> 2
+        return self.a * n
+    end func
+end impl
+func main() -> Unit
+    print(X(3).scale(amount: 3))
+    print(scale(amount: 3, self: X(3)))
+end func
+""",
+        "9\n9\n",
+        id="impl_renames_a_parameter",
+    ),
+    pytest.param(
+        """trait A
+    func sub(self, a: Int, b: Int) -> Int
+end trait
+type X = X(a: Int)
+type Y = Y(a: Int)
+impl A for X
+    func sub(self, a: Int, b: Int) -> Int
+        example (X(1), 3, 1) -> 2
+        return a - b
+    end func
+end impl
+impl A for Y
+    func sub(self, b: Int, a: Int) -> Int
+        example (Y(1), 3, 1) -> -2
+        return a - b
+    end func
+end impl
+func main() -> Unit
+    print(X(1).sub(a: 10, b: 1))
+    print(Y(1).sub(a: 10, b: 1))
+end func
+""",
+        "9\n-9\n",
+        id="impl_swaps_parameter_names",
+    ),
+    pytest.param(
+        {
+            "Lib": """export type C = C(a: Int)
+trait Tr
+    func go(self) -> Int
+end trait
+impl Tr for C
+    func go(self) -> Int
+        example C(1) -> 1
+        return self.a
+    end func
+end impl
+export func use_it(c: C) -> Int
+    example C(1) -> 1
+    return c.go()
+end func
+""",
+            "Main": """import Lib
+type D = D(a: Int)
+@untested("t")
+func go(d: D) -> Int
+    return d.a * 100
+end func
+func main() -> Unit
+    print(use_it(C(2)))
+    print(go(D(2)))
+end func
+""",
+        },
+        "2\n200\n",
+        id="private_trait_and_an_importers_function",
+    ),
+    pytest.param(
+        {
+            "A": """type C = MkC(x: Int)
+trait Tr
+    func go(self) -> Int
+end trait
+impl Tr for C
+    func go(self) -> Int
+        example MkC(1) -> 1
+        return self.x
+    end func
+end impl
+export func h(x: Int) -> Int
+    example 1 -> 1
+    return go(MkC(x))
+end func
+""",
+            "B": """type C = MkC2(x: Int)
+trait Tr
+    func go(self) -> Int
+end trait
+impl Tr for C
+    func go(self) -> Int
+        example MkC2(1) -> 100
+        return self.x * 100
+    end func
+end impl
+export func k(x: Int) -> Int
+    example 1 -> 100
+    return MkC2(x).go()
+end func
+""",
+            "Main": """import A
+import B
+func main() -> Unit
+    print(h(7))
+    print(k(8))
+end func
+""",
+        },
+        "7\n800\n",
+        id="same_private_trait_and_type",
+    ),
+    pytest.param(
+        {
+            "A": """type C = MkC(x: Int)
+trait Tr
+    func go(self) -> Int
+end trait
+impl Tr for C
+    func go(self) -> Int
+        example MkC(1) -> 1
+        return self.x
+    end func
+end impl
+export func h(x: Int) -> Int
+    example 1 -> 1
+    return go(MkC(x))
+end func
+""",
+            "B": """type C = MkC(x: Int)
+trait Tr
+    func go(self) -> Int
+end trait
+impl Tr for C
+    func go(self) -> Int
+        example MkC(1) -> 100
+        return self.x * 100
+    end func
+end impl
+export func k(x: Int) -> Int
+    example 1 -> 100
+    return MkC(x).go()
+end func
+""",
+            "Main": """import A
+import B
+type C = MkC(x: Int)
+trait Tr
+    func go(self) -> Int
+end trait
+impl Tr for C
+    func go(self) -> Int
+        example MkC(1) -> 2
+        return self.x + 1
+    end func
+end impl
+func main() -> Unit
+    print(h(7))
+    print(k(8))
+    print(MkC(8).go())
+end func
+""",
+        },
+        "7\n800\n9\n",
+        id="same_constructor_names",
+    ),
+    pytest.param(
+        {
+            "Lib": """export type C = C(a: Int)
+trait Tr
+    func go(self) -> Int
+end trait
+impl Tr for C
+    func go(self) -> Int
+        example C(1) -> 1
+        return self.a
+    end func
+end impl
+export @untested("t")
+func run_it[T: Tr](c: T) -> Int
+    return c.go()
+end func
+export @untested("t")
+func own() -> Int
+    return run_it(C(1))
+end func
+""",
+            "Main": """import Lib
+type D = D(a: Int)
+trait Tr
+    func go(self) -> Int
+end trait
+impl Tr for D
+    func go(self) -> Int
+        example D(1) -> 10
+        return self.a * 10
+    end func
+end impl
+func main() -> Unit
+    print(own())
+    print(run_it(D(4)))
+end func
+""",
+        },
+        "1\n40\n",
+        id="imported_bound_met_by_the_importer",
+    ),
+    pytest.param(
+        {
+            "Lib": """export func go(x: Int) -> Int
+    example 1 -> 100
+    return x * 100
+end func
+""",
+            "Main": """import Lib
+type D = D(a: Int)
+trait Tr
+    func go(self) -> Int
+end trait
+impl Tr for D
+    func go(self) -> Int
+        example D(1) -> 1
+        return self.a
+    end func
+end impl
+func main() -> Unit
+    print(D(3).go())
+    print(go(4))
+end func
+""",
+        },
+        "3\n400\n",
+        id="imported_function_named_like_a_method",
+    ),
+    pytest.param(
+        {
+            "Lib": """export type C = MkC(x: Int)
+trait Tr
+    func go(self) -> Int
+end trait
+impl Tr for C
+    func go(self) -> Int
+        example MkC(1) -> 1
+        return self.x
+    end func
+end impl
+export func lib_go(c: C) -> Int
+    example MkC(1) -> 1
+    return c.go()
+end func
+""",
+            "Main": """import Lib
+trait Tr
+    func go(self) -> Int
+end trait
+impl Tr for C
+    func go(self) -> Int
+        example MkC(1) -> 10
+        return self.x * 10
+    end func
+end impl
+func main() -> Unit
+    print(lib_go(MkC(1)))
+    print(MkC(1).go())
+end func
+""",
+        },
+        "1\n10\n",
+        id="two_modules_implement_for_one_type",
+    ),
+    pytest.param(
+        """type Shape = Circle(r: Int) | Sq
+type Circle = MkC(x: Int)
+trait A
+    func nm(self) -> String
+end trait
+impl A for Circle
+    func nm(self) -> String
+        example MkC(1) -> "circle"
+        return "circle"
+    end func
+end impl
+@untested("t")
+func f[T: A](t: T) -> String
+    return t.nm()
+end func
+func main() -> Unit
+    print(MkC(1).nm())
+    print(nm(MkC(1)))
+    print(f(MkC(1)))
+end func
+""",
+        "circle\ncircle\ncircle\n",
+        id="type_named_like_a_constructor",
+    ),
+]
+
+CONSTRUCTOR_NAMED_TYPES = [
+    pytest.param(
+        """type Wrap = Item(v: Int, w: Int) | Other
+type Item = It(v: String)
+@untested("t")
+func g(w: Wrap) -> Int
+    match w with
+        | Item(v, _) -> return v
+        | Other -> return 0
+    end match
+end func
+@untested("t")
+func s(i: Item) -> String
+    return i.v
+end func
+func main() -> Unit
+    print(g(Item(3, 4)))
+    print(s(It("hi")))
+end func
+""",
+        "3\nhi\n",
+        id="one_constructor",
+    ),
+    pytest.param(
+        """type Wrap = Item(v: Int, w: Int) | Other
+type Item = It(v: String) | Ju
+@untested("t")
+func g(w: Wrap) -> Int
+    match w with
+        | Item(v, _) -> return v
+        | Other -> return 0
+    end match
+end func
+func main() -> Unit
+    print(g(Item(3, 4)))
+end func
+""",
+        "3\n",
+        id="two_constructors",
+    ),
+    pytest.param(
+        """type Item = It(v: String) | Ju
+type Wrap = Item(v: Int, w: Int) | Other
+@untested("t")
+func g(w: Wrap) -> Int
+    match w with
+        | Item(v, _) -> return v
+        | Other -> return 0
+    end match
+end func
+func main() -> Unit
+    print(g(Item(3, 4)))
+end func
+""",
+        "3\n",
+        id="declared_first",
+    ),
+    pytest.param(
+        {
+            "Lib": """export type Wrap = Item(v: Int, w: Int) | Other
+""",
+            "Main": """import Lib
+type Item = It(v: String)
+@untested("t")
+func g(w: Wrap) -> Int
+    match w with
+        | Item(v, _) -> return v
+        | Other -> return 0
+    end match
+end func
+func main() -> Unit
+    print(g(Item(3, 4)))
+end func
+""",
+        },
+        "3\n",
+        id="imported_constructor",
+    ),
+]
+
+
+@pytest.mark.parametrize(("program", "expected"), DISPATCH)
+def test_trait_call_runs_the_checked_impl(
+    program: str | dict[str, str], expected: str
+) -> None:
+    outputs = _outputs(program)
+    assert outputs == dict.fromkeys(outputs, expected)
+
+
+@pytest.mark.parametrize(("program", "expected"), CONSTRUCTOR_NAMED_TYPES)
+def test_type_named_like_another_types_constructor(
+    program: str | dict[str, str], expected: str
+) -> None:
+    outputs = _outputs(program)
+    assert outputs == dict.fromkeys(outputs, expected)

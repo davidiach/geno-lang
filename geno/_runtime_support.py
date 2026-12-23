@@ -15,7 +15,7 @@ import re as _re
 import time as _runtime_time
 from dataclasses import dataclass
 from dataclasses import fields as _dataclasses_fields
-from dataclasses import replace as _dataclasses_replace  # noqa: F401
+from dataclasses import replace as _dataclasses_replace
 from functools import cmp_to_key
 from typing import Any, Callable, Generic, TypeVar, cast
 from typing import Optional as Optional
@@ -69,35 +69,91 @@ def _promote_int_to_float(value: Any) -> Any:
     return value
 
 
-def _promote_float_shape(value: Any, shape: Any) -> Any:
+def _promote_float_shape(value: Any, shape: Any, enclosing: Any = ()) -> Any:
     """Promote the Ints at the Float positions ``shape`` names (#137).
 
-    ``shape`` comes from ``geno.float_promotion.float_shape``.
+    ``shape`` comes from ``geno.float_promotion``; ``enclosing`` holds the
+    shapes of the user types around it, outermost first.
     """
     if shape is None:
         return value
     if shape == "F":
         return _promote_int_to_float(value)
     kind = shape[0]
-    if kind == "L" and isinstance(value, list):
-        return [_promote_float_shape(item, shape[1]) for item in value]
+    if kind == "L" and isinstance(value, (list, _GenoArray)):
+        # An array only gets here to be iterated over.
+        return [_promote_float_shape(item, shape[1], enclosing) for item in value]
     if kind == "T" and isinstance(value, tuple):
         return tuple(
-            _promote_float_shape(item, item_shape)
-            for item, item_shape in zip(value, shape[1])
+            _promote_float_shape(item, item_shape, enclosing)
+            for item, item_shape in _builtin_zip(value, shape[1])
         )
     if kind == "M" and isinstance(value, dict):
         return {
-            _promote_float_shape(key, shape[1]): _promote_float_shape(item, shape[2])
+            _promote_float_shape(key, shape[1], enclosing): _promote_float_shape(
+                item, shape[2], enclosing
+            )
             for key, item in value.items()
         }
     if kind == "O" and isinstance(value, Some):
-        return Some(_promote_float_shape(value.value, shape[1]))
+        return Some(_promote_float_shape(value.value, shape[1], enclosing))
     if kind == "R" and isinstance(value, Ok):
-        return Ok(_promote_float_shape(value.value, shape[1]))
+        return Ok(_promote_float_shape(value.value, shape[1], enclosing))
     if kind == "R" and isinstance(value, Err):
-        return Err(_promote_float_shape(value.error, shape[2]))
+        return Err(_promote_float_shape(value.error, shape[2], enclosing))
+    if kind == "A":
+        return _GenoAsync(_promote_awaited(value, shape[1], enclosing))
+    if kind == "C":
+        return _promote_function(value, shape, enclosing)
+    if kind == "@":
+        return _promote_fields(value, enclosing[shape[1]], enclosing[: shape[1]])
+    if kind == "U":
+        return _promote_fields(value, shape, enclosing)
     return value
+
+
+async def _promote_awaited(value: Any, shape: Any, enclosing: Any) -> Any:
+    return _promote_float_shape(await value, shape, enclosing)
+
+
+def _promote_function(function: Any, shape: Any, enclosing: Any) -> Any:
+    """*function* with its arguments and result promoted along ``shape``."""
+    _kind, parameters, result = shape
+
+    def promoted(*args: Any) -> Any:
+        values = (
+            _promote_float_shape(arg, parameter, enclosing)
+            for arg, parameter in _builtin_zip(args, parameters)
+        )
+        return _promote_float_shape(function(*values), result, enclosing)
+
+    return promoted
+
+
+def _promote_fields(value: Any, shape: Any, enclosing: Any) -> Any:
+    """Copy a value of a user type with its fields promoted along ``shape``.
+
+    A field of the same type is followed without recursion: a linked list
+    can be longer than the recursion limit.
+    """
+    parts = shape[1]
+    if type(value).__name__ not in parts:
+        return value
+    itself = ("@", len(enclosing))
+    enclosing = (*enclosing, shape)
+    copy = _dataclasses_replace(value)
+    pending = [copy]
+    while pending:
+        item = pending.pop()
+        for name, part in parts[type(item).__name__]:
+            field = _object_getattribute(item, name)
+            if part != itself:
+                field = _promote_float_shape(field, part, enclosing)
+            elif type(field).__name__ in parts:
+                field = _dataclasses_replace(field)
+                pending += [field]
+            _object_setattr(item, name, field)
+    return copy
 
 
 def _object_getattribute(obj: Any, name: str) -> Any:
@@ -210,7 +266,8 @@ def _geno_sort_key(value: Any, _seen: tuple[Any, ...] | None = None) -> tuple[An
     if isinstance(value, bool):
         return (1, value)
     if isinstance(value, (int, float)):
-        return (2, value)
+        # nan sorts after every other number: nothing compares less or greater.
+        return (2, value) if value == value else (3,)
     if isinstance(value, str):
         return (4, value)
     if isinstance(value, _GenoBytes):
@@ -275,7 +332,7 @@ def _geno_quote_string(value: str) -> str:
         escaped = escapes.get(char)
         if escaped is not None:
             parts += [escaped]
-        elif ord(char) < 0x20:
+        elif ord(char) < 0x20 or "\ud800" <= char <= "\udfff":
             parts += [backslash + "u" + f"{ord(char):04x}"]
         else:
             parts += [char]
@@ -449,6 +506,8 @@ def _geno_format(
             for k, v in value.items()
         )
         return f"{{{items}}}"
+    if callable(value):
+        return "<function>"
     return _geno_scalar_text(value)
 
 
@@ -869,8 +928,53 @@ def fold(lst: list[Any], init: Any, func: Callable[..., Any]) -> Any:
     return acc
 
 
+def _geno_holds_nan(value: Any) -> bool:
+    """Whether *value* is or contains a nan, so that it equals nothing.
+
+    Python's ``==`` and ``in`` take two references to one object in a
+    collection as equal without comparing them. That is only wrong for nan, so
+    a positive answer from them stands unless the value holds one.
+    """
+    pending: list[Any] = [(value,)]
+    seen: dict[int, list[tuple[Any, Any]]] = {}
+    while pending:
+        for item in pending.pop():
+            kind = type(item)
+            if kind is float:
+                if item != item:
+                    return True
+                continue
+            if kind in (int, str, bool, _GenoBytes) or item is None:
+                continue
+            if _identity_find(seen, item) is not None:
+                continue
+            _identity_store(seen, item)
+            if isinstance(item, (list, tuple)):
+                pending.append(item)
+            elif isinstance(item, Constructor):
+                pending.append(
+                    [
+                        _object_getattribute(item, field.name)
+                        for field in _dataclasses_fields(item)
+                    ]
+                )
+            elif isinstance(item, (_GenoArray, _GenoVec)):
+                pending.append(item._elements)
+            elif isinstance(item, _GenoSet):
+                pending.append(item._data)
+            elif isinstance(item, (dict, _GenoMutableMap)):
+                entries = item if isinstance(item, dict) else item._data
+                pending += [entries.keys(), entries.values()]
+    return False
+
+
+def _geno_equal(a: Any, b: Any) -> bool:
+    """Geno's ``==`` on values that can hold a Float."""
+    return bool(a == b) and not _geno_holds_nan(a)
+
+
 def contains(lst: list[Any], item: Any) -> bool:
-    return item in lst
+    return item in lst and not _geno_holds_nan(item)
 
 
 def _geno_slice(target: Any, start: Any, stop: Any) -> Any:
@@ -1005,14 +1109,33 @@ def all_(lst: list, pred: Callable) -> bool:
     return all(pred(x) for x in lst)
 
 
+# How many ``sort`` calls may run inside one another's comparators, as in the
+# interpreter: ``sorted`` takes about 6 KiB of C stack that Python's recursion
+# limits do not account for, so unbounded nesting would kill the process.
+_MAX_NESTED_COMPARATOR_SORTS = 500
+_comparator_sorts = [0]
+
+
 def sort(lst: list, cmp: Callable | None = None) -> list:
     if cmp is None:
         return sorted(lst, key=_geno_sort_key)
-    return sorted(lst, key=cmp_to_key(cmp))
+    if _comparator_sorts[0] >= _MAX_NESTED_COMPARATOR_SORTS:
+        raise RecursionError(
+            f"Maximum depth of nested sorts exceeded ({_MAX_NESTED_COMPARATOR_SORTS})."
+            " Check for infinite recursion."
+        )
+    _comparator_sorts[0] += 1
+    try:
+        return sorted(lst, key=cmp_to_key(cmp))
+    finally:
+        _comparator_sorts[0] -= 1
 
 
 def sort_by(lst: list, key_fn: Callable) -> list:
-    return sorted(lst, key=lambda x: _geno_sort_key(key_fn(x)))
+    # Keys first: a callback inside sorted() recurses through its C frame,
+    # which is large enough to overflow the stack before Python's limit.
+    keys = [_geno_sort_key(key_fn(x)) for x in lst]
+    return [lst[i] for i in sorted(range(len(lst)), key=keys.__getitem__)]
 
 
 def split(s: str, sep: str) -> list:
@@ -1097,9 +1220,9 @@ def round_(x: float) -> int:
     return _require_safe_js_int(rounded, "round result")
 
 
-def _widen_mixed(result: Any, a: Any, b: Any) -> Any:
+def _widen_mixed(result: Any, *operands: Any) -> Any:
     """An Int result from mixed Int/Float operands is a Float (#137)."""
-    if type(result) is int and (isinstance(a, float) or isinstance(b, float)):
+    if type(result) is int and any(isinstance(each, float) for each in operands):
         return float(result)
     return result
 
@@ -1118,7 +1241,12 @@ def sum_(lst: list) -> int:
 
 
 def float_sum(lst: list) -> float:
-    return float(sum(lst, 0.0))
+    # Not sum(): from Python 3.12 it compensates float rounding, so the result
+    # would depend on the host and differ from fold and JavaScript.
+    total = 0.0
+    for item in lst:
+        total += item
+    return total
 
 
 def list_min(lst: list) -> Any:
@@ -1136,6 +1264,8 @@ def is_empty(lst: list) -> bool:
 def list_index_of(lst: list, item: Any) -> Any:
     for index, element in enumerate(lst):
         if element == item:
+            if _geno_holds_nan(item):
+                break
             return Some(index)
     return None_
 
@@ -1149,11 +1279,11 @@ def unique(lst: list) -> list:
     seen: set = set()
     for item in lst:
         try:
-            if item in seen:
+            if item in seen and not _geno_holds_nan(item):
                 continue
             seen.add(item)
         except TypeError:  # an unhashable value (a list): compare instead
-            if item in result:
+            if item in result and not _geno_holds_nan(item):
                 continue
         result.append(item)
     return result
@@ -1421,7 +1551,9 @@ def map_get(m: dict[Any, Any], key: Any) -> Any:
 
 def print_(value: Any) -> None:
     _require_cap("print", "print")
-    print(_geno_format(value))
+    text = _geno_format(value)
+    _require_utf8_text("print", text)
+    print(text)
     return None
 
 
@@ -1532,8 +1664,10 @@ def _check_pow_result(result: Any) -> Any:
 
 def _safe_pow(a, b):
     """Exponentiation with pre-check and integer overflow guard."""
-    if isinstance(a, int) and isinstance(b, int) and a != 0 and b > 0:
-        est_bits = max(a.bit_length(), 1) * b
+    if isinstance(a, int) and isinstance(b, int) and a not in (-1, 0, 1) and b > 0:
+        # The least the result can take, and at least half of what it does;
+        # _check_pow_result checks the exact size.
+        est_bits = (a.bit_length() - 1) * b + 1
         if est_bits > _MAX_INTEGER_BITS:
             raise RuntimeError(
                 "Exponentiation result too large (estimated "
@@ -1658,15 +1792,13 @@ def get_field(value, field_name: str):
     Security: Rejects private attributes and blocked attribute names
     to prevent sandbox escape via attribute access.
     """
-    if field_name in _BLOCKED_FIELD_NAMES or field_name.startswith("__"):
-        raise RuntimeError(
-            f"Access to field '{field_name}' is not allowed (private attribute)"
-        )
     import dataclasses as _dc
 
-    if field_name.startswith("_"):
-        # A Geno record may declare `_x`; nothing else with a leading
-        # underscore is reachable as a field.
+    if field_name in _BLOCKED_FIELD_NAMES or field_name.startswith("_"):
+        # A Geno record may declare `_x` or `format`, and a module may export
+        # one; nothing else by such a name is reachable as a field.
+        if isinstance(value, _SimpleNamespace) and field_name in value.__dict__:
+            return value.__dict__[field_name]
         try:
             declared = isinstance(value, Constructor) and any(
                 field.name == field_name for field in _dataclasses_fields(value)
@@ -1847,7 +1979,7 @@ class _GenoFString:
             escaped = escapes.get(char)
             if escaped is not None:
                 self.append(escaped)
-            elif ord(char) < 0x20:
+            elif ord(char) < 0x20 or "\ud800" <= char <= "\udfff":
                 self.append(backslash + "u" + f"{ord(char):04x}")
             else:
                 self.append(char)
@@ -1962,6 +2094,8 @@ class _GenoFString:
             self.append("{")
             self._append_mapping(value, seen)
             self.append("}")
+        elif callable(value):
+            self.append("<function>")
         else:
             self.append(_geno_scalar_text(value))
 
@@ -1970,6 +2104,11 @@ class _GenoFString:
 
     async def finish_async(self) -> str:
         return self.finish()
+
+
+async def _awaited(value: Any) -> Any:
+    """*value*, for compiled code that needs an ``await`` around it."""
+    return value
 
 
 # =============================================================================
@@ -2731,6 +2870,8 @@ def random_int(lo, hi):
 
     lo = _require_safe_js_int(lo, "random_int lower bound")
     hi = _require_safe_js_int(hi, "random_int upper bound")
+    if lo > hi:
+        raise RuntimeError("random_int: lower bound must be <= upper bound")
     result = _runtime_random.randint(lo, hi)  # noqa: S311
     return _require_safe_js_int(result, "random_int result")
 
@@ -2765,7 +2906,7 @@ def _safe_index(target, index):
     except IndexError:
         raise RuntimeError(_index_out_of_bounds(target, index)) from None
     except KeyError:
-        raise RuntimeError(f"Key not found: {_geno_scalar_text(index)}") from None
+        raise RuntimeError(f"Key not found: {_geno_format(index)}") from None
     except TypeError:
         raise RuntimeError(
             f"Cannot index {type(target).__name__} with {type(index).__name__}"
@@ -2854,12 +2995,15 @@ def _typed_hole(name: str):
 # =============================================================================
 
 
+# The first second of the year 10000.
+_CLOCK_FORMAT_END = 253_402_300_800
+
+
 def _ts_to_utc_parts(ts):
-    """Convert Unix timestamp to (Y, M, D, h, m, s) in UTC — no imports."""
-    if ts < 0:
-        raise RuntimeError(
-            "clock_format: negative timestamps (pre-1970) are not supported"
-        )
+    """Convert Unix timestamp to (Y, M, D, h, m, s) in UTC — no imports.
+
+    The caller has checked that 0 <= ts < _CLOCK_FORMAT_END.
+    """
     ts = int(ts)
     s = ts % 60
     ts //= 60
@@ -2931,6 +3075,18 @@ def _validate_clock_fmt(func_name: str, fmt: str) -> None:
             i += 1
 
 
+def _reject_repeated_clock_directive(fmt: str) -> None:
+    """Each directive names one field of the parsed time, so it may occur once."""
+    seen: set[str] = set()
+    for directive in _re.findall("%(.)", fmt, _re.DOTALL):
+        if directive != "%" and directive in seen:
+            raise RuntimeError(
+                f"clock_parse: directive '%{directive}' appears more than once "
+                "in format string"
+            )
+        seen.add(directive)
+
+
 def _is_valid_utc_parts(y: int, mo: int, d: int, h: int, mi: int, s: int) -> bool:
     if not 1 <= y <= 9999:
         return False
@@ -2952,8 +3108,16 @@ def clock_format(timestamp: float, fmt: str) -> str:
     _require_cap("clock", "clock_format")
     if not isinstance(timestamp, (int, float)):
         raise RuntimeError("clock_format: timestamp must be a number")
+    if timestamp < 0:
+        raise RuntimeError(
+            "clock_format: negative timestamps (pre-1970) are not supported"
+        )
+    if not timestamp < _CLOCK_FORMAT_END:  # nan too
+        raise RuntimeError(
+            "clock_format: timestamp must be finite and before the year 10000"
+        )
     _validate_clock_fmt("clock_format", fmt)
-    y, mo, d, h, mi, s = _ts_to_utc_parts(float(timestamp))
+    y, mo, d, h, mi, s = _ts_to_utc_parts(timestamp)
 
     def p(n, w=2):
         return str(n).zfill(w)
@@ -2980,14 +3144,17 @@ def clock_parse(text: str, fmt: str):
     if not isinstance(text, str):
         raise RuntimeError("clock_parse: text must be a string")
     _validate_clock_fmt("clock_parse", fmt)
-    # Replace directives with placeholders, escape the rest, restore placeholders
+    _reject_repeated_clock_directive(fmt)
+    # Replace directives with placeholders, escape the rest, restore placeholders.
+    # ASCII digits only: `\d` would match every Unicode decimal digit here,
+    # unlike in JavaScript.
     _directives = {
-        "%Y": "(?P<Y>\\d{4})",
-        "%m": "(?P<m>\\d{2})",
-        "%d": "(?P<d>\\d{2})",
-        "%H": "(?P<H>\\d{2})",
-        "%M": "(?P<M>\\d{2})",
-        "%S": "(?P<S>\\d{2})",
+        "%Y": "(?P<Y>[0-9]{4})",
+        "%m": "(?P<m>[0-9]{2})",
+        "%d": "(?P<d>[0-9]{2})",
+        "%H": "(?P<H>[0-9]{2})",
+        "%M": "(?P<M>[0-9]{2})",
+        "%S": "(?P<S>[0-9]{2})",
     }
     parts = []
     i = 0
@@ -3002,7 +3169,7 @@ def clock_parse(text: str, fmt: str):
             parts.append(_re.escape(fmt[i]))
             i += 1
     pattern = "".join(parts)
-    m = _re.match("^" + pattern + "$", text)
+    m = _re.fullmatch(pattern, text)
     if m is None:
         return None_
     g = m.groupdict()
@@ -3089,6 +3256,10 @@ def _portable_regex_quantifier_end(pattern: str, start: int) -> int | None:
     end = i + 1
     if end < len(pattern) and pattern[end] == "?":
         end += 1
+    # Python 3.11 reads a second quantifier as possessive (`a{2}+`); Python 3.10
+    # and JavaScript refuse it.
+    if end < len(pattern) and pattern[end] in "*+?{":
+        return None
     return end
 
 
@@ -3539,13 +3710,41 @@ def _validate_regex_text(text: str, func_name: str, arg_name: str = "text") -> N
         )
 
 
+# `re` prints a FutureWarning, with the host's source line, for a class member
+# it may one day read as a set operator: `[[a]`, `[a&&b]`, `[a--b]`.
+_REGEX_SET_WARNING_RE = _re.compile(r"\[\^?\[|--|&&|~~|\|\|")
+_REGEX_CLASS_RE = _re.compile(r"\\.|(\[\^?)((?:\\.|[^\\\]])*)\]", _re.DOTALL)
+_REGEX_CLASS_ITEM_RE = _re.compile(r"(\\.|.)(?:-(\\.|.))?", _re.DOTALL)
+
+
+def _compile_regex(pattern: str) -> Any:
+    """Compile a validated pattern, escaping class members `re` warns about."""
+
+    def member(text: str) -> str:
+        return "\\" + text if text in ("[", "-", "&", "~", "|") else text
+
+    def item(match: Any) -> str:
+        low, high = match.groups()
+        return member(low) if high is None else f"{member(low)}-{member(high)}"
+
+    def char_class(match: Any) -> str:
+        start, members = match.groups()
+        if start is None:
+            return str(match.group())
+        return f"{start}{_REGEX_CLASS_ITEM_RE.sub(item, members)}]"
+
+    if _REGEX_SET_WARNING_RE.search(pattern):
+        pattern = _REGEX_CLASS_RE.sub(char_class, pattern)
+    return _re.compile(pattern)
+
+
 def regex_match(pattern: str, text: str):
     """Return first match or None_."""
     _require_cap("regex", "regex_match")
     _validate_regex_pattern(pattern, "regex_match")
     _validate_regex_text(text, "regex_match")
     try:
-        m = _re.search(pattern, text)
+        m = _compile_regex(pattern).search(text)
     except (_re.error, OverflowError) as e:
         raise RuntimeError(f"regex_match: invalid pattern: {e}")
     if m is None:
@@ -3560,7 +3759,7 @@ def regex_find_all(pattern: str, text: str) -> list:
     _validate_regex_text(text, "regex_find_all")
     try:
         result: list[str] = []
-        for match in _re.finditer(pattern, text):
+        for match in _compile_regex(pattern).finditer(text):
             value = match.group()
             _check_string_result_size("regex_find_all", len(value))
             _check_collection_kind("List", len(result) + 1)
@@ -3625,7 +3824,7 @@ def _expand_regex_replacement(
 
 
 def _bounded_regex_replace(pattern: str, replacement: str, text: str) -> str:
-    compiled = _re.compile(pattern)
+    compiled = _compile_regex(pattern)
     pieces: list[str] = []
     total = 0
     last_end = 0
@@ -3876,6 +4075,16 @@ def _json_container_bounds(
 _GENO_LONE_SURROGATE_RE = _re.compile(r"[\ud800-\udfff]")
 
 
+def _require_utf8_text(func_name: str, text: str) -> None:
+    """Reject text that has no UTF-8 encoding, before the host fails on it."""
+    lone = _GENO_LONE_SURROGATE_RE.search(text)
+    if lone is not None:
+        raise RuntimeError(
+            f"{func_name}: text contains the unpaired surrogate "
+            f"U+{ord(lone.group()):04X}, which UTF-8 cannot encode"
+        )
+
+
 def _geno_escape_lone_surrogates(text: str) -> str:
     """JSON *text* with each lone surrogate written as ``\\udxxx``.
 
@@ -4063,6 +4272,25 @@ def _geno_int_from_digits(digits: str) -> int:
     )
 
 
+def _json_error_text(error: Exception) -> str:
+    """The text of a JSON parse error, the same on every Python version.
+
+    Python 3.13 names a trailing comma where 3.12 reports the missing value.
+    """
+    import json as _json
+
+    if isinstance(error, _json.JSONDecodeError):
+        close, kind = {
+            "Expecting value": ("]", "array"),
+            "Expecting property name enclosed in double quotes": ("}", "object"),
+        }.get(error.msg, ("", ""))
+        before = error.doc[: error.pos].rstrip(" \t\n\r")
+        if close and error.doc.startswith(close, error.pos) and before.endswith(","):
+            message = f"Illegal trailing comma before end of {kind}"
+            error = _json.JSONDecodeError(message, error.doc, len(before) - 1)
+    return str(error)
+
+
 def json_parse(text: str):
     """Parse a JSON string into a JsonValue."""
     import json as _json
@@ -4081,7 +4309,7 @@ def json_parse(text: str):
             )
         value = _python_to_json_value(obj)
     except (ValueError, RecursionError) as e:
-        return _check_collection_size(Err(str(e)))
+        return _check_collection_size(Err(_json_error_text(e)))
     return _check_collection_size(Ok(value))
 
 
@@ -5457,6 +5685,13 @@ async def _geno_extern_call_async(
         raise _geno_panic_error(str(failure)) from None
 
 
+def _geno_json_key_text(key: Any) -> str:
+    """The JSON object key for a Map key: its display text, unless a scalar."""
+    if isinstance(key, (str, bool, int, float)):
+        return _geno_scalar_text(key)
+    return _geno_format(key)
+
+
 def _geno_value_to_python(value):
     """Convert any Geno value to a Python object for JSON serialization."""
     # JsonValue constructors
@@ -5496,7 +5731,7 @@ def _geno_value_to_python(value):
     # Dict (Map)
     if isinstance(value, dict):
         return {
-            _geno_scalar_text(k): _geno_value_to_python(v) for k, v in value.items()
+            _geno_json_key_text(k): _geno_value_to_python(v) for k, v in value.items()
         }
     # List/tuple
     if isinstance(value, (list, tuple)):
@@ -5510,7 +5745,7 @@ def _geno_value_to_python(value):
         return value
     if value is None:
         return None
-    return str(value)
+    return _geno_format(value)
 
 
 def json_to_string(value) -> str:
@@ -5525,20 +5760,60 @@ def json_to_string(value) -> str:
 # =============================================================================
 
 
+_CSV_UNQUOTED_RE = _re.compile(r"[^,\r\n]*")
+
+
+def _csv_rows(text: str) -> Any:
+    """Yield the rows of *text* as Python's ``csv.reader`` splits them.
+
+    ``csv.reader`` itself limits a field to 131,072 characters, a setting
+    shared by the whole host process, and rejects NUL on Python 3.10.
+    """
+    pos, end = 0, len(text)
+    row: list[str] = []
+    while pos < end:
+        parts: list[str] = []
+        quoted = text[pos] == '"'
+        if quoted:
+            pos += 1
+            while True:
+                quote = text.find('"', pos)
+                if quote < 0:
+                    parts.append(text[pos:])
+                    pos = end
+                    break
+                parts.append(text[pos:quote])
+                pos = quote + 1
+                if text[pos : pos + 1] != '"':
+                    break
+                parts.append('"')
+                pos += 1
+        rest = _CSV_UNQUOTED_RE.match(text, pos)
+        assert rest is not None  # the pattern matches the empty string
+        parts.append(rest.group())
+        pos = rest.end()
+        separator = text[pos : pos + 1]
+        if row or quoted or parts != [""] or separator == ",":
+            row.append("".join(parts))
+        if separator == ",":
+            pos += 1
+            if pos < end and text[pos] not in "\r\n":
+                continue
+            row.append("")
+        pos += 2 if text.startswith("\r\n", pos) else 1
+        yield row
+        row = []
+
+
 def csv_parse(text: str) -> list:
     """Parse CSV text into a list of rows."""
-    import csv as _csv
-    import io as _io
-
-    reader = _csv.reader(_io.StringIO(text, newline=""))
     rows: list[list[str]] = []
-    for row in reader:
+    for row in _csv_rows(text):
         _check_collection_kind("List", len(rows) + 1)
-        checked_row = list(row)
-        _check_collection_kind("List", len(checked_row))
-        for field in checked_row:
+        _check_collection_kind("List", len(row))
+        for field in row:
             _check_string_result_size("csv_parse", len(field))
-        rows.append(checked_row)
+        rows.append(row)
     return rows
 
 
@@ -5556,20 +5831,32 @@ def _csv_header_row_to_map(headers: list[str], row: list[str]) -> dict[str, str]
 
 def csv_parse_with_headers(text: str) -> list:
     """Parse CSV with first row as headers, returning list of maps."""
-    import csv as _csv
-    import io as _io
-
-    reader = _csv.reader(_io.StringIO(text, newline=""))
-    try:
-        headers = list(next(reader))
-    except StopIteration:
+    reader = _csv_rows(text)
+    headers = next(reader, None)
+    if headers is None:
         return []
 
     rows: list[dict[str, str]] = []
     for row in reader:
         _check_collection_kind("List", len(rows) + 1)
-        rows.append(_csv_header_row_to_map(headers, list(row)))
+        rows.append(_csv_header_row_to_map(headers, row))
     return rows
+
+
+def _require_toml_json_value(value: Any) -> None:
+    """Reject the TOML values a ``JsonValue`` cannot hold."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, float):
+            if not math.isfinite(item):
+                raise ValueError("toml_parse: nan and inf are not supported")
+        elif not isinstance(item, (str, int)):
+            raise ValueError("toml_parse: dates and times are not supported")
 
 
 def toml_parse(text: str):
@@ -5585,9 +5872,13 @@ def toml_parse(text: str):
             )
     try:
         obj = _tomllib.loads(text)
+        _require_toml_json_value(obj)
+        converted = _python_to_json_value(obj)
     except ValueError as e:
         return _check_collection_size(Err(str(e)))
-    return _check_collection_size(Ok(_python_to_json_value(obj)))
+    except RecursionError:
+        return _check_collection_size(Err("toml_parse: input nested too deeply"))
+    return _check_collection_size(Ok(converted))
 
 
 # =============================================================================
@@ -5834,10 +6125,14 @@ def math_log(x):
 
 
 def math_sin(x):
+    if math.isinf(x):
+        raise RuntimeError("math_sin: argument must be finite")
     return math.sin(x)
 
 
 def math_cos(x):
+    if math.isinf(x):
+        raise RuntimeError("math_cos: argument must be finite")
     return math.cos(x)
 
 
@@ -5854,6 +6149,8 @@ def math_random_int(lo, hi):
 
     lo = _require_safe_js_int(lo, "math_random_int lower bound")
     hi = _require_safe_js_int(hi, "math_random_int upper bound")
+    if lo > hi:
+        raise RuntimeError("math_random_int: lower bound must be <= upper bound")
     result = _runtime_random.randint(lo, hi)  # noqa: S311
     return _require_safe_js_int(result, "math_random_int result")
 
@@ -6027,10 +6324,7 @@ def datetime_parse(text, fmt):
 
 def datetime_elapsed(start, end_time):
     _require_cap("clock", "datetime_elapsed")
-    return _require_safe_js_int(
-        int(end_time) - int(start),
-        "datetime_elapsed result",
-    )
+    return _check_int_bits(int(end_time) - int(start))
 
 
 # =============================================================================
@@ -6046,6 +6340,7 @@ def http_respond(status, headers, body):
 
 
 _HTTP_HEADER_NAME_RE = _re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+_HTTP_HEADER_VALUE_RE = _re.compile(r"[\t\x20-\x7e\x80-\xff]*")
 
 
 _HTTP_LISTEN_REQUEST_DEADLINE_SECONDS = 30.0
@@ -6183,7 +6478,8 @@ def http_listen(port):
         handler.send_header("Connection", "close")
         handler.close_connection = True
         handler.end_headers()
-        handler.wfile.write(encoded)
+        if handler.command != "HEAD":
+            handler.wfile.write(encoded)
 
     class Handler(BaseHTTPRequestHandler):
         # Per-connection socket read timeout (StreamRequestHandler applies this
@@ -6289,7 +6585,7 @@ def http_listen(port):
                     self.send_header("Connection", "close")
                     self.close_connection = True
                     self.end_headers()
-                    if not bodyless:
+                    if not bodyless and self.command != "HEAD":
                         self.wfile.write(response_body)
                     return
             _plain(self, 404, "Not Found")
@@ -6306,13 +6602,22 @@ def http_listen(port):
         def do_DELETE(self):
             self._handle()
 
-        # http_route accepts any method; dispatch the common ones that
-        # BaseHTTPRequestHandler would otherwise answer with 501.
         def do_PATCH(self) -> None:
             self._handle()
 
         def do_OPTIONS(self) -> None:
             self._handle()
+
+        def do_HEAD(self) -> None:
+            self._handle()
+
+        def send_error(self, code: int, message: Any = None, explain: Any = None):
+            # http_route accepts any method. BaseHTTPRequestHandler reports one
+            # without a do_METHOD as 501, and uses that status for nothing else.
+            if code == 501:
+                self._handle()
+            else:
+                super().send_error(code, message, explain)
 
         def log_message(self, format, *args):
             pass
@@ -6501,7 +6806,8 @@ def list_filter(xs, predicate):
 
 def clamp(value, min_val, max_val):
     """Clamp a numeric value to a range."""
-    return _builtin_max(min_val, _builtin_min(max_val, value))
+    result = _builtin_max(min_val, _builtin_min(max_val, value))
+    return _widen_mixed(result, value, min_val, max_val)
 
 
 # =============================================================================
@@ -6671,10 +6977,26 @@ def _fs_cli_arg_roots():
 def _fs_policy_roots() -> list[str]:
     import os as _os
 
-    roots = _geno_env_list("GENO_FS_ROOTS")
-    if roots is None:
+    if "GENO_FS_ROOTS" in _os.environ:
+        roots = _geno_env_list("GENO_FS_ROOTS")
+        if not roots:
+            raise RuntimeError(
+                "GENO_FS_ROOTS must contain at least one filesystem root"
+            )
+    else:
         roots = [_os.getcwd(), *_fs_cli_arg_roots()]
     return [_os.path.realpath(root) for root in roots]
+
+
+def _fs_absolute_roots(roots: list[str]) -> list[str]:
+    """The roots that absolute paths may use: an explicit setting always wins."""
+    import os as _os
+
+    if "GENO_FS_ALLOW_ABSOLUTE" in _os.environ:
+        return roots if _geno_env_truthy("GENO_FS_ALLOW_ABSOLUTE") else []
+    if "GENO_FS_ROOTS" in _os.environ:
+        return []
+    return [_os.path.realpath(root) for root in _fs_cli_arg_roots()]
 
 
 def _is_under_root(path: str, root: str) -> bool:
@@ -6694,12 +7016,7 @@ def _resolve_fs_path(path: str, fn_name: str) -> str:
     roots = _fs_policy_roots()
     if _os.path.isabs(path):
         resolved = _os.path.realpath(path)
-        if _geno_env_truthy("GENO_FS_ALLOW_ABSOLUTE"):
-            absolute_roots = roots
-        elif _geno_env_list("GENO_FS_ROOTS") is None:
-            absolute_roots = [_os.path.realpath(root) for root in _fs_cli_arg_roots()]
-        else:
-            absolute_roots = []
+        absolute_roots = _fs_absolute_roots(roots)
         if any(_is_under_root(resolved, root) for root in absolute_roots):
             return resolved
         if any(_is_under_root(resolved, root) for root in roots):
@@ -6744,12 +7061,7 @@ def _resolve_fs_lstat_path(path: str, fn_name: str) -> str:
     roots = _fs_policy_roots()
     if _os.path.isabs(path):
         resolved = resolve_candidate(path)
-        if _geno_env_truthy("GENO_FS_ALLOW_ABSOLUTE"):
-            absolute_roots = roots
-        elif _geno_env_list("GENO_FS_ROOTS") is None:
-            absolute_roots = [_os.path.realpath(root) for root in _fs_cli_arg_roots()]
-        else:
-            absolute_roots = []
+        absolute_roots = _fs_absolute_roots(roots)
         if any(_is_under_root(resolved, root) for root in absolute_roots):
             return resolved
         if any(_is_under_root(resolved, root) for root in roots):
@@ -6896,23 +7208,70 @@ def _stream_limited_bytes_chunks(
     return Ok(None)
 
 
-def _validate_http_target(url: str, fn_name: str) -> None:
-    from urllib.parse import urlparse as _urlparse
+def _normalized_http_url(url: str, fn_name: str) -> str:
+    """Check *url* and return it as it is requested: as Node's URL parser writes it.
 
-    parsed = _urlparse(url)
-    scheme = parsed.scheme.lower()
+    Surrounding blanks, line breaks and the fragment are dropped, dot segments
+    are resolved, and characters a request line cannot carry are
+    percent-encoded. ``%`` escapes stay as they are.
+    """
+    from urllib.parse import quote, urlsplit
+
+    text = _re.sub(r"[\t\r\n]", "", url.strip(bytes(range(33)).decode()))
+    text = text.split("#", 1)[0]
+    scheme_match = _re.match(r"([A-Za-z][A-Za-z0-9+.-]*):", text)
+    scheme = scheme_match.group(1).lower() if scheme_match else ""
     if scheme not in ("http", "https"):
         raise RuntimeError(
             f"{fn_name}: scheme '{scheme}' is not allowed, only http and https"
         )
+    target = _re.fullmatch(
+        r"[/\\]{2}([^/\\?]+)([^?]*)(.*)", text[len(scheme) + 1 :], _re.DOTALL
+    )
+    if target is None:
+        raise RuntimeError(f"{fn_name}: URL must include a hostname")
+    authority, path, query = target.groups()
+    if "@" in authority:
+        raise RuntimeError(
+            f"{fn_name}: URL must not include credentials, use an Authorization header"
+        )
+    # urllib decodes escapes in a host, which would undo the checks below; only
+    # an IPv6 zone may have one.
+    if _re.search(r"[\x00-\x20\x7f]|^(?!\[).*%", authority):
+        raise RuntimeError(f"{fn_name}: invalid host in URL")
+    parsed = urlsplit(f"{scheme}://{authority}")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise RuntimeError(f"{fn_name}: invalid port in URL") from exc
     if not parsed.hostname:
         raise RuntimeError(f"{fn_name}: URL must include a hostname")
+
+    segments: list[str] = []
+    dots = ""
+    for segment in path.replace("\\", "/").split("/")[1:]:
+        dots = segment.lower().replace("%2e", ".")
+        if dots == "..":
+            del segments[-1:]
+        elif dots != ".":
+            segments.append(segment)
+    if dots in {".", ".."}:
+        segments.append("")
+    safe = "!$%&()*+,/:;=@[]^|"
+    path = "/" + quote("/".join(segments), safe=safe + "'")
+    return f"{scheme}://{authority}{path}{quote(query, safe=safe + '?`{}' + chr(92))}"
+
+
+def _validate_http_target(url: str, fn_name: str) -> None:
+    from urllib.parse import urlsplit
+
+    parsed = urlsplit(_normalized_http_url(url, fn_name))
     if _geno_env_truthy("GENO_HTTP_ALLOW_PRIVATE"):
         return
 
     _resolve_validated_http_addresses(
-        parsed.hostname,
-        parsed.port or (443 if scheme == "https" else 80),
+        parsed.hostname or "",
+        parsed.port or (443 if parsed.scheme == "https" else 80),
         fn_name,
     )
 
@@ -7303,6 +7662,7 @@ def bytes_to_list(data: Any) -> list[int]:
 def bytes_from_utf8(text: Any) -> Any:
     _require_str("bytes_from_utf8", text, "text")
     _check_collection_kind("Bytes", len(text))
+    _require_utf8_text("bytes_from_utf8", text)
     raw = text.encode("utf-8")
     _check_collection_kind("Bytes", len(raw))
     return raw
@@ -7594,7 +7954,7 @@ def fs_list_dir(path: str):
         # Isolated `geno run`: the facade lists a directory inside the roots.
         try:
             entries = host.list_dir(path, "fs_list_dir")
-        except (OSError, RuntimeError) as e:
+        except (OSError, RuntimeError, ValueError) as e:
             return Err(str(e))
         return _check_collection_size(Ok(entries))
     import os
@@ -7602,7 +7962,7 @@ def fs_list_dir(path: str):
     try:
         path = _resolve_fs_path(path, "fs_list_dir")
         entries = sorted(os.listdir(path))
-    except (OSError, RuntimeError) as e:
+    except (OSError, RuntimeError, ValueError) as e:
         return Err(str(e))
     return _check_collection_size(Ok(entries))
 
@@ -7611,13 +7971,17 @@ def fs_exists(path: str) -> bool:
     """Check if a path exists."""
     _require_cap("fs", "fs_exists")
     host = _geno_host_module("fs")
-    if host is not None:
-        # Isolated `geno run`: a path outside the roots raises, as standalone.
-        return bool(host.exists(path, "fs_exists"))
-    import os.path
+    try:
+        if host is not None:
+            # Isolated `geno run`: a path outside the roots raises, as standalone.
+            return bool(host.exists(path, "fs_exists"))
+        import os.path
 
-    path = _resolve_fs_path(path, "fs_exists")
-    return os.path.exists(path)
+        path = _resolve_fs_path(path, "fs_exists")
+        return os.path.exists(path)
+    except ValueError:
+        # No file has a name with a NUL or an unpaired surrogate in it.
+        return False
 
 
 def _file_metadata_from_stat(stat_result: Any, fn_name: str) -> FileMetadata:
@@ -7750,6 +8114,111 @@ def _validate_http_scheme(url: str, fn_name: str) -> None:
     _validate_http_target(url, fn_name)
 
 
+def _checked_http_request_parts(
+    method: str, headers: Any, fn_name: str
+) -> list[tuple[str, str]]:
+    """The header pairs, unless one or the method would malform the request."""
+    if not _HTTP_HEADER_NAME_RE.fullmatch(method):
+        raise ValueError(f"{fn_name}: invalid HTTP method '{method}'")
+    if method == "CONNECT":
+        raise ValueError(f"{fn_name}: HTTP method 'CONNECT' is not supported")
+    pairs = []
+    for name, value in headers:
+        if not _HTTP_HEADER_NAME_RE.fullmatch(name):
+            raise ValueError(f"{fn_name}: invalid header name '{name}'")
+        if not _HTTP_HEADER_VALUE_RE.fullmatch(value):
+            raise ValueError(f"{fn_name}: invalid value for header '{name}'")
+        pairs.append((name, value))
+    return pairs
+
+
+def _write_http_request(
+    connection: Any,
+    method: str,
+    target: str,
+    headers: list[tuple[str, str]],
+    data: "bytes | None",
+) -> None:
+    """Write one request with exactly the caller's header pairs, in order.
+
+    urllib keeps one value per name and adds a form ``Content-Type``.
+    """
+    import sys
+
+    given = {name.lower(): value.lower() for name, value in headers}
+    connection.putrequest(
+        method,
+        target,
+        skip_host="host" in given,
+        skip_accept_encoding="accept-encoding" in given,
+    )
+    for name, value in headers:
+        connection.putheader(name, value)
+    if data is not None and not {"content-length", "transfer-encoding"} & set(given):
+        connection.putheader("Content-Length", str(len(data)))
+    if "user-agent" not in given:
+        version = f"{sys.version_info[0]}.{sys.version_info[1]}"
+        connection.putheader("User-Agent", f"Python-urllib/{version}")
+    if "connection" not in given:
+        connection.putheader("Connection", "close")
+    connection.endheaders(
+        data, encode_chunked="chunked" in given.get("transfer-encoding", "")
+    )
+
+
+class _HttpResponseReader:
+    """A received response whose read failures the builtins return as ``Err``.
+
+    ``http.client`` raises its own exception type for a malformed body and
+    reports a body shorter than its Content-Length as a normal end.
+    """
+
+    def __init__(self, response: Any, fn_name: str) -> None:
+        self._response = response
+        self._fn_name = fn_name
+        self.status = response.status
+
+    def getheaders(self) -> Any:
+        return self._response.getheaders()
+
+    def read(self, size: int = -1) -> bytes:
+        from http.client import HTTPException
+
+        try:
+            chunk = cast(bytes, self._response.read(size))
+        except HTTPException as exc:
+            raise RuntimeError(f"{self._fn_name}: incomplete response body") from exc
+        if not chunk and size and getattr(self._response, "length", None):
+            raise RuntimeError(f"{self._fn_name}: incomplete response body")
+        return chunk
+
+    def __enter__(self) -> "_HttpResponseReader":
+        self._response.__enter__()
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self._response.__exit__(*exc_info)
+
+
+def _http_client_request(
+    method: str,
+    url: str,
+    headers: Any,
+    data: "bytes | None",
+    fn_name: str,
+    redirect_count: int = 0,
+) -> Any:
+    """A urllib request carrying the header pairs ``_write_http_request`` sends."""
+    from urllib.request import Request
+
+    header_pairs = _checked_http_request_parts(method, headers, fn_name)
+    target = _normalized_http_url(url, fn_name)
+    req: Any = Request(target, data=data, method=method)  # noqa: S310
+    req._geno_headers = header_pairs
+    req._geno_redirect_count = redirect_count
+    return req
+
+
 def _open_http_url(request, *, timeout: int, fn_name: str):
     import http.client as _http_client
     import ssl as _ssl
@@ -7759,11 +8228,20 @@ def _open_http_url(request, *, timeout: int, fn_name: str):
         HTTPRedirectHandler,
         HTTPSHandler,
         ProxyHandler,
-        Request,
         build_opener,
     )
 
-    class _ValidatedHTTPConnection(_http_client.HTTPConnection):
+    class _ExactRequest:
+        def __init__(self, *args: Any, header_pairs: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._header_pairs = header_pairs
+
+        def request(
+            self, method: str, url: str, body: Any = None, *_args: Any, **_kwargs: Any
+        ) -> None:
+            _write_http_request(self, method, url, self._header_pairs, body)
+
+    class _ValidatedHTTPConnection(_ExactRequest, _http_client.HTTPConnection):
         def connect(self) -> None:
             self.sock = _create_validated_http_connection(
                 self.host,
@@ -7773,7 +8251,7 @@ def _open_http_url(request, *, timeout: int, fn_name: str):
                 fn_name,
             )
 
-    class _ValidatedHTTPSConnection(_http_client.HTTPSConnection):
+    class _ValidatedHTTPSConnection(_ExactRequest, _http_client.HTTPSConnection):
         def connect(self) -> None:
             self.sock = _create_validated_http_connection(
                 self.host,
@@ -7789,81 +8267,74 @@ def _open_http_url(request, *, timeout: int, fn_name: str):
             )
 
     class _ValidatedHTTPHandler(HTTPHandler):
-        def http_open(self, req: Any) -> Any:
-            return self.do_open(_ValidatedHTTPConnection, req)
+        def http_request(self, request: Any) -> Any:
+            return request  # urllib's own step only adds headers
+
+        def http_open(self, request: Any) -> Any:
+            return self.do_open(
+                cast(Any, _ValidatedHTTPConnection),
+                request,
+                header_pairs=request._geno_headers,
+            )
 
     class _ValidatedHTTPSHandler(HTTPSHandler):
-        def https_open(self, req: Any) -> Any:
-            return self.do_open(_ValidatedHTTPSConnection, req)
+        def https_request(self, request: Any) -> Any:
+            return request
+
+        def https_open(self, request: Any) -> Any:
+            return self.do_open(
+                cast(Any, _ValidatedHTTPSConnection),
+                request,
+                header_pairs=request._geno_headers,
+            )
 
     class _HttpOnlyRedirectHandler(HTTPRedirectHandler):
-        max_repeats = 11
-        max_redirections = 11
-
-        def http_error_308(
+        def http_error_302(
             self,
-            req: Any,
+            request: Any,
             fp: Any,
             code: int,
             msg: str,
             headers: Any,
         ) -> Any:
-            # Python 3.10 does not register 308 as a redirect status.
-            return self.http_error_302(req, fp, code, msg, headers)
-
-        def redirect_request(
-            self,
-            req: Any,
-            fp: Any,
-            code: int,
-            msg: str,
-            headers: Any,
-            newurl: str,
-        ) -> Any:
-            redirect_count = getattr(req, "_geno_redirect_count", 0)
-            if redirect_count >= 10:
+            location = headers.get("Location")
+            if not location:
+                return None
+            fp.close()
+            redirect_count = request._geno_redirect_count + 1
+            if redirect_count > 10:
                 raise RuntimeError(f"{fn_name}: too many redirects")
-            target_url = urljoin(req.full_url, newurl)
-            _validate_http_scheme(target_url, fn_name)
-            source_method = req.get_method().upper()
-            redirected_method = source_method
-            if (code == 303 and source_method != "HEAD") or (
-                code in {301, 302} and source_method == "POST"
-            ):
-                redirected_method = "GET"
-
-            redirected_data = getattr(req, "data", None)
-            if redirected_method != source_method or (
-                redirected_method in {"GET", "HEAD"}
-                and redirected_data
-                in {
-                    "",
-                    b"",
-                }
-            ):
-                redirected_data = None
-
-            redirected_headers: dict[str, str] = {}
-            if _http_origin(req.full_url) == _http_origin(target_url):
-                redirected_headers = dict(req.headers)
-                if redirected_method != source_method:
-                    redirected_headers = {
-                        key: value
-                        for key, value in redirected_headers.items()
-                        if key.lower()
-                        not in {"content-length", "content-type", "transfer-encoding"}
-                    }
-
-            redirected = Request(  # noqa: S310
-                target_url,
-                data=redirected_data,
-                headers=redirected_headers,
-                origin_req_host=req.origin_req_host,
-                unverifiable=True,
-                method=redirected_method,
+            # http.client decodes header bytes as Latin-1.
+            location = _re.sub(
+                r"[\x80-\xff]", lambda match: f"%{ord(match[0]):02X}", location
             )
-            cast(Any, redirected)._geno_redirect_count = redirect_count + 1
-            return redirected
+            target_url = urljoin(request.full_url, location)
+            _validate_http_scheme(target_url, fn_name)
+            method = request.get_method()
+            data = request.data
+            header_pairs = request._geno_headers
+            if _http_origin(request.full_url) != _http_origin(target_url):
+                header_pairs = []
+            if (code == 303 and method not in {"GET", "HEAD"}) or (
+                code in {301, 302} and method == "POST"
+            ):
+                method, data = "GET", None
+                header_pairs = [
+                    (name, value)
+                    for name, value in header_pairs
+                    if name.lower()
+                    not in {"content-length", "content-type", "transfer-encoding"}
+                ]
+            return self.parent.open(
+                _http_client_request(
+                    method, target_url, header_pairs, data, fn_name, redirect_count
+                ),
+                timeout=request.timeout,
+            )
+
+        # Python 3.10 does not register 308 as a redirect status.
+        http_error_301 = http_error_303 = cast(Any, http_error_302)
+        http_error_307 = http_error_308 = cast(Any, http_error_302)
 
     return build_opener(
         ProxyHandler({}),
@@ -7871,6 +8342,26 @@ def _open_http_url(request, *, timeout: int, fn_name: str):
         _ValidatedHTTPSHandler,
         _HttpOnlyRedirectHandler,
     ).open(request, timeout=timeout)
+
+
+def _send_http_request(
+    method: str, url: str, headers: Any, data: "bytes | None", fn_name: str
+) -> Any:
+    """Send one request; return its response, whatever its status."""
+    from http.client import HTTPException
+    from urllib.error import HTTPError
+
+    _validate_http_scheme(url, fn_name)
+    req = _http_client_request(method, url, headers, data, fn_name)
+    response: Any
+    try:
+        response = _open_http_url(req, timeout=30, fn_name=fn_name)
+    except HTTPError as http_error:
+        response = http_error
+    except HTTPException as exc:
+        reason = str(exc).strip()
+        raise RuntimeError(f"{fn_name}: invalid HTTP response: {reason}") from exc
+    return _HttpResponseReader(response, fn_name)
 
 
 def _http_body(method: str, url: str, body: Any, fn_name: str) -> Any:
@@ -7893,19 +8384,9 @@ def _http_body(method: str, url: str, body: Any, fn_name: str) -> Any:
             return Err(str(e))
         _check_string_result_size(fn_name, len(result))
         return Ok(result)
-    from urllib.error import HTTPError
-    from urllib.request import Request
-
+    headers = [] if body is None else [("Content-Type", "application/json")]
     try:
-        _validate_http_scheme(url, fn_name)
-        req = Request(url, data=body, method=method)  # noqa: S310
-        if body is not None:
-            req.add_header("Content-Type", "application/json")
-        try:
-            response_handle = _open_http_url(req, timeout=30, fn_name=fn_name)
-        except HTTPError as http_error:
-            response_handle = http_error
-        with response_handle as resp:
+        with _send_http_request(method, url, headers, body, fn_name) as resp:
             result = _read_limited_utf8_stream(
                 resp, fn_name, limit_error_type=_GenoOutputLimitError
             )
@@ -7938,19 +8419,8 @@ def http_fetch_bytes(url: str) -> Any:
         except (OSError, ValueError, TypeError, RuntimeError) as e:
             return Err(str(e))
         return Ok(result)
-    from urllib.error import HTTPError
-    from urllib.request import Request
-
     try:
-        _validate_http_scheme(url, "http_fetch_bytes")
-        req = Request(url, data=None, method="GET")  # noqa: S310
-        try:
-            response_handle = _open_http_url(
-                req, timeout=30, fn_name="http_fetch_bytes"
-            )
-        except HTTPError as http_error:
-            response_handle = http_error
-        with response_handle as resp:
+        with _send_http_request("GET", url, [], None, "http_fetch_bytes") as resp:
             result = _read_limited_bytes_stream(
                 resp, "http_fetch_bytes", limit_error_type=_GenoOutputLimitError
             )
@@ -7964,7 +8434,11 @@ def http_fetch_bytes(url: str) -> Any:
 def http_post(url: str, body: str) -> Any:
     """POST JSON to a URL, returning Result[String, String] with the body."""
     _require_cap("http", "http_post")
-    return _http_body("POST", url, body.encode("utf-8"), "http_post")
+    try:
+        data = body.encode("utf-8")
+    except UnicodeEncodeError as e:
+        return Err(str(e))
+    return _http_body("POST", url, data, "http_post")
 
 
 def http_request(method: str, url: str, headers, body):
@@ -7985,11 +8459,7 @@ def http_request(method: str, url: str, headers, body):
         except (OSError, ValueError, TypeError, RuntimeError) as e:
             return Err(str(e))
         return _check_collection_size(Ok(response))
-    from urllib.error import HTTPError, URLError
-    from urllib.request import Request
-
     try:
-        _validate_http_scheme(url, "http_request")
         normalized_method = method.upper()
         data = (
             None
@@ -7998,14 +8468,9 @@ def http_request(method: str, url: str, headers, body):
             if body is not None
             else None
         )
-        req = Request(url, data=data, method=normalized_method)  # noqa: S310
-        for key, value in headers:
-            req.add_header(key, value)
-        try:
-            response_handle = _open_http_url(req, timeout=30, fn_name="http_request")
-        except HTTPError as http_error:
-            response_handle = http_error
-        with response_handle as resp:
+        with _send_http_request(
+            normalized_method, url, headers, data, "http_request"
+        ) as resp:
             resp_headers = [(k, v) for k, v in resp.getheaders()]
             body_text = _read_limited_utf8_stream(
                 resp, "http_request", limit_error_type=_GenoOutputLimitError
@@ -8013,8 +8478,6 @@ def http_request(method: str, url: str, headers, body):
             response = HttpResponse(resp.status, body_text, resp_headers)
     except _GenoOutputLimitError:
         raise
-    except URLError as e:
-        return Err(str(e))
     except (OSError, ValueError, TypeError, RuntimeError) as e:
         return Err(str(e))
     return _check_collection_size(Ok(response))
@@ -8159,6 +8622,8 @@ def stdin_read_all():
         return _check_collection_size(Ok(text))
     import sys as _sys
 
+    if _sys.stdin is None:
+        return Err("stdin is not available")
     try:
         buffered = getattr(_sys.stdin, "buffer", None)
         data = buffered.read() if buffered is not None else _sys.stdin.read()
@@ -8240,6 +8705,8 @@ def stdin_each_line(callback: Any) -> Any:
         return Ok(None)
     import sys as _sys
 
+    if _sys.stdin is None:
+        return Err("stdin is not available")
     buffered = getattr(_sys.stdin, "buffer", None)
     if buffered is not None:
         return _stream_limited_utf8_bytes_lines(buffered, callback, "stdin_each_line")

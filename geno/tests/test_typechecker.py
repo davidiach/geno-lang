@@ -653,6 +653,50 @@ class TestTypecheckerLambdas:
         # The error can be about type compatibility
         assert "mismatch" in error.message.lower() or "type" in error.message.lower()
 
+    @pytest.mark.parametrize(
+        "binding",
+        [
+            # A Unit body may return early, as a function's may.
+            "let f = fn(x: Int) do\n if x > 0 then\n return\n end if\n"
+            " let y = x\n end fn\n let u: Unit = f(1)",
+            "let f: (Int) -> Unit = fn(x) do\n if x > 0 then\n"
+            ' return panic("no")\n end if\n end fn',
+            # A body that only panics fits any result the context names.
+            'let f: (Int) -> Int = fn(x) do\n panic("no")\n end fn',
+            "let f: (Int) -> Int = fn(x) do\n if x > 0 then\n"
+            ' panic("a")\n else\n panic("b")\n end if\n end fn',
+            'let h = Handler(fn(x) do\n panic("no")\n end fn)',
+            # Without one its result stays Unit, so there is nothing to infer.
+            'let xs = [1].map(fn(x) do\n panic("no")\n end fn)',
+            'var f = fn() do\n panic("unset")\n end fn\n'
+            " f = fn() do\n let y = 1\n end fn",
+        ],
+    )
+    def test_block_lambda_that_ends_early_or_never(self, binding):
+        check_program(
+            "type Handler = Handler(run: (Int) -> String)\n"
+            f"func main() -> Unit\n{binding}\nend func\n"
+        )
+
+    def test_block_lambda_that_propagates_and_then_panics(self):
+        def source(result):
+            return (
+                f"func main() -> Unit\n let f: () -> {result} = fn() do\n"
+                ' let x: Int = parse_int("1")?\n panic("no")\n end fn\nend func\n'
+            )
+
+        check_program(source("Option[Int]"))
+        # The `?` returns None, which is no Int.
+        error = expect_type_error(source("Int"))
+        assert "requires enclosing lambda to return Option type" in error.message
+
+    def test_block_lambda_with_a_value_must_return_on_all_paths(self):
+        error = expect_type_error(
+            "func main() -> Unit\n let f = fn(x: Int) do\n if x > 0 then\n"
+            " return 1\n end if\n end fn\nend func\n"
+        )
+        assert "may not return a value on all paths" in error.message
+
 
 class TestTypecheckerPatternMatching:
     """Pattern matching type checking tests."""
@@ -986,6 +1030,36 @@ class TestNonFiniteMatchExhaustiveness:
         """
         check_program(source)
 
+    @pytest.mark.parametrize(
+        "scrutinee",
+        [
+            "Map[String, Int]",
+            "MutableMap[String, Int]",
+            "Vec[Int]",
+            "Array[Int]",
+            "Set[Int]",
+            "Unit",
+            "(Int) -> Int",
+            "T",
+        ],
+    )
+    def test_guarded_arms_do_not_cover_a_type_without_cases(self, scrutinee):
+        params = "[T]" if scrutinee == "T" else ""
+
+        def source(last_arm):
+            return (
+                '@untested("test")\n'
+                f"func f{params}(x: {scrutinee}, flag: Bool) -> Int\n"
+                "    match x with\n"
+                f"        | y when flag -> return 1\n{last_arm}"
+                "    end match\n"
+                "end func\n"
+            )
+
+        error = expect_type_error(source(""))
+        assert f"match on {scrutinee} requires a default arm" in error.message
+        check_program(source("        | _ -> return 2\n"))
+
 
 class TestTypecheckerPipelines:
     """Pipeline type checking tests."""
@@ -1275,6 +1349,102 @@ class TestTypecheckerUserTypes:
         error = expect_type_error(source)
         assert "Type 'Self' is only valid in trait method signatures" in str(error)
 
+    @pytest.mark.parametrize(
+        "field, accepted",
+        [
+            ("Map[Grows[Int], Int]", False),
+            ("Set[Grows[Int]]", False),
+            ("Map[Swaps[Int, List[Int]], Int]", False),
+            ("Map[Nests[List[Int]], Int]", False),
+            ("Map[Wraps[Int], Int]", True),
+            ("Map[Swaps[Int, String], Int]", True),
+            ("Map[Nests[Int], Int]", True),
+            ("Map[Tagged[List[Int]], Int]", True),
+        ],
+    )
+    def test_hash_key_that_recurs_at_other_arguments(self, field, accepted):
+        """``Grows[Int]`` holds a ``Grows[List[Int]]``, so a list."""
+        source = f"""
+        type Grows[A] = G0 | G(x: A, rest: Grows[List[A]])
+        type Wraps[A] = W0 | W(x: A, rest: Wraps[Option[A]])
+        type Swaps[A, B] = S0 | S(x: A, rest: Swaps[B, A])
+        type Nests[A] = N0 | N(x: A, rest: Nests[Nests[A]])
+        type Tagged[A] = T0 | T(n: Int, rest: Tagged[List[A]])
+        type Holder = Holder(value: {field})
+        """
+        if accepted:
+            check_program(source)
+        else:
+            assert "must be hashable" in expect_type_error(source).message
+
+    def test_with_rejects_a_field_named_twice(self):
+        error = expect_type_error("""
+        type P = P(x: Int, n: Int)
+        func main() -> Unit
+            let p = P(1, 2) with (x: 1, x: 2)
+        end func
+        """)
+        assert "Field 'x' appears twice" in error.message
+
+
+class TestTypeAliasArguments:
+    """An alias's arguments belong to its use, not to its definition."""
+
+    ALIASES = """
+    type Two[A, B] = (A, B)
+    type Same[T] = (T, T)
+    type Index[K, V] = Map[K, V]
+    type Holder[A, B] = Holder(p: Two[B, A])
+
+    @untested("test")
+    func swap[A, B](p: Two[A, B]) -> Two[B, A]
+        return (p.1, p.0)
+    end func
+
+    @untested("test")
+    func held[A, B](h: Holder[A, B]) -> A
+        return h.p.1
+    end func
+    """
+
+    @pytest.mark.parametrize(
+        "binding",
+        [
+            'let q: (String, Int) = swap((1, "a"))',
+            'let q: Two[String, Int] = swap((1, "a"))',
+            'let h: Holder[Int, String] = Holder(("a", 1))\n let n: Int = held(h)',
+            "let p: Same[Same[Int]] = ((1, 2), (3, 4))",
+            'let m: Index[String, Index[String, Int]] = {"a": {"b": 1}}',
+        ],
+    )
+    def test_accepted(self, binding):
+        check_program(f"{self.ALIASES}\nfunc main() -> Unit\n{binding}\nend func\n")
+
+    @pytest.mark.parametrize(
+        "binding, declared",
+        [
+            ('let q: (Int, String) = swap((1, "a"))', "(Int, String)"),
+            ('let h: Holder[Int, String] = Holder((1, "a"))', "Holder[Int, String]"),
+            ("let p: Same[Same[Int]] = (1, 2)", "((Int, Int), (Int, Int))"),
+        ],
+    )
+    def test_rejected(self, binding, declared):
+        error = expect_type_error(
+            f"{self.ALIASES}\nfunc main() -> Unit\n{binding}\nend func\n"
+        )
+        assert f"declared type {declared}, but the value has" in error.message
+
+    @pytest.mark.parametrize(
+        "aliases",
+        [
+            "type A[T] = (T, A[T])",
+            "type A[T] = List[B[T]]\ntype B[T] = List[A[T]]",
+            "type A[T] = (T, T)\ntype B = A[B]",
+        ],
+    )
+    def test_a_recursive_definition_is_still_rejected(self, aliases):
+        assert "Recursive type alias" in expect_type_error(aliases).message
+
 
 class TestTraitSelfSubstitution:
     """Trait impl signatures should substitute `Self` structurally."""
@@ -1321,6 +1491,91 @@ class TestTraitSelfSubstitution:
         error = expect_type_error(source)
         assert "return type mismatch" in str(error)
         assert "expected List[Point], got List[Int]" in str(error)
+
+
+class TestImplSignatures:
+    """An impl must take what its trait promises, and a call must reach it."""
+
+    @staticmethod
+    def _impl(trait_param, impl_param, argument):
+        return f"""
+        trait Sc
+            func scale(self, k: {trait_param}) -> Float
+        end trait
+        type C = C(x: Int)
+        impl Sc for C
+            func scale(self, k: {impl_param}) -> Float
+                example C(1), {argument} -> 1.0
+                return 1.0
+            end func
+        end impl
+        """
+
+    @pytest.mark.parametrize(
+        "trait_param, impl_param, argument",
+        [
+            ("Float", "Int", "1"),
+            ("List[Float]", "List[Int]", "[1]"),
+            ("(Int) -> Float", "(Int) -> Int", "fn(n: Int) -> n"),
+            ("() -> Unit with io", "() -> Unit", "fn() -> ()"),
+            # Sound, but a dispatched call would pass the Int on unconverted.
+            ("Int", "Float", "1"),
+        ],
+    )
+    def test_parameter_type_must_match(self, trait_param, impl_param, argument):
+        error = expect_type_error(self._impl(trait_param, impl_param, argument))
+        assert "parameter 2 type mismatch" in error.message
+        check_program(self._impl(trait_param, trait_param, argument))
+
+    @pytest.mark.parametrize("params", ["", "n: Int", "xs: List[Self], me: Self"])
+    def test_trait_method_needs_a_receiver(self, params):
+        error = expect_type_error(f"trait A\n    func mk({params}) -> Int\nend trait\n")
+        assert "Trait method 'mk' has no receiver" in error.message
+
+    def test_receiver_of_another_type_cannot_be_reached(self):
+        def source(target):
+            return f"""
+            trait Area
+                func area(shape: Circle) -> Int
+            end trait
+            type Circle = Circle(r: Int)
+            type Square = Square(s: Int)
+            impl Area for {target}
+                func area(shape: Circle) -> Int
+                    example Circle(1) -> 1
+                    return shape.r
+                end func
+            end impl
+            """
+
+        check_program(source("Circle"))
+        error = expect_type_error(source("Square"))
+        assert "'area' takes Circle first" in error.message
+
+    def test_receiver_can_be_an_instance_of_the_generic_target(self):
+        # A generic type has no other way to implement a trait: `self` would
+        # be a `Box` without its type argument.
+        def source(argument):
+            return f"""
+            trait Size
+                func size_of(box: Box[Int]) -> Int
+            end trait
+            type Box[T] = Box(v: T)
+            impl Size for Box
+                func size_of(box: Box[Int]) -> Int
+                    example Box(1) -> 1
+                    return box.v
+                end func
+            end impl
+            func main() -> Unit
+                print(size_of(Box({argument})))
+                print(Box({argument}).size_of())
+            end func
+            """
+
+        check_program(source("1"))
+        error = expect_type_error(source('"a"'))
+        assert "expected Box[Int], got Box[String]" in error.message
 
 
 class TestUserTypeVariance:
@@ -1462,6 +1717,26 @@ class TestUserTypeVariance:
         end func
         """
         check_program(source)
+
+    def test_imported_type_keeps_its_own_variance_beside_a_local_namesake(self):
+        library = parse("""
+        export type Cell[T] = MkA(a: Array[T])
+        export @untested("test") func mk(a: Array[Int]) -> Cell[Int]
+            return MkA(a)
+        end func
+        """)
+        local = "type Cell[T] = LC(xs: List[T])\n"
+        main = """
+        type Wrap[T] = W(c: ACell[T])
+        func main() -> Unit
+            let ints: Wrap[Int] = W(mk(array_from_list([1])))
+            let floats: Wrap[Float] = ints
+        end func
+        """
+        for namesake in ("", local):
+            program = parse(f"import A (Cell as ACell, mk)\n{namesake}{main}")
+            with pytest.raises(GenoTypeError, match=r"Wrap\[Float\]"):
+                TypeChecker().check_program(program, modules={"A": library})
 
 
 class TestTypecheckerNamedArgs:
@@ -1791,6 +2066,35 @@ class TestTypecheckerPatternExhaustiveness:
         error = expect_type_error(source)
         assert "non-exhaustive patterns" in error.message.lower()
 
+    def test_wide_tuple_match_does_not_split_every_column(self, monkeypatch):
+        width = 26
+        arms = [
+            ", ".join("true" if i == k else "_" for i in range(width))
+            for k in range(width)
+        ]
+
+        def source(last):
+            rows = "".join(f"        | ({arm}) -> return 0\n" for arm in [*arms, last])
+            return (
+                f'@untested("test")\nfunc f(x: ({", ".join(["Bool"] * width)}))'
+                f" -> Int\n    match x with\n{rows}    end match\nend func\n"
+            )
+
+        calls = 0
+        search = TypeChecker._find_missing_pattern_vectors
+
+        def bounded(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            assert calls < 10 * width, "the search splits exponentially"
+            return search(*args, **kwargs)
+
+        monkeypatch.setattr(TypeChecker, "_find_missing_pattern_vectors", bounded)
+        check_program(source(", ".join(["false"] * width)))
+        calls = 0
+        error = expect_type_error(source(", ".join(["false"] * (width - 1) + ["true"])))
+        assert f"missing ({', '.join(['false'] * width)})" in error.message
+
 
 class TestNestedListExhaustivenessWitness:
     """Nested list-in-ADT witnesses should cite the list structure, not '_'."""
@@ -1989,6 +2293,39 @@ class TestTypecheckerMapBuiltins:
         """
         error = expect_type_error(source)
         assert "Set element type must be hashable, got List[Int]" in error.message
+
+    @pytest.mark.parametrize(
+        "expression, message",
+        [
+            ("set_contains(set_from_list([]), [1])", "Set element type"),
+            ("set_contains(set: set_from_list([]), item: [1])", "Set element type"),
+            ("[1] in set_from_list([])", "Set element type"),
+            ("[1] in {}", "Map key type"),
+            ("map_contains_key({}, [1])", "Map key type"),
+            ("{}[[1]]", "Map key type"),
+        ],
+    )
+    def test_empty_collection_takes_no_unhashable_key(self, expression, message):
+        """The other operand settles an empty collection's key type."""
+        source = f"""
+        func main() -> Unit with io
+            print({expression})
+        end func
+        """
+        error = expect_type_error(source)
+        assert f"{message} must be hashable, got List[Int]" in error.message
+
+    def test_empty_collection_accepts_a_hashable_key(self):
+        check_program("""
+        func main() -> Unit with io
+            print(set_contains(set_from_list([]), (1, Some("a"))))
+            print("a" in set_from_list([]))
+            print(1 in {})
+            print(map_get({}, 1).is_none())
+            print(contains(list: [], element: [1]))
+            print([1] in [])
+        end func
+        """)
 
     def test_set_allows_hashable_option_element_type(self):
         source = """
@@ -3126,6 +3463,50 @@ class TestNeverType:
         end func
         """
         check_program(source)
+
+    @pytest.mark.parametrize(
+        "expression, type_",
+        [
+            ('n > 0 or panic("x")', "Bool"),
+            ('panic("x") and n > 0', "Bool"),
+            ('not panic("x")', "Bool"),
+            ('n + panic("x")', "Int"),
+            ('panic("x") * 2.5', "Float"),
+            ('"a" + panic("x")', "String"),
+            ('[n] + panic("x")', "List[Int]"),
+            ('n & panic("x")', "Int"),
+            ('n < panic("x")', "Bool"),
+            ('n == panic("x")', "Bool"),
+            ('n in panic("x")', "Bool"),
+            ('-panic("x")', "Int"),
+            ('~panic("x")', "Int"),
+            ('panic("x") + panic("y")', "Int"),
+            ('[n][panic("x")]', "Int"),
+            ('range(panic("x"))', "List[Int]"),
+            ('length(panic("x"))', "Int"),
+            ('sort(panic("x"))', "List[Int]"),
+            ('if panic("x") then n else 0 end if', "Int"),
+        ],
+    )
+    def test_never_is_an_operand_of_any_type(self, expression, type_):
+        check_program(
+            f'@untested("test")\nfunc f(n: Int) -> {type_}\n'
+            f"    return {expression}\nend func\n"
+        )
+
+    def test_never_can_be_asserted(self):
+        check_program('test "t"\n    assert panic("x")\nend test\n')
+        error = expect_type_error('test "t"\n    assert 1\nend test\n')
+        assert "Assert expression must be Bool, got Int" in error.message
+
+    @pytest.mark.parametrize(
+        "expression", ['"a" - panic("x")', 'n and panic("x")', '~"a" + panic("x")']
+    )
+    def test_never_does_not_excuse_the_other_operand(self, expression):
+        expect_type_error(
+            f'@untested("test")\nfunc f(n: Int) -> Unit\n'
+            f"    let y = {expression}\nend func\n"
+        )
 
 
 if __name__ == "__main__":

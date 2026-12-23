@@ -533,6 +533,160 @@ REVIEW_SCOPE_CASES = [
         6,
         id="lambda_and_comprehension_parameters_mask_shadow",
     ),
+    # A lambda that compiles to a `def` ahead of the statement still reads the
+    # names its match arm, `if let` or comprehension binds.
+    pytest.param(
+        "    let v: Int = 100\n"
+        "    let f = match Some(3) with\n"
+        "        | Some(v) -> fn() do return v + 1 end fn\n"
+        "        | None -> fn() do return 0 end fn\n"
+        "    end match\n"
+        "    return f()",
+        4,
+        id="block_lambda_reads_match_arm_binding",
+    ),
+    pytest.param(
+        "    let f = match Some((2, 3)) with\n"
+        "        | Some((a, b)) when list_any([1], fn(i) do return i + a > 5 end fn) -> fn() -> 0\n"
+        "        | Some((a, b)) -> match Some(4) with\n"
+        "            | Some(c) -> fn() do return a * 100 + b * 10 + c end fn\n"
+        "            | None -> fn() do return a end fn\n"
+        "        end match\n"
+        "        | None -> fn() -> 1\n"
+        "    end match\n"
+        "    return f()",
+        234,
+        id="block_lambda_reads_nested_and_guarded_arm_bindings",
+    ),
+    pytest.param(
+        "    var total: Int = 0\n"
+        '    let m: Map[String, Int] = {"a": 1, "b": 2}\n'
+        '    for k in ["a", "b", "c"] do\n'
+        "        let r = if let Some(v) = map_get(m, k) then list_map([10, 20], fn(y) -> length(k) + y + v) else [] end if\n"
+        "        for x in r do\n"
+        "            total = total + x\n"
+        "        end for\n"
+        "    end for\n"
+        "    return total",
+        70,
+        id="loop_capturing_lambda_reads_if_let_binding",
+    ),
+    pytest.param(
+        "    let fs = [fn(x: Int) do let z: Int = x + a * b return z end fn for (a, b) in [(1, 2), (3, 4)]]\n"
+        "    return fs[0](1) * 10 + fs[1](1)",
+        43,
+        id="block_lambda_reads_tuple_comprehension_bindings",
+    ),
+    # CPython 3.12+ gave the comprehension's variable to the sibling arm.
+    pytest.param(
+        "    let total: Int = 1\n"
+        "    let z = match Some(4) with\n"
+        "        | Some(n) -> [total + n]\n"
+        "        | None -> [total * 10 for total in [5]]\n"
+        "    end match\n"
+        "    return z[0]",
+        5,
+        id="comprehension_variable_does_not_hide_outer_binding",
+    ),
+    # A closure keeps the binding its names had when it was created.
+    pytest.param(
+        "    let d: Int = 1\n"
+        "    if true then\n"
+        "        let w = fn() -> d\n"
+        "        let before = w()\n"
+        "        let d: Int = 20\n"
+        "        return before * 100 + w() * 10 + d\n"
+        "    end if\n"
+        "    return 0",
+        130,
+        id="closure_keeps_outer_binding_shadowed_later",
+    ),
+    pytest.param(
+        "    var c: Int = 0\n"
+        "    if true then\n"
+        "        var kept: Int = 1\n"
+        "        let add = fn() do\n"
+        "            c = c + kept\n"
+        "            return c\n"
+        "        end fn\n"
+        "        var (c, d): (Int, Int) = (50, 7)\n"
+        "        let kept: Int = 5\n"
+        "        let sum: Int = add() + add() + c + d + kept\n"
+        "        var c: Int = 100\n"
+        "        return sum + add() + c\n"
+        "    end if\n"
+        "    return c",
+        192,
+        id="closure_writes_outer_binding_shadowed_later",
+    ),
+    pytest.param(
+        "    var sum: Int = 0\n"
+        "    for q in [1, 2] do\n"
+        "        if true then\n"
+        "            let f = fn() -> q\n"
+        "            let q: Int = q * 30\n"
+        "            let g = fn() -> f() + q\n"
+        "            let q: Int = q + 10\n"
+        "            sum = sum + g()\n"
+        "        end if\n"
+        "    end for\n"
+        "    return sum",
+        113,
+        id="closures_of_a_block_keep_their_own_bindings",
+    ),
+    # Each name of a destructuring may shadow a binding a closure keeps.
+    pytest.param(
+        "    let a: Int = 1\n"
+        "    let b: Int = 2\n"
+        "    let c: Int = 3\n"
+        "    if a == 1 then\n"
+        "        let f = fn() -> a + b + c\n"
+        "        let (a, b, c): (Int, Int, Int) = (40, 50, 60)\n"
+        "        let sum: Int = a + b + c\n"
+        "        return sum + f()\n"
+        "    end if\n"
+        "    return 0",
+        156,
+        id="destructuring_shadows_several_captured_bindings",
+    ),
+    # Blocks side by side bind different variables. Compiled Python has one
+    # scope for them, so a closure read the last binding of the name.
+    pytest.param(
+        "    var fs: List[() -> Int] = []\n"
+        "    match Some(1) with\n"
+        "        | Some(n) -> fs = append(fs, fn() -> n)\n"
+        "        | None -> return 0\n"
+        "    end match\n"
+        "    if fs[0]() == 1 then\n"
+        "        let n: Int = 2\n"
+        "        fs = append(fs, fn() -> n)\n"
+        "    else\n"
+        '        let n: String = "no"\n'
+        "    end if\n"
+        "    let n: Int = 3\n"
+        "    return fs[0]() * 100 + fs[1]() * 10 + n",
+        123,
+        id="closures_of_sibling_blocks_keep_their_own_bindings",
+    ),
+    pytest.param(
+        "    var adders: List[() -> Int with mutation] = []\n"
+        "    if true then\n"
+        "        var kept: Int = 1\n"
+        "        adders = append(adders, fn() do\n"
+        "            kept = kept + 1\n"
+        "            return kept\n"
+        "        end fn)\n"
+        "    end if\n"
+        "    var kept: Int = 5\n"
+        "    adders = append(adders, fn() do\n"
+        "        kept = kept + 1\n"
+        "        return kept\n"
+        "    end fn)\n"
+        "    let sum: Int = adders[0]() + adders[0]() * 10 + adders[1]() * 30\n"
+        "    return sum + kept",
+        218,
+        id="closure_writes_the_binding_of_its_own_block",
+    ),
 ]
 
 

@@ -36,6 +36,39 @@ def test_bare_use_of_an_ambiguous_import_is_rejected(use):
         _check(source)
 
 
+FACADE = "export import Utils\nexport import Other (double as twice)\n"
+
+
+@pytest.mark.parametrize(
+    ("imports", "name", "message"),
+    [
+        (
+            "import Utils (double as f)\nimport Other (double as f)",
+            "f",
+            r"both Utils\.double and Other\.double\. Qualify",
+        ),
+        # Two functions of one module under one name.
+        (
+            "import Facade\nimport Facade (twice as double)",
+            "double",
+            r"both Facade\.double and Facade\.twice\. Qualify",
+        ),
+        # One function, by its own module and by a re-export of it.
+        ("import Utils\nimport Facade", "double", None),
+        ("import Other (double as twice)\nimport Facade", "twice", None),
+        ("import Utils\nimport Facade (twice as double)", "double", "ambiguous"),
+    ],
+)
+def test_a_name_is_ambiguous_only_between_two_functions(imports, name, message):
+    modules = {**_modules(), "Facade": parse(FACADE, filename="<module:Facade>")}
+    source = f"{imports}\n\nfunc main() -> Unit\n  print({name}(1))\nend func\n"
+    if message is None:
+        TypeChecker().check_program(parse(source), modules=modules)
+        return
+    with pytest.raises(GenoTypeError, match=message):
+        TypeChecker().check_program(parse(source), modules=modules)
+
+
 def test_qualified_uses_are_accepted():
     _check(
         "import Utils\nimport Other\n\nfunc main() -> Unit\n"

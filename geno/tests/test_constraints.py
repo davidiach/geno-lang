@@ -470,8 +470,33 @@ end func
 end func
 """
 
+    LOOPS_IN_AND_AFTER_IMPL = """impl Total for Cart
+    func total(self) -> Int
+        example Cart([1, 2]) -> 3
+        var total = 0
+        for x in self.items do
+            total += x
+        end for
+        return total
+    end func
+end impl
+
+func f(xs: List[Int]) -> Unit
+    for x in xs do
+        print(x)
+    end for
+end func
+"""
+
     @pytest.mark.parametrize(
-        "source", [ELSE_IF, COMPREHENSION, NESTED_IF_IN_ELSE, WRAPPED_ELSE_IF]
+        "source",
+        [
+            ELSE_IF,
+            COMPREHENSION,
+            NESTED_IF_IN_ELSE,
+            WRAPPED_ELSE_IF,
+            LOOPS_IN_AND_AFTER_IMPL,
+        ],
     )
     def test_complete_program_is_valid(self, source: str) -> None:
         assert validate_prefix(source) == (True, None)

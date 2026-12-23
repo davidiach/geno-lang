@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -260,6 +261,99 @@ def test_end_and_its_keyword_share_a_line() -> None:
     assert geno.check(apply_fix(source, diagnostic.fixes[0])).ok
 
 
+@pytest.mark.parametrize(
+    ("header", "fixed"),
+    [
+        ("if x > 1 /* a\n        b */", "if x > 1 then /* a\n        b */"),
+        ("if x > /* a */ 1 /* b */ // c", "if x > /* a */ 1 then /* b */ // c"),
+        ('if "a" == """b\nc"""', 'if "a" == """b\nc""" then'),
+        ('if "a" == f"{"//"}" // c', 'if "a" == f"{"//"}" then // c'),
+    ],
+)
+def test_a_missing_keyword_goes_after_the_last_token(header: str, fixed: str) -> None:
+    source = _program(f"{header}\n        print(1)\n    end if")
+    result = geno.fix(source)
+    assert result.source == source.replace(header, fixed)
+    assert (result.applied, result.check.ok) == (1, True)
+
+
+_LOOP = """\
+func f(xs: List[Int]) -> Int
+    example [1] -> 1
+    var t = 0
+    for x in xs do
+        if x > 0 then
+            t += x
+        end if
+    end for
+    return t
+end func
+"""
+
+
+@pytest.mark.parametrize(
+    ("right", "written"),
+    [
+        # A block without its `end`: the next one lines up with a block around it.
+        ("        end if\n    end for\n", "    end for\n"),
+        ("        end if\n    end for\n", "    end\n"),
+        # The wrong word, or none, on the line of the block it closes.
+        ("        end if\n", "        end for\n"),
+        ("    end for\n", "    end while\n"),
+        ("    end for\n", "    end\n"),
+        ("end func\n", "end\n"),
+    ],
+)
+def test_the_indentation_tells_a_missing_end_from_a_wrong_one(
+    right: str, written: str
+) -> None:
+    source = _LOOP.replace(right, written)
+    assert source != _LOOP
+    result = geno.fix(source)
+    assert result.source == _LOOP
+    assert result.check.ok
+
+
+def test_a_missing_end_names_its_block() -> None:
+    diagnostic = geno.check(_LOOP.replace("        end if\n", "")).diagnostics[0]
+    assert diagnostic.message == (
+        "The 'if' on line 5 has no 'end if': write it before this 'end for'"
+    )
+    assert (diagnostic.location.line, diagnostic.location.column) == (7, 5)
+
+
+def test_missing_ends_of_nested_blocks_are_added_innermost_first() -> None:
+    body = (
+        "while x > 1 do\n        for y in [x] do\n            if y > 1 then\n"
+        "                print(y)\n"
+    )
+    ends = "            end if\n        end for\n    end while"
+    assert geno.fix(_program(body + "    end while")).source == _program(body + ends)
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        # `print(2)` may or may not belong to the `if`.
+        (
+            "if x > 1 then\n        print(1)\n    print(2)",
+            "The 'if' on line 4 has no 'end if'",
+        ),
+        ("for y in [x] do if y > 1 then print(y) end for", "not 'end for'"),
+        # One `end if` too many, rather than an `end func`.
+        (
+            "if x > 1 then\n        print(1)\n    end if\n    end if\n    print(2)",
+            "not 'end if'",
+        ),
+        ("let k = fn(y: Int) do\n        return y", "The 'fn' has no 'end fn'"),
+    ],
+)
+def test_an_end_that_could_go_elsewhere_carries_no_fix(body: str, message: str) -> None:
+    diagnostic = geno.check(_program(body)).diagnostics[0]
+    assert message in diagnostic.message
+    assert diagnostic.fixes == ()
+
+
 def test_a_missing_return_type_is_reported_on_the_signature() -> None:
     source = "func double(n: Int)\n    example 2 -> 4\n    return n * 2\nend func\n"
     diagnostic = geno.check(source).diagnostics[0]
@@ -308,6 +402,30 @@ def test_an_ambiguous_correction_carries_no_fix(body: str, hint: str) -> None:
     assert diagnostic.fixes == ()
 
 
+def test_diagnostics_do_not_depend_on_the_hash_seed() -> None:
+    """Names tied for the nearest are suggested in alphabetical order; a set's
+    order changes with every process."""
+    source = (
+        "func f(cat: Int, hat: Int, bat: Int) -> Int\n    example 1, 2, 3 -> 1\n"
+        "    return cat\nend func\n\nfunc main() -> Unit\n    let cat = 1\n"
+        "    let hat = 3\n    let bat = 2\n    print(rat)\n"
+        "    print(f(rat: 1, mat: 2, hat: 3))\nend func\n"
+    )
+    script = "import geno, sys\nfor d in geno.check(sys.argv[1]).diagnostics: print(d.message)"
+    outputs = {
+        subprocess.run(
+            [sys.executable, "-c", script, source],
+            env={**os.environ, "PYTHONHASHSEED": str(seed)},
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        for seed in range(4)
+    }
+    [output] = outputs
+    assert output.splitlines()[0] == "Undefined variable: rat. Did you mean 'bat'?"
+
+
 def test_a_transposition_is_one_edit() -> None:
     """`lenght` is nearer `length` than `height`, though both are two
     substitutions away."""
@@ -318,6 +436,121 @@ def test_a_transposition_is_one_edit() -> None:
     diagnostic = geno.check(source).diagnostics[0]
     assert "Did you mean 'length'?" in diagnostic.message
     assert diagnostic.fixes[0].title == "Change 'lenght' to 'length'"
+
+
+_CALLS = """\
+type Row = Row(name: String, n: Int)
+
+func mix(x: Int, y: Int, on: Bool) -> Int
+    example 1, 2, true -> 3
+    return x + y
+end func
+
+func join(a: String, b: String, c: String) -> String
+    example "a", "b", "c" -> "abc"
+    return a + b + c
+end func
+
+func area(width: Int, height: Int) -> Int
+    example 1, 2 -> 2
+    return width * height
+end func
+
+func main() -> Unit
+    let n = 3
+    let widths = 2
+    let height = 4
+    let row = Row("a", 1)
+    {body}
+end func
+"""
+
+
+@pytest.mark.parametrize(
+    ("written", "fixed"),
+    [
+        ("print(mix(-1, n, true))", "print(mix(x: -1, y: n, on: true))"),
+        (
+            "print(mix((1 + 2) * 3, ~n, not true))",
+            "print(mix(x: (1 + 2) * 3, y: ~n, on: not true))",
+        ),
+        (
+            'print(join(f"{n}", (f"b"), "c"))',
+            'print(join(a: f"{n}", b: (f"b"), c: "c"))',
+        ),
+        ('print(f"{mix(-1, (n), true)}")', 'print(f"{mix(x: -1, y: (n), on: true)}")'),
+        (
+            'print({ row with name = f"{n}" })',
+            'print(row with (name: f"{n}"))',
+        ),
+        ('print(Row { name: f"{n}", n: -n })', 'print(Row(name: f"{n}", n: -n))'),
+        # The label of a shorthand argument is not the misspelled name.
+        ("print(area(width:, height:))", "print(area(width: widths, height:))"),
+        ("print(area(width :, height:))", "print(area(width : widths, height:))"),
+        (
+            'let names = "z"\n    print(Row(name:, n:))',
+            'let names = "z"\n    print(Row(name: names, n:))',
+        ),
+        (
+            'let names = "z"\n    print(row with (name:))',
+            'let names = "z"\n    print(row with (name: names))',
+        ),
+    ],
+)
+def test_a_fix_writes_around_the_whole_expression(written: str, fixed: str) -> None:
+    result = geno.fix(_CALLS.replace("{body}", written))
+    assert result.check.ok, [d.message for d in result.check.diagnostics]
+    assert f"    {fixed}\n" in result.source
+
+
+def test_an_implicit_f_string_return_gets_a_return() -> None:
+    result = geno.fix(
+        'func label(k: Int) -> String\n    example 1 -> "n 1"\n    f"n {k}"\nend func\n'
+    )
+    assert result.check.ok, result.source
+    assert '    return f"n {k}"\n' in result.source
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "let x = path",
+        "print(list)",
+        "print(length(string))",
+        "print(slice(list:, start: 1, stop: 3))",
+        "print(String)",
+    ],
+)
+def test_a_name_that_is_no_qualifier_is_not_a_module(body: str) -> None:
+    source = _program(body)
+    result = geno.fix(source)
+    assert not result.check.ok
+    assert result.source == source
+
+
+def test_a_module_name_before_a_dot_is_capitalized_and_imported() -> None:
+    result = geno.fix(_program("print(math.sqrt(4.0))"))
+    assert result.check.ok, result.source
+    assert result.source.startswith("import Math\n")
+    assert "print(Math.sqrt(4.0))" in result.source
+    # `lists` is nearer, and List has no `total` to call.
+    diagnostic = geno.check(
+        _program("let lists = 1\n    print(list.total)")
+    ).diagnostics[0]
+    assert [fix.title for fix in diagnostic.fixes] == ["Change 'list' to 'lists'"]
+
+
+@pytest.mark.parametrize(
+    ("body", "fixed"),
+    [
+        ("print(5 |> Math.max(9))", "print(5 |> Math.max(9))"),
+        ("print(5 |> Math.max)", "print(5 |> Math.max)"),
+        ("print(5 |> [1].take(2))", "print(5 |> [1].take(2))"),
+        ("print(5 |> [1].len(2))", "print(5 |> [1].len(2))"),
+    ],
+)
+def test_a_pipeline_stage_is_not_called_twice(body: str, fixed: str) -> None:
+    assert f"    {fixed}\n" in geno.fix(_program(body)).source
 
 
 def test_geno_fix_applies_fixes_until_none_is_left() -> None:
@@ -492,6 +725,13 @@ def _usage(example: str) -> str:
             'example 1, 0 panics "say \\"no\\"\\t\\\\"',
             'Write \'panics "say \\"no\\"\\t\\\\"\'',
             '    example 1, 0 panics "say \\"no\\"\\t\\\\"',
+        ),
+        (
+            # The inputs keep their grouping.
+            _divider("example (1 + 2) * 3, 0 -> panics"),
+            "example (1 + 2) * 3, 0 panics",
+            "Write 'panics'",
+            "    example (1 + 2) * 3, 0 panics",
         ),
         (
             _usage("example -> panics"),

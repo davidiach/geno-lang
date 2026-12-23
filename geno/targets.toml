@@ -16,29 +16,29 @@
 [targets.python-cli]
 description = "CLI and automation scripts running on the Python interpreter"
 runtime = "python"
-entry_command = "geno run"
-compile_command = "geno compile -o app.py"
+entry_command = "geno run Main.geno"
+compile_command = "geno compile Main.geno -o app.py"
 capabilities = ["fs", "http", "process", "env", "clock", "random", "print", "regex", "stdin", "serve", "ffi"]
 
 [targets.node-cli]
 description = "CLI and automation scripts compiled to Node.js"
 runtime = "node"
-entry_command = "geno compile --target js -o app.js && node app.js"
-compile_command = "geno compile --target js -o app.js"
+entry_command = "geno compile Main.geno --target js -o app.js && node app.js"
+compile_command = "geno compile Main.geno --target js -o app.js"
 capabilities = ["fs", "http", "env", "clock", "random", "print", "regex", "ffi"]
 
 [targets.browser]
 description = "Browser apps compiled to static HTML/JS artifacts with canvas"
 runtime = "browser"
-entry_command = "geno build"
-compile_command = "geno build -o dist/"
+entry_command = "geno build Main.geno"
+compile_command = "geno build Main.geno -o dist/"
 capabilities = ["http", "clock", "random", "print", "regex"]
 
 [targets.python-hosted]
 description = "Server handlers running in a hosted Python environment"
 runtime = "python"
 entry_command = "geno serve"
-compile_command = "geno compile -o handler.py"
+compile_command = "geno compile Main.geno -o handler.py"
 capabilities = ["fs", "http", "env", "clock", "random", "print", "regex", "serve"]
 
 # ──────────────────────────────────────────────────────────────────────

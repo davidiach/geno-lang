@@ -493,6 +493,29 @@ end func
         assert "but it panicked with: not implemented" in wrong_message
 
     @pytest.mark.parametrize(
+        "runner",
+        [run_harness_from_source, run_harness_from_compiled],
+        ids=["source", "compiled"],
+    )
+    def test_async_calls_are_awaited(self, runner):
+        result = runner("""
+async func half(x: Int) -> Int
+    example 1 -> 2
+    example 0 panics "zero"
+    example 2 -> 2
+    return 2 / x
+end func
+
+func start(x: Int) -> Async[Int]
+    example 2 -> half(2)
+    return half(x)
+end func
+""")
+
+        assert (result.total, result.passed, result.failed) == (4, 3, 1)
+        assert result.violations[0].message == "Example failed: expected 2, got 1"
+
+    @pytest.mark.parametrize(
         ("body", "limit"),
         [
             ("return 2 ** 100000", "integer size limit"),

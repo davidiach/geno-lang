@@ -424,6 +424,37 @@ result or its output. Two observable things change:
 A tail-recursive program that reached the recursion limit on a large input now
 runs to completion.
 
+### After 0.7.0: `geno run` checks the examples of `impl` methods
+
+Spec 5.3.1 says that `geno run`, the embedding API with `check_examples` and
+the hosted server check a program's examples. 0.7.0 checked those of functions
+only there, so a false example of an `impl` method was reported by `geno test`
+alone. It now stops the run with E409, as a function's does. This is a defect
+fix, so it has no proposal of its own. Correct the example or the method;
+`geno run --no-check-examples` still runs the program without checking any.
+
+### After 0.7.0: programs the 0.7 specification already excluded
+
+0.7.0 accepted some programs that its own specification does not allow. The
+checker or the runtime now reports them. Most of them failed at run time or gave
+different results on different backends; `CHANGELOG.md` lists every rule. The
+ones below could still run to completion on 0.7.0, so a working program may need
+an edit:
+
+| 0.7.0 accepted | Write instead |
+| --- | --- |
+| a type or constructor of a module that only an imported module imports | import that module too, as 0.6 already requires for functions |
+| two imports that give one constructor name to different types; the last won | import one of them under an alias: `import B (Shared as Other)` |
+| a function that a module re-exports from two modules; the last won | import it from the module you mean |
+| a name that `import A` and `import A (f as h)` bind to two functions | choose another alias |
+| two statements on one line of a multi-line test block | one statement per line |
+| a numeric builtin as a function value on other types: `xs.fold("", add)` | a lambda: `xs.fold("", fn(a: String, b: String) -> a + b)` |
+| a regular expression with `a{2}+`, on Python 3.11 and later only | `(?:a{2})+` |
+
+These are defect fixes: the specification does not change its rules, so they
+have no proposal. They still ship in a minor release, and the release owner
+records them in release evidence.
+
 ## Frozen Conformance Corpus
 
 `conformance/v0.4/manifest.toml` is the first frozen compatibility baseline. It

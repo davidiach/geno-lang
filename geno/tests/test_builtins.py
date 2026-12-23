@@ -415,13 +415,11 @@ class TestFormatValue:
     def test_format_closure(self):
         env = Environment()
         closure = Closure(params=[], body=[], env=env, name="foo")
-        result = format_value(closure)
-        assert "foo" in result
+        assert format_value(closure) == "<function>"
 
     def test_format_builtin_function(self):
         bf = BuiltinFunction("test_fn", lambda x: x, 1, ["x"])
-        result = format_value(bf)
-        assert "test_fn" in result
+        assert format_value(bf) == "<function>"
 
     def test_format_integer(self):
         assert format_value(42) == "42"

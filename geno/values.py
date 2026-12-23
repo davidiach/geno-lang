@@ -245,10 +245,53 @@ class Closure:
         return f"<function {self.name or 'anonymous'}>"
 
 
-class AsyncValue:
-    """Represents a pending async computation (lazy evaluation in interpreter)."""
+@dataclass
+class TraitImpls:
+    """The implementations of one trait's method that a module declares."""
 
-    def __init__(self, closure: Closure, args: list[Any]) -> None:
+    trait: str
+    param_names: list[str]  # of the trait's signature, for named arguments
+    impls: dict[str, Closure]  # by the receiver's constructor
+
+
+@dataclass
+class TraitMethod:
+    """A trait method as the code of one module calls it.
+
+    ``traits`` has one entry when the typechecker chose the trait, and every
+    trait of the module with a method of the name otherwise. ``fallback`` is
+    what the name meant before: the builtin a trait method is named after.
+    ``result_shape`` widens the result of a call through a bound (#137).
+    """
+
+    name: str
+    traits: list[TraitImpls]
+    fallback: Any = None
+    result_shape: Any = None
+
+
+@dataclass
+class PromotedFunction:
+    """A function used where the type of its arguments or result holds Floats
+    that its own type has as Ints, or the other way round (#137).
+
+    The shapes are ``geno.float_promotion``'s.
+    """
+
+    function: Any
+    parameters: tuple[Any, ...]
+    result: Any
+    enclosing: tuple[Any, ...]
+
+
+class AsyncValue:
+    """Represents a pending async computation (lazy evaluation in interpreter).
+
+    *closure* is a :class:`PromotedFunction` when the computation awaits
+    another one, its only argument, and promotes the result.
+    """
+
+    def __init__(self, closure: Closure | PromotedFunction, args: list[Any]) -> None:
         self.closure = closure
         self.args = args
         # The first await runs the body; later awaits get the same outcome
@@ -258,6 +301,8 @@ class AsyncValue:
         self.error: BaseException | None = None
 
     def __repr__(self) -> str:
+        if isinstance(self.closure, PromotedFunction):
+            return repr(self.args[0])
         return f"<async {self.closure.name or 'anonymous'}>"
 
 
@@ -349,7 +394,7 @@ class Environment:
     access, and the lookup walk are hot paths.
     """
 
-    __slots__ = ("bindings", "mutable", "parent")
+    __slots__ = ("bindings", "captured", "mutable", "parent", "rest")
 
     def __init__(
         self,
@@ -361,6 +406,11 @@ class Environment:
         self.parent = parent
         # Names bound mutable; allocated lazily on the first mutable bind.
         self.mutable = mutable
+        # Whether a closure refers to this environment; see ``declare``.
+        self.captured = False
+        # The environment the rest of this block runs in, if not this one. It
+        # may have a ``rest`` too, once a statement has declared several names.
+        self.rest: Environment | None = None
 
     def lookup(self, name: str) -> Any:
         """Look up a variable value.  Returns _UNBOUND if not found."""
@@ -387,6 +437,32 @@ class Environment:
         elif self.mutable is not None:
             self.mutable.discard(name)
 
+    def declare(self, name: str, value: Any, mutable: bool = False) -> Environment:
+        """Bind a name a statement of this block declares.
+
+        Returns the environment the rest of the block runs in. That is a new
+        child when the name shadows a local of an outer block and a closure
+        already refers to this one: the closure resolved the name to the outer
+        binding. A module constant is not a local, and such a closure sees the
+        declaration, as in compiled code.
+        """
+        if self.captured and name not in self.bindings:
+            block = self
+            while (outer := block.parent) is not None and outer.rest is block:
+                if name in outer.bindings:
+                    outer.bind(name, value, mutable)
+                    return self
+                block = outer
+            while outer is not None and not isinstance(outer, ModuleEnvironment):
+                if name in outer.bindings:
+                    self.rest = self.child()
+                    self.rest.captured = True
+                    self.rest.bind(name, value, mutable)
+                    return self.rest
+                outer = outer.parent
+        self.bind(name, value, mutable)
+        return self
+
     def assign(self, name: str, value: Any) -> bool:
         """Assign to an existing mutable variable."""
         # Local frame checked before the parent walk; see lookup.
@@ -412,6 +488,12 @@ class Environment:
     def child(self) -> Environment:
         """Create a child environment."""
         return Environment(parent=self)
+
+
+class ModuleEnvironment(Environment):
+    """The scope of a module's own definitions, constants and imports."""
+
+    __slots__ = ()
 
 
 # =============================================================================
@@ -695,7 +777,9 @@ def _value_to_json(value: Any, seen: set[int]) -> Any:
             seen.remove(value_id)
     if isinstance(value, Closure):
         return {"_function": value.name or "anonymous"}
-    if isinstance(value, BuiltinFunction):
+    if isinstance(value, (BuiltinFunction, TraitMethod)):
         return {"_function": value.name}
+    if isinstance(value, PromotedFunction):
+        return _value_to_json(value.function, seen)
     # Fallback: string representation
     return str(value)

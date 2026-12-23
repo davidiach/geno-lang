@@ -13,7 +13,7 @@ import random
 import re
 import time
 from functools import partial
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from .json_encoding import safe_repr
 from .runtime_report import truncate_display
@@ -24,14 +24,19 @@ from .values import (
     Closure,
     ConstructorValue,
     MutableMapValue,
+    PromotedFunction,
     RuntimeError,
     RuntimeLimitError,
     SetValue,
+    TraitMethod,
     VecValue,
     int_from_text,
     int_text,
     is_int_digit_limit_error,
 )
+
+# What a function is at run time; every one displays as `<function>`.
+_FUNCTION_VALUES = (Closure, BuiltinFunction, PromotedFunction, TraitMethod)
 
 _DECIMAL_INT_RE = re.compile(r"^-?[0-9]+$")
 # ASCII digits only, like _DECIMAL_INT_RE: `\d` would also match every other
@@ -121,7 +126,7 @@ def _check_result_string_size(
     try:
         _check_collection_size("String", size, limit)
     except RuntimeLimitError as exc:
-        raise RuntimeLimitError(f"{func_name}: {exc}", limit=exc.limit) from exc
+        raise RuntimeLimitError(f"{func_name}: {exc.message}", limit=exc.limit) from exc
 
 
 def _require_safe_js_int(value: int, context: str) -> int:
@@ -240,9 +245,42 @@ def builtin_concat(
     return lst1 + lst2
 
 
+def holds_nan(value: Any) -> bool:
+    """Whether *value* is or contains a nan, so that it equals nothing.
+
+    Python's ``==`` and ``in`` take two references to one object in a
+    collection as equal without comparing them. That is only wrong for nan, so
+    a positive answer from them stands unless the value holds one.
+    """
+    pending: list[Any] = [(value,)]
+    seen: set[int] = set()
+    while pending:
+        for item in pending.pop():
+            kind = type(item)
+            if kind is float:
+                if item != item:
+                    return True
+                continue
+            if kind in (int, str, bool, bytes) or item is None or id(item) in seen:
+                continue
+            seen.add(id(item))
+            if isinstance(item, (list, tuple)):
+                pending.append(item)
+            elif isinstance(item, ConstructorValue):
+                pending.append(item.fields.values())
+            elif isinstance(item, (ArrayValue, VecValue)):
+                pending.append(item._elements)
+            elif isinstance(item, SetValue):
+                pending.append(item._data)
+            elif isinstance(item, (dict, MutableMapValue)):
+                entries = item if isinstance(item, dict) else item._data
+                pending += [entries.keys(), entries.values()]
+    return False
+
+
 def builtin_contains(lst: list[Any], item: Any) -> bool:
     _require_list("contains", lst)
-    return item in lst
+    return item in lst and not holds_nan(item)
 
 
 def builtin_split(
@@ -486,9 +524,9 @@ def builtin_slice(lst: list[Any], start: int, end: int) -> list[Any]:
     return lst[start:end]
 
 
-def _widen_mixed(result: Any, a: Any, b: Any) -> Any:
+def _widen_mixed(result: Any, *operands: Any) -> Any:
     """An Int result from mixed Int/Float operands is a Float (#137)."""
-    if type(result) is int and (isinstance(a, float) or isinstance(b, float)):
+    if type(result) is int and any(isinstance(each, float) for each in operands):
         return float(result)
     return result
 
@@ -509,7 +547,12 @@ def builtin_sum(lst: list[Any]) -> int:
 
 def builtin_float_sum(lst: list[Any]) -> float:
     _require_list("float_sum", lst)
-    return float(sum(lst, 0.0))
+    # Not sum(): from Python 3.12 it compensates float rounding, so the result
+    # would depend on the host and differ from fold and JavaScript.
+    total = 0.0
+    for item in lst:
+        total += item
+    return total
 
 
 def _extreme_option(name: str, lst: list[Any], pick: Any) -> ConstructorValue:
@@ -539,6 +582,8 @@ def builtin_list_index_of(lst: list[Any], item: Any) -> ConstructorValue:
     _require_list("list_index_of", lst)
     for index, element in enumerate(lst):
         if element == item:
+            if holds_nan(item):
+                break
             return ConstructorValue("Some", {"value": index})
     return ConstructorValue("None", {})
 
@@ -550,11 +595,11 @@ def builtin_unique(lst: list[Any]) -> list[Any]:
     seen: set[Any] = set()
     for item in lst:
         try:
-            if item in seen:
+            if item in seen and not holds_nan(item):
                 continue
             seen.add(item)
         except TypeError:  # an unhashable value (a list): compare instead
-            if item in result:
+            if item in result and not holds_nan(item):
                 continue
         result.append(item)
     return result
@@ -676,13 +721,30 @@ def _validate_clock_fmt(func_name: str, fmt: str) -> None:
             i += 1
 
 
+def _reject_repeated_clock_directive(fmt: str) -> None:
+    """Each directive names one field of the parsed time, so it may occur once."""
+    seen: set[str] = set()
+    for directive in re.findall("%(.)", fmt, re.DOTALL):
+        if directive != "%" and directive in seen:
+            raise RuntimeError(
+                f"clock_parse: directive '%{directive}' appears more than once "
+                "in format string"
+            )
+        seen.add(directive)
+
+
+# The first second of the year 10000.
+_CLOCK_FORMAT_END = 253_402_300_800
+
+# ASCII digits only: `\d` would match every Unicode decimal digit here, unlike
+# in JavaScript.
 _CLOCK_PARSE_DIRECTIVES: dict[str, str] = {
-    "%Y": r"(?P<Y>\d{4})",
-    "%m": r"(?P<m>\d{2})",
-    "%d": r"(?P<d>\d{2})",
-    "%H": r"(?P<H>\d{2})",
-    "%M": r"(?P<M>\d{2})",
-    "%S": r"(?P<S>\d{2})",
+    "%Y": r"(?P<Y>[0-9]{4})",
+    "%m": r"(?P<m>[0-9]{2})",
+    "%d": r"(?P<d>[0-9]{2})",
+    "%H": r"(?P<H>[0-9]{2})",
+    "%M": r"(?P<M>[0-9]{2})",
+    "%S": r"(?P<S>[0-9]{2})",
 }
 
 
@@ -699,7 +761,7 @@ def _clock_parse_pattern(fmt: str) -> str:
         else:
             parts.append(re.escape(fmt[i]))
             i += 1
-    return "^" + "".join(parts) + "$"
+    return "".join(parts)
 
 
 def builtin_clock_format(timestamp: int | float, fmt: str) -> str:
@@ -710,16 +772,29 @@ def builtin_clock_format(timestamp: int | float, fmt: str) -> str:
         raise RuntimeError("clock_format: timestamp must be a number")
     if not isinstance(fmt, str):
         raise RuntimeError("clock_format: fmt must be a string")
-    if float(timestamp) < 0:
+    if timestamp < 0:
         raise RuntimeError(
             "clock_format: negative timestamps (pre-1970) are not supported"
         )
+    if not timestamp < _CLOCK_FORMAT_END:  # nan too
+        raise RuntimeError(
+            "clock_format: timestamp must be finite and before the year 10000"
+        )
     _validate_clock_fmt("clock_format", fmt)
-    try:
-        dt = datetime.fromtimestamp(float(timestamp), tz=timezone.utc)
-        return dt.strftime(fmt)
-    except (OSError, ValueError, OverflowError) as e:
-        raise RuntimeError(f"clock_format: {e}")
+    # Whole seconds: fromtimestamp() would round a fraction up to the next one.
+    dt = datetime.fromtimestamp(math.floor(timestamp), tz=timezone.utc)
+    # Not strftime(): the host's C library decides what it does with NUL and
+    # surrogate characters in the format.
+    fields = {
+        "Y": f"{dt.year:04}",
+        "m": f"{dt.month:02}",
+        "d": f"{dt.day:02}",
+        "H": f"{dt.hour:02}",
+        "M": f"{dt.minute:02}",
+        "S": f"{dt.second:02}",
+        "%": "%",
+    }
+    return re.sub("%(.)", lambda match: fields[match[1]], fmt)
 
 
 def builtin_clock_parse(text: str, fmt: str) -> ConstructorValue:
@@ -731,7 +806,8 @@ def builtin_clock_parse(text: str, fmt: str) -> ConstructorValue:
     if not isinstance(fmt, str):
         raise RuntimeError("clock_parse: fmt must be a string")
     _validate_clock_fmt("clock_parse", fmt)
-    match = re.match(_clock_parse_pattern(fmt), text)
+    _reject_repeated_clock_directive(fmt)
+    match = re.fullmatch(_clock_parse_pattern(fmt), text)
     if match is None:
         return ConstructorValue("None", {})
     groups = match.groupdict()
@@ -762,6 +838,8 @@ def builtin_clock_elapsed(start: int | float, end_time: int | float) -> float:
 def builtin_random_int(min_val: int, max_val: int) -> int:
     if not isinstance(min_val, int) or not isinstance(max_val, int):
         raise RuntimeError("random_int expects integer arguments")
+    if min_val > max_val:
+        raise RuntimeError("random_int: lower bound must be <= upper bound")
     return random.randint(min_val, max_val)
 
 
@@ -853,7 +931,8 @@ def _geno_sort_key(value: Any, _seen: set[int] | None = None) -> tuple[Any, ...]
     if isinstance(value, bool):
         return (1, value)
     if isinstance(value, (int, float)):
-        return (2, value)
+        # nan sorts after every other number: nothing compares less or greater.
+        return (2, value) if value == value else (3,)
     if isinstance(value, str):
         return (4, value)
     if isinstance(value, bytes):
@@ -915,7 +994,7 @@ def _format_string_literal(value: str) -> str:
         escaped = escapes.get(char)
         if escaped is not None:
             parts.append(escaped)
-        elif ord(char) < 0x20:
+        elif ord(char) < 0x20 or "\ud800" <= char <= "\udfff":
             parts.append(backslash + "u" + f"{ord(char):04x}")
         else:
             parts.append(char)
@@ -985,10 +1064,8 @@ def format_value(value: Any, _seen: set[int] | None = None) -> str:
             for key, field_value in value.fields.items()
         )
         return f"{value.constructor}({field_strs})"
-    if isinstance(value, Closure):
-        return repr(value)
-    if isinstance(value, BuiltinFunction):
-        return repr(value)
+    if isinstance(value, _FUNCTION_VALUES) or callable(value):
+        return "<function>"
     if isinstance(value, str):
         return _format_string_literal(value)
     if isinstance(value, bytes):
@@ -1028,10 +1105,6 @@ def format_value_bounded(value: Any, limit: int) -> str:
     are written, so the cost depends on the limit and not on the value's
     size. Contract failures render argument and result values with it
     (proposal 0018); property checks raise and discard many of them.
-
-    One deliberate difference from ``format_value``: a function value
-    renders as ``<function>``, which is what the compiled backends can show
-    too.
     """
     writer = _BoundedDisplayWriter(limit)
     try:
@@ -1095,7 +1168,7 @@ def _write_display_value(
             append(f"{', ' if index else ''}{key}: ")
             _write_display_value(field_value, writer, seen)
         append(")")
-    elif isinstance(value, (Closure, BuiltinFunction)) or callable(value):
+    elif isinstance(value, _FUNCTION_VALUES) or callable(value):
         append("<function>")
     elif isinstance(value, str):
         # Escaping is per character, so the escaped head of the string is the
@@ -1315,11 +1388,8 @@ def _write_stringify_value(
             _write_stringify_value(field_value, writer, seen)
         writer.append(")")
         return
-    if isinstance(value, Closure):
-        writer.append(repr(value))
-        return
-    if isinstance(value, BuiltinFunction):
-        writer.append(repr(value))
+    if isinstance(value, _FUNCTION_VALUES) or callable(value):
+        writer.append("<function>")
         return
     writer.append(_scalar_text(value))
 
@@ -1755,6 +1825,10 @@ def _portable_regex_quantifier_end(pattern: str, start: int) -> int | None:
     end = i + 1
     if end < len(pattern) and pattern[end] == "?":
         end += 1
+    # Python 3.11 reads a second quantifier as possessive (`a{2}+`); Python 3.10
+    # and JavaScript refuse it.
+    if end < len(pattern) and pattern[end] in "*+?{":
+        return None
     return end
 
 
@@ -2220,12 +2294,40 @@ def _validate_regex_text(text: str, func_name: str, arg_name: str = "text") -> N
         )
 
 
+# `re` prints a FutureWarning, with the host's source line, for a class member
+# it may one day read as a set operator: `[[a]`, `[a&&b]`, `[a--b]`.
+_REGEX_SET_WARNING_RE = re.compile(r"\[\^?\[|--|&&|~~|\|\|")
+_REGEX_CLASS_RE = re.compile(r"\\.|(\[\^?)((?:\\.|[^\\\]])*)\]", re.DOTALL)
+_REGEX_CLASS_ITEM_RE = re.compile(r"(\\.|.)(?:-(\\.|.))?", re.DOTALL)
+
+
+def _compile_regex(pattern: str) -> Any:
+    """Compile a validated pattern, escaping class members `re` warns about."""
+
+    def member(text: str) -> str:
+        return "\\" + text if text in ("[", "-", "&", "~", "|") else text
+
+    def item(match: Any) -> str:
+        low, high = match.groups()
+        return member(low) if high is None else f"{member(low)}-{member(high)}"
+
+    def char_class(match: Any) -> str:
+        start, members = match.groups()
+        if start is None:
+            return str(match.group())
+        return f"{start}{_REGEX_CLASS_ITEM_RE.sub(item, members)}]"
+
+    if _REGEX_SET_WARNING_RE.search(pattern):
+        pattern = _REGEX_CLASS_RE.sub(char_class, pattern)
+    return re.compile(pattern)
+
+
 def builtin_regex_match(pattern: str, text: str) -> ConstructorValue:
     """Return first match or None."""
     _validate_regex_pattern(pattern, "regex_match")
     _validate_regex_text(text, "regex_match")
     try:
-        m = re.search(pattern, text)
+        m = _compile_regex(pattern).search(text)
     except (re.error, OverflowError) as e:
         raise RuntimeError(f"regex_match: invalid pattern: {e}")
     if m is None:
@@ -2242,7 +2344,7 @@ def builtin_regex_find_all(
     limit = _effective_max_collection_size(max_collection_size)
     try:
         result: list[str] = []
-        for match in re.finditer(pattern, text):
+        for match in _compile_regex(pattern).finditer(text):
             value = match.group()
             _check_result_string_size("regex_find_all", len(value), limit)
             _check_collection_size("List", len(result) + 1, limit)
@@ -2317,7 +2419,7 @@ def _bounded_regex_replace(
     text: str,
     max_collection_size: int,
 ) -> str:
-    compiled = re.compile(pattern)
+    compiled = _compile_regex(pattern)
     pieces: list[str] = []
     total = 0
     last_end = 0
@@ -2602,6 +2704,16 @@ def _json_container_bounds(
 _LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
 
+def require_utf8_text(func_name: str, text: str) -> None:
+    """Reject text that has no UTF-8 encoding, before the host fails on it."""
+    lone = _LONE_SURROGATE_RE.search(text)
+    if lone is not None:
+        raise RuntimeError(
+            f"{func_name}: text contains the unpaired surrogate "
+            f"U+{ord(lone.group()):04X}, which UTF-8 cannot encode"
+        )
+
+
 def _escape_lone_surrogates(text: str) -> str:
     """JSON *text* with each lone surrogate written as ``\\udxxx``.
 
@@ -2739,6 +2851,25 @@ def _json_int(text: str, max_integer_bits: int) -> int:
     return value
 
 
+def _json_error_text(error: Exception) -> str:
+    """The text of a JSON parse error, the same on every Python version.
+
+    Python 3.13 names a trailing comma where 3.12 reports the missing value.
+    """
+    import json
+
+    if isinstance(error, json.JSONDecodeError):
+        close, kind = {
+            "Expecting value": ("]", "array"),
+            "Expecting property name enclosed in double quotes": ("}", "object"),
+        }.get(error.msg, ("", ""))
+        before = error.doc[: error.pos].rstrip(" \t\n\r")
+        if close and error.doc.startswith(close, error.pos) and before.endswith(","):
+            message = f"Illegal trailing comma before end of {kind}"
+            error = json.JSONDecodeError(message, error.doc, len(before) - 1)
+    return str(error)
+
+
 def builtin_json_parse(
     text: str,
     *,
@@ -2767,7 +2898,7 @@ def builtin_json_parse(
             )
         value = _python_to_json_value(obj, limit, max_integer_bits)
     except (ValueError, RecursionError) as e:
-        return ConstructorValue("Err", {"error": str(e)})
+        return ConstructorValue("Err", {"error": _json_error_text(e)})
     return ConstructorValue("Ok", {"value": value})
 
 
@@ -2828,6 +2959,13 @@ def _geno_value_to_python(
     return converted
 
 
+def _json_key_text(key: Any) -> str:
+    """The JSON object key for a Map key: its display text, unless a scalar."""
+    if isinstance(key, (str, bool, int, float)):
+        return _scalar_text(key)
+    return format_value(key)
+
+
 def _convert_geno_value_for_json(
     value: Any, limit: int | None, memo: dict[int, tuple[Any, Any]]
 ) -> Any:
@@ -2867,9 +3005,11 @@ def _convert_geno_value_for_json(
         if limit is not None:
             _check_collection_size("Map", len(value), limit)
         return {
-            _scalar_text(k): _geno_value_to_python(v, limit, memo)
+            _json_key_text(k): _geno_value_to_python(v, limit, memo)
             for k, v in value.items()
         }
+    if value == ():  # Unit
+        return None
     if isinstance(value, (list, tuple)):
         if limit is not None:
             kind = "Tuple" if isinstance(value, tuple) else "List"
@@ -2889,7 +3029,7 @@ def _convert_geno_value_for_json(
         return value
     if value is None:
         return None
-    return str(value)
+    return format_value(value)
 
 
 def builtin_json_to_string(
@@ -2916,21 +3056,62 @@ def _check_csv_row(func_name: str, row: list[str], limit: int) -> list[str]:
     return [_check_csv_field(func_name, field, limit) for field in row]
 
 
+_CSV_UNQUOTED_RE = re.compile(r"[^,\r\n]*")
+
+
+def _csv_rows(text: str) -> Iterator[list[str]]:
+    """Yield the rows of *text* as Python's ``csv.reader`` splits them.
+
+    ``csv.reader`` itself limits a field to 131,072 characters, a setting
+    shared by the whole host process, and rejects NUL on Python 3.10.
+    """
+    pos, end = 0, len(text)
+    row: list[str] = []
+    while pos < end:
+        parts: list[str] = []
+        quoted = text[pos] == '"'
+        if quoted:
+            pos += 1
+            while True:
+                quote = text.find('"', pos)
+                if quote < 0:
+                    parts.append(text[pos:])
+                    pos = end
+                    break
+                parts.append(text[pos:quote])
+                pos = quote + 1
+                if text[pos : pos + 1] != '"':
+                    break
+                parts.append('"')
+                pos += 1
+        rest = _CSV_UNQUOTED_RE.match(text, pos)
+        assert rest is not None  # the pattern matches the empty string
+        parts.append(rest.group())
+        pos = rest.end()
+        separator = text[pos : pos + 1]
+        if row or quoted or parts != [""] or separator == ",":
+            row.append("".join(parts))
+        if separator == ",":
+            pos += 1
+            if pos < end and text[pos] not in "\r\n":
+                continue
+            row.append("")
+        pos += 2 if text.startswith("\r\n", pos) else 1
+        yield row
+        row = []
+
+
 def builtin_csv_parse(
     text: str, *, max_collection_size: int = DEFAULT_MAX_COLLECTION_SIZE
 ) -> list[list[str]]:
     """Parse CSV text into a list of rows (each row is a list of strings)."""
     if not isinstance(text, str):
         raise RuntimeError("csv_parse: text must be a string")
-    import csv
-    import io
-
-    reader = csv.reader(io.StringIO(text, newline=""))
     limit = _effective_max_collection_size(max_collection_size)
     rows: list[list[str]] = []
-    for row in reader:
+    for row in _csv_rows(text):
         _check_collection_size("List", len(rows) + 1, limit)
-        rows.append(_check_csv_row("csv_parse", list(row), limit))
+        rows.append(_check_csv_row("csv_parse", row, limit))
     return rows
 
 
@@ -2954,23 +3135,35 @@ def builtin_csv_parse_with_headers(
     """Parse CSV with first row as headers, returning list of maps."""
     if not isinstance(text, str):
         raise RuntimeError("csv_parse_with_headers: text must be a string")
-    import csv
-    import io
-
-    reader = csv.reader(io.StringIO(text, newline=""))
+    reader = _csv_rows(text)
     limit = _effective_max_collection_size(max_collection_size)
-    try:
-        headers = list(next(reader))
-    except StopIteration:
+    headers = next(reader, None)
+    if headers is None:
         return []
 
     rows: list[dict[str, str]] = []
     for row in reader:
         _check_collection_size("List", len(rows) + 1, limit)
         rows.append(
-            _csv_header_row_to_map(headers, list(row), "csv_parse_with_headers", limit)
+            _csv_header_row_to_map(headers, row, "csv_parse_with_headers", limit)
         )
     return rows
+
+
+def _require_toml_json_value(value: Any) -> None:
+    """Reject the TOML values a ``JsonValue`` cannot hold."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, float):
+            if not math.isfinite(item):
+                raise ValueError("toml_parse: nan and inf are not supported")
+        elif not isinstance(item, (str, int)):
+            raise ValueError("toml_parse: dates and times are not supported")
 
 
 def builtin_toml_parse(
@@ -2993,10 +3186,13 @@ def builtin_toml_parse(
             )
     try:
         obj = tomllib.loads(text)
+        _require_toml_json_value(obj)
         limit = _effective_max_collection_size(max_collection_size)
         return ConstructorValue("Ok", {"value": _python_to_json_value(obj, limit)})
     except ValueError as e:
         return ConstructorValue("Err", {"error": str(e)})
+    except RecursionError:
+        return ConstructorValue("Err", {"error": "toml_parse: input nested too deeply"})
 
 
 def builtin_env_get(
@@ -3722,6 +3918,8 @@ def builtin_math_sin(x: int | float) -> float:
 
     if not isinstance(x, (int, float)):
         raise RuntimeError(f"math_sin: expected number, got {type(x).__name__}")
+    if math.isinf(x):
+        raise RuntimeError("math_sin: argument must be finite")
     return math.sin(x)
 
 
@@ -3731,6 +3929,8 @@ def builtin_math_cos(x: int | float) -> float:
 
     if not isinstance(x, (int, float)):
         raise RuntimeError(f"math_cos: expected number, got {type(x).__name__}")
+    if math.isinf(x):
+        raise RuntimeError("math_cos: argument must be finite")
     return math.cos(x)
 
 
@@ -3796,6 +3996,8 @@ def builtin_math_random_int(lo: int, hi: int) -> int:
     """Random int in [lo, hi] (stdlib wrapper)."""
     import random
 
+    if lo > hi:
+        raise RuntimeError("math_random_int: lower bound must be <= upper bound")
     return random.randint(lo, hi)
 
 
@@ -4027,7 +4229,11 @@ def builtin_datetime_parse(text: str, fmt: str) -> ConstructorValue:
 
 def builtin_datetime_elapsed(start: int | float, end_time: int | float) -> int:
     """Difference in seconds between two timestamps."""
-    return int(builtin_clock_elapsed(start, end_time))
+    if not isinstance(start, (int, float)):
+        raise RuntimeError("datetime_elapsed: start must be a number")
+    if not isinstance(end_time, (int, float)):
+        raise RuntimeError("datetime_elapsed: end_time must be a number")
+    return int(end_time) - int(start)
 
 
 def builtin_http_respond(
@@ -4050,7 +4256,10 @@ def builtin_clamp(
         raise RuntimeError("clamp: min must be a number")
     if not isinstance(max_val, (int, float)):
         raise RuntimeError("clamp: max must be a number")
-    return max(min_val, min(max_val, value))
+    result: int | float = _widen_mixed(
+        max(min_val, min(max_val, value)), value, min_val, max_val
+    )
+    return result
 
 
 # =============================================================================
@@ -4109,6 +4318,7 @@ def builtin_bytes_from_utf8(
         raise RuntimeError("bytes_from_utf8: text must be a string")
     limit = _effective_max_collection_size(max_collection_size)
     _check_collection_size("Bytes", len(text), limit)
+    require_utf8_text("bytes_from_utf8", text)
     raw = text.encode("utf-8")
     _check_collection_size("Bytes", len(raw), limit)
     return raw

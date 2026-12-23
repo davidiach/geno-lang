@@ -168,6 +168,40 @@ end func
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
+def test_example_inputs_are_widened_like_arguments(tmp_path, backend):
+    """An Int in an example is the Float the parameter's type says (#137)."""
+    path = _write(
+        tmp_path,
+        """
+type W[T] = W(xs: List[T])
+
+func ident(x: Int) -> Int
+    example 1 -> 1
+    return x
+end func
+
+func call(f: (Int) -> Float) -> Float
+    example ident -> 1.5
+    return f(3) / 2
+end func
+
+func first(w: W[Float], by: Float = 2) -> Float
+    example W([3]) -> 1.5
+    example (W([3]), 4) -> 0.75
+    return w.xs[0] / by
+end func
+
+func ratio(p: (Float, Int)) -> Float
+    example ((3, 2)) -> 1.5
+    return p[0] / p[1]
+end func
+""",
+    )
+    harness = _suite(path, backend).file_results[0].harness_result
+    assert [outcome.passed for outcome in harness.outcomes] == [True] * 5
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
 def test_every_backend_reports_the_same_passes_and_failures(tmp_path, backend):
     suite = _suite(_write(tmp_path, MIXED), backend)
 
@@ -199,6 +233,53 @@ def test_all_backends_agree_on_the_mixed_file(tmp_path):
     assert outcomes[0] == outcomes[1] == outcomes[2]
 
 
+ASYNC = """
+async func half(x: Int) -> Int
+    example 1 -> 2
+    example 0 panics "zero"
+    example 1 panics
+    return 2 / x
+end func
+
+async func twice(x: Int, y: Int = 3) -> Int
+    requires x > 0
+    ensures result != 4
+    example 1 -> 6
+    example (1, 5) -> 10
+    example 0 panics "Precondition"
+    example 0 -> 0
+    example (1, 2) -> 4
+    let base = await half(1)
+    return base * x * y
+end func
+
+func start(x: Int) -> Async[Int]
+    example 1 -> half(2)
+    example 2 -> half(2)
+    example 0 panics
+    return half(x)
+end func
+"""
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_an_example_awaits_an_async_result(tmp_path, backend):
+    """An example states the value a call resolves to, not the ``Async``."""
+    harness = _suite(_write(tmp_path, ASYNC), backend).file_results[0].harness_result
+
+    assert [
+        (violation.kind, violation.function, violation.message)
+        for violation in harness.violations
+        if violation.kind == "example"
+    ] == [
+        ("example", "half", "expected a panic, but it returned 2"),
+        ("example", "start", "expected 1, got 2"),
+    ]
+    assert [v.function for v in harness.violations if v.kind == "requires"] == ["twice"]
+    assert [v.function for v in harness.violations if v.kind == "ensures"] == ["twice"]
+    assert (harness.total, harness.failed) == (11, 4)
+
+
 SLOW = """
 func stuck(n: Int) -> Int
     example 1 -> 1
@@ -218,8 +299,8 @@ end func
 """
 
 
-@pytest.mark.parametrize("backend", COMPILED)
-def test_a_case_past_its_timeout_is_killed_and_the_rest_still_run(tmp_path, backend):
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_a_case_past_its_timeout_is_stopped_and_the_rest_still_run(tmp_path, backend):
     suite = _suite(
         _write(tmp_path, SLOW),
         backend,
@@ -810,6 +891,42 @@ def test_a_compile_error_is_reported_for_the_file(tmp_path, backend):
     assert result.error is not None and result.error.startswith(
         ("Compile Error:", "Type Error")
     )
+
+
+GOOD = "func f(n: Int) -> Int\n    example 1 -> 1\n    return n\nend func\n"
+
+
+@pytest.mark.parametrize("project", [False, True], ids=["file", "project"])
+@pytest.mark.parametrize(
+    ("files", "error"),
+    [
+        ({"Main.geno": "let x = 'a\n"}, "Lexer Error: "),
+        ({"Main.geno": "func f(\n"}, "Parse Error: "),
+        ({"Main.geno": "import Bad\n" + GOOD, "Bad.geno": "let\n"}, "Parse Error: "),
+        ({"Main.geno": GOOD, "geno.toml": "entrypoint =\n"}, "Manifest Error: "),
+    ],
+    ids=["lexer", "parser", "imported", "manifest"],
+)
+def test_every_backend_reports_a_load_failure_alike(
+    tmp_path, capsys, files, error, project
+):
+    """One ERROR result, with the label the other backends give it."""
+    if project:
+        (tmp_path / "geno.toml").write_text('entrypoint = "Main"\n')
+    for name, text in files.items():
+        (tmp_path / name).write_text(text)
+    target = tmp_path if project else tmp_path / "Main.geno"
+    reports = []
+    for backend in ("interpreter", "python"):
+        with pytest.raises(SystemExit) as exit_info:
+            run_tests(str(target), json_output=True, backend=backend)
+        assert exit_info.value.code == 1
+        payload = json.loads(capsys.readouterr().out)
+        reports.append([entry["error"] for entry in payload["files"]])
+
+    assert reports[0] == reports[1]
+    [message] = reports[0]
+    assert message.startswith(error), message
 
 
 @pytest.mark.parametrize("backend", COMPILED)

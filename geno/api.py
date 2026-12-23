@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import re
 import time
 import warnings
 from dataclasses import asdict, dataclass, field, replace
+from itertools import pairwise
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -38,8 +40,10 @@ from .entrypoint import EntrypointResultKind, classify_entrypoint_result
 from .execution_limits import (
     DEFAULT_INTERPRETER_MAX_STEPS,
     DEFAULT_MAX_RECURSION_DEPTH,
+    deep_nesting_message,
 )
 from .lexer import LexerError
+from .manifest import module_example_policy
 from .parser_base import ParseError, ParseErrors
 from .project_graph import ProjectGraphError
 from .project_resolution import (
@@ -146,6 +150,10 @@ class RunConfig:
                 target; execution uses the first declared target because a
                 single run can only use one runtime profile.
         check_examples: Whether to verify example clauses at runtime.
+        example_policy: Which functions need an example clause: ``"all"``,
+                        ``"exported"`` or ``"off"``. ``None`` means the
+                        project's ``[checks] examples`` for ``run_path()`` and
+                        ``"all"`` otherwise.
         monitoring_hook: Optional callback that receives a normalized
                          ``geno.monitoring.RunMetrics`` payload after every
                          ``geno.run()`` completion, including parse/type/runtime
@@ -179,7 +187,7 @@ class RunConfig:
     modules: dict[str, str] | None = None
     target: str | None = None
     check_examples: bool = True
-    example_policy: str = "all"
+    example_policy: str | None = None
     monitoring_hook: Callable[[Any], None] | None = None
     allow_ffi: bool = False
     """Allow ``capabilities`` to grant ``ffi`` (proposal 0025).
@@ -488,7 +496,24 @@ def _limit_diagnostic(exc: BaseException, code: ErrorCode, message: str) -> Diag
 _PROJECT_SYNTAX_ERRORS = (ParseErrors, ParseError, LexerError)
 
 
-def _project_parse_diagnostics(exc: Exception) -> list[Diagnostic]:
+def _in_memory_modules(
+    path: str, modules: Mapping[str, str] | None
+) -> dict[str | Path, str]:
+    """The supplied modules that no file next to *path* backs, by sibling path.
+
+    An import of one still has to resolve while the project is read from disk.
+    """
+    base_dir = Path(path).resolve().parent
+    return {
+        file_path: source
+        for name, source in (modules or {}).items()
+        if not os.path.isfile(file_path := base_dir / f"{name}.geno")
+    }
+
+
+def _project_parse_diagnostics(
+    exc: Exception, in_memory: Mapping[str | Path, str]
+) -> list[Diagnostic]:
     """Render a syntax error raised while resolving a project.
 
     Project resolution parses every module in the dependency graph, so a lexer
@@ -498,15 +523,24 @@ def _project_parse_diagnostics(exc: Exception) -> list[Diagnostic]:
     reach stderr, which is the one output shape an agent harness cannot read.
     """
     errors = exc.errors if isinstance(exc, ParseErrors) else [exc]
-    return [
-        _make_diagnostic(
+    # No file backs a module that was only supplied in memory.
+    in_memory_names = {str(path): f"<module:{Path(path).stem}>" for path in in_memory}
+    diagnostics = []
+    for err in errors:
+        diagnostic = _make_diagnostic(
             err,
             ErrorCode.LEX_UNEXPECTED_CHAR
             if isinstance(err, LexerError)
             else ErrorCode.PARSE_UNEXPECTED_TOKEN,
         )
-        for err in errors
-    ]
+        location = diagnostic.location
+        if location is not None and location.filename in in_memory_names:
+            location = SourceLocation(
+                location.line, location.column, in_memory_names[location.filename]
+            )
+            diagnostic = replace(diagnostic, location=location)
+        diagnostics.append(diagnostic)
+    return diagnostics
 
 
 def _make_config_diagnostic(message: str) -> Diagnostic:
@@ -516,6 +550,13 @@ def _make_config_diagnostic(message: str) -> Diagnostic:
         message=message,
         severity=Severity.ERROR,
     )
+
+
+def _front_end_error_text(exc: Exception, filename: str) -> str:
+    """The message of a configuration error, or of a program nested too deeply."""
+    if isinstance(exc, RecursionError):
+        return deep_nesting_message(filename)
+    return str(exc)
 
 
 def _prefix_diagnostics_for_target(
@@ -555,17 +596,33 @@ def _module_filename(name: str, source: str) -> str:
     return f"<module:{name}>"
 
 
-_IMPORT_RE = re.compile(r"^\s*import\s+([A-Z][A-Za-z0-9_]*)", re.MULTILINE)
+def _imported_module_names(source: str) -> list[str]:
+    """The modules *source* imports or re-exports, found without parsing it."""
+    from .lexer import Lexer
+    from .tokens import TokenType
+
+    if "import" not in source:
+        return []
+    try:
+        tokens = Lexer(source).tokenize()
+    except LexerError:
+        return []  # reported when the module is parsed
+    return [
+        name.value
+        for keyword, name in pairwise(tokens)
+        if keyword.type is TokenType.IMPORT and name.type is TokenType.TYPE_IDENTIFIER
+    ]
 
 
 def _with_stdlib_modules(
     program: Program, modules: dict[str, str] | None
-) -> dict[str, str] | None:
+) -> dict[str, str]:
     """Add the standard-library modules *program* imports and *modules* lacks.
 
     ``geno run`` and ``geno check`` resolve ``import List`` from ``geno/std``;
     the embedding API does the same, so a program means the same thing in
-    both. Modules the caller supplies win over the standard library.
+    both. Modules the caller supplies win over the standard library. A module
+    found in neither place is absent, so its import is an error.
     """
     from .ast_nodes import ImportStatement
 
@@ -575,7 +632,6 @@ def _with_stdlib_modules(
         if isinstance(defn, ImportStatement)
     ]
     merged = dict(modules or {})
-    added = False
     visited: set[str] = set()
     while pending:
         name = pending.pop()
@@ -587,13 +643,12 @@ def _with_stdlib_modules(
             source = merged[name]
         else:
             path = _STDLIB_DIR / f"{name}.geno"
-            if not path.is_file():
+            if not os.path.isfile(path):
                 continue
             source = path.read_text(encoding="utf-8")
             merged[name] = source
-            added = True
-        pending.extend(_IMPORT_RE.findall(source))
-    return merged if added or modules is not None else None
+        pending.extend(_imported_module_names(source))
+    return merged
 
 
 def _parse_modules(modules: dict[str, str]) -> dict[str, Program]:
@@ -623,7 +678,8 @@ def _parse_modules(modules: dict[str, str]) -> dict[str, Program]:
 def _check_modules(
     parsed_modules: dict[str, Program],
     target_profile: Any,
-    example_policy: str,
+    example_policy: str | None,
+    module_policies: Mapping[str, str] | None = None,
 ) -> Mapping[str, Any]:
     """Check each imported module's body; return what the entry check imports.
 
@@ -632,6 +688,7 @@ def _check_modules(
     so a function without a `with` clause exports the effects it infers (spec
     3.5). When the imports form a cycle, every module is checked against the
     others' unchecked programs instead, which reports the cycle.
+    ``module_policies`` holds the example policy of installed dependencies.
     """
     from .dependency_graph import _extract_imports, _topological_sort
     from .typechecker import TypeChecker
@@ -650,7 +707,10 @@ def _check_modules(
     for mod_name in order:
         mod_ast = parsed_modules[mod_name]
         mod_checker = TypeChecker(
-            target_profile=target_profile, example_policy=example_policy
+            target_profile=target_profile,
+            example_policy=module_example_policy(
+                example_policy, (module_policies or {}).get(mod_name)
+            ),
         )
         mod_checker.check_program(
             mod_ast,
@@ -791,6 +851,8 @@ def run(
     source: str,
     filename: Union[str, RunConfig] = "<api>",
     config: RunConfig | None = None,
+    *,
+    _module_policies: Mapping[str, str] | None = None,
 ) -> RunResult:
     """
     Parse, type-check, and execute a Geno program.
@@ -868,42 +930,44 @@ def run(
             cfg,
             RunResult(ok=False, diagnostics=diagnostics, timing=timing),
         )
-    except ParseError as e:
+    except (ParseError, RecursionError) as e:
         _finalize_timing(timing, "parse_ms", t_parse, t0)
-        diagnostics.append(_make_diagnostic(e, ErrorCode.PARSE_UNEXPECTED_TOKEN))
+        diagnostics.append(
+            _make_diagnostic(e, ErrorCode.PARSE_UNEXPECTED_TOKEN)
+            if isinstance(e, ParseError)
+            else _make_config_diagnostic(_front_end_error_text(e, resolved_filename))
+        )
         return _emit_monitoring_hook(
             cfg,
             RunResult(ok=False, diagnostics=diagnostics, timing=timing),
         )
 
     # Parse module sources (if any)
-    parsed_modules = None
     module_sources = _with_stdlib_modules(program, cfg.modules)
-    if module_sources is not None:
-        try:
-            parsed_modules = _parse_modules(module_sources)
-        except ValueError as e:
-            _finalize_timing(timing, "parse_ms", t_parse, t0)
-            diagnostics.append(_make_config_diagnostic(str(e)))
-            return _emit_monitoring_hook(
-                cfg,
-                RunResult(ok=False, diagnostics=diagnostics, timing=timing),
-            )
-        except (ParseErrors, ParseError, LexerError) as e:
-            _finalize_timing(timing, "parse_ms", t_parse, t0)
-            if isinstance(e, ParseErrors):
-                for err in e.errors:
-                    diagnostics.append(
-                        _make_diagnostic(err, ErrorCode.PARSE_UNEXPECTED_TOKEN)
-                    )
-            else:
+    try:
+        parsed_modules = _parse_modules(module_sources)
+    except (ValueError, RecursionError) as e:
+        _finalize_timing(timing, "parse_ms", t_parse, t0)
+        diagnostics.append(
+            _make_config_diagnostic(_front_end_error_text(e, resolved_filename))
+        )
+        return _emit_monitoring_hook(
+            cfg,
+            RunResult(ok=False, diagnostics=diagnostics, timing=timing),
+        )
+    except (ParseErrors, ParseError, LexerError) as e:
+        _finalize_timing(timing, "parse_ms", t_parse, t0)
+        if isinstance(e, ParseErrors):
+            for err in e.errors:
                 diagnostics.append(
-                    _make_diagnostic(e, ErrorCode.PARSE_UNEXPECTED_TOKEN)
+                    _make_diagnostic(err, ErrorCode.PARSE_UNEXPECTED_TOKEN)
                 )
-            return _emit_monitoring_hook(
-                cfg,
-                RunResult(ok=False, diagnostics=diagnostics, timing=timing),
-            )
+        else:
+            diagnostics.append(_make_diagnostic(e, ErrorCode.PARSE_UNEXPECTED_TOKEN))
+        return _emit_monitoring_hook(
+            cfg,
+            RunResult(ok=False, diagnostics=diagnostics, timing=timing),
+        )
     timing.parse_ms = (time.perf_counter() - t_parse) * 1000
 
     # --- Type Check ---
@@ -915,15 +979,15 @@ def run(
         )
         # Check imported modules' bodies too (not just the entrypoint),
         # so type errors in them are caught before execution.
-        checked_modules = (
-            _check_modules(parsed_modules, target_profile, cfg.example_policy)
-            if parsed_modules
-            else parsed_modules
+        checked_modules = _check_modules(
+            parsed_modules, target_profile, cfg.example_policy, _module_policies
         )
         checker.check_program(program, modules=checked_modules)
     except (ValueError, RuntimeError) as e:
         _finalize_timing(timing, "typecheck_ms", t_tc, t0)
-        diagnostics.append(_make_config_diagnostic(str(e)))
+        diagnostics.append(
+            _make_config_diagnostic(_front_end_error_text(e, resolved_filename))
+        )
         return _emit_monitoring_hook(
             cfg,
             RunResult(ok=False, diagnostics=diagnostics, timing=timing),
@@ -1013,6 +1077,7 @@ def run(
                 output=_partial_output(interp),
                 diagnostics=diagnostics,
                 timing=timing,
+                steps_used=interp.steps if interp is not None else 0,
             ),
         )
 
@@ -1028,6 +1093,7 @@ def run(
                 output=_partial_output(interp),
                 diagnostics=diagnostics,
                 timing=timing,
+                steps_used=interp.steps if interp is not None else 0,
             ),
         )
 
@@ -1051,6 +1117,7 @@ def run(
                 output=_partial_output(interp),
                 diagnostics=diagnostics,
                 timing=timing,
+                steps_used=interp.steps if interp is not None else 0,
             ),
         )
 
@@ -1069,6 +1136,7 @@ def run(
                 output=_partial_output(interp),
                 diagnostics=diagnostics,
                 timing=timing,
+                steps_used=interp.steps if interp is not None else 0,
             ),
         )
 
@@ -1084,6 +1152,7 @@ def run(
                 output=_partial_output(interp),
                 diagnostics=diagnostics,
                 timing=timing,
+                steps_used=interp.steps if interp is not None else 0,
             ),
         )
 
@@ -1097,6 +1166,7 @@ def run(
                 output=_partial_output(interp),
                 diagnostics=diagnostics,
                 timing=timing,
+                steps_used=interp.steps if interp is not None else 0,
             ),
         )
 
@@ -1116,9 +1186,11 @@ def run_path(path: str, config: RunConfig | None = None) -> RunResult:
     cfg = config or RunConfig()
     timing = Timing()
     t0 = time.perf_counter()
+    in_memory: dict[str | Path, str] = {}
 
     try:
-        resolved = resolve_project_context(path)
+        in_memory = _in_memory_modules(path, cfg.modules)
+        resolved = resolve_project_context(path, source_overrides=in_memory)
         merged_inputs = resolved.merged_module_inputs(cfg.modules)
         effective_modules = merged_inputs.module_sources
         overlay_names = merged_inputs.overlay_graph_keys or None
@@ -1140,21 +1212,22 @@ def run_path(path: str, config: RunConfig | None = None) -> RunResult:
             cfg,
             RunResult(
                 ok=False,
-                diagnostics=_project_parse_diagnostics(exc),
+                diagnostics=_project_parse_diagnostics(exc, in_memory),
                 timing=timing,
             ),
         )
     except (
-        FileNotFoundError,
+        OSError,
         DependencyGraphError,
         ProjectGraphError,
         ProjectResolutionError,
         ValueError,
+        RecursionError,
     ) as exc:
         timing.total_ms = (time.perf_counter() - t0) * 1000
         message = (
-            str(exc)
-            if isinstance(exc, ValueError)
+            _front_end_error_text(exc, path)
+            if isinstance(exc, (ValueError, RecursionError))
             else describe_project_resolution_error(exc)
         )
         return _emit_monitoring_hook(
@@ -1172,14 +1245,21 @@ def run_path(path: str, config: RunConfig | None = None) -> RunResult:
             ),
         )
 
+    example_policy = (
+        cfg.example_policy
+        if cfg.example_policy is not None
+        else resolved.project.example_policy
+    )
     if len(target_names) > 1:
         diagnostics: list[Diagnostic] = []
         for target_name in target_names:
             check_result = check(
                 resolved.source,
+                _module_policies=resolved.dependency_example_policies,
                 filename=resolved.filename,
                 modules=effective_modules,
                 target=target_name,
+                example_policy=example_policy,
             )
             if not check_result.ok:
                 diagnostics.extend(
@@ -1204,8 +1284,14 @@ def run_path(path: str, config: RunConfig | None = None) -> RunResult:
     effective_target = target_names[0] if target_names else None
     result = run(
         resolved.source,
+        _module_policies=resolved.dependency_example_policies,
         filename=resolved.filename,
-        config=replace(cfg, modules=effective_modules, target=effective_target),
+        config=replace(
+            cfg,
+            modules=effective_modules,
+            target=effective_target,
+            example_policy=example_policy,
+        ),
     )
     result.diagnostics = _remap_module_diagnostic_locations(
         result.diagnostics,
@@ -1223,6 +1309,7 @@ def check(
     *,
     example_policy: str = "all",
     _module_name: str | None = None,
+    _module_policies: Mapping[str, str] | None = None,
     _check_default_run: bool = False,
     _lint_modules: Collection[str] | None = None,
     _parsed_program: Program | None = None,
@@ -1285,45 +1372,45 @@ def check(
                     _make_diagnostic(err, ErrorCode.PARSE_UNEXPECTED_TOKEN)
                 )
             return CheckResult(ok=False, diagnostics=diagnostics, timing=timing)
-        except ParseError as e:
+        except (ParseError, RecursionError) as e:
             _finalize_timing(timing, "parse_ms", t_parse, t0)
-            diagnostics.append(_make_diagnostic(e, ErrorCode.PARSE_UNEXPECTED_TOKEN))
+            diagnostics.append(
+                _make_diagnostic(e, ErrorCode.PARSE_UNEXPECTED_TOKEN)
+                if isinstance(e, ParseError)
+                else _make_config_diagnostic(_front_end_error_text(e, filename))
+            )
             return CheckResult(ok=False, diagnostics=diagnostics, timing=timing)
 
     # Parse module sources (if any)
-    parsed_modules: dict[str, Program] | None = None
     module_sources = _with_stdlib_modules(program, modules)
-    if module_sources is not None:
-        try:
-            if _parsed_modules:
-                parsed_modules = {}
-                missing_sources: dict[str, str] = {}
-                for name, mod_source in module_sources.items():
-                    cached = _parsed_modules.get(name)
-                    if cached is not None:
-                        parsed_modules[name] = cached
-                    else:
-                        missing_sources[name] = mod_source
-                if missing_sources:
-                    parsed_modules.update(_parse_modules(missing_sources))
-            else:
-                parsed_modules = _parse_modules(module_sources)
-        except ValueError as e:
-            _finalize_timing(timing, "parse_ms", t_parse, t0)
-            diagnostics.append(_make_config_diagnostic(str(e)))
-            return CheckResult(ok=False, diagnostics=diagnostics, timing=timing)
-        except (ParseErrors, ParseError, LexerError) as e:
-            _finalize_timing(timing, "parse_ms", t_parse, t0)
-            if isinstance(e, ParseErrors):
-                for err in e.errors:
-                    diagnostics.append(
-                        _make_diagnostic(err, ErrorCode.PARSE_UNEXPECTED_TOKEN)
-                    )
-            else:
+    try:
+        if _parsed_modules:
+            parsed_modules = {}
+            missing_sources: dict[str, str] = {}
+            for name, mod_source in module_sources.items():
+                cached = _parsed_modules.get(name)
+                if cached is not None:
+                    parsed_modules[name] = cached
+                else:
+                    missing_sources[name] = mod_source
+            if missing_sources:
+                parsed_modules.update(_parse_modules(missing_sources))
+        else:
+            parsed_modules = _parse_modules(module_sources)
+    except (ValueError, RecursionError) as e:
+        _finalize_timing(timing, "parse_ms", t_parse, t0)
+        diagnostics.append(_make_config_diagnostic(_front_end_error_text(e, filename)))
+        return CheckResult(ok=False, diagnostics=diagnostics, timing=timing)
+    except (ParseErrors, ParseError, LexerError) as e:
+        _finalize_timing(timing, "parse_ms", t_parse, t0)
+        if isinstance(e, ParseErrors):
+            for err in e.errors:
                 diagnostics.append(
-                    _make_diagnostic(e, ErrorCode.PARSE_UNEXPECTED_TOKEN)
+                    _make_diagnostic(err, ErrorCode.PARSE_UNEXPECTED_TOKEN)
                 )
-            return CheckResult(ok=False, diagnostics=diagnostics, timing=timing)
+        else:
+            diagnostics.append(_make_diagnostic(e, ErrorCode.PARSE_UNEXPECTED_TOKEN))
+        return CheckResult(ok=False, diagnostics=diagnostics, timing=timing)
     timing.parse_ms = (time.perf_counter() - t_parse) * 1000
 
     # --- Type Check ---
@@ -1334,10 +1421,8 @@ def check(
             target_profile=target_profile, example_policy=example_policy
         )
         # Check imported modules' bodies too (not just the entrypoint)
-        checked_modules = (
-            _check_modules(parsed_modules, target_profile, example_policy)
-            if parsed_modules
-            else parsed_modules
+        checked_modules = _check_modules(
+            parsed_modules, target_profile, example_policy, _module_policies
         )
         checker.check_program(program, modules=checked_modules)
         entrypoint_name = _module_name
@@ -1346,7 +1431,7 @@ def check(
         if target_profile is not None:
             validate_program_collection_for_target(
                 program,
-                parsed_modules or {},
+                parsed_modules,
                 target_profile,
                 entrypoint_name=entrypoint_name,
             )
@@ -1360,7 +1445,7 @@ def check(
         return CheckResult(ok=False, diagnostics=diagnostics, timing=timing)
     except (ValueError, RuntimeError) as e:
         _finalize_timing(timing, "typecheck_ms", t_tc, t0)
-        diagnostics.append(_make_config_diagnostic(str(e)))
+        diagnostics.append(_make_config_diagnostic(_front_end_error_text(e, filename)))
         return CheckResult(ok=False, diagnostics=diagnostics, timing=timing)
     except TypeErrors as e:
         _finalize_timing(timing, "typecheck_ms", t_tc, t0)
@@ -1423,6 +1508,7 @@ def fix(
     target: str | None = None,
     *,
     max_rounds: int = 10,
+    _check: Callable[[str], CheckResult] | None = None,
 ) -> FixResult:
     """
     Apply the fixes that ``check`` reports until none is left.
@@ -1432,12 +1518,18 @@ def fix(
     error can reveal a type error with a fix of its own. Errors in
     ``modules`` are reported in the result but not fixed: their edits are
     positions in another text. Stops after ``max_rounds`` rounds or when a
-    round changes nothing.
+    round changes nothing. ``_check`` replaces ``check`` for a source that
+    belongs to a project on disk.
     """
     from .diagnostics import apply_fixes
 
+    def check_source(text: str) -> CheckResult:
+        if _check is not None:
+            return _check(text)
+        return check(text, filename, modules, target)
+
     applied = 0
-    result = check(source, filename, modules, target)
+    result = check_source(source)
     for _round in range(max_rounds):
         fixes = [
             diagnostic.fixes[0]
@@ -1451,7 +1543,7 @@ def fix(
         if count == 0 or fixed == source:
             break
         source, applied = fixed, applied + count
-        result = check(source, filename, modules, target)
+        result = check_source(source)
     return FixResult(source=source, applied=applied, check=result)
 
 
@@ -1459,13 +1551,22 @@ def check_path(
     path: str,
     modules: dict[str, str] | None = None,
     target: str | None = None,
+    *,
+    _source: str | None = None,
 ) -> CheckResult:
-    """Resolve, type-check, and target-validate a Geno file or project."""
+    """Resolve, type-check, and target-validate a Geno file or project.
+
+    ``_source`` stands in for the text of the file at *path*.
+    """
     timing = Timing()
     t0 = time.perf_counter()
+    in_memory: dict[str | Path, str] = {}
 
     try:
-        resolved = resolve_project_context(path)
+        in_memory = _in_memory_modules(path, modules)
+        resolved = resolve_project_context(
+            path, source_override=_source, source_overrides=in_memory
+        )
         merged_inputs = resolved.merged_module_inputs(modules)
         effective_modules = merged_inputs.module_sources
         overlay_names = merged_inputs.overlay_graph_keys or None
@@ -1493,20 +1594,21 @@ def check_path(
         timing.total_ms = (time.perf_counter() - t0) * 1000
         return CheckResult(
             ok=False,
-            diagnostics=_project_parse_diagnostics(exc),
+            diagnostics=_project_parse_diagnostics(exc, in_memory),
             timing=timing,
         )
     except (
-        FileNotFoundError,
+        OSError,
         DependencyGraphError,
         ProjectGraphError,
         ProjectResolutionError,
         ValueError,
+        RecursionError,
     ) as exc:
         timing.total_ms = (time.perf_counter() - t0) * 1000
         message = (
-            str(exc)
-            if isinstance(exc, ValueError)
+            _front_end_error_text(exc, path)
+            if isinstance(exc, (ValueError, RecursionError))
             else describe_project_resolution_error(exc)
         )
         return CheckResult(
@@ -1537,7 +1639,9 @@ def check_path(
             filename=resolved.filename,
             modules=effective_modules,
             target=target_name,
+            example_policy=resolved.project.example_policy,
             _module_name=resolved.entrypoint,
+            _module_policies=resolved.dependency_example_policies,
             _lint_modules=lint_modules,
             _parsed_program=parsed_program,
             _parsed_modules=parsed_modules,

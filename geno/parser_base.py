@@ -9,10 +9,13 @@ and the ParseError/ParseErrors exception classes.
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
+from collections.abc import Callable, Collection, Sequence
 from typing import TYPE_CHECKING, TypeVar
 
+from .ast_nodes import BinaryOp, StringLiteral
 from .diagnostics import ErrorCode, Fix, TextEdit, insert_fix, replace_fix
-from .lexer import string_literal_end
+from .lexer import _NUMBER_RE, Lexer, LexerError, string_literal_end
 from .runtime_report import CLAUSE_TEXT_LIMIT, truncate_display
 from .tokens import SourceLocation, Token, TokenType, token_type_to_str
 
@@ -35,16 +38,45 @@ if TYPE_CHECKING:
 _LINE_BREAK_RUN = re.compile(r"\s*\n\s*")
 
 
+def skip_annotations(tokens: Sequence[Token], index: int) -> int:
+    """The index of the first token after the annotations at *index*."""
+    last = len(tokens) - 1
+    while index < last and tokens[index].type is TokenType.AT:
+        index = min(index + 2, last)  # `@` and the annotation's name
+        depth = 0
+        while index < last:
+            if tokens[index].type is TokenType.LPAREN:
+                depth += 1
+            elif tokens[index].type is TokenType.RPAREN:
+                depth -= 1
+            elif depth == 0:
+                break
+            index += 1
+    return index
+
+
 def contract_clause_text(raw: str) -> str | None:
     """The text a contract failure quotes for a clause written as *raw*.
 
     *raw* runs from the end of the ``requires``/``ensures`` keyword to the
-    first token after the condition (proposal 0018, section 6). Comments
-    outside string literals are removed (a removed comment counts as a line
-    break, so ``a/* c */b`` keeps its two tokens apart), every whitespace run
-    that contains a line break becomes one space, the result is trimmed, and
-    a text longer than ``CLAUSE_TEXT_LIMIT`` code points is cut with
-    ``...``. ``None`` when nothing is left.
+    first token after the condition (proposal 0018, section 6). The text is
+    put on one line (see ``code_on_one_line``), and one longer than
+    ``CLAUSE_TEXT_LIMIT`` code points is cut with ``...``. ``None`` when
+    nothing is left.
+    """
+    text = code_on_one_line(raw)
+    if not text:
+        return None
+    return truncate_display(text, CLAUSE_TEXT_LIMIT)
+
+
+def code_on_one_line(raw: str, show_string: Callable[[str], str] = str) -> str:
+    """The code *raw* on one line, without its comments.
+
+    Comments outside string literals are removed (a removed comment counts as
+    a line break, so ``a/* c */b`` keeps its two tokens apart), every
+    whitespace run that contains a line break becomes one space, and the
+    result is trimmed. *show_string* rewrites each string literal first.
     """
     parts: list[str] = []
     index = 0
@@ -53,11 +85,11 @@ def contract_clause_text(raw: str) -> str | None:
         if raw.startswith('"""', index):
             end = raw.find('"""', index + 3)
             end = length if end == -1 else end + 3
-            parts.append(raw[index:end])
+            parts.append(show_string(raw[index:end]))
             index = end
         elif raw[index] == '"':
             end = string_literal_end(raw, index)
-            parts.append(raw[index:end])
+            parts.append(show_string(raw[index:end]))
             index = end
         elif raw.startswith("//", index):
             end = raw.find("\n", index)
@@ -75,10 +107,7 @@ def contract_clause_text(raw: str) -> str | None:
                 end += 1
             parts.append(raw[index:end])
             index = end
-    text = _LINE_BREAK_RUN.sub(" ", "".join(parts)).strip()
-    if not text:
-        return None
-    return truncate_display(text, CLAUSE_TEXT_LIMIT)
+    return _LINE_BREAK_RUN.sub(" ", "".join(parts)).strip()
 
 
 class ParseError(Exception):
@@ -154,6 +183,84 @@ _BLOCK_KEYWORDS = frozenset(
     }
 )
 
+# The blocks that hold no other block of their kind.
+_DECLARATION_KEYWORDS = (
+    TokenType.FUNC,
+    TokenType.TEST,
+    TokenType.IMPL,
+    TokenType.TRAIT,
+)
+
+# Tokens that start a value and cannot continue the expression before them.
+_VALUE_STARTS = frozenset(
+    {
+        TokenType.INTEGER,
+        TokenType.FLOAT,
+        TokenType.STRING,
+        TokenType.FSTRING,
+        TokenType.IDENTIFIER,
+        TokenType.TYPE_IDENTIFIER,
+        TokenType.TRUE,
+        TokenType.FALSE,
+    }
+)
+
+# How many tokens `_line_reaches` looks at, unless told otherwise.
+_LINE_SEARCH_LIMIT = 200
+
+# Tokens that can follow a statement on its line.
+_STATEMENT_ENDS = frozenset(
+    {
+        TokenType.END,
+        TokenType.ELSE,
+        TokenType.BAR,
+        TokenType.RBRACE,
+        TokenType.SEMICOLON,
+        TokenType.EOF,
+    }
+)
+
+# Operators that take a `+ 1` written after their right operand into it.
+_LOOSER_THAN_PLUS = frozenset(
+    {
+        TokenType.EQ,
+        TokenType.NEQ,
+        TokenType.LT,
+        TokenType.GT,
+        TokenType.LTE,
+        TokenType.GTE,
+        TokenType.IN,
+        TokenType.CARET,
+        TokenType.AMPERSAND,
+        TokenType.LSHIFT,
+        TokenType.RSHIFT,
+        TokenType.AND,
+        TokenType.OR,
+        TokenType.NOT,
+        TokenType.PIPE,
+        TokenType.AWAIT,
+    }
+)
+
+# Tokens that no pattern, and no plain expression outside brackets, contains.
+_STATEMENT_TOKENS = frozenset(
+    {
+        TokenType.LET,
+        TokenType.VAR,
+        TokenType.ASSIGN,
+        TokenType.RETURN,
+        TokenType.WHILE,
+        TokenType.FOR,
+        TokenType.MATCH,
+        TokenType.FN,
+        TokenType.THEN,
+        TokenType.ELSE,
+        TokenType.DO,
+        TokenType.END,
+        TokenType.SEMICOLON,
+    }
+)
+
 # Words other languages declare a function with.
 _FOREIGN_FUNCTION_WORDS = frozenset({"def", "function", "fun", "fn", "fnc", "proc"})
 
@@ -192,6 +299,40 @@ _FOREIGN_TYPE_NAMES = {
     "result": "Result",
     "bytes": "Bytes",
 }
+
+
+def _python_import_items(tokens: list[Token]) -> list[str] | None:
+    """The items of ``import a, b as c`` as Geno writes them.
+
+    Empty for ``*``, the whole module; ``None`` when ``tokens`` are not a list
+    that Geno's ``import Module (...)`` can hold.
+    """
+    if [token.type for token in tokens] == [TokenType.STAR]:
+        return []
+    items: list[str] = []
+    index = 0
+    while index < len(tokens):
+        name = tokens[index]
+        if name.type not in (TokenType.IDENTIFIER, TokenType.TYPE_IDENTIFIER):
+            return None
+        item = str(name.value)
+        index += 1
+        if (
+            index + 1 < len(tokens)
+            and tokens[index].type is TokenType.IDENTIFIER
+            and tokens[index].value == "as"
+            # An alias keeps the kind of name: a type's is PascalCase.
+            and tokens[index + 1].type is name.type
+        ):
+            item += f" as {tokens[index + 1].value}"
+            index += 2
+        items.append(item)
+        if index == len(tokens):
+            return items
+        if tokens[index].type is not TokenType.COMMA:
+            return None
+        index += 1
+    return None
 
 
 class ParserBase:
@@ -300,6 +441,14 @@ class ParserBase:
         self.errors: list[ParseError] = []
         self._panic_mode = False
         self._nesting_depth = 0
+        # The token index of each `if`, `while`, `for` and `match` statement
+        # being parsed, outermost first.
+        self._open_blocks: list[int] = []
+        # The index of every `func`, `test`, `impl` and `trait` token, once a
+        # missing `end` asks for them.
+        self._declarations: dict[TokenType, list[int]] | None = None
+        # Whether the `{` at a token index opens a map literal.
+        self._map_literals: dict[int, bool] = {}
         # Tuple bindings need names stable under formatting and distinct from
         # user identifiers. F-string text includes nested interpolation names.
         self._synthetic_names = [0]
@@ -413,8 +562,8 @@ class ParserBase:
             and self._current().location.line > self.tokens[self.pos - 1].location.line
         ):
             # `if c` / `while c` / `for x in xs` missing its `then` or `do`:
-            # reported where it belongs, at the end of the line.
-            end = self._line_end(self.tokens[self.pos - 1].location.line)
+            # reported where it belongs, right after the last token.
+            end = self._token_source_end(self.tokens[self.pos - 1])
             if end is not None:
                 fixes = (insert_fix(f"Add '{keyword}'", [(end, f" {keyword}")]),)
                 location = end
@@ -463,29 +612,19 @@ class ParserBase:
                 (replace_fix(self._current().location, ":", "", "Remove ':'"),),
             )
 
-    def _reject_closing_brace(self, word: str) -> None:
-        """A ``}`` where a block ends: Geno closes it with ``end <word>``."""
-        current = self._current()
-        if current.type is not TokenType.RBRACE:
-            return
-        raise ParseError(
-            f"Geno closes this block with 'end {word}', not '}}'",
-            current.location,
-            ErrorCode.PARSE_EXPECTED_TOKEN,
-            (replace_fix(current.location, "}", f"end {word}", f"Write 'end {word}'"),),
-        )
-
     def _reject_brace_around_else(self) -> None:
-        """``} else {``: the branches of an ``if`` need no braces around ``else``."""
+        """``} else {``: the branches of an ``if`` need no braces around ``else``.
+
+        The ``else`` may also be on a line after the ``}``.
+        """
         current = self._current()
         following = self._peek(1)
-        if not (
-            current.type is TokenType.RBRACE
-            and following.type is TokenType.ELSE
-            and following.location.line == current.location.line
-        ):
+        if not (current.type is TokenType.RBRACE and following.type is TokenType.ELSE):
             return
         start = current.location
+        end = following.location
+        if self._contains_comment(start, end):
+            end = self._token_end(current)
         raise ParseError(
             "Geno blocks have no braces: 'else' alone ends the first branch",
             start,
@@ -493,31 +632,28 @@ class ParserBase:
             (
                 Fix(
                     "Remove '}'",
-                    (
-                        TextEdit(
-                            start.line,
-                            start.column,
-                            following.location.line,
-                            following.location.column,
-                            "",
-                        ),
-                    ),
+                    (TextEdit(start.line, start.column, end.line, end.column, ""),),
                 ),
             ),
         )
 
     def _reject_brace_after_else(self, else_token: Token) -> None:
-        """``else {``: the branch follows ``else`` on its own lines."""
+        """``else {``, or ``else`` with the ``{`` on a line after it."""
         current = self._current()
         if current.type is not TokenType.LBRACE:
             return
-        if current.location.line != else_token.location.line:
+        if (
+            current.location.line != else_token.location.line
+            and self._map_literal_follows()
+        ):
             return
-        after_else = SourceLocation(
+        start = SourceLocation(
             else_token.location.line,
             else_token.location.column + 4,
             else_token.location.filename,
         )
+        if self._contains_comment(start, current.location):
+            start = current.location
         raise ParseError(
             "Geno blocks have no braces: the branch follows 'else' on its own lines",
             current.location,
@@ -527,8 +663,8 @@ class ParserBase:
                     "Remove '{'",
                     (
                         TextEdit(
-                            after_else.line,
-                            after_else.column,
+                            start.line,
+                            start.column,
                             current.location.line,
                             current.location.column + 1,
                             "",
@@ -538,30 +674,52 @@ class ParserBase:
             ),
         )
 
-    def _expect_end(self, keyword: TokenType) -> None:
+    def _map_literal_follows(self) -> bool:
+        """Whether the current ``{`` opens a map literal rather than a block."""
+        start = self.pos
+        known = self._map_literals.get(start)
+        if known is not None:
+            return known
+        try:
+            self._parse_expression()
+            known = True
+        except ParseError:
+            known = False
+        finally:
+            self._restore_postfix_position(start)
+        # The literal is parsed again, and may hold others: without the answers
+        # each level of nesting would double the work.
+        self._map_literals[start] = known
+        return known
+
+    def _expect_end(self, keyword: TokenType, opener: int | None = None) -> None:
         """Consume ``end <keyword>``, which closes a block.
 
-        A bare ``end`` (Ruby, Lua) is an error with a fix that names the
-        block, rather than a confusing one about the next line's first token.
+        ``opener`` is the index of the token that opened the block, when the
+        caller knows it. A bare ``end`` (Ruby, Lua) is an error with a fix that
+        names the block, rather than a confusing one about the next line's
+        first token.
         """
         word = token_type_to_str(keyword).strip("'")
-        self._reject_closing_brace(word)
+        if self._current_type is TokenType.RBRACE:
+            brace = self._current().location
+            self._reject_missing_end(keyword, opener, self.pos)
+            raise ParseError(
+                f"Geno closes this block with 'end {word}', not '}}'",
+                brace,
+                ErrorCode.PARSE_EXPECTED_TOKEN,
+                (replace_fix(brace, "}", f"end {word}", f"Write 'end {word}'"),),
+            )
         end = self._expect(TokenType.END)
         current = self._current()
         if current.location.line == end.location.line and current.type is not (
             TokenType.EOF
         ):
             if current.type is not keyword and current.type in _BLOCK_KEYWORDS:
-                # `while ... end for`: the block is named by its opening word.
-                written = str(current.value)
-                raise ParseError(
-                    f"This block closes with 'end {word}', not 'end {written}'",
-                    current.location,
-                    ErrorCode.PARSE_EXPECTED_TOKEN,
-                    (replace_fix(current.location, written, word),),
-                )
+                self._reject_other_end(keyword, opener, current)
             self._expect(keyword)
             return
+        self._reject_missing_end(keyword, opener, self.pos - 1)
         after_end = SourceLocation(
             end.location.line, end.location.column + 3, end.location.filename
         )
@@ -571,6 +729,138 @@ class ParserBase:
             ErrorCode.PARSE_EXPECTED_TOKEN,
             (insert_fix(f"Write 'end {word}'", [(after_end, f" {word}")]),),
         )
+
+    def _reject_other_end(
+        self, keyword: TokenType, opener: int | None, written: Token
+    ) -> None:
+        """``end <written>`` where the innermost open block is a ``keyword``.
+
+        Either the block is closed with the wrong word (``while ... end for``),
+        or its own ``end`` is missing and this one closes a block around it.
+        The indentation decides; there is no fix when it does not.
+        """
+        end = self.pos - 1
+        self._reject_missing_end(keyword, opener, end, written.type)
+        inner = opener if opener is not None else self._open_declaration(keyword)
+        word = token_type_to_str(keyword).strip("'")
+        wrong = str(written.value)
+        renames = (inner is None or self._lines_up(end, inner)) and not any(
+            self.tokens[index].type is written.type and self._lines_up(end, index)
+            for index in self._enclosing_blocks(keyword, inner)
+        )
+        raise ParseError(
+            f"This block closes with 'end {word}', not 'end {wrong}'",
+            written.location,
+            ErrorCode.PARSE_EXPECTED_TOKEN,
+            (replace_fix(written.location, wrong, word),) if renames else (),
+        )
+
+    def _reject_missing_end(
+        self,
+        keyword: TokenType,
+        opener: int | None,
+        closer: int,
+        written: TokenType | None = None,
+    ) -> None:
+        """The ``end`` or ``}`` at token ``closer`` lines up with a block around
+        the innermost one, and not with the innermost: that one has no ``end``.
+
+        ``written`` is the block keyword after ``end``, if there is one.
+        """
+        inner = opener if opener is not None else self._open_declaration(keyword)
+        if inner is None and written is None:
+            return
+        if inner is not None and self._lines_up(closer, inner):
+            return
+        if not any(
+            (written is None or self.tokens[index].type is written)
+            and self._lines_up(closer, index)
+            for index in self._enclosing_blocks(keyword, inner)
+        ):
+            return
+        word = token_type_to_str(keyword).strip("'")
+        where = "" if inner is None else f" on line {self.tokens[inner].location.line}"
+        location = self.tokens[closer].location
+        text = str(self.tokens[closer].value)
+        if written is not None:
+            text += " " + token_type_to_str(written).strip("'")
+        raise ParseError(
+            f"The '{word}'{where} has no 'end {word}': write it before this '{text}'",
+            location,
+            ErrorCode.PARSE_EXPECTED_TOKEN,
+            () if inner is None else self._insert_end_fix(word, inner, closer),
+        )
+
+    def _insert_end_fix(self, word: str, opener: int, closer: int) -> tuple[Fix, ...]:
+        """Add ``end <word>`` on a line of its own above the token ``closer``.
+
+        None when a line between them is not indented under the block: whether
+        it belongs to the block is then the author's to say.
+        """
+        end = self.tokens[closer].location
+        start = self._line_start(opener).location
+        begins_line = self._line_start(closer) is self.tokens[closer]
+        if self._source_lines is None or not begins_line:
+            return ()
+        indent = self._source_lines[start.line - 1][: start.column - 1]
+        if indent.strip():
+            return ()
+        for index in range(opener + 1, closer):
+            token = self.tokens[index]
+            if (
+                token.location.line > self.tokens[index - 1].location.line
+                and token.location.column <= start.column
+                and token.type not in (TokenType.ELSE, TokenType.BAR)
+            ):
+                return ()
+        above = SourceLocation(end.line, 1, end.filename)
+        return (insert_fix(f"Add 'end {word}'", [(above, f"{indent}end {word}\n")]),)
+
+    def _enclosing_blocks(self, keyword: TokenType, inner: int | None) -> list[int]:
+        """The blocks open around the innermost one, ``inner``."""
+        if keyword is TokenType.TRAIT:
+            return []  # Nothing encloses it; its methods' `func` opens no block.
+        blocks: list[int | None] = [
+            *self._open_blocks,
+            *map(self._open_declaration, _DECLARATION_KEYWORDS),
+        ]
+        return [index for index in blocks if index is not None and index != inner]
+
+    def _open_declaration(self, keyword: TokenType) -> int | None:
+        """The index of the last ``keyword`` token, unless an ``end`` closed it.
+
+        For the blocks that hold no other of their kind (``func``, ``impl``).
+        """
+        if keyword not in _DECLARATION_KEYWORDS:
+            return None
+        if self._declarations is None:
+            # Read once: a scan back from every missing `end` is quadratic.
+            self._declarations = {kind: [] for kind in _DECLARATION_KEYWORDS}
+            for index, token in enumerate(self.tokens):
+                if token.type in self._declarations:
+                    self._declarations[token.type].append(index)
+        written = self._declarations[keyword]
+        before = bisect_left(written, self.pos)
+        if before == 0:
+            return None
+        last = written[before - 1]
+        closes = last > 0 and self.tokens[last - 1].type is TokenType.END
+        return None if closes else last
+
+    def _line_start(self, index: int) -> Token:
+        """The first token on the line of the token at ``index``."""
+        line = self.tokens[index].location.line
+        while index > 0 and self.tokens[index - 1].location.line == line:
+            index -= 1
+        return self.tokens[index]
+
+    def _lines_up(self, closer: int, opener: int) -> bool:
+        """Whether the layout pairs the two: the same indentation, or the same
+        line for an ``end`` that does not start its line."""
+        end = self.tokens[closer]
+        if self._line_start(closer) is not end:
+            return end.location.line == self.tokens[opener].location.line
+        return end.location.column == self._line_start(opener).location.column
 
     def _reject_let_mut(self, let_token: Token) -> None:
         """`let mut x = ...` is Rust; Geno declares a mutable binding with `var`."""
@@ -608,7 +898,7 @@ class ParserBase:
         if lines is None:
             return None
         start = keyword.location
-        end = self._current().location
+        end = self._token_start(self._current())
         start_line, start_column = start.line, start.column + len(str(keyword.value))
         if not 0 < start_line <= end.line <= len(lines):
             return None
@@ -637,6 +927,14 @@ class ParserBase:
             + lines[start.line : end.line - 1]
             + [lines[end.line - 1][: end.column - 1]]
         )
+
+    @staticmethod
+    def _token_start(token: Token) -> SourceLocation:
+        """Where a token's text starts: an f-string is located at its quote."""
+        location = token.location
+        if token.type is not TokenType.FSTRING:
+            return location
+        return SourceLocation(location.line, location.column - 1, location.filename)
 
     @staticmethod
     def _token_end(token: Token) -> SourceLocation:
@@ -668,7 +966,7 @@ class ParserBase:
             ):
                 self._advance()
                 self._advance()
-                base_start = self._current().location
+                base_start = self._token_start(self._current())
                 self._parse_expression()
                 base = self._source_between(base_start, self._current().location)
             else:
@@ -680,7 +978,7 @@ class ParserBase:
                 else:
                     if not self._match(TokenType.ASSIGN):
                         self._expect(TokenType.COLON)
-                    value_start = self._current().location
+                    value_start = self._token_start(self._current())
                     self._parse_expression()
                     fields.append(
                         (
@@ -733,65 +1031,183 @@ class ParserBase:
             return None
         return ", ".join(f"{name}: {(value or '').strip()}" for name, value in fields)
 
-    def _line_end(self, line: int) -> SourceLocation | None:
-        """Where the code on ``line`` ends, before any trailing comment."""
-        if self._source_lines is None or not 0 < line <= len(self._source_lines):
+    def _token_source_end(self, token: Token) -> SourceLocation | None:
+        """Where ``token``'s text ends in the source, when it is known."""
+        lines = self._source_lines
+        start = token.location
+        if lines is None or not 0 < start.line <= len(lines):
             return None
-        text = self._source_lines[line - 1]
-        end = len(text)
-        index = 0
-        while index < len(text):
-            if text[index] == '"':
-                index = string_literal_end(text, index)
-                continue
-            if text.startswith("//", index):
-                end = index
-                break
-            index += 1
-        return SourceLocation(
-            line, len(text[:end].rstrip()) + 1, self._eof_token.location.filename
-        )
+        if token.type in (TokenType.STRING, TokenType.FSTRING):
+            # The value has its escapes decoded: read the literal again.
+            try:
+                return self._literal_end(token, lines[start.line - 1])
+            except LexerError:  # It goes on below this line.
+                return self._literal_end(token, "\n".join(lines[start.line - 1 :]))
+        if token.type in (TokenType.INTEGER, TokenType.FLOAT):
+            number = _NUMBER_RE.match(lines[start.line - 1], start.column - 1)
+            if number is None:
+                return None
+            width = number.end() - number.start()
+        else:
+            width = len(str(token.value))
+        return SourceLocation(start.line, start.column + width, start.filename)
+
+    @staticmethod
+    def _literal_end(token: Token, text: str) -> SourceLocation:
+        """Where the string literal ``token`` ends; ``text`` starts at its line."""
+        start = token.location
+        lexer = Lexer(text, start.filename)
+        lexer.pos = start.column - 1
+        lexer.line, lexer.column = start.line, start.column
+        if token.type is TokenType.STRING:
+            lexer._read_string()
+        else:
+            lexer._read_fstring()
+        return lexer._current_location()
+
+    def _line_reaches(
+        self,
+        offset: int,
+        targets: Collection[TokenType],
+        *,
+        wraps: bool = False,
+        limit: int = _LINE_SEARCH_LIMIT,
+    ) -> Token | None:
+        """The first of ``targets`` on this line from ``offset`` on, outside
+        brackets and before anything that starts or ends a statement.
+
+        With ``wraps``, a target that starts a following line counts too. The
+        search ends after ``limit`` tokens: each statement of a block written
+        on one line may ask.
+        """
+        line = self._current().location.line
+        depth = 0
+        for _searched in range(limit):
+            token = self._peek(offset)
+            if depth == 0 and token.type in targets:
+                if wraps or token.location.line == line:
+                    return token
+            if (
+                token.location.line != line
+                or token.type is TokenType.EOF
+                or (depth == 0 and token.type in _STATEMENT_TOKENS)
+            ):
+                return None
+            if token.type in (TokenType.LPAREN, TokenType.LBRACKET, TokenType.LBRACE):
+                depth += 1
+            elif token.type in (
+                TokenType.RPAREN,
+                TokenType.RBRACKET,
+                TokenType.RBRACE,
+            ):
+                depth -= 1
+                if depth < 0:
+                    return None
+            offset += 1
+        return None
+
+    def _is_expression(self, start: int, stop: int) -> bool:
+        """Whether the tokens from ``start`` up to ``stop`` are one expression."""
+        parser = type(self)([*self.tokens[start:stop], self._eof_token])
+        try:
+            parser._parse_expression()
+        except ParseError:
+            return False
+        return parser._check(TokenType.EOF)
 
     # ------------------------------------------------------------------
     # Other languages' spellings, each rejected with a message that names
     # Geno's form and, where the rewrite is certain, a fix.
     # ------------------------------------------------------------------
 
-    def _reject_semicolon(self) -> None:
-        """``return x;`` (C, JavaScript, Rust): a Geno statement ends with its line."""
+    def _reject_semicolon(self, *, own_line: bool = False) -> None:
+        """``return x;`` (C, JavaScript, Rust): a Geno statement ends with its line.
+
+        With ``own_line``, a statement after the ``;`` needs a line of its own.
+        """
         current = self._current()
         if current.type is not TokenType.SEMICOLON:
             return
-        raise ParseError(
-            "Geno ends a statement at the end of its line; remove the ';'",
-            current.location,
-            ErrorCode.PARSE_INVALID_SYNTAX,
-            (replace_fix(current.location, ";", "", "Remove ';'"),),
+        location = current.location
+        following = self._peek(1)
+        message = "Geno ends a statement at the end of its line; remove the ';'"
+        fixes: tuple[Fix, ...] = (replace_fix(location, ";", "", "Remove ';'"),)
+        if following.type in (TokenType.LPAREN, TokenType.LBRACKET, TokenType.MINUS):
+            # `x; (1, 2)` would become a call and `x; -1` a subtraction, on one
+            # line or two.
+            message = (
+                "Geno has no ';', and without it "
+                f"'{following.value}' continues the statement before it: "
+                "start the next statement with 'let'"
+            )
+            fixes = ()
+        elif (
+            own_line
+            and following.location.line == location.line
+            and following.type not in _STATEMENT_ENDS
+        ):
+            message = (
+                "Geno ends a statement at the end of its line: start the next "
+                "statement on a new line instead of after ';'"
+            )
+            fixes = self._split_line_fix(location)
+        raise ParseError(message, location, ErrorCode.PARSE_INVALID_SYNTAX, fixes)
+
+    def _split_line_fix(self, semicolon: SourceLocation) -> tuple[Fix, ...]:
+        """Replace a ``;`` with a line break and the line's indentation."""
+        if self._source_lines is None:
+            return ()
+        text = self._source_lines[semicolon.line - 1]
+        indent = text[: len(text) - len(text.lstrip())]
+        rest = text[semicolon.column :]
+        end = semicolon.column + 1 + len(rest) - len(rest.lstrip())
+        return (
+            Fix(
+                "Start a new line",
+                (
+                    TextEdit(
+                        semicolon.line,
+                        semicolon.column,
+                        semicolon.line,
+                        end,
+                        "\n" + indent,
+                    ),
+                ),
+            ),
         )
 
     def _reject_case_arm(self) -> None:
-        """``case 1 -> ...`` (Scala, Swift, Python): a Geno arm starts with ``|``."""
+        """``case 1 -> ...`` (Scala, Swift) or ``case 1:`` (Python, C).
+
+        A Geno arm starts with ``|``. A variable or function may be named
+        ``case``, so only a ``->`` or ``:`` later on the line, which no
+        statement that starts with a name has, makes it an arm.
+        """
         current = self._current()
-        following = self._peek(1)
-        if not (
-            current.type is TokenType.IDENTIFIER
-            and current.value == "case"
-            and following.location.line == current.location.line
-            and following.type
-            not in (
-                TokenType.ASSIGN,
-                TokenType.LPAREN,
-                TokenType.DOT,
-                TokenType.LBRACKET,
-                TokenType.ARROW,
-            )
-        ):
+        if current.type is not TokenType.IDENTIFIER or current.value != "case":
             return
+        following = self._peek(1)
+        targets = {TokenType.ARROW, TokenType.COLON}
+        if following.type not in _VALUE_STARTS:
+            targets.add(TokenType.BAR)  # `| 1 -> case(1) | 2 -> ...` on one line
+        marker = self._line_reaches(1, targets)
+        if marker is None or marker is following or marker.type is TokenType.BAR:
+            return
+        start = current.location
+        fix = replace_fix(start, "case", "|")
+        if marker.type is TokenType.COLON and not self._line_reaches(
+            1, {TokenType.ARROW}
+        ):
+            after = marker.location
+            arrow = TextEdit(
+                after.line, after.column, after.line, after.column + 1, " ->"
+            )
+            fix = Fix("Write '| ... ->'", (*fix.edits, arrow))
         raise ParseError(
             "Geno starts each match arm with '|', not 'case'",
-            current.location,
+            start,
             ErrorCode.PARSE_INVALID_SYNTAX,
-            (replace_fix(current.location, "case", "|"),),
+            (fix,),
         )
 
     def _reject_foreign_statement_keyword(self) -> None:
@@ -824,39 +1240,12 @@ class ParserBase:
                 TokenType.IDENTIFIER,
             )
         ):
-            fixes: tuple[Fix, ...] = ()
-            close = self._peek(2)
-            if following.type is TokenType.STRING and (
-                close.type is not TokenType.LPAREN
-                and close.type is not TokenType.DOT
-                and close.type is not TokenType.LBRACKET
-            ):
-                # `raise "message"` is a bug report: panic("message").
-                end = self._token_source_end(following)
-                if end is not None:
-                    fixes = (
-                        Fix(
-                            "Call panic(...)",
-                            (
-                                TextEdit(
-                                    current.location.line,
-                                    current.location.column,
-                                    following.location.line,
-                                    following.location.column,
-                                    "panic(",
-                                ),
-                                TextEdit(
-                                    end.line, end.column, end.line, end.column, ")"
-                                ),
-                            ),
-                        ),
-                    )
             raise ParseError(
                 "Geno has no 'raise'. Return Err(...) from a function that "
                 'returns Result, or call panic("...") for a bug',
                 current.location,
                 ErrorCode.PARSE_INVALID_SYNTAX,
-                fixes,
+                self._raise_fix(),
             )
         if (
             current.type is TokenType.IDENTIFIER
@@ -883,6 +1272,39 @@ class ParserBase:
                 ErrorCode.PARSE_INVALID_SYNTAX,
             )
 
+    def _raise_fix(self) -> tuple[Fix, ...]:
+        """``raise "message"`` is a bug report: ``panic("message")``.
+
+        Only for a message that is text, a string or strings joined with ``+``,
+        and that ends the statement.
+        """
+        start = self.pos
+        word = self._advance().location
+        first = self._current().location
+        try:
+            message = self._parse_expression()
+            last = self.tokens[self.pos - 1]
+            following = self._current()
+        except ParseError:
+            return ()
+        finally:
+            self._restore_postfix_position(start)
+        while isinstance(message, BinaryOp) and message.operator == "+":
+            message = message.left
+        end = self._token_source_end(last)
+        if (
+            not isinstance(message, StringLiteral)
+            or end is None
+            or (
+                following.location.line == end.line
+                and following.type not in _STATEMENT_ENDS
+            )
+        ):
+            return ()
+        opening = TextEdit(word.line, word.column, first.line, first.column, "panic(")
+        closing = TextEdit(end.line, end.column, end.line, end.column, ")")
+        return (Fix("Call panic(...)", (opening, closing)),)
+
     def _switch_block_follows(self) -> bool:
         """``switch (x) {`` or ``switch (x):``, not a call ``switch(x)``.
 
@@ -907,6 +1329,16 @@ class ParserBase:
                         TokenType.COLON,
                     )
             offset += 1
+
+    def _at_double_plus(self, offset: int) -> bool:
+        """``++``, two tokens in Geno, starts ``offset`` tokens ahead."""
+        plus, second = self._peek(offset), self._peek(offset + 1)
+        return (
+            plus.type is TokenType.PLUS
+            and second.type is TokenType.PLUS
+            and plus.location.line == second.location.line
+            and plus.location.column + 1 == second.location.column
+        )
 
     def _reject_diamond_operator(self, less: Token) -> None:
         """``a <> b`` (SQL, Pascal, BASIC): Geno writes ``a != b``."""
@@ -971,21 +1403,6 @@ class ParserBase:
             ErrorCode.PARSE_INVALID_SYNTAX,
         )
 
-    def _token_source_end(self, token: Token) -> SourceLocation | None:
-        """Where a one-line string literal token ends in the source."""
-        lines = self._source_lines
-        location = token.location
-        if lines is None or not 0 < location.line <= len(lines):
-            return None
-        text = lines[location.line - 1]
-        start = location.column - 1
-        if not text.startswith('"', start) or text.startswith('"""', start):
-            return None
-        end = string_literal_end(text, start)
-        if end > len(text) or text[end - 1] != '"':
-            return None
-        return SourceLocation(location.line, end + 1, location.filename)
-
     def _reject_lambda_result_type(self) -> None:
         """``fn(x: Int): Int -> x + 1``: a lambda's result type is inferred."""
         colon = self._advance()
@@ -1021,36 +1438,19 @@ class ParserBase:
         """``from Math import sqrt, abs`` (Python): ``import Math (sqrt, abs)``."""
         module = module_token.value[:1].upper() + module_token.value[1:]
         line = from_token.location.line
-        index = self.pos + 2
-        names: list[str] = []
-        last = module_token
-        star = False
-        if index < len(self.tokens) and self.tokens[index].type is TokenType.IMPORT:
-            index += 1
-            while index < len(self.tokens) and self.tokens[index].location.line == line:
-                token = self.tokens[index]
-                if token.type is TokenType.STAR:
-                    star = True
-                    last = token
-                elif token.type in (TokenType.IDENTIFIER, TokenType.TYPE_IDENTIFIER):
-                    names.append(token.value)
-                    last = token
-                elif token.type is not TokenType.COMMA:
-                    names = []
-                    break
-                index += 1
+        words: list[Token] = []
+        self._advance()  # `from`
+        self._advance()  # the module
+        # The whole line is this import: parsing resumes after it.
+        while self._current().location.line == line and not self._check(TokenType.EOF):
+            words.append(self._advance())
+        items = _python_import_items(words[1:])
+        text = f"import {module}"
+        if items:
+            text += f" ({', '.join(items)})"
         fixes: tuple[Fix, ...] = ()
-        text = (
-            f"import {module}"
-            if star or not names
-            else (f"import {module} ({', '.join(names)})")
-        )
-        if star or names:
-            end = (
-                SourceLocation(line, last.location.column + 1, last.location.filename)
-                if last.type is TokenType.STAR
-                else self._token_end(last)
-            )
+        if items is not None and words[0].type is TokenType.IMPORT:
+            end = self._token_end(words[-1])
             fixes = (
                 Fix(
                     f"Write '{text}'",
@@ -1102,11 +1502,14 @@ class ParserBase:
         ):
             module = following.value[:1].upper() + following.value[1:]
             end = self._token_end(following)
+            is_path = self._peek(2).type is TokenType.COLON  # `use math::sqrt`
             raise ParseError(
                 f"Geno imports a module with 'import', as in import {module}",
                 location,
                 ErrorCode.PARSE_INVALID_SYNTAX,
-                (
+                ()
+                if is_path
+                else (
                     Fix(
                         f"Write 'import {module}'",
                         (
@@ -1290,10 +1693,17 @@ class ParserBase:
             and do_token.location.line == start.location.line
             and lower is not None
             and upper is not None
-            and lower.strip()
-            and upper.strip()
+            and self._is_expression(self.pos, self.pos + dots)
+            and self._is_expression(self.pos + upper_offset, self.pos + end_offset)
         ):
-            stop = f"{upper.strip()} + 1" if inclusive else upper.strip()
+            stop = upper.strip()
+            if inclusive:
+                looser = self._line_reaches(
+                    upper_offset, _LOOSER_THAN_PLUS, limit=self._tokens_len
+                )
+                if looser is not None:
+                    stop = f"({stop})"
+                stop += " + 1"
             text = f"range({lower.strip()}, {stop}) "
             fixes = (
                 Fix(
@@ -1340,19 +1750,14 @@ class ParserBase:
     def _reject_ternary(self, question: Token) -> None:
         """``c ? a : b`` (C, JavaScript): Geno writes ``if c then a else b end if``.
 
-        Called after a ``?`` postfix. Another value starting on the same line
-        can only be a ternary's first branch.
+        Called after a ``?`` postfix. A value and then a ``:`` can only be a
+        ternary; a value alone may be the next statement of a one-line block.
         """
         current = self._current()
-        if current.location.line != question.location.line or current.type not in (
-            TokenType.INTEGER,
-            TokenType.FLOAT,
-            TokenType.STRING,
-            TokenType.FSTRING,
-            TokenType.IDENTIFIER,
-            TokenType.TYPE_IDENTIFIER,
-            TokenType.TRUE,
-            TokenType.FALSE,
+        if (
+            current.location.line != question.location.line
+            or current.type not in _VALUE_STARTS
+            or self._line_reaches(1, (TokenType.COLON,), wraps=True) is None
         ):
             return
         raise ParseError(
@@ -1512,6 +1917,9 @@ class ParserBase:
         raise NotImplementedError
 
     def _parse_statement_list(self) -> list[Statement]:
+        raise NotImplementedError
+
+    def _restore_postfix_position(self, pos: int) -> None:
         raise NotImplementedError
 
     def _parse_type(self) -> TypeAnnotation:
