@@ -154,7 +154,7 @@ def _undone_on_error(checker: TypeChecker) -> Iterator[None]:
 BANNER = f"""
 ╔═══════════════════════════════════════════════════════════════════╗
 ║                GENO - LLM-Native Programming Language             ║
-║                        Version {__version__:<39s} ║
+║                        Version {__version__:<34s} ║
 ╠═══════════════════════════════════════════════════════════════════╣
 ║  Commands:                                                        ║
 ║    :help     - Show this help message                             ║

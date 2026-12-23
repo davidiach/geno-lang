@@ -60,6 +60,7 @@ class TestReplInit:
 
     def test_banner_contains_version(self):
         assert "GENO" in BANNER
+        assert len({len(line) for line in BANNER.strip().splitlines()}) == 1
 
     def test_help_text_lists_commands(self):
         for cmd in (":help", ":load", ":type", ":ast", ":clear", ":quit"):
