@@ -9,12 +9,14 @@ import json
 import os
 import pickle
 import queue
+import re
 import socket
 import subprocess
 import sys
 import threading
 import time
 from multiprocessing.reduction import ForkingPickler
+from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
 
@@ -3678,6 +3680,28 @@ class TestStartupSettings:
                 assert package not in result.stderr, (args, env, result.stderr)
                 last = result.stderr.strip().splitlines()[-1]
                 assert last.startswith("Error: ") and message in last, last
+
+    def test_geno_serve_command_reports_an_invalid_setting_in_one_line(self):
+        """Its entry point too: `geno.server` checks the settings on import."""
+        root = Path(__file__).resolve().parents[2]
+        entry = re.search(
+            r'^geno-serve = "([\w.]+):(\w+)"$',
+            (root / "pyproject.toml").read_text(encoding="utf-8"),
+            re.MULTILINE,
+        )
+        assert entry is not None
+        module, function = entry.groups()
+        result = subprocess.run(
+            [sys.executable, "-c", f"from {module} import {function} as f; f()"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env={**os.environ, "GENO_MAX_STEPS": "x"},
+        )
+        assert result.returncode == 1
+        assert result.stderr == (
+            "Error: Environment variable GENO_MAX_STEPS must be an integer, got 'x'\n"
+        )
 
     @pytest.mark.parametrize(
         "env, timeout, max_steps",

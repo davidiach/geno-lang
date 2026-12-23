@@ -247,6 +247,15 @@ def _serve_dev_sse(handler: Any, server: _BoundedDevHTTPServer) -> None:
         server.unregister_sse(client_event)
 
 
+def hosted_main() -> None:
+    """Entry point of the ``geno-serve`` command."""
+    try:
+        from ..server import main
+    except ValueError as exc:  # The module validates the GENO_* settings.
+        raise SystemExit(f"Error: {exc}") from exc
+    main()
+
+
 def serve_runtime(
     host: str = "127.0.0.1",
     port: int = 8000,

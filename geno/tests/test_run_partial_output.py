@@ -178,3 +178,23 @@ def test_unsafe_output_survives_a_reader_that_leaves(tmp_path: Path):
         process.stdout.close()
         assert process.stderr.read() == ""
     assert process.returncode == 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX shell")
+@pytest.mark.parametrize("flags", [[], ["--unsafe"]], ids=["process", "unsafe"])
+def test_a_program_runs_with_stdout_closed(tmp_path: Path, flags: list[str]):
+    program = tmp_path / "prog.geno"
+    program.write_text(
+        'func main() -> Int\n    print("lost")\n    return 7\nend func\n',
+        encoding="utf-8",
+    )
+    command = [sys.executable, "-m", "geno", "run", *flags, str(program)]
+    result = subprocess.run(
+        ["sh", "-c", 'exec "$@" >&-', "sh", *command],
+        cwd=REPO_ROOT,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert (result.returncode, result.stderr) == (7, "")
