@@ -8253,7 +8253,8 @@ def _open_http_url(request, *, timeout: int, fn_name: str):
                 _http_client.parse_headers(self.fp)
                 # The socket timeout restarts with every read.
                 if _time.monotonic() - started > self._interim_seconds:
-                    raise _socket.timeout("timed out")
+                    # TimeoutError by another name: the sandbox withholds that one.
+                    raise _socket.timeout("timed out")  # noqa: UP041
             raise RuntimeError(f"{fn_name}: too many interim responses")
 
     class _ExactRequest:
