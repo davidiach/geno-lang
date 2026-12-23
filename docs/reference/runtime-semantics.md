@@ -228,7 +228,9 @@ the program's behalf.
 Only `main` declared in the selected entry program is invoked. Embedding APIs
 such as `geno.api.run()` return the value in `RunResult` and never terminate the
 host process. Importing generated Python or Node ESM defines and exports the
-program without invoking `main` or exiting the importer.
+program without invoking `main` or exiting the importer. For a program of
+several modules, that is the functions and constructors of the entry module,
+with those it re-exports.
 
 The self-hosted CLI in `selfhost/Main.geno` applies the same normalization at its
 own boundary: an inner program's `Int` result becomes the status that CLI returns,

@@ -428,6 +428,17 @@ def compiled_python_name(program: Program, name: str) -> str:
     return Compiler._target_name(name)
 
 
+def _exposed_python_name(name: str) -> str:
+    """The module-level name of a compiled project's entry-module member.
+
+    Every runtime name is renamed, also one the entry module only re-exports:
+    the assignment must not replace the runtime's own definition.
+    """
+    if name in geno_runtime_names():
+        return f"{name}{HOST_NAME_SUFFIX}"
+    return Compiler._target_name(name)
+
+
 @lru_cache(maxsize=1)
 def _python_host_names() -> frozenset[str]:
     """Host and runtime names a Geno identifier is renamed away from (0011).
@@ -1330,6 +1341,14 @@ class Compiler(BaseCompiler, ASTVisitor):
             )
             self._dedent()
             self._writeln(f"{module_bindings[mod_name]} = {factory_name}()")
+            if mod_name == entrypoint:
+                # A host that imports the file finds the entry module's
+                # definitions under the names a single-file build gives them.
+                for name in members:
+                    self._writeln(
+                        f"{_exposed_python_name(name)} = "
+                        f"{self._module_member(module_bindings[mod_name], name)}"
+                    )
             self._active_module_bindings = {}
             self._imported_func_param_names = {}
             self._display_module = None
