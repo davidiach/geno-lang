@@ -69,6 +69,7 @@ class ResolvedFile:
     is_dependency: bool = False
     package_name: str | None = None  # Set for dependency files
     graph_name: str | None = None  # Internal unique graph key when needed
+    example_policy: str | None = None  # A dependency's own [checks] examples
 
     @property
     def graph_key(self) -> str:
@@ -177,7 +178,7 @@ class ProjectGraph:
             )
 
         # Parse manifest
-        from .manifest import kebab_to_pascal, parse_manifest
+        from .manifest import kebab_to_pascal, package_import_name, parse_manifest
 
         manifest_path = manifest_path or root / "geno.toml"
         manifest = parse_manifest(manifest_path)
@@ -252,11 +253,9 @@ class ProjectGraph:
             registered_stems: set[str] = set()
             registered_paths: set[Path] = set()
             if dep_entry is not None:
-                entry_mod_name = (
-                    pascal_name if pascal_name != dep_name else dep_entry.stem
-                )
                 entry_mod_name = _validated_module_name(
-                    entry_mod_name, source=str(dep_entry)
+                    package_import_name(dep_name, dep_entry.stem),
+                    source=str(dep_entry),
                 )
                 resolved_files.append(
                     ResolvedFile(
@@ -331,6 +330,11 @@ class ProjectGraph:
                     )
                     registered_stems.add(sibling.stem)
                     registered_paths.add(resolved_sibling)
+
+            if dep_manifest is not None:
+                for resolved_dep in resolved_files:
+                    if resolved_dep.package_name == dep_name:
+                        resolved_dep.example_policy = dep_manifest.checks_examples
 
         # Check for module name collisions
         seen_modules: Dict[str, ResolvedFile] = {}

@@ -116,7 +116,7 @@ from .extern import ExternCodec, ExternShapeBuilder, ExternTypeError
 from .float_promotion import float_shape, promotion_shape
 from .format_spec import FormatSpecError, parse_format_spec, value_kind
 from .json_shape import JsonTypeError, build_codec, validate_type_json_mapping
-from .manifest import VALID_EXAMPLE_POLICIES
+from .manifest import VALID_EXAMPLE_POLICIES, module_example_policy
 from .mutation_ownership import (
     function_owned_names,
     is_fresh_expression,
@@ -2287,20 +2287,24 @@ class TypeChecker(ExhaustivenessMixin):
 
         for mod_name in dep_graph.sorted_modules:
             program = dep_graph.parsed[mod_name]  # type: ignore[assignment]
+            resolved_file = dep_graph.file_map.get(mod_name)
             # Each module gets a fresh TypeChecker; import resolution
             # via _resolve_import applies export visibility filtering.
             mod_checker = TypeChecker(
                 target_profile=self._target_profile,
-                example_policy=project_policy,
+                example_policy=module_example_policy(
+                    project_policy,
+                    resolved_file.example_policy if resolved_file else None,
+                ),
             )
             if self.binding_types is not None:
                 mod_checker.binding_types = []
             if self.binding_types is not None or retain_module_checkers:
                 self.module_checkers[mod_name] = mod_checker
-            modules = module_summaries or None
             mod_checker.check_program(
                 program,
-                modules=modules,
+                # Even empty: the first module's own imports must still resolve.
+                modules=module_summaries,
                 is_entrypoint=mod_name == dep_graph.project.entrypoint,
                 module_name=mod_name,
             )

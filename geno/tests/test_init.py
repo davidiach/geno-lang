@@ -369,6 +369,30 @@ class TestScaffoldCommands:
             assert "--js" not in readme or "--target js" in readme
 
 
+@pytest.mark.parametrize("name", ["my-lib", "mylib", "my_lib", "utf8", "Utils"])
+def test_library_readme_shows_an_import_that_works(tmp_path, name):
+    import geno
+
+    package = tmp_path / "geno_modules" / name
+    create_project(package, "lib")
+    readme = (package / "README.md").read_text(encoding="utf-8")
+    snippet = readme.split("```\nimport ")[1].split("```")[0]
+    module, binding = snippet.strip().split("\n")
+
+    (tmp_path / "geno.toml").write_text(
+        'entrypoint = "Main"\n\n'
+        f'[dependencies.{name}]\ngit = "https://example.invalid/lib"\n'
+    )
+    main = tmp_path / "Main.geno"
+    main.write_text(
+        f"import {module}\n\nfunc main() -> Int\n"
+        f"    {binding}\n    return x\nend func\n"
+    )
+    for target in (tmp_path, main):
+        result = geno.run_path(str(target))
+        assert (result.value, result.diagnostics) == (10, [])
+
+
 class TestInitPathTraversal:
     """Test that dangerous project names are rejected by init_project."""
 

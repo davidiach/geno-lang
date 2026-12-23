@@ -59,6 +59,16 @@ def pascal_to_kebab(name: str) -> str:
     return "".join(result)
 
 
+def package_import_name(name: str, entry_module: str) -> str:
+    """The module name a project imports the package ``name`` by.
+
+    A name that does not convert to PascalCase (``my_lib``, ``utf8``) leaves
+    the package's entry module under the name of its file.
+    """
+    pascal = kebab_to_pascal(name)
+    return pascal if pascal != name else entry_module
+
+
 def can_map_to_pascal(name: str) -> bool:
     """Check whether a package name can be cleanly mapped to PascalCase."""
     pascal = kebab_to_pascal(name)
@@ -81,7 +91,17 @@ _DEPENDENCY_NAME_RE = re.compile(
 )
 _MODULE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _MAX_PROJECT_CONFIG_BYTES = 1024 * 1024
+# Strictest first.
 VALID_EXAMPLE_POLICIES: tuple[str, ...] = ("all", "exported", "off")
+
+
+def module_example_policy(policy: str | None, own_policy: str | None) -> str:
+    """The example policy for one module of a project checked under ``policy``.
+
+    A dependency's own manifest (``own_policy``) may relax the requirement,
+    since the project cannot add examples to it, but never tightens it.
+    """
+    return max(policy or "all", own_policy or "all", key=VALID_EXAMPLE_POLICIES.index)
 
 
 def _read_bounded_regular_text(

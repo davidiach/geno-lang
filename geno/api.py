@@ -19,6 +19,7 @@ import re
 import time
 import warnings
 from dataclasses import asdict, dataclass, field, replace
+from itertools import pairwise
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -41,6 +42,7 @@ from .execution_limits import (
     DEFAULT_MAX_RECURSION_DEPTH,
 )
 from .lexer import LexerError
+from .manifest import module_example_policy
 from .parser_base import ParseError, ParseErrors
 from .project_graph import ProjectGraphError
 from .project_resolution import (
@@ -560,17 +562,33 @@ def _module_filename(name: str, source: str) -> str:
     return f"<module:{name}>"
 
 
-_IMPORT_RE = re.compile(r"^\s*import\s+([A-Z][A-Za-z0-9_]*)", re.MULTILINE)
+def _imported_module_names(source: str) -> list[str]:
+    """The modules *source* imports or re-exports, found without parsing it."""
+    from .lexer import Lexer
+    from .tokens import TokenType
+
+    if "import" not in source:
+        return []
+    try:
+        tokens = Lexer(source).tokenize()
+    except LexerError:
+        return []  # reported when the module is parsed
+    return [
+        name.value
+        for keyword, name in pairwise(tokens)
+        if keyword.type is TokenType.IMPORT and name.type is TokenType.TYPE_IDENTIFIER
+    ]
 
 
 def _with_stdlib_modules(
     program: Program, modules: dict[str, str] | None
-) -> dict[str, str] | None:
+) -> dict[str, str]:
     """Add the standard-library modules *program* imports and *modules* lacks.
 
     ``geno run`` and ``geno check`` resolve ``import List`` from ``geno/std``;
     the embedding API does the same, so a program means the same thing in
-    both. Modules the caller supplies win over the standard library.
+    both. Modules the caller supplies win over the standard library. A module
+    found in neither place is absent, so its import is an error.
     """
     from .ast_nodes import ImportStatement
 
@@ -580,7 +598,6 @@ def _with_stdlib_modules(
         if isinstance(defn, ImportStatement)
     ]
     merged = dict(modules or {})
-    added = False
     visited: set[str] = set()
     while pending:
         name = pending.pop()
@@ -596,9 +613,8 @@ def _with_stdlib_modules(
                 continue
             source = path.read_text(encoding="utf-8")
             merged[name] = source
-            added = True
-        pending.extend(_IMPORT_RE.findall(source))
-    return merged if added or modules is not None else None
+        pending.extend(_imported_module_names(source))
+    return merged
 
 
 def _parse_modules(modules: dict[str, str]) -> dict[str, Program]:
@@ -629,6 +645,7 @@ def _check_modules(
     parsed_modules: dict[str, Program],
     target_profile: Any,
     example_policy: str | None,
+    module_policies: Mapping[str, str] | None = None,
 ) -> Mapping[str, Any]:
     """Check each imported module's body; return what the entry check imports.
 
@@ -637,6 +654,7 @@ def _check_modules(
     so a function without a `with` clause exports the effects it infers (spec
     3.5). When the imports form a cycle, every module is checked against the
     others' unchecked programs instead, which reports the cycle.
+    ``module_policies`` holds the example policy of installed dependencies.
     """
     from .dependency_graph import _extract_imports, _topological_sort
     from .typechecker import TypeChecker
@@ -655,7 +673,10 @@ def _check_modules(
     for mod_name in order:
         mod_ast = parsed_modules[mod_name]
         mod_checker = TypeChecker(
-            target_profile=target_profile, example_policy=example_policy
+            target_profile=target_profile,
+            example_policy=module_example_policy(
+                example_policy, (module_policies or {}).get(mod_name)
+            ),
         )
         mod_checker.check_program(
             mod_ast,
@@ -796,6 +817,8 @@ def run(
     source: str,
     filename: Union[str, RunConfig] = "<api>",
     config: RunConfig | None = None,
+    *,
+    _module_policies: Mapping[str, str] | None = None,
 ) -> RunResult:
     """
     Parse, type-check, and execute a Geno program.
@@ -882,33 +905,29 @@ def run(
         )
 
     # Parse module sources (if any)
-    parsed_modules = None
     module_sources = _with_stdlib_modules(program, cfg.modules)
-    if module_sources is not None:
-        try:
-            parsed_modules = _parse_modules(module_sources)
-        except ValueError as e:
-            _finalize_timing(timing, "parse_ms", t_parse, t0)
-            diagnostics.append(_make_config_diagnostic(str(e)))
-            return _emit_monitoring_hook(
-                cfg,
-                RunResult(ok=False, diagnostics=diagnostics, timing=timing),
-            )
-        except (ParseErrors, ParseError, LexerError) as e:
-            _finalize_timing(timing, "parse_ms", t_parse, t0)
-            if isinstance(e, ParseErrors):
-                for err in e.errors:
-                    diagnostics.append(
-                        _make_diagnostic(err, ErrorCode.PARSE_UNEXPECTED_TOKEN)
-                    )
-            else:
+    try:
+        parsed_modules = _parse_modules(module_sources)
+    except ValueError as e:
+        _finalize_timing(timing, "parse_ms", t_parse, t0)
+        diagnostics.append(_make_config_diagnostic(str(e)))
+        return _emit_monitoring_hook(
+            cfg,
+            RunResult(ok=False, diagnostics=diagnostics, timing=timing),
+        )
+    except (ParseErrors, ParseError, LexerError) as e:
+        _finalize_timing(timing, "parse_ms", t_parse, t0)
+        if isinstance(e, ParseErrors):
+            for err in e.errors:
                 diagnostics.append(
-                    _make_diagnostic(e, ErrorCode.PARSE_UNEXPECTED_TOKEN)
+                    _make_diagnostic(err, ErrorCode.PARSE_UNEXPECTED_TOKEN)
                 )
-            return _emit_monitoring_hook(
-                cfg,
-                RunResult(ok=False, diagnostics=diagnostics, timing=timing),
-            )
+        else:
+            diagnostics.append(_make_diagnostic(e, ErrorCode.PARSE_UNEXPECTED_TOKEN))
+        return _emit_monitoring_hook(
+            cfg,
+            RunResult(ok=False, diagnostics=diagnostics, timing=timing),
+        )
     timing.parse_ms = (time.perf_counter() - t_parse) * 1000
 
     # --- Type Check ---
@@ -920,10 +939,8 @@ def run(
         )
         # Check imported modules' bodies too (not just the entrypoint),
         # so type errors in them are caught before execution.
-        checked_modules = (
-            _check_modules(parsed_modules, target_profile, cfg.example_policy)
-            if parsed_modules
-            else parsed_modules
+        checked_modules = _check_modules(
+            parsed_modules, target_profile, cfg.example_policy, _module_policies
         )
         checker.check_program(program, modules=checked_modules)
     except (ValueError, RuntimeError) as e:
@@ -1187,6 +1204,7 @@ def run_path(path: str, config: RunConfig | None = None) -> RunResult:
         for target_name in target_names:
             check_result = check(
                 resolved.source,
+                _module_policies=resolved.dependency_example_policies,
                 filename=resolved.filename,
                 modules=effective_modules,
                 target=target_name,
@@ -1215,6 +1233,7 @@ def run_path(path: str, config: RunConfig | None = None) -> RunResult:
     effective_target = target_names[0] if target_names else None
     result = run(
         resolved.source,
+        _module_policies=resolved.dependency_example_policies,
         filename=resolved.filename,
         config=replace(
             cfg,
@@ -1239,6 +1258,7 @@ def check(
     *,
     example_policy: str = "all",
     _module_name: str | None = None,
+    _module_policies: Mapping[str, str] | None = None,
     _check_default_run: bool = False,
     _lint_modules: Collection[str] | None = None,
     _parsed_program: Program | None = None,
@@ -1307,39 +1327,35 @@ def check(
             return CheckResult(ok=False, diagnostics=diagnostics, timing=timing)
 
     # Parse module sources (if any)
-    parsed_modules: dict[str, Program] | None = None
     module_sources = _with_stdlib_modules(program, modules)
-    if module_sources is not None:
-        try:
-            if _parsed_modules:
-                parsed_modules = {}
-                missing_sources: dict[str, str] = {}
-                for name, mod_source in module_sources.items():
-                    cached = _parsed_modules.get(name)
-                    if cached is not None:
-                        parsed_modules[name] = cached
-                    else:
-                        missing_sources[name] = mod_source
-                if missing_sources:
-                    parsed_modules.update(_parse_modules(missing_sources))
-            else:
-                parsed_modules = _parse_modules(module_sources)
-        except ValueError as e:
-            _finalize_timing(timing, "parse_ms", t_parse, t0)
-            diagnostics.append(_make_config_diagnostic(str(e)))
-            return CheckResult(ok=False, diagnostics=diagnostics, timing=timing)
-        except (ParseErrors, ParseError, LexerError) as e:
-            _finalize_timing(timing, "parse_ms", t_parse, t0)
-            if isinstance(e, ParseErrors):
-                for err in e.errors:
-                    diagnostics.append(
-                        _make_diagnostic(err, ErrorCode.PARSE_UNEXPECTED_TOKEN)
-                    )
-            else:
+    try:
+        if _parsed_modules:
+            parsed_modules = {}
+            missing_sources: dict[str, str] = {}
+            for name, mod_source in module_sources.items():
+                cached = _parsed_modules.get(name)
+                if cached is not None:
+                    parsed_modules[name] = cached
+                else:
+                    missing_sources[name] = mod_source
+            if missing_sources:
+                parsed_modules.update(_parse_modules(missing_sources))
+        else:
+            parsed_modules = _parse_modules(module_sources)
+    except ValueError as e:
+        _finalize_timing(timing, "parse_ms", t_parse, t0)
+        diagnostics.append(_make_config_diagnostic(str(e)))
+        return CheckResult(ok=False, diagnostics=diagnostics, timing=timing)
+    except (ParseErrors, ParseError, LexerError) as e:
+        _finalize_timing(timing, "parse_ms", t_parse, t0)
+        if isinstance(e, ParseErrors):
+            for err in e.errors:
                 diagnostics.append(
-                    _make_diagnostic(e, ErrorCode.PARSE_UNEXPECTED_TOKEN)
+                    _make_diagnostic(err, ErrorCode.PARSE_UNEXPECTED_TOKEN)
                 )
-            return CheckResult(ok=False, diagnostics=diagnostics, timing=timing)
+        else:
+            diagnostics.append(_make_diagnostic(e, ErrorCode.PARSE_UNEXPECTED_TOKEN))
+        return CheckResult(ok=False, diagnostics=diagnostics, timing=timing)
     timing.parse_ms = (time.perf_counter() - t_parse) * 1000
 
     # --- Type Check ---
@@ -1350,10 +1366,8 @@ def check(
             target_profile=target_profile, example_policy=example_policy
         )
         # Check imported modules' bodies too (not just the entrypoint)
-        checked_modules = (
-            _check_modules(parsed_modules, target_profile, example_policy)
-            if parsed_modules
-            else parsed_modules
+        checked_modules = _check_modules(
+            parsed_modules, target_profile, example_policy, _module_policies
         )
         checker.check_program(program, modules=checked_modules)
         entrypoint_name = _module_name
@@ -1362,7 +1376,7 @@ def check(
         if target_profile is not None:
             validate_program_collection_for_target(
                 program,
-                parsed_modules or {},
+                parsed_modules,
                 target_profile,
                 entrypoint_name=entrypoint_name,
             )
@@ -1555,6 +1569,7 @@ def check_path(
             target=target_name,
             example_policy=resolved.project.example_policy,
             _module_name=resolved.entrypoint,
+            _module_policies=resolved.dependency_example_policies,
             _lint_modules=lint_modules,
             _parsed_program=parsed_program,
             _parsed_modules=parsed_modules,

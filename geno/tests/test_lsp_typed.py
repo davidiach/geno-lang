@@ -243,6 +243,13 @@ def test_hover_on_a_function_keeps_its_signature(editor) -> None:
     )
 
 
+def test_hover_survives_an_import_that_does_not_resolve(tmp_path) -> None:
+    path = tmp_path / "Loose.geno"
+    path.write_text("import Missing\n\n" + SOURCE)
+    editor = _Editor(path.read_text(), path.as_uri())
+    assert "doubled: List[Int]" in (editor.hover("doubled") or "")
+
+
 def test_definition_of_a_local_is_its_binding(editor) -> None:
     location = editor.definition("x * 2")
     binding = editor.position("fn(x)", 3)

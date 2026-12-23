@@ -294,9 +294,9 @@ def _build_dev_server_html(
     try:
         resolved = resolve_project_context(path)
         dg = resolved.dependency_graph
+        checker = TypeChecker(target_profile=TargetProfile.load("browser"))
+        checker.check_project_graph(dg)
         if len(dg.sorted_modules) > 1:
-            checker = TypeChecker(target_profile=TargetProfile.load("browser"))
-            checker.check_project_graph(dg)
             result = compile_project_to_html(
                 dg,
                 width=width,

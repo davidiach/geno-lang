@@ -352,7 +352,8 @@ def _check_in_project(
         ),
         None,
     )
-    if module is None:
+    if module is None or any(name not in graph.parsed for name in graph.edges[module]):
+        # An unresolved import stops the project check before the bodies.
         return None
     method_names = _method_name_locations(graph.parsed[module])
     with contextlib.suppress(*_CHECK_ERRORS):

@@ -66,7 +66,8 @@ def pkg_add(name: str, url: str | None = None, branch: str | None = None):
     if not can_map_to_pascal(name):
         print(
             f"Warning: Package name '{name}' cannot be cleanly mapped to a "
-            f"PascalCase import identifier. Consider using kebab-case "
+            f"PascalCase import identifier, so import it by the name of its "
+            f"entry module. Consider using kebab-case "
             f"(e.g., 'my-lib') for package names.",
             file=sys.stderr,
         )

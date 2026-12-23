@@ -150,13 +150,44 @@ class TestModuleErrors:
             return 0
         end func
         """
-        result = run(main_source)
-        # ImportStatement is just a Definition node; without modules, the
-        # typechecker won't resolve it but also won't crash (modules=None
-        # means no module resolution pass is run). The program will fail
-        # only if it tries to use undefined functions from the module.
-        # This is by design — import without modules is a no-op.
-        assert result.ok is True
+        for result in (run(main_source), check(main_source)):
+            assert result.ok is False
+            assert [d.message for d in result.diagnostics] == [
+                "Unknown module: 'Utils'"
+            ]
+
+    @pytest.mark.parametrize(
+        "import_line",
+        [
+            "import Math export func three() -> Int",
+            "export import Math export func three() -> Int",
+            "export import Math (abs) export func three() -> Int",
+            "/* first */ import Math export func three() -> Int",
+        ],
+    )
+    def test_supplied_module_may_import_a_standard_module(self, import_line):
+        """Every way to write the import adds the module from geno/std."""
+        module = f"""{import_line}
+            example () -> 3
+            return abs(0 - 3)
+        end func
+        """
+        main_source = """
+        import A
+
+        func main() -> Int
+            return three()
+        end func
+        """
+        result = run(main_source, config=RunConfig(modules={"A": module}))
+        assert (result.ok, result.value, result.diagnostics) == (True, 3, [])
+        assert check(main_source, modules={"A": module}).ok
+
+    def test_standard_module_in_a_comment_is_not_imported(self):
+        from geno.api import _imported_module_names
+
+        source = '// import Math\n/* import List */\nconst S: String = "import Map"\n'
+        assert _imported_module_names(source) == []
 
 
 class TestModuleTypecheck:
