@@ -8487,11 +8487,16 @@ def _open_http_url(request, *, timeout: int, fn_name: str):
                 del self.headers[name]
             for name, value in fields:
                 self.headers.add_header(name, value)
-            if self.headers.get("transfer-encoding", "").lower() == "chunked":
-                # http.client misses it when a blank follows, and also expects
-                # chunks after a status that never has a body.
-                self.chunked = self.status not in (204, 304)
-                self.chunk_left = None
+            # The last transfer coding frames the body. http.client compares the
+            # whole value of the first header, and also expects chunks after a
+            # status that never has a body.
+            codings = ",".join(
+                v for name, v in fields if name.lower() == "transfer-encoding"
+            )
+            last_coding = codings.rpartition(",")[2].strip(" \t").lower()
+            self.chunked = last_coding == "chunked" and self.status not in (204, 304)
+            if self.chunked:
+                self.chunk_left = self.length = None
 
     class _ExactRequest:
         response_class: Any = _FinalResponse

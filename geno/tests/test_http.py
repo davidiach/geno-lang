@@ -994,6 +994,8 @@ _FINAL = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfinal"
 # The end of a response whose body is shorter than its Content-Length.
 _LONGER = b"\r\nContent-Length: 100\r\n\r\nabc"
 
+_ONE_CHUNK = b"\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+
 # Raw responses of ``_raw_http_server`` by path; every other path echoes the
 # request line, its headers in name order and its body.
 _RAW_RESPONSES = {
@@ -1030,6 +1032,14 @@ _RAW_RESPONSES = {
     b"/length-blank": b"HTTP/1.1 200 OK\r\nContent-Length: 3 \r\n\r\nabc",
     b"/chunked-blank": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked \r\n"
     b"\r\n3\r\nabc\r\n0\r\n\r\n",
+    b"/chunked-last": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, Chunked"
+    + _ONE_CHUNK,
+    b"/chunked-last-line": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n"
+    b"Transfer-Encoding: chunked" + _ONE_CHUNK,
+    b"/chunked-first": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+    b"Transfer-Encoding: gzip\r\n\r\nabc",
+    b"/chunked-length": b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n"
+    b"Transfer-Encoding: gzip, chunked" + _ONE_CHUNK,
     b"/chunked-204": b"HTTP/1.1 204 None\r\nTransfer-Encoding: chunked \r\n\r\n",
     b"/chunked-304": b"HTTP/1.1 304 Same\r\nTransfer-Encoding: chunked\r\n\r\n",
     b"/blank-value": b"HTTP/1.1 200 OK\r\nX-A: a b \t\r\nX-B:\r\n"
@@ -1134,6 +1144,9 @@ _HTTP_CLIENT_CASES = [
     ('http_fetch("{base}/length-twice")', _BAD_LENGTH),
     ('http_fetch("{base}/length-blank")', "OK abc"),
     ('http_fetch("{base}/chunked-blank")', "OK abc"),
+    ('http_fetch("{base}/chunked-last")', "OK abc"),
+    ('http_fetch("{base}/chunked-last-line")', "OK abc"),
+    ('http_fetch("{base}/chunked-first")', "OK abc"),
     (_http_request_call("GET", "/chunked-204"), "OK 204 "),
     (_http_request_call("GET", "/chunked-304"), "OK 304 "),
     ('http_fetch("{base}/close")', "OK until close"),
@@ -1341,6 +1354,18 @@ def test_response_header_values_have_no_surrounding_blanks(tmp_path, lane):
     else:
         assert folded == '[("X-A", "a b c"), ("Content-Length", "0")]'
         assert bare_lf == '[("X-A", "a"), ("Content-Length", "0")]'
+
+
+@pytest.mark.parametrize("lane", ["unsafe", "python"])
+def test_chunks_go_before_a_length(tmp_path, lane):
+    """Node refuses a response with both."""
+    with _raw_http_server() as port:
+        source = f"""func main() -> Unit
+    print(http_fetch("http://127.0.0.1:{port}/chunked-length"))
+end func
+"""
+        (tmp_path / "c.geno").write_text(source, encoding="utf-8")
+        assert _run_http_client_lane(lane, tmp_path) == ['Ok(value: "abc")']
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not available")
