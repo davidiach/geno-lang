@@ -2335,6 +2335,31 @@ def test_every_command_agrees_on_the_entry_module(tmp_path, capsys, mains, entry
         assert "Entrypoint module 'Main' not found" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("helper", ["Rates", "Main"])
+def test_an_imported_main_with_parameters_is_an_ordinary_function(tmp_path, helper):
+    """The importer passes it arguments, so no command starts the program there."""
+    (tmp_path / "geno.toml").write_text('name = "x"\n', encoding="utf-8")
+    (tmp_path / f"{helper}.geno").write_text(
+        "export func main(x: Int) -> Int\n    example 2 -> 4\n"
+        "    return x * x\nend func\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "Util.geno").write_text(
+        f"import {helper}\nexport func dbl(x: Int) -> Int\n    example 1 -> 2\n"
+        f"    return {helper}.main(x) + 1\nend func\n",
+        encoding="utf-8",
+    )
+    for command in (["check"], ["test"], ["run"], ["run", "--unsafe"], ["compile"]):
+        result = _run_cli(*command, str(tmp_path))
+        assert (result.returncode, result.stderr) == (0, ""), command
+
+    app = "\nfunc main() -> Unit\n    print(dbl(3))\nend func\n"
+    with (tmp_path / "Util.geno").open("a", encoding="utf-8") as util:
+        util.write(app)
+    for flags in ([], ["--unsafe"]):
+        assert _run_cli("run", *flags, str(tmp_path)).stdout == "10\n"
+
+
 def test_a_project_check_chooses_the_entry_module_once(tmp_path, monkeypatch):
     from geno import dependency_graph
 

@@ -436,19 +436,22 @@ class DependencyGraph:
 
         The manifest's ``entrypoint``; else the only module of the project
         itself that defines ``main``; else ``Main``. None when the project has
-        none of them."""
+        none of them. A ``main`` with parameters in a module that another one
+        of the project imports is an ordinary function (spec 4.1.1)."""
         if self.project.entrypoint:
             return self.project.entrypoint
-        own_modules = [
-            name
+        mains = {
+            name: find_entrypoint_main(self.parsed[name])
             for name, resolved_file in self.file_map.items()
             if _is_application_file(resolved_file)
-        ]
-        with_main = [
-            name
-            for name in own_modules
-            if find_entrypoint_main(self.parsed[name]) is not None
-        ]
+        }
+        imported = {name for importer in mains for name in self.edges[importer]}
+        own_modules = {
+            name: main
+            for name, main in mains.items()
+            if not (main and main.params and name in imported)
+        }
+        with_main = [name for name, main in own_modules.items() if main]
         if len(with_main) == 1:
             return with_main[0]
         return "Main" if "Main" in own_modules else None
