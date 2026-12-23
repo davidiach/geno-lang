@@ -7867,14 +7867,16 @@ class TypeChecker(ExhaustivenessMixin):
         there, so the placeholders are then filled from the other elements,
         as match arms are: ``[Leaf, Node(Leaf, "s", Leaf)]`` is a
         ``List[Tree[String]]``, not a ``List[Tree[_]]`` that a
-        ``List[Tree[Int]]`` annotation would accept. Elements with rigid
-        type variables keep the old behaviour.
+        ``List[Tree[Int]]`` annotation would accept. A type without type
+        variables also wins over one that has some: ``[same, half]`` holds
+        what ``half`` is, whichever comes first.
         """
         chosen = types[0]
         for candidate in types[1:]:
-            if not self._types_compatible(chosen, candidate) and self._types_compatible(
-                candidate, chosen
-            ):
+            narrows = self._has_type_vars(chosen) and not self._has_type_vars(candidate)
+            if (
+                narrows or not self._types_compatible(chosen, candidate)
+            ) and self._types_compatible(candidate, chosen):
                 chosen = candidate
         if not any(self._placeholder_identity_mapping(t) for t in types):
             return chosen

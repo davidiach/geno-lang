@@ -650,6 +650,10 @@ end func
         # A tuple's elements do not share a type parameter: halver takes a Num.
         ('(to_string, halver()).0("a")', "a"),
         ('same((halver(), to_string)).1("a")', "a"),
+        # The other element of a literal says what the open one is.
+        ("[same, fn(x: Float) -> x / 2][1](4)", "2.0"),
+        ("[halver(), fn(x: Float) -> x / 2][1](4)", "2.0"),
+        ('{"a": same, "b": fn(x: Float) -> x}["a"](4)', "4.0"),
         # Each of the calls settles one of the type parameters.
         ("curried()(4.0)(2.0)", "4.0 2.0"),
         ("same(curried)()(4)(2.0)", "4 2.0"),
@@ -669,6 +673,23 @@ def test_the_call_of_a_returned_function_checks_its_bounds() -> None:
     main = 'func main() -> Unit\n    print(halver()("a"))\nend func\n'
     (error,) = _errors(CALLED_AT_ONCE + main)
     assert error.error_code == ErrorCode.TYPE_UNSATISFIED_BOUND
+
+
+@pytest.mark.parametrize(
+    "functions",
+    [
+        "[same, fn(x: Float) -> x / 2][1]",
+        "[shower(), fn(x: Float) -> to_string(x)][1]",
+        '{"a": same, "b": fn(x: Float) -> x / 2}["b"]',
+    ],
+)
+def test_a_function_in_a_literal_takes_what_the_other_elements_take(
+    functions: str,
+) -> None:
+    main = f'func main() -> Unit\n    print({functions}("a"))\nend func\n'
+    assert "Argument 1 type mismatch: expected Float, got String" in _messages(
+        CALLED_AT_ONCE + main
+    )
 
 
 @pytest.mark.parametrize(
