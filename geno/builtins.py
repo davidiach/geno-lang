@@ -4254,8 +4254,9 @@ def builtin_clamp(
         raise RuntimeError("clamp: min must be a number")
     if not isinstance(max_val, (int, float)):
         raise RuntimeError("clamp: max must be a number")
-    result: int | float = max(min_val, min(max_val, value))
-    result = _widen_mixed(result, value, min_val, max_val)
+    result: int | float = _widen_mixed(
+        max(min_val, min(max_val, value)), value, min_val, max_val
+    )
     return result
 
 
