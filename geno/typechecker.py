@@ -7855,6 +7855,16 @@ class TypeChecker(ExhaustivenessMixin):
                 ),
             )
             return _ANY_TYPE
+        if bound is not None:
+            fields = bound.owner.variants[bound.name]
+            names = ", ".join(field_name for field_name, _ in fields)
+            self._error(
+                f"Constructor {expr.name} takes {_count_noun(len(fields), 'argument')} "
+                f"and is not a function value: write {expr.name}(...), or "
+                f"fn({names}) -> {expr.name}({names}) where a function is expected",
+                expr.location,
+            )
+            return _ANY_TYPE
         hint = self._missing_import_hint(expr.name, constructor=True)
         fixes: tuple[Fix, ...] = ()
         if not hint:

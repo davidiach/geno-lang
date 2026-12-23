@@ -487,3 +487,25 @@ def test_the_unknown_part_of_a_tuple_type_is_shown_as_unknown() -> None:
         "Undefined function: nope",
         "Unknown field 'bar' on type (_, Int)",
     ]
+
+
+@pytest.mark.parametrize(
+    ("use", "message"),
+    [
+        ("[1, 2].map(Changed)", "write Changed(...), or fn(n) -> Changed(n) where"),
+        ("[1, 2].map(Some)", "Constructor Some takes 1 argument and is not a function"),
+        ("Spot", "Constructor Spot takes 2 arguments and is not a function value"),
+        ("5 |> Some", "Constructor Some takes 1 argument and is not a function value"),
+    ],
+)
+def test_a_constructor_used_as_a_function_is_not_called_unknown(
+    use: str, message: str
+) -> None:
+    source = (
+        "type Signal = Changed(n: Int) | Change | Stop | Spot(x: Int, y: Int)\n"
+        f"func main() -> Unit\n    print({use})\nend func\n"
+    )
+    (error,) = geno.check(source).diagnostics
+    assert message in error.message
+    # It is the right name: a similar one is not what the program means.
+    assert not error.fixes
