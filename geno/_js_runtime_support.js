@@ -648,8 +648,10 @@ function _holdsNan(value) {
     return false;
 }
 
-function _valuesEqual(a, b) {
-    if (a === b) return a === None_ || typeof a !== 'object' || !_holdsNan(a);
+// `nanFree` tells that the static type has no Float, so that one shared part is
+// equal without a look inside.
+function _valuesEqual(a, b, nanFree = false) {
+    if (a === b) return nanFree || a === None_ || typeof a !== 'object' || !_holdsNan(a);
     // Unit is `null`, but a function that ends without a `return` yields
     // `undefined`: both are the one Unit value.
     if (a === undefined) a = null;
@@ -659,7 +661,7 @@ function _valuesEqual(a, b) {
     if (a instanceof GenoArray && b instanceof GenoArray) {
         if (a.length !== b.length) return false;
         for (let i = 0; i < a.length; i++) {
-            if (!_valuesEqual(a._elements[i], b._elements[i])) return false;
+            if (!_valuesEqual(a._elements[i], b._elements[i], nanFree)) return false;
         }
         return true;
     }
@@ -673,7 +675,7 @@ function _valuesEqual(a, b) {
     if (Array.isArray(a) && Array.isArray(b)) {
         if (a.length !== b.length) return false;
         for (let i = 0; i < a.length; i++) {
-            if (!_valuesEqual(a[i], b[i])) return false;
+            if (!_valuesEqual(a[i], b[i], nanFree)) return false;
         }
         return true;
     }
@@ -681,7 +683,7 @@ function _valuesEqual(a, b) {
         if (a.size !== b.size) return false;
         for (const [k, v] of a) {
             const other = _mapGetValue(b, k);
-            if (other === _MAP_MISSING || _holdsNan(k) || !_valuesEqual(v, other)) return false;
+            if (other === _MAP_MISSING || (!nanFree && _holdsNan(k)) || !_valuesEqual(v, other, nanFree)) return false;
         }
         return true;
     }
@@ -689,14 +691,14 @@ function _valuesEqual(a, b) {
         if (a._data.size !== b._data.size) return false;
         for (const [k, v] of a._data) {
             const other = _mapGetValue(b._data, k);
-            if (other === _MAP_MISSING || _holdsNan(k) || !_valuesEqual(v, other)) return false;
+            if (other === _MAP_MISSING || (!nanFree && _holdsNan(k)) || !_valuesEqual(v, other, nanFree)) return false;
         }
         return true;
     }
     if (a instanceof GenoVec && b instanceof GenoVec) {
         if (a._elements.length !== b._elements.length) return false;
         for (let i = 0; i < a._elements.length; i++) {
-            if (!_valuesEqual(a._elements[i], b._elements[i])) return false;
+            if (!_valuesEqual(a._elements[i], b._elements[i], nanFree)) return false;
         }
         return true;
     }
@@ -705,7 +707,7 @@ function _valuesEqual(a, b) {
         for (const left of a._data.values()) {
             let matched = false;
             for (const right of b._data.values()) {
-                if (_valuesEqual(left, right)) {
+                if (_valuesEqual(left, right, nanFree)) {
                     matched = true;
                     break;
                 }
@@ -720,7 +722,7 @@ function _valuesEqual(a, b) {
         const keysB = Object.keys(b).filter(k => k !== '_tag');
         if (keysA.length !== keysB.length) return false;
         for (const key of keysA) {
-            if (!_valuesEqual(a[key], b[key])) return false;
+            if (!_valuesEqual(a[key], b[key], nanFree)) return false;
         }
         return true;
     }

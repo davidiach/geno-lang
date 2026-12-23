@@ -24,6 +24,7 @@ from ._backend_fastpath import (
     SUBSTRING_FAST_PATH_BUILTINS,
     has_len_fast_path,
     is_list_type,
+    is_nan_free_structure,
     is_simple_fast_path_expr,
     is_string_type,
 )
@@ -4047,10 +4048,11 @@ class JSCompiler(BaseCompiler):
                     f"({left}, {right})"
                 )
             return f"_safe_mod({left}, {right})"
-        if expr.operator == "==":
-            return f"_valuesEqual({left}, {right})"
-        if expr.operator == "!=":
-            return f"!_valuesEqual({left}, {right})"
+        if expr.operator in ("==", "!="):
+            negation = "!" if expr.operator == "!=" else ""
+            nan_free = is_nan_free_structure(expr.left, self._copy_elision_plan)
+            flag = ", true" if nan_free else ""
+            return f"{negation}_valuesEqual({left}, {right}{flag})"
 
         # Bitwise and exponentiation use safe wrappers
         if expr.operator == "**":
