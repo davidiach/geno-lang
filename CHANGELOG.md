@@ -154,6 +154,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   type-check, or that nests too deeply for the checker, is documented as
   before, without the inferred line.
 
+### Changed (breaking)
+
+- A builtin that changes a collection the caller can reach is now charged
+  `mutation`, as an index write is: `vec_push`, `vec_set`, `vec_pop`,
+  `array_set`, `array_fill`, `set_add`, `set_remove`, `mutable_map_set` and
+  `mutable_map_delete`, called directly, as methods or as pipeline stages
+  ([#244](https://github.com/davidiach/geno-lang/issues/244),
+  [proposal 0030](docs/proposals/0030-charge-mutating-builtins.md)). A function
+  that pushed onto its caller's `Vec` was inferred pure and accepted as a pure
+  callback. Filling a collection the function allocated itself stays pure,
+  now also when a `let` holds it and when it is printed, rendered or compared.
+
+  A caller that declares its effects adds the new one, which
+  `geno check --fix` does:
+
+  ```geno
+  // before
+  func main() -> Unit with io
+  // after
+  func main() -> Unit with io, mutation
+  ```
+
+  A callback parameter that should accept such a function says so:
+  `f: (Vec[Int]) -> Unit with mutation`.
+
 ### Fixed
 
 - `geno check --fix` applies a lexer error's fix. It printed the fix for

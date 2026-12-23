@@ -325,7 +325,7 @@ def test_tour_effects_snippet_passes_local_accumulators_to_map():
     assert result.output == "[3, 3, 9]\n[1, 0, 2]\n3\n"
 
     section = " ".join(_section(path, heading).split())
-    for shape in ("array_new(h, array_new(w, 0))", "`prev = cur`", "known limitation"):
+    for shape in ("array_new(h, array_new(w, 0))", "`prev = cur`", "`vec_push`"):
         assert shape in section, shape
 
 

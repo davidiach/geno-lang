@@ -4,15 +4,16 @@ A unit is a function body or a lambda body. A name ``n`` is *owned* in a unit
 when every collection it ever holds was allocated by the unit itself and none
 of them can be reached through any other storage while the unit runs. The
 effect checker masks writes into an owned collection's top-level slots
-(``n[i] = e``), because no caller can observe them.
+(``n[i] = e``) and calls of a mutating builtin on it (``vec_push(n, e)``),
+because no caller can observe them.
 
 The test is flow-insensitive and keyed by name. ``n`` is owned when:
 
-- **O0.** the unit declares ``var n = e`` (or ``var n: T = e``) with ``e`` a
-  fresh expression, outside every nested lambda;
+- **O0.** the unit declares ``var n = e`` or ``let n = e`` (with or without a
+  type annotation) with ``e`` a fresh expression, outside every nested lambda;
 - **O1.** ``n`` is not a parameter of the unit;
 - **O2.** every declaration of ``n`` in the unit, in any block, is such a fresh
-  ``var`` (a ``let``, a destructure, or a ``for``, pattern or comprehension
+  ``var`` or ``let`` (a destructure, or a ``for``, pattern or comprehension
   variable named ``n`` disqualifies it);
 - **O3.** every plain assignment ``n = e`` has ``e`` a fresh expression;
 - **O4.** ``n`` does not occur in any lambda nested in the unit, as an
@@ -32,15 +33,18 @@ The test is flow-insensitive and keyed by name. ``n`` is owned when:
     the body of an expression-bodied lambda, and recursively an element of a
     tuple or list literal, an argument of a constructor call, or a branch
     value of a ``match`` or ``if`` expression that is itself in a return
-    position.
+    position;
+  - **P7.** a value only rendered or compared: the argument of ``print`` or
+    ``to_string``, an f-string interpolation, or an operand of ``==`` or
+    ``!=``.
 
   Every other occurrence is an escape: an argument to a user function or to a
   builtin parameter that is not borrowed, an initializer, the right side of an
   assignment, a value stored by a write, an element of a literal or
   constructor that is not returned, a pipeline value that fills a parameter
-  that is not borrowed (``n |> helper``), a match scrutinee, an
-  f-string interpolation, an operand of any other operator, of ``?`` or of
-  ``await``, a field access target, a callee, and so on.
+  that is not borrowed (``n |> helper``), a match scrutinee, an operand of any
+  other operator, of ``?`` or of ``await``, a field access target, a callee,
+  and so on.
 
 A *fresh expression* is a call that the checker resolved to one of the
 ``FRESH_COLLECTION_BUILTINS`` (``FunctionCall._resolved_builtin_name``). So the
@@ -132,6 +136,7 @@ from .builtin_registry import (
     BORROWED_ARGUMENT_NAMES,
     BORROWED_ARGUMENT_POSITIONS,
     FRESH_COLLECTION_BUILTINS,
+    MUTATED_ARGUMENTS,
 )
 from .parser_patterns import pattern_bound_names
 from .types import ListType
@@ -140,9 +145,15 @@ __all__ = [
     "function_owned_names",
     "is_fresh_expression",
     "lambda_owned_names",
+    "mutated_argument",
+    "mutated_stage_argument",
     "owned_list_appends",
     "owned_names",
 ]
+
+
+# Builtins that turn their one argument into text and keep nothing (P7).
+_RENDERING_BUILTINS = frozenset({"print", "to_string"})
 
 
 def owned_names(
@@ -202,6 +213,46 @@ def _resolved_builtin(expr: FunctionCall) -> str | None:
     return name
 
 
+def mutated_argument(call: FunctionCall) -> Expression | None:
+    """The collection a mutating builtin's *call* writes, when it is certain.
+
+    None for any other call, and where matching the argument to its parameter
+    would need the checker's full rule: a positional argument after a named
+    one fills the first free slot.
+    """
+    written = MUTATED_ARGUMENTS.get(_resolved_builtin(call) or "")
+    if written is None:
+        return None
+    name, position = written
+    for index, argument in enumerate(call.arguments):
+        if argument.name == name:
+            return argument.value
+        if argument.name is not None:
+            break
+        if index == position:
+            return argument.value
+    return next((arg.value for arg in call.arguments if arg.name == name), None)
+
+
+def mutated_stage_argument(
+    stage: PipelineStage, piped: Expression | None
+) -> Expression | None:
+    """The collection a mutating builtin's pipeline *stage* writes, if known.
+
+    *piped* is the expression the stage receives, or None for a later stage,
+    which receives the value the stage before it returned.
+    """
+    written = MUTATED_ARGUMENTS.get(_stage_builtin(stage) or "")
+    if written is None:
+        return None
+    _name, position = written
+    placeholders = _stage_placeholders(stage)
+    if position in (placeholders or {0}):
+        return piped
+    index = position if placeholders else position - 1
+    return stage.arguments[index] if index < len(stage.arguments) else None
+
+
 def _stage_builtin(stage: PipelineStage) -> str | None:
     """The builtin a pipeline stage calls, if the checker resolved it to one."""
     callee = stage.function
@@ -239,7 +290,7 @@ def _stage_borrows_piped_value(stage: PipelineStage) -> bool:
 
 
 class _OwnershipWalker:
-    """One pass over a unit, collecting fresh ``var`` names and disqualified names.
+    """One pass over a unit, collecting fresh names and disqualified names.
 
     ``returned`` says whether a value in this position is the unit's result
     (P6). For statements it says whether a ``ReturnStatement`` there returns
@@ -248,7 +299,7 @@ class _OwnershipWalker:
     """
 
     def __init__(self) -> None:
-        self._fresh_vars: set[str] = set()
+        self._fresh_names: set[str] = set()
         self._disqualified: set[str] = set()
         self._lambda_depth = 0
         self._incomplete = False
@@ -256,7 +307,7 @@ class _OwnershipWalker:
     def result(self) -> frozenset[str]:
         if self._incomplete:
             return frozenset()
-        return frozenset(self._fresh_vars - self._disqualified)
+        return frozenset(self._fresh_names - self._disqualified)
 
     # -- names ------------------------------------------------------------
 
@@ -265,8 +316,14 @@ class _OwnershipWalker:
             self._disqualified.add(name)
 
     def _declare_var(self, name: str, value: Expression) -> None:
+        self._declare(name, value)
+
+    def _declare_let(self, name: str, value: Expression) -> None:
+        self._declare(name, value)
+
+    def _declare(self, name: str, value: Expression) -> None:
         if self._lambda_depth == 0 and is_fresh_expression(value):
-            self._fresh_vars.add(name)
+            self._fresh_names.add(name)
         else:
             self.disqualify(name)
 
@@ -282,7 +339,7 @@ class _OwnershipWalker:
             self.expression(expr, returned=False)
 
     def _permitted(self, expr: Expression) -> None:
-        """Visit an operand in a permitted position (P1 to P5).
+        """Visit an operand in a permitted position (P1 to P5, and P7).
 
         Only a bare name is permitted there; any other expression is visited
         as an escape, so `array_length(if c then a else b end if)` still
@@ -291,6 +348,10 @@ class _OwnershipWalker:
         if isinstance(expr, Identifier) and self._lambda_depth == 0:
             return
         self._value(expr)
+
+    def _rendered(self, expr: Expression) -> None:
+        """Visit a value that is only turned into text or compared (P7)."""
+        self._permitted(expr)
 
     def _write_target(self, target: Expression) -> None:
         """Visit a write's container chain `r s1 ... sk`, whose root is P1."""
@@ -341,7 +402,7 @@ class _OwnershipWalker:
 
     def _let_statement(self, stmt: LetStatement, _returned: bool) -> None:
         self._value(stmt.value)
-        self.disqualify(stmt.name)
+        self._declare_let(stmt.name, stmt.value)
 
     def _var_statement(self, stmt: VarStatement, _returned: bool) -> None:
         self._value(stmt.value)
@@ -419,7 +480,7 @@ class _OwnershipWalker:
     def _fstring(self, expr: FStringExpr, _returned: bool) -> None:
         for part in expr.parts:
             if not isinstance(part, str):
-                self._value(part)
+                self._rendered(part)
 
     def _sequence(self, expr: ListLiteral | TupleExpr, returned: bool) -> None:
         for element in expr.elements:
@@ -440,6 +501,10 @@ class _OwnershipWalker:
         self._value(expr.expr)
 
     def _binary_op(self, expr: BinaryOp, _returned: bool) -> None:
+        if expr.operator in ("==", "!="):
+            self._rendered(expr.left)
+            self._rendered(expr.right)
+            return
         self._value(expr.left)
         if expr.operator == "in":
             self._permitted(expr.right)
@@ -452,6 +517,10 @@ class _OwnershipWalker:
     def _function_call(self, expr: FunctionCall, _returned: bool) -> None:
         self._value(expr.function)
         builtin = _resolved_builtin(expr)
+        if builtin in _RENDERING_BUILTINS:
+            for arg in expr.arguments:
+                self._rendered(arg.value)
+            return
         borrowed_names = BORROWED_ARGUMENT_NAMES.get(builtin or "", frozenset())
         borrowed_positions = BORROWED_ARGUMENT_POSITIONS.get(builtin or "", frozenset())
         named_seen = False
@@ -485,6 +554,8 @@ class _OwnershipWalker:
         stages = expr.stages
         if stages and _stage_borrows_piped_value(stages[0]):
             self._permitted(expr.initial)
+        elif stages and _stage_builtin(stages[0]) in _RENDERING_BUILTINS:
+            self._rendered(expr.initial)
         else:
             self._value(expr.initial)
         for stage in stages:
@@ -593,6 +664,12 @@ class _ListAppendWalker(_OwnershipWalker):
             self.disqualify(name)
         else:
             self._depth[name] = len(self._loops)
+
+    def _declare_let(self, name: str, value: Expression) -> None:
+        self.disqualify(name)
+
+    def _rendered(self, expr: Expression) -> None:
+        self._value(expr)
 
     def block(self, statements: Sequence[Statement], returned: bool) -> None:
         super().block(statements, returned)

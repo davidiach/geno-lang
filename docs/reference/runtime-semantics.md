@@ -128,26 +128,16 @@ The test suite checks these cases on all three backends:
   body makes to a later slot (`a[2] = 99`) or to a field of an element
   (`a[1].x = n`) does not show up in the same loop, on any backend. Compiled
   JavaScript iterated the live array before this was fixed.
-- **Mutating builtins carry no effect.** As in 0.6, the checker does not
-  charge `vec_push`, `vec_set`, `array_set`, `array_fill`, `set_add`,
-  `mutable_map_set` or the other mutators on any receiver, so a function
-  that pushes onto a parameter's `Vec` is inferred pure. That is a known
-  limitation of the checker, not the rule: spec 3.5 says such a write is a
-  `mutation`, and a later checker may enforce it. Together with masking it
-  can let a write reach a caller through such a store: a
-  builtin stores a closure over one of the function's variables into the
-  caller's collection (`vec_push(param_v, fn() -> n)`, then `n = 5`); a
-  pure callback stores a closure over a mutable binding; or a
-  function writes its caller's collection with a builtin
-  (`array_set(array: grid, ...)`) and also updates a local loop counter,
-  which 0.6 charged and 0.7 masks, so the function is inferred pure. Declare
-  `with mutation` on a function that changes a caller's collection through a
-  builtin.
+- **Mutating builtins on a reachable collection are a `mutation`.**
+  `vec_push`, `vec_set`, `vec_pop`, `array_set`, `array_fill`, `set_add`,
+  `set_remove`, `mutable_map_set` and `mutable_map_delete` are charged like an
+  index write (spec 3.5): not at all on a collection the function allocated
+  and kept to itself, and as `mutation` on a parameter's collection, a
+  captured one, or one stored in a record or another collection. Geno 0.7.0
+  did not charge them.
 
-Effects are inferred within a module. An importing module currently treats an
-imported function that declares no effects as pure, whatever its body does.
-That is an existing checker limitation, independent of this rule, so declare
-the effects of exported functions that have any.
+A function that declares no effects carries its inferred ones into the modules
+that import it.
 
 ## Maps
 
