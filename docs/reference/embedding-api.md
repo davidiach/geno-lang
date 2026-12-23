@@ -91,10 +91,11 @@ print(result.allowed_next)
 prefix. It is approximate in one direction only: it may allow a token that
 cannot follow, and it never leaves out one that can.
 
-A prefix may end inside a string, a number, an operator or a comment. It is
-still valid, and `allowed_next.unfinished_token` is true: finish that token
-first, and then one of the named tokens can follow. A word at the end of the
-prefix counts as complete.
+A prefix may end inside a string, a block comment, a number such as `1e5` or
+the operator `!=`. It is still valid, and `allowed_next.unfinished_token` is true:
+finish that token first, and then one of the named tokens can follow. An ending
+that is a token by itself counts as complete: a word, the number `1`, or the
+`-` of `->`.
 
 ```python
 result = geno.constrain_prefix('func main() -> Unit\n    print("hel')
