@@ -1957,6 +1957,12 @@ def _slow_runner(source, config, filename):
     return None
 
 
+def _spinning_runner(source, config, filename):
+    del source, config, filename
+    while True:
+        pass
+
+
 def _error_runner(source, config, filename):
     del source, config, filename
     raise RuntimeError("boom")
@@ -2142,16 +2148,27 @@ def test_run_request_worker_strips_unpickleable_raw_value(monkeypatch):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX rlimit test")
-def test_apply_worker_resource_limits_sets_configured_rlimits(monkeypatch):
+@pytest.mark.parametrize(
+    ("inherited_hard", "startup_cpu", "cpu_hard"),
+    [(-1, 0.4, 3), (90, 0.4, 3), (2, 0.4, 2), (-1, 6.5, 8)],
+)
+def test_apply_worker_resource_limits_sets_configured_rlimits(
+    monkeypatch, inherited_hard, startup_cpu, cpu_hard
+):
     import geno.server as server_mod
 
     calls = []
 
     class FakeResource:
+        RLIMIT_CORE = "core"
         RLIMIT_CPU = "cpu"
         RLIMIT_FSIZE = "fsize"
         RLIMIT_NPROC = "nproc"
         RLIMIT_AS = "as"
+        RLIM_INFINITY = -1
+
+        def getrlimit(self, which):
+            return (-1, inherited_hard)
 
         def setrlimit(self, which, limits):
             calls.append((which, limits))
@@ -2160,6 +2177,7 @@ def test_apply_worker_resource_limits_sets_configured_rlimits(monkeypatch):
     monkeypatch.setitem(sys.modules, "resource", fake_resource)
     monkeypatch.setattr(server_mod, "rlimit_as_ceiling", lambda value, _resource: value)
     monkeypatch.setattr(server_mod, "WORKER_MAX_CPU_TIME", 1.2)
+    monkeypatch.setattr(server_mod.time, "process_time", lambda: startup_cpu)
     monkeypatch.setattr(server_mod, "WORKER_MAX_FILE_SIZE_BYTES", 0)
     monkeypatch.setattr(server_mod, "WORKER_MAX_PROCESSES", 3)
     monkeypatch.setattr(server_mod, "WORKER_MAX_MEMORY_BYTES", 4096)
@@ -2168,7 +2186,8 @@ def test_apply_worker_resource_limits_sets_configured_rlimits(monkeypatch):
 
     assert applied == ("RLIMIT_CPU", "RLIMIT_FSIZE", "RLIMIT_NPROC", "RLIMIT_AS")
     assert calls == [
-        ("cpu", (2, 2)),
+        ("core", (0, 0)),
+        ("cpu", (2, cpu_hard)),
         ("fsize", (0, 0)),
         ("nproc", (3, 3)),
         ("as", (4096, 4096)),
@@ -2311,6 +2330,25 @@ class TestWallTimeoutExecution:
 
         assert status == "timeout"
         assert payload is None
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX rlimit test")
+    def test_the_worker_cpu_limit_is_a_limit_not_a_server_failure(self, monkeypatch):
+        import geno.server as server_mod
+
+        monkeypatch.setenv("GENO_WORKER_MAX_CPU_TIME", "1")  # read by the worker
+        monkeypatch.setattr(server_mod, "WORKER_MAX_CPU_TIME", 1.0)
+        status, payload = _execute_run_with_wall_timeout(
+            _VALID_SOURCE,
+            RunConfig(timeout=1.0),
+            "<test>",
+            wall_timeout=60.0,
+            runner=_spinning_runner,
+        )
+
+        assert status == "result"
+        assert [(d.code.value, d.message) for d in payload.diagnostics] == [
+            ("E504", "CPU time limit exceeded (1s)")
+        ]
 
     def test_execute_run_with_wall_timeout_reports_worker_error(self):
         status, payload = _execute_run_with_wall_timeout(

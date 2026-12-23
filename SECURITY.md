@@ -121,19 +121,22 @@ separate subprocess. This provides the strongest isolation boundary:
   The parent process is unaffected by crashes, hangs, or resource exhaustion in the child.
 - **Hard timeouts**: Uses `process.kill()` (SIGKILL) -- no code can prevent termination.
   Default: 5 seconds, configurable via `ProcessSandboxConfig(timeout=...)`.
+  If the parent is itself killed, the worker ends with it on Linux, and at the
+  latest two seconds past the timeout on every POSIX system, by a kernel timer.
 - **Step limits**: The interpreter counts each evaluation step. When `max_steps` is set
   (via `SandboxConfig` or `RunConfig`), execution raises `RUNTIME_STEP_LIMIT` (E503) once
   the budget is exhausted. Step counting covers builtin calls, `_values_equal`, and
   `_match_pattern` to prevent budget bypass. The hosted server defaults to 10,000
-  steps; the embedding API defaults to no step limit unless `RunConfig(max_steps=...)`
-  is set.
+  steps; the embedding API defaults to 20,000,000 (`RunConfig(max_steps=None)` removes
+  the limit).
 - **Memory guards**: Configurable via `ProcessSandboxConfig(max_memory_bytes=...)`.
   Default: 512 MiB on Darwin and 256 MiB elsewhere. Enforced via
   `resource.setrlimit(RLIMIT_AS)` on Linux/macOS.
   The runtime also enforces a `max_collection_size` (default: 10,000,000 elements) and
   a `max_integer_bits` (default: ~10,000 digits) to prevent memory exhaustion from
   within the language itself.
-- **CPU limits**: Configurable via `ProcessSandboxConfig(max_cpu_time=...)`.
+- **CPU limits**: Configurable via `ProcessSandboxConfig(max_cpu_time=...)`. A worker
+  that reaches it is reported as `resource_limit: CPU time limit exceeded`.
 - **File size limits**: Default: 0 bytes (no file writing allowed).
 - **Process limits**: Default: 1 (only the main process, no forking).
 - **Output limits**: `max_output_length` (default: 100 KB) prevents stdout exhaustion.

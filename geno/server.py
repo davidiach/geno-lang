@@ -32,13 +32,14 @@ from typing import AbstractSet, Any, Callable, Iterator, cast
 from urllib.parse import urlsplit
 
 from ._darwin_resource import rlimit_as_ceiling
-from .api import RunConfig, constrain_prefix, run
+from .api import RunConfig, RunResult, Timing, constrain_prefix, run
 from .builtin_registry import DEFAULT_ALLOWED_CAPABILITIES
 from .capabilities import (
     CapabilityParseError,
     hosted_ffi_refusal,
     normalize_capability_values,
 )
+from .diagnostics import Diagnostic, ErrorCode, Severity
 from .execution_limits import DEFAULT_PROCESS_MAX_MEMORY_BYTES
 from .json_encoding import GenoJSONEncoder, int_to_decimal
 from .monitoring import HealthCheck, RunMetrics, RunOutcome, RuntimeMetricsCollector
@@ -1595,7 +1596,15 @@ def _apply_worker_resource_limits() -> tuple[str, ...]:
     applied: list[str] = []
     if WORKER_MAX_CPU_TIME > 0:
         cpu_limit = math.ceil(WORKER_MAX_CPU_TIME)
-        name = _try_set_worker_rlimit(resource, "RLIMIT_CPU", cpu_limit, cpu_limit)
+        # The soft limit's SIGXCPU is what _worker_exit_error recognizes, so
+        # the hard limit's SIGKILL must stay above it and above the time that
+        # startup has used. SIGXCPU dumps core by default: rule that out first.
+        cpu_hard = max(cpu_limit, math.ceil(time.process_time())) + 1
+        inherited_hard = resource.getrlimit(resource.RLIMIT_CPU)[1]
+        if inherited_hard != resource.RLIM_INFINITY:
+            cpu_hard = min(cpu_hard, inherited_hard)
+        _try_set_worker_rlimit(resource, "RLIMIT_CORE", 0, 0)
+        name = _try_set_worker_rlimit(resource, "RLIMIT_CPU", cpu_limit, cpu_hard)
         if name is not None:
             applied.append(name)
     if WORKER_MAX_FILE_SIZE_BYTES >= 0:
@@ -1728,8 +1737,14 @@ def _stop_worker(worker: BaseProcess) -> None:
         worker.join(timeout=1.0)
 
 
-def _worker_exit_error(worker: BaseProcess) -> tuple[str, dict[str, str]]:
-    """Return a normalized error payload for a worker that exited unexpectedly."""
+def _worker_exit_error(worker: BaseProcess) -> tuple[str, dict[str, str] | None]:
+    """Return a normalized error payload for a worker that exited unexpectedly.
+
+    A worker the kernel ended at its CPU limit is a limit the request ran
+    into, not a server failure.
+    """
+    if os.name != "nt" and worker.exitcode == -signal.__dict__["SIGXCPU"]:
+        return ("cpu_limit", None)
     return (
         "error",
         {
@@ -1738,6 +1753,10 @@ def _worker_exit_error(worker: BaseProcess) -> tuple[str, dict[str, str]]:
             "traceback": "",
         },
     )
+
+
+def _cpu_limit_message() -> str:
+    return f"CPU time limit exceeded ({math.ceil(WORKER_MAX_CPU_TIME)}s)"
 
 
 def _recv_worker_message(
@@ -1751,7 +1770,7 @@ def _recv_worker_message(
     try:
         return cast(tuple[str, Any], parent_conn.recv())
     except EOFError:
-        worker.join(timeout=0.1)
+        worker.join(timeout=1.0)
         return _worker_exit_error(worker)
 
 
@@ -1867,12 +1886,27 @@ def _execute_run_with_wall_timeout(
     worker_owner: _BoundedThreadingHTTPServer | None = None,
 ):
     """Run geno.run() in a killable child process with a hard wall-clock timeout."""
-    return _execute_worker_with_wall_timeout(
+    started_at = time.monotonic()
+    status, payload = _execute_worker_with_wall_timeout(
         _run_request_worker,
         (source, _subprocess_run_config(config), filename, runner),
         wall_timeout,
         worker_owner=worker_owner,
     )
+    if status == "cpu_limit":
+        # The kernel ended the worker, so report the limit in its place.
+        return "result", RunResult(
+            ok=False,
+            diagnostics=[
+                Diagnostic(
+                    code=ErrorCode.SANDBOX_RESOURCE_LIMIT,
+                    message=_cpu_limit_message(),
+                    severity=Severity.ERROR,
+                )
+            ],
+            timing=Timing(total_ms=(time.monotonic() - started_at) * 1000),
+        )
+    return status, payload
 
 
 def _execute_constrain_with_wall_timeout(
@@ -2463,7 +2497,7 @@ def create_handler(
                                 before_send=record_request,
                                 bounded=True,
                             )
-                        elif status == "timeout":
+                        elif status in ("timeout", "cpu_limit"):
                             collector.record_constrain_result(
                                 valid=None,
                                 wall_time_ms=constrain_elapsed_ms,
@@ -2477,6 +2511,8 @@ def create_handler(
                                     "error": (
                                         f"Constraint timeout "
                                         f"({constrain_wall_timeout:.1f}s)"
+                                        if status == "timeout"
+                                        else _cpu_limit_message()
                                     )
                                 },
                                 request_id=request_id,

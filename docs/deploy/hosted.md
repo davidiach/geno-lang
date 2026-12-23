@@ -415,7 +415,8 @@ The repeatable `--allow-capability` CLI flag controls which capabilities
   elsewhere), `GENO_WORKER_MAX_CPU_TIME` (default:
   `GENO_MAX_WALL_CLOCK_SECONDS`), `GENO_WORKER_MAX_FILE_SIZE_BYTES` (default:
   0, meaning no file writes), and `GENO_WORKER_MAX_PROCESSES` (default: 1).
-  Set memory or CPU limits to 0 to disable that specific cap. On Darwin, the
+  Set memory or CPU limits to 0 to disable that specific cap. A run that
+  reaches the CPU limit is answered with an E504 diagnostic. On Darwin, the
   memory value is a VM address-space growth budget above the already-spawned
   trusted worker's raw VM-map size. Before reading untrusted input, Geno probes
   XNU's actual soft-limit acceptance boundary to account for native, exotic,

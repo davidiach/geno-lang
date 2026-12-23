@@ -89,6 +89,24 @@ def test_output_before_process_timeout_is_printed(tmp_path: Path):
     assert "timed out" in result.stderr
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="stdout is in text mode there")
+@pytest.mark.parametrize("flags", [[], ["--unsafe"]], ids=["process", "unsafe"])
+def test_carriage_returns_are_printed_as_written(tmp_path: Path, flags: list[str]):
+    program = tmp_path / "prog.geno"
+    program.write_text(
+        'func main() -> Unit\n    print("a\\rb")\n    print("c\\r\\nd")\nend func\n',
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "geno", "run", *flags, str(program)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        timeout=120,
+        check=False,
+    )
+    assert result.stdout == b"a\rb\nc\r\nd\n", result.stderr
+
+
 FAILING_EXAMPLE_PROGRAM = """func noisy(n: Int) -> Int
     example (1) -> 99
     print("from example")

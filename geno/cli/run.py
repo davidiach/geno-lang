@@ -5,8 +5,11 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import signal
 import sys
-from collections.abc import Collection
+import threading
+from collections.abc import Collection, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -793,6 +796,49 @@ def _format_process_frontend_error(
     return fit_report_text(lines, limit)
 
 
+class _TerminationSignal(BaseException):
+    """SIGTERM or SIGHUP, raised so that the sandbox ends its worker first."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(signum)
+        self.signum = signum
+
+
+@contextmanager
+def _worker_ends_with_termination() -> Iterator[None]:
+    """End a sandbox worker before SIGTERM or SIGHUP ends this process.
+
+    The worker has its own session, so the signals never reach it. The process
+    still ends by the signal it got. A caller's own disposition is kept: one
+    that ignores SIGHUP (``nohup``) keeps the run going.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def stop(signum: int, _frame: Any) -> None:
+        raise _TerminationSignal(signum)
+
+    replaced: list[int] = []
+    received: int | None = None
+    try:
+        for name in ("SIGTERM", "SIGHUP"):
+            signum = getattr(signal, name, None)
+            if signum is not None and signal.getsignal(signum) == signal.SIG_DFL:
+                replaced.append(signum)
+                signal.signal(signum, stop)
+        yield
+    except _TerminationSignal as exc:
+        received = exc.signum
+    finally:
+        for signum in replaced:
+            signal.signal(signum, signal.SIG_DFL)
+    if received is not None:
+        os.kill(os.getpid(), received)
+        # A container's PID 1 survives a default-action signal.
+        sys.exit(128 + received)
+
+
 def run_file(
     filename: str,
     check_examples: bool = True,
@@ -1072,9 +1118,10 @@ def run_file(
                 host_traceback = host_traceback_requested()
                 # Asked for only under GENO_TRACEBACK=host (proposal 0018).
                 debug_options = {"host_traceback": True} if host_traceback else {}
-                result, run_output, error = process_sandbox.execute_geno_request(
-                    request, with_program_stdin(run_policy), **debug_options
-                )
+                with _worker_ends_with_termination():
+                    result, run_output, error = process_sandbox.execute_geno_request(
+                        request, with_program_stdin(run_policy), **debug_options
+                    )
             finally:
                 _restore_cli_args_env()
 
