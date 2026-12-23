@@ -5,12 +5,15 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from types import SimpleNamespace
 
 import pytest
 
 import geno
+from geno.cli import _util
 from geno.diagnostics import Fix, TextEdit, apply_fix, apply_fixes
+from geno.tokens import SourceLocation
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -213,7 +216,8 @@ def test_geno_check_fix_applies_every_fix(tmp_path: Path) -> None:
 
     before = geno_check()
     assert before.returncode == 1
-    assert f"fix: Use 'var' (`geno check --fix {path}` applies it)" in before.stderr
+    advice = f"fix: Use 'var' (`geno check --fix {path.as_posix()}` applies it)"
+    assert advice in before.stderr
 
     fixed = geno_check("--fix")
     assert fixed.returncode == 0, fixed.stderr
@@ -979,8 +983,7 @@ def test_cli_check_fix_of_a_directory_fixes_the_projects_own_files(tmp_path):
     # A file is the only one edited, and the advice names the one with the error.
     result = geno_check("--fix", "Main.geno")
     assert result.returncode == 1
-    lib_path = Path("sub", "Lib.geno")
-    advice = f"fix: Name the arguments (`geno check --fix {lib_path}` applies it)"
+    advice = "fix: Name the arguments (`geno check --fix sub/Lib.geno` applies it)"
     assert "Applied 0 fixes to Main.geno" in result.stdout
     assert advice in result.stderr
     assert call in lib.read_text()
@@ -999,3 +1002,21 @@ def test_cli_check_fix_of_a_directory_fixes_the_projects_own_files(tmp_path):
     assert "Applied 0 fixes to ." in result.stdout
     assert result.stderr.endswith("fix: Change 'lenght' to 'length'\n")
     assert installed.read_text() == broken
+
+
+def test_the_advice_names_a_windows_file_so_that_cmd_reads_it(monkeypatch):
+    class WindowsPath(PureWindowsPath):
+        @classmethod
+        def cwd(cls) -> WindowsPath:
+            return cls("C:/app")
+
+        def is_file(self) -> bool:
+            return True
+
+    monkeypatch.setattr(_util, "Path", WindowsPath)
+    error = SimpleNamespace(
+        fixes=[SimpleNamespace(title="Use 'var'")],
+        location=SourceLocation(1, 1, "C:\\app\\sub\\Lib.geno"),
+    )
+    note = _util._fix_note(error, indent="  ")
+    assert note == "\n  fix: Use 'var' (`geno check --fix sub/Lib.geno` applies it)"

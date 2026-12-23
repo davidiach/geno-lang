@@ -46,7 +46,8 @@ def _fix_note(error: Any, *, indent: str) -> str:
         return note
     if path.is_relative_to(Path.cwd()):
         path = path.relative_to(Path.cwd())
-    return f"{note} (`geno check --fix {shlex.quote(str(path))}` applies it)"
+    # cmd.exe does not read the quotes that a backslash would need.
+    return f"{note} (`geno check --fix {shlex.quote(path.as_posix())}` applies it)"
 
 
 def _format_error(label: str, error) -> str:
