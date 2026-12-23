@@ -138,7 +138,7 @@ from .project_graph import (
 )
 from .stdlib_scope import binds_unqualified
 from .tokens import SourceLocation
-from .typechecker_calls import resolve_call_parameter_info
+from .typechecker_calls import CallParameterInfo, resolve_call_parameter_info
 from .types import (
     _SIMPLE_LEAF_TYPES,
     BUILTIN_BOUNDS,
@@ -250,6 +250,12 @@ _LENGTH_METHODS: dict[type, str] = {
     MapType: "map_size",
     MutableMapType: "mutable_map_size",
     SetType: "set_size",
+}
+
+# How many arguments a builtin that may omit some can be called with.
+_OPTIONAL_ARGUMENT_COUNTS: dict[str, tuple[int, ...]] = {
+    "range": (1, 2, 3),
+    "sort": (1, 2),
 }
 
 _METHOD_PREFIXES: dict[type, str] = {
@@ -597,6 +603,18 @@ def _let_bound_lambdas(defn: FunctionDef) -> dict[str, LambdaExpr]:
             if not field_name.startswith("_") and field_name != "location":
                 stack.append(value)
     return {name: lam for name, lam in found.items() if name not in ambiguous}
+
+
+@dataclass(frozen=True)
+class _CallTarget:
+    """What a method call or an overloaded free call calls (spec 7.5.1).
+
+    The program can have a function of a builtin's name, so *builtin* says
+    which of the two is meant.
+    """
+
+    name: str
+    builtin: bool
 
 
 @dataclass(frozen=True)
@@ -1615,6 +1633,9 @@ class TypeChecker(ExhaustivenessMixin):
 
         # Initialize built-in types
         self._init_builtins()
+        # The builtins alone: a program's own function or trait method takes
+        # the name of one in the global environment, not here.
+        self._builtin_env = TypeEnv(bindings=dict(self.global_env.bindings))
 
     def _init_builtins(self) -> None:
         """Initialize built-in types and functions."""
@@ -7870,12 +7891,13 @@ class TypeChecker(ExhaustivenessMixin):
             if method is not None:
                 hint = (
                     f" It is a method of {receiver}: write value.{name}(...), "
-                    f"or name its function here: {method}"
+                    f"or name its function here: {method.name}"
                 )
                 return hint, ()
             for target in _FOREIGN_NAMES.get(name, ()):
-                function = self._method_target(target, receiver)
-                if function is not None:
+                method = self._method_target(target, receiver)
+                if method is not None:
+                    function = method.name
                     if env.binding_scope(target) is self.global_env:
                         function = target
                     fix = replace_fix(stage.location, name, function)
@@ -7927,6 +7949,8 @@ class TypeChecker(ExhaustivenessMixin):
 
     def _identifier_resolves_to_builtin(self, name: str, env: TypeEnv) -> bool:
         """Return True when an identifier still refers to a builtin function."""
+        if env is self._builtin_env:
+            return name in env.bindings
         if name not in self.builtin_types or name in self._user_defined_names:
             return False
 
@@ -8833,15 +8857,7 @@ class TypeChecker(ExhaustivenessMixin):
             return _ANY_TYPE
 
         # Check argument count (with default parameter support)
-        call_param_info = resolve_call_parameter_info(
-            func_expr,
-            self.func_param_names,
-            self._module_param_names,
-            self.func_default_counts,
-            self._module_default_counts,
-            lexical_env=callee_env,
-            global_env=self.global_env,
-        )
+        call_param_info = self._call_parameter_info(func_expr, callee_env)
         func_name_for_defaults = call_param_info.default_lookup_name
         num_defaults = call_param_info.default_count
         min_args = len(func_type.param_types) - num_defaults
@@ -9277,13 +9293,13 @@ class TypeChecker(ExhaustivenessMixin):
         method_name = callee.field_name
         chosen = self._method_target(method_name, receiver_type)
         if (
-            chosen == "map_get"
+            chosen == _CallTarget("map_get", True)
             and len(expr.arguments) == 2
-            and self._identifier_resolves_to_builtin("map_get_or", self.global_env)
+            and "map_get_or" in self._builtin_env.bindings
         ):
             # `m.get(key, default)`: the value, or the default, as Python's
             # dict.get; `m.get(key)` stays an Option.
-            chosen = "map_get_or"
+            chosen = _CallTarget("map_get_or", True)
         if chosen is None:
             if not callee._method_error_reported:
                 candidates = self._method_names_for(receiver_type)
@@ -9323,8 +9339,9 @@ class TypeChecker(ExhaustivenessMixin):
             return _ANY_TYPE
 
         if self.binding_types is not None and callee.name_location is not None:
-            self.member_uses.append((callee.name_location, "", chosen))
-        receiver_param = self._first_param_name(chosen)
+            function = "" if chosen.builtin else chosen.name
+            self.member_uses.append((callee.name_location, "", function))
+        receiver_param = next(iter(self._target_param_names(chosen)), None)
         named = any(arg.name is not None for arg in expr.arguments)
         expr._method_call = method_name
         expr.function = self._global_callee(chosen, callee.location)
@@ -9334,22 +9351,45 @@ class TypeChecker(ExhaustivenessMixin):
         ]
         return self._check_function_call(expr, env)
 
-    @staticmethod
-    def _global_callee(name: str, location: SourceLocation) -> Identifier:
-        """The callee of a call resolved to top-level function or builtin *name*."""
-        callee = Identifier(name=name, location=location)
+    def _global_callee(
+        self, target: _CallTarget, location: SourceLocation
+    ) -> Identifier:
+        """The callee of a call resolved to the top-level function or builtin."""
+        callee = Identifier(name=target.name, location=location)
         callee._global_callee = True
+        callee._builtin_callee = (
+            target.builtin and target.name in self._user_defined_names
+        )
         return callee
+
+    def _call_parameter_info(
+        self, callee: Expression, env: TypeEnv
+    ) -> CallParameterInfo:
+        """The parameter names and defaults of what *callee* calls in scope *env*."""
+        if isinstance(callee, Identifier) and callee._builtin_callee:
+            names = tuple(self._target_param_names(_CallTarget(callee.name, True)))
+            return CallParameterInfo(callee.name, 0, names, callee.name)
+        return resolve_call_parameter_info(
+            callee,
+            self.func_param_names,
+            self._module_param_names,
+            self.func_default_counts,
+            self._module_default_counts,
+            lexical_env=env,
+            global_env=self.global_env,
+        )
 
     def _name_env(self, expr: Expression, env: TypeEnv) -> TypeEnv:
         """The environment the name *expr* is looked up in, from scope *env*."""
+        if isinstance(expr, Identifier) and expr._builtin_callee:
+            return self._builtin_env
         if isinstance(expr, Identifier) and expr._global_callee:
             return self.global_env
         return env
 
     def _overload_target(
         self, expr: FunctionCall, first_type: Type, env: TypeEnv
-    ) -> str | None:
+    ) -> _CallTarget | None:
         """What `x.name(args)` would call, for a `name(x, args)` that rejects `x`.
 
         Proposal 0010: a free call whose first argument the named top-level
@@ -9359,7 +9399,11 @@ class TypeChecker(ExhaustivenessMixin):
         rejected, so no program that checks without it changes meaning.
         """
         callee = expr.function
-        if not isinstance(callee, Identifier) or expr._method_call is not None:
+        if (
+            not isinstance(callee, Identifier)
+            or callee._builtin_callee
+            or expr._method_call is not None
+        ):
             return None
         if not expr.arguments or expr.arguments[0].name is not None:
             return None
@@ -9372,83 +9416,89 @@ class TypeChecker(ExhaustivenessMixin):
         if scope is not self.global_env:
             return None  # a local binding is not overloaded
         chosen = self._method_target(name, first_type)
-        if chosen is None or chosen == name:
+        if chosen is None or chosen == _CallTarget(
+            name, name not in self._user_defined_names
+        ):
             return None
         # Only a function that takes as many arguments as the call writes:
         # `max(xs)` is `xs.max()`, but `max(xs, 2, 3)` stays a call of `max`.
-        chosen_type = self.global_env.lookup(chosen)
+        chosen_type = self._target_type(chosen)
+        written = len(expr.arguments)
         if not (
             isinstance(chosen_type, FuncType)
-            and len(chosen_type.param_types) == len(expr.arguments)
+            and (
+                len(chosen_type.param_types) == written
+                or written in _OPTIONAL_ARGUMENT_COUNTS.get(chosen.name, ())
+            )
         ):
             return None
         return chosen
 
     def _check_overloaded_call(
-        self, expr: FunctionCall, target: str, env: TypeEnv
+        self, expr: FunctionCall, target: _CallTarget, env: TypeEnv
     ) -> Type:
         """Check *expr* again as a call of *target* (see ``_overload_target``)."""
+        expr.function._generic_callee = True  # not a function used as a value
         expr.function = self._global_callee(target, expr.function.location)
         return self._check_function_call(expr, env)
 
-    def _method_target(self, method_name: str, receiver_type: Type) -> str | None:
+    def _method_target(
+        self, method_name: str, receiver_type: Type
+    ) -> _CallTarget | None:
         """Choose the function a method call on *receiver_type* calls.
 
         In order: a trait method implemented for the receiver, a function the
         program defines or imports whose first parameter accepts it, the
         receiver type's own builtin (`option_map` for an Option), and any
         other builtin whose first parameter accepts it. A local variable of
-        the name is never chosen, and hides none of these (spec 7.5.1).
+        the name is never chosen, and hides none of these; nor does a function
+        of the program that does not accept the receiver (spec 7.5.1).
         """
-        env = self.global_env
         if method_name in self.trait_methods and self._receiver_implements(
             method_name, receiver_type
         ):
-            return method_name
-
-        if method_name == "length" and isinstance(
-            receiver_type, (ListType, StringType, BytesType, ArrayType)
-        ):
-            # `length` is checked specially: it takes a list, string or array.
-            if self._identifier_resolves_to_builtin("length", env):
-                return "length"
-        size_builtin = _LENGTH_METHODS.get(type(receiver_type))
-        if (
-            method_name == "length"
-            and size_builtin is not None
-            and self._identifier_resolves_to_builtin(size_builtin, env)
-        ):
-            return size_builtin
+            return _CallTarget(method_name, False)
 
         if (
             method_name in self._user_defined_names
             and method_name not in self._ambiguous_imported_names
             and method_name not in self._ambiguous_reexports
-            and self._first_param_accepts(env.lookup(method_name), receiver_type)
+            and self._first_param_accepts(
+                self.global_env.lookup(method_name), receiver_type
+            )
         ):
-            return method_name
+            return _CallTarget(method_name, False)
 
+        builtin = self._builtin_method(method_name, receiver_type)
+        return None if builtin is None else _CallTarget(builtin, True)
+
+    def _builtin_method(self, method_name: str, receiver_type: Type) -> str | None:
+        """The builtin a method call on *receiver_type* calls, if there is one."""
+        builtins = self._builtin_env.bindings
+        if method_name == "length":
+            # `length` is checked specially: it takes a list, string or array.
+            special = (
+                "length"
+                if isinstance(
+                    receiver_type, (ListType, StringType, BytesType, ArrayType)
+                )
+                else _LENGTH_METHODS.get(type(receiver_type))
+            )
+            if special in builtins:
+                return special
         if (
             method_name == "sum"
             and isinstance(receiver_type, ListType)
             and isinstance(receiver_type.element_type, FloatType)
-            and self._identifier_resolves_to_builtin("float_sum", env)
+            and "float_sum" in builtins
         ):
             # `sum` takes a List[Int]; a List[Float] sums from 0.0.
             return "float_sum"
 
-        prefix = _METHOD_PREFIXES.get(type(receiver_type))
-        if prefix is not None:
-            prefixed = f"{prefix}_{method_name}"
-            if self._identifier_resolves_to_builtin(
-                prefixed, env
-            ) and self._first_param_accepts(env.lookup(prefixed), receiver_type):
-                return prefixed
-
-        if self._identifier_resolves_to_builtin(
-            method_name, env
-        ) and self._first_param_accepts(env.lookup(method_name), receiver_type):
-            return method_name
+        prefix = _METHOD_PREFIXES.get(type(receiver_type), "")
+        for name in (f"{prefix}_{method_name}", method_name):
+            if self._first_param_accepts(builtins.get(name), receiver_type):
+                return name
         return None
 
     def _receiver_implements(self, method_name: str, receiver_type: Type) -> bool:
@@ -9470,12 +9520,14 @@ class TypeChecker(ExhaustivenessMixin):
             actual = self._freshen_type_vars(actual, "__receiver_")
         return self._types_compatible_with_subs(first, actual, {})
 
-    def _first_param_name(self, function_name: str) -> str | None:
-        names = self.func_param_names.get(function_name)
-        if names is None:
-            builtin = self.builtin_types.get(function_name)
-            names = builtin[1] if builtin is not None else None
-        return names[0] if names else None
+    def _target_type(self, target: _CallTarget) -> Type | None:
+        env = self._builtin_env if target.builtin else self.global_env
+        return env.lookup(target.name)
+
+    def _target_param_names(self, target: _CallTarget) -> Sequence[str]:
+        if target.builtin:
+            return self.builtin_types[target.name][1]
+        return self.func_param_names.get(target.name, ())
 
     def _method_names_for(self, receiver_type: Type) -> list[str]:
         """Method names a call on *receiver_type* could use, for suggestions."""
@@ -9484,7 +9536,9 @@ class TypeChecker(ExhaustivenessMixin):
         for name in self.builtin_types:
             if prefix is not None and name.startswith(prefix + "_"):
                 names.add(name[len(prefix) + 1 :])
-            elif self._first_param_accepts(self.global_env.lookup(name), receiver_type):
+            elif self._first_param_accepts(
+                self._builtin_env.lookup(name), receiver_type
+            ):
                 names.add(name)
         for name in self._user_defined_names:
             if self._first_param_accepts(self.global_env.lookup(name), receiver_type):
@@ -10202,15 +10256,7 @@ class TypeChecker(ExhaustivenessMixin):
         max_args = len(func_type.param_types)
         min_args = max_args
         if stage._trait_method_type is None:
-            min_args -= resolve_call_parameter_info(
-                stage.function,
-                self.func_param_names,
-                self._module_param_names,
-                self.func_default_counts,
-                self._module_default_counts,
-                lexical_env=env,
-                global_env=self.global_env,
-            ).default_count
+            min_args -= self._call_parameter_info(stage.function, env).default_count
         if not min_args <= expected_arg_count <= max_args:
             as_call = self._check_rejected_stage(expr, index, current_type, env)
             if as_call is not None:

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import pytest
 
+from geno.api import RunConfig, check, run
 from geno.tests.test_backend_parity import (
     HAS_NODE,
     _compiled_js_output,
@@ -467,3 +468,211 @@ def test_method_call_ignores_a_local_of_its_name(
 ) -> None:
     outputs = _outputs(program)
     assert outputs == dict.fromkeys(outputs, expected)
+
+
+# A function hides the builtin of its name only from the values its first
+# parameter accepts (spec 7.5.1, step 2).
+
+WRAPPER = """type W = W(n: Int)
+@untested("t")
+func length(w: W) -> Int
+    return w.n * 100
+end func
+"""
+SAME_NAMED_BUILTIN = [
+    pytest.param(
+        WRAPPER
+        + """func main() -> Unit
+    print("abc".length() + length("abc") + ("abc" |> length))
+    print([1, 2].length() + length([1, 2]) + ([1, 2] |> length))
+    print({"a": 1}.length() + length({"a": 1}) + ({"a": 1} |> length))
+    print(W(1).length() + length(W(1)) + (W(1) |> length))
+end func
+""",
+        "9\n6\n3\n300\n",
+        id="method_call_and_stage",
+    ),
+    pytest.param(
+        """type W = W(n: Int)
+trait Sized
+    func length(self) -> Int
+    func trim(self) -> Int
+end trait
+impl Sized for W
+    func length(self) -> Int
+        example W(1) -> 100
+        return self.n * 100
+    end func
+    func trim(self) -> Int
+        example W(1) -> 1
+        return self.n
+    end func
+end impl
+func main() -> Unit
+    print("abc".length() + length("abc") + ("abc" |> length))
+    print(" a ".trim() + trim(" b ") + (" c " |> trim))
+    print(W(1).length() + length(W(1)) + (W(2) |> trim))
+end func
+""",
+        "9\nabc\n202\n",
+        id="trait_method",
+    ),
+    pytest.param(
+        """type W = W(n: Int)
+@untested("t")
+func sort(w: W) -> W
+    return w
+end func
+@untested("t")
+func replace(w: W, n: Int) -> W
+    return W(n)
+end func
+@untested("t")
+func print(w: W) -> Int
+    return w.n
+end func
+@untested("t")
+func to_string(w: W) -> String
+    return "W"
+end func
+@untested("t")
+func json_decode(w: W) -> Int
+    return w.n
+end func
+@untested("t")
+func ints(text: String) -> Result[List[Int], String]
+    return json_decode(text)
+end func
+let trim = 7
+func main() -> Unit
+    print([2, 1].sort())
+    print(sort([2, 1]))
+    print([1, 2].sort(fn(a, b) -> b - a))
+    print("a-b".replace(old: "-", new: "+"))
+    print("a-b" |> replace("-", "+"))
+    1.5.to_string().print()
+    print(to_string(2) + to_string(W(1)) + f"{3}" + " x ".trim())
+    print(ints("[1]"))
+    print(W(4).print() + trim)
+end func
+""",
+        "[1, 2]\n[1, 2]\n[2, 1]\na+b\na+b\n1.5\n2W3x\nOk(value: [1])\n11\n",
+        id="builtins_with_forms_of_their_own",
+    ),
+    pytest.param(
+        """type Box[T] = Box(items: List[T])
+@untested("t")
+func map[T](b: Box[T], f: (T) -> T) -> Box[T]
+    return Box(map(b.items, f))
+end func
+@untested("t")
+func reverse[T](b: Box[T]) -> List[T]
+    let reverse = b.items
+    return reverse.reverse()
+end func
+func main() -> Unit
+    print(Box([1, 2]).map(fn(x) -> x + 1).items)
+    print(map(Some(1), fn(x) -> x + 1))
+    print(Box(["a", "b"]).reverse())
+    for reverse in [[1, 2], [3]] do
+        let f = fn() -> reverse.reverse()
+        print(f())
+    end for
+end func
+""",
+        '[2, 3]\nSome(value: 2)\n["b", "a"]\n[2, 1]\n[3]\n',
+        id="called_by_the_function_itself",
+    ),
+    pytest.param(
+        {
+            "Lib": WRAPPER.replace("type", "export type").replace(
+                "@untested", "export @untested"
+            )
+            + """export @untested("t")
+func total(xs: List[Int]) -> Int
+    return length(xs) + "ab".length()
+end func
+""",
+            "Main": """import Lib
+@untested("t")
+func concat(w: W, v: W) -> W
+    return W(w.n + v.n)
+end func
+@untested("t")
+func contains(w: W, n: Int) -> Bool
+    return w.n == n
+end func
+func main() -> Unit
+    print("abc".length() + length("abc") + ("abc" |> length))
+    print(length(W(1)) + Lib.length(W(1)) + total([1]))
+    let xs = [1] + [2]
+    print(concat(xs, [3]))
+    print(2 in xs)
+    print(W(1).concat(W(2)).n)
+end func
+""",
+        },
+        "9\n203\n[1, 2, 3]\ntrue\n3\n",
+        id="project",
+    ),
+    pytest.param(
+        """@untested("t")
+func length(m: Map[String, Int]) -> Int
+    return -1
+end func
+func main() -> Unit
+    print({"a": 1}.length() + length({"a": 1}) + ({"a": 1} |> length))
+    print({"a": "b"}.length())
+end func
+""",
+        "-3\n1\n",
+        id="function_that_accepts_the_receiver",
+    ),
+]
+
+
+@pytest.mark.parametrize(("program", "expected"), SAME_NAMED_BUILTIN)
+def test_a_function_hides_a_builtin_only_from_what_it_accepts(
+    program: str | dict[str, str], expected: str
+) -> None:
+    outputs = _outputs(program)
+    assert outputs == dict.fromkeys(outputs, expected)
+
+
+def test_a_same_named_builtin_keeps_its_effects_and_capability() -> None:
+    source = """type W = W(n: Int)
+@untested("t")
+func fs_read_text(w: W) -> Int
+    return w.n
+end func
+@untested("t")
+func quiet(path: String) -> Bool with clock
+    return path.fs_read_text().is_ok()
+end func
+func main() -> Unit with io, fs, clock
+    print("/dev/null".fs_read_text())
+end func
+"""
+    (error,) = check(source).diagnostics
+    assert error.message.startswith("Function 'quiet' performs undeclared effects: fs")
+
+    denied = "Capability denied: 'fs_read_text' requires the 'fs' capability"
+    source = source.replace("with clock", "with clock, fs")
+    result = run(source, config=RunConfig(capabilities={"print"}))
+    assert denied in result.diagnostics[0].message
+    with pytest.raises(RuntimeError, match=denied):
+        _compiled_python_output(source)
+    if HAS_NODE:
+        with pytest.raises(RuntimeError, match=denied):
+            _compiled_js_output(source)
+
+
+def test_a_call_no_function_of_the_name_accepts_is_rejected() -> None:
+    source = WRAPPER + "func main() -> Unit\n    print({})\nend func\n"
+    for call, message in {
+        "length(3)": "Argument 1 type mismatch: expected W, got Int",
+        "3.length()": "Type Int has no method 'length'",
+        "3 |> length": "Pipeline type mismatch: function expects W, got Int",
+    }.items():
+        (error,) = check(source.format(call)).diagnostics
+        assert error.message.startswith(message)

@@ -1843,6 +1843,7 @@ class Interpreter:
                 None,
             )
 
+            self._note_builtins()
             if modules is not None:
                 self._module_parent_env = self._prelude_environment()
                 resolved: set[str] = set()
@@ -2148,11 +2149,14 @@ class Interpreter:
                 self._function_closures[func_name] = closure
                 import_env.bind(func_name, closure)
 
-    def _prelude_environment(self) -> Environment:
-        """An environment of builtins only, the parent of every module's scope."""
+    def _note_builtins(self) -> None:
         for name, value in self.global_env.bindings.items():
             if isinstance(value, BuiltinFunction):
                 self._prelude_bindings[name] = value
+
+    def _prelude_environment(self) -> Environment:
+        """An environment of builtins only, the parent of every module's scope."""
+        self._note_builtins()
         return Environment(bindings=dict(self._prelude_bindings))
 
     @contextmanager
@@ -2707,6 +2711,8 @@ class Interpreter:
                 if expr._trait_result_promotion is not None:
                     value = replace(value, result_shape=expr._trait_result_promotion)
                 return value
+        elif expr._builtin_callee:
+            return self._prelude_bindings[expr.name]
         elif expr._global_callee:
             env = self._module_scope(env)
         value = env.lookup(expr.name)

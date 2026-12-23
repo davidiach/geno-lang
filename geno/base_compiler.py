@@ -126,13 +126,15 @@ _BUILTIN_VARIANTS: list[TypeVariant] = [
 
 
 def top_level_runtime_shadows(program: Program) -> frozenset[str]:
-    """Geno runtime names a program defines as top-level functions or constants."""
-    return frozenset(
-        defn.name
-        for defn in program.definitions
-        if isinstance(defn, (FunctionDef, ModuleConstant))
-        and defn.name in geno_runtime_names()
-    )
+    """Geno runtime names a program gives a function, a constant, or the
+    dispatcher of the trait methods it implements."""
+    names: set[str] = set()
+    for defn in program.definitions:
+        if isinstance(defn, (FunctionDef, ModuleConstant)):
+            names.add(defn.name)
+        elif isinstance(defn, ImplDef):
+            names.update(method.name for method in defn.methods)
+    return geno_runtime_names() & names
 
 
 # The functions a compiled project's own code calls in the entry module.
@@ -340,14 +342,23 @@ class BaseCompiler(ABC):
         for variant in _BUILTIN_VARIANTS:
             self._constructor_to_variant[variant.name] = variant
 
-    def _shadow_runtime_names(self, program: Program) -> None:
-        """Rename a program's top-level definitions of Geno runtime names.
+    def _shadow_runtime_names(
+        self, program: Program, imports: Mapping[str, Symbol] | None = None
+    ) -> None:
+        """Rename the runtime names *program* defines or imports.
 
-        A single-file program shares the runtime's global scope, so its own
-        ``max`` must not replace the runtime's (proposal 0011). Project
-        modules compile into their own scopes and need no renaming.
+        Its own ``max`` must not replace the runtime's (proposal 0011), nor
+        hide it from the code that still calls the builtin: an operator, or a
+        method call on a type the program's ``max`` does not accept.
         """
-        self._shadowed_runtime_names = top_level_runtime_shadows(program)
+        imported = {
+            name
+            for name, symbol in (imports or {}).items()
+            if isinstance(symbol.definition, FunctionDef)
+        }
+        self._shadowed_runtime_names = top_level_runtime_shadows(program) | (
+            geno_runtime_names() & imported
+        )
 
     def _reserve_user_temp_names(self, node: object) -> None:
         """Reserve identifiers that appear in the AST before generating temps."""
@@ -773,6 +784,7 @@ class BaseCompiler(ABC):
             if module in module_bindings
         }
         imported = self._members_with_copies(names.imports)
+        self._shadow_runtime_names(program, names.imports)
         self._validate_reserved_local_names(
             program,
             self._active_module_bindings.keys(),
@@ -860,6 +872,8 @@ class BaseCompiler(ABC):
             return None
 
         if func_name is not None:
+            if cast(Identifier, expr.function)._builtin_callee:
+                return builtin_param_name_lists()[func_name]
             trait_name = cast(Identifier, expr.function)._trait
             if trait_name is not None:
                 return self._trait_param_names(trait_name, func_name)
@@ -1740,7 +1754,14 @@ class BaseCompiler(ABC):
         target = self._active_module_bindings.get(name)
         if target is not None:
             return target
-        target = self._mangle_name(name)
+        return self._module_level_name(name, self._mangle_name(name))
+
+    def _builtin_reference(self, name: str) -> str:
+        """The host name that reads builtin *name* here, also in a program with
+        a function of that name (see ``_shadow_runtime_names``)."""
+        return self._module_level_name(name, self._target_name(name))
+
+    def _module_level_name(self, name: str, target: str) -> str:
         if name not in self._bound_names():
             return target
         alias = self._global_aliases.get(target)
@@ -1752,6 +1773,8 @@ class BaseCompiler(ABC):
         """The host name of a function the typechecker chose, or ``None``."""
         if callee._trait is not None:
             return self._trait_method_reference(callee._trait, callee.name)
+        if callee._builtin_callee:
+            return self._builtin_reference(callee.name)
         if callee._global_callee:
             return self._global_reference(callee.name)
         return None

@@ -142,7 +142,6 @@ class Analysis:
         The signature leaves out the receiver, as a method call does.
         """
         checker = self.checker
-        env = checker.global_env
         entries: list[tuple[str, str, str | None]] = []
         if isinstance(receiver, UserType):
             info = checker._user_type_info(receiver)
@@ -152,13 +151,15 @@ class Analysis:
         numeric = isinstance(receiver, (IntType, FloatType))
         for method in checker._method_names_for(receiver):
             target = checker._method_target(method, receiver)
-            function_type = env.lookup(target) if target else None
-            if not isinstance(function_type, FuncType):
+            function_type = checker._target_type(target) if target else None
+            if target is None or not isinstance(function_type, FuncType):
                 continue
             first = function_type.param_types[0]
             if isinstance(first, TypeVar) and first.numeric and not numeric:
                 continue  # numeric builtins take only Int and Float
-            entries.append((method, method_signature(method, function_type), target))
+            entries.append(
+                (method, method_signature(method, function_type), target.name)
+            )
         return entries
 
     def method_call_signature(
@@ -166,15 +167,11 @@ class Analysis:
     ) -> tuple[str, list[str]] | None:
         """Label and parameters of ``receiver.method(...)``, receiver left out."""
         checker = self.checker
-        env = checker.global_env
         target = checker._method_target(method, receiver)
-        function_type = env.lookup(target) if target else None
+        function_type = checker._target_type(target) if target else None
         if target is None or not isinstance(function_type, FuncType):
             return None
-        names = checker.func_param_names.get(target)
-        if names is None:
-            builtin = checker.builtin_types.get(target)
-            names = list(builtin[1]) if builtin is not None else []
+        names = checker._target_param_names(target)
         params = [
             f"{names[index]}: {param}" if index < len(names) else str(param)
             for index, param in enumerate(function_type.param_types)

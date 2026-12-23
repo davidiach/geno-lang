@@ -140,7 +140,11 @@ class _Finder:
     def expression(self, expr: object, direct: bool) -> None:
         if isinstance(expr, FunctionCall):
             callee = expr.function
-            if isinstance(callee, Identifier) and callee.name == self.name:
+            if (
+                isinstance(callee, Identifier)
+                and callee.name == self.name
+                and not callee._builtin_callee
+            ):
                 self.calls.append(expr)
                 if not direct:
                     self.needs_trampoline = True

@@ -1416,6 +1416,7 @@ class JSCompiler(BaseCompiler):
         self._shared_formatters = {}
         self._active_module_bindings = {}
         for program in dep_graph.parsed.values():
+            self._shadow_runtime_names(program)
             self._reserve_user_temp_names(program)
             self._validate_runtime_name_collisions(
                 program,
@@ -3431,7 +3432,7 @@ class JSCompiler(BaseCompiler):
             return None
         value = self._fresh_temp()
         if name == "json_to_string":
-            func = self._global_reference(name)
+            func = self._builtin_reference(name)
             return f"(({value}) => {func}({value}, {shape}))"
         formatted = self._compile_formatted_value(
             value,
@@ -3440,7 +3441,7 @@ class JSCompiler(BaseCompiler):
             top_level=True,
         )
         func = (
-            self._global_reference(name) if name == "print" else "_checkCollectionSize"
+            self._builtin_reference(name) if name == "print" else "_checkCollectionSize"
         )
         return f"(({value}) => {func}({formatted}))"
 
@@ -4194,12 +4195,12 @@ class JSCompiler(BaseCompiler):
             value_expr = call_args[0].value
             shape = self._compile_fstring_shape(value_expr._resolved_type)
             if shape != "null":
-                func = self._global_reference("json_to_string")
+                func = self._builtin_reference("json_to_string")
                 return f"{func}({self._compile_expr(value_expr)}, {shape})"
 
         if builtin_name == "print" and len(call_args) == 1:
             formatted = self._compile_formatted_expr(call_args[0].value, mode="display")
-            return f"{self._global_reference('print')}({formatted})"
+            return f"{self._builtin_reference('print')}({formatted})"
 
         if builtin_name == "divide" and len(call_args) == 2:
             left_expr = call_args[0].value

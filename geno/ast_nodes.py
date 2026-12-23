@@ -268,6 +268,9 @@ class Identifier(Expression):
     # overloaded free call: the top-level function or builtin of this name,
     # whatever local binding the name has here (spec 7.5.1).
     _global_callee: bool = field(default=False, init=False, repr=False, compare=False)
+    # Set with ``_global_callee`` where the callee is the builtin and the
+    # program has a function, constant or trait method of the same name.
+    _builtin_callee: bool = field(default=False, init=False, repr=False, compare=False)
     # Set by the typechecker on a callee that names a trait method: the trait
     # whose implementation the call runs. Two traits of a module may declare
     # methods of one name.

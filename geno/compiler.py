@@ -1227,6 +1227,7 @@ class Compiler(BaseCompiler, ASTVisitor):
         self._reset_definition_state()
         self._active_module_bindings = {}
         for program in dep_graph.parsed.values():
+            self._shadow_runtime_names(program)
             self._reserve_user_temp_names(program)
 
             self._validate_runtime_name_collisions(
