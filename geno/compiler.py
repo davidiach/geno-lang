@@ -145,7 +145,7 @@ from .runtime_report import TRACE_AWAIT_KEY, TRACE_CALL_KEY, TRACE_TABLE_PLACEHO
 from .runtime_report import TraceRecorder as _TraceRecorder
 from .tail_calls import TailCallPlan, plan_tail_calls
 from .tokens import SourceLocation
-from .types import AsyncType, FloatType, ListType, TupleType
+from .types import AsyncType, FloatType, TupleType
 
 
 @dataclass
@@ -2044,7 +2044,8 @@ class Compiler(BaseCompiler, ASTVisitor):
         """
         if self._example_spreads(defn, example):
             # The tuple the expression yields is the argument list.
-            arguments_thunk = f"lambda: tuple({self._compile_expr(example.input_expr)})"
+            inputs = self._compile_stored_value(example.input_expr)
+            arguments_thunk = f"lambda: tuple({inputs})"
         else:
             arguments = self._example_arguments(defn, example)
             parts = []
@@ -3240,11 +3241,7 @@ class Compiler(BaseCompiler, ASTVisitor):
                 iterable, expr.iterable._expected_runtime_type, expr.iterable
             )
         with self._comprehension_scope(expr.variable):
-            elem = self._promote_expr_to_expected_float(
-                self._compile_expr(expr.element_expr),
-                expr.element_expr._expected_runtime_type,
-                expr.element_expr,
-            )
+            elem = self._compile_stored_value(expr.element_expr)
             condition = (
                 f" if {self._compile_expr(expr.condition)}"
                 if expr.condition is not None
@@ -3319,19 +3316,13 @@ class Compiler(BaseCompiler, ASTVisitor):
     def _compile_stored_value(self, item: Expression) -> str:
         """Compile the value of a field or an item, widened for its type (#137)."""
         value = self._compile_expr(item)
-        shape = item._float_promotion
-        if shape is FLOAT_PROMOTION_UNKNOWN or shape in (None, "F"):
-            return self._promote_list_element(value, item._expected_runtime_type)
-        return self._promote_to_float_shape(value, shape)
-
-    def _promote_list_element(self, value: str, expected_type: object) -> str:
-        if isinstance(expected_type, ListType):
-            item: str = self._fresh_temp()
-            promoted = self._promote_list_element(item, expected_type.element_type)
-            if promoted != item:
-                return f"[{promoted} for {item} in {value}]"
-            return value
-        return self._promote_expr_to_expected_float(value, expected_type)
+        if item._float_promotion is None or isinstance(
+            item, (ListLiteral, MapLiteral, TupleExpr)
+        ):
+            return value  # typed Float already, or widens its own parts
+        return self._promote_expr_to_expected_float(
+            value, item._expected_runtime_type, item
+        )
 
     @staticmethod
     def _is_indexable_type(expr: Expression) -> bool:

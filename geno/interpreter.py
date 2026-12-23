@@ -2183,6 +2183,10 @@ class Interpreter:
         self.output_buffer.clear()
         self._output_length = 0
 
+    def eval_example_input(self, example: ExampleClause, env: Environment) -> Any:
+        """Evaluate an example's inputs, widened as a call's arguments are."""
+        return self._eval_stored(example.input_expr, env)
+
     def _verify_examples(self) -> None:
         """Verify all example clauses in function definitions."""
         for name, func_def in self.functions.items():
@@ -2196,7 +2200,7 @@ class Interpreter:
                     example_env = (
                         func.env if isinstance(func, Closure) else self.global_env
                     )
-                    input_val = self.eval_expr(example.input_expr, example_env)
+                    input_val = self.eval_example_input(example, example_env)
                     call_args = example_call_args(
                         input_val,
                         param_count=len(func_def.params),

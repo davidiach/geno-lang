@@ -5401,6 +5401,14 @@ class TypeChecker(ExhaustivenessMixin):
                             ex.input_expr.location,
                         )
 
+            if total_count and not isinstance(input_type, UnitType):
+                # An example's inputs are widened as a call's arguments are.
+                wanted_input = param_types[0]
+                if total_count > 1 and isinstance(input_type, TupleType):
+                    arity = len(input_type.element_types)
+                    wanted_input = TupleType(tuple(param_types[:arity]))
+                self._record_expected_runtime_type(ex.input_expr, wanted_input)
+
             # Check output expression type. A panics example states no value:
             # only its inputs are checked, and a type parameter they leave
             # unbound stays a variable, which every bound accepts. An
