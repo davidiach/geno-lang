@@ -1885,7 +1885,7 @@ class TestHostCallbacks:
             with pytest.raises(geno.values.RuntimeError, match="Division by zero"):
                 request("/bad")
 
-        result, request = self._run_printing_handler(listen)
+        result, _ = self._run_printing_handler(listen)
         assert result.ok, result.diagnostics
         printed = ["listening", "in /a", "in /b", "out /b", "out /a"]
         printed += ["in /bad", "out /bad", "stopped"]
