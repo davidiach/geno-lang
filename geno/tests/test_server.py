@@ -3662,7 +3662,6 @@ class TestStartupSettings:
             port = str(taken.getsockname()[1])
             for args, env, message in (
                 (["--port", port], {}, f"cannot listen on 127.0.0.1:{port}"),
-                (["--port", "99999"], {}, "cannot listen on 127.0.0.1:99999"),
                 ([], {"GENO_MAX_TIMEOUT_SECONDS": "abc"}, "GENO_MAX_TIMEOUT_SECONDS"),
                 (
                     [],

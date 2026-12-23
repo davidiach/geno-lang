@@ -319,6 +319,31 @@ class TestRequires:
         )
         assert result.discarded == 0
 
+    @pytest.mark.parametrize(
+        ("param", "example", "requires", "ensures", "counterexample"),
+        [
+            ("Int", "20", "n > 10 and n < 1000", "n < 500", "500"),
+            ("List[Int]", "[1, 2]", "length(n) > 1", "n[0] > 0", "[0, 0]"),
+            ("String", '"four"', "length(n) == 4", 'n == "four"', '"aaaa"'),
+        ],
+    )
+    def test_a_requires_that_excludes_small_inputs_is_still_checked(
+        self, param, example, requires, ensures, counterexample
+    ):
+        source = f"""\
+        func f(n: {param}) -> Unit
+            requires {requires}
+            ensures {ensures}
+            example {example} -> ()
+            return ()
+        end func
+        """
+        result = check(source)["f"]
+
+        assert result.status == "failed"
+        assert result.counterexample is not None
+        assert result.counterexample.arguments == counterexample
+
     def test_nearly_everything_discarded_gives_up_as_a_warning(self):
         source = """\
         func exact(n: Int) -> Int
@@ -739,6 +764,10 @@ class TestDeterminism:
         assert sizes[0] == 0 and sizes[-1] == 64
         assert sizes == sorted(sizes)
         assert trial_size(0, 1) == 0
+
+    def test_discards_enlarge_the_next_inputs(self):
+        assert [trial_size(0, 100, discarded) for discarded in (9, 10, 25)] == [0, 1, 2]
+        assert trial_size(99, 100, 500) == trial_size(0, 100, 1000) == 64
 
 
 # =============================================================================
@@ -1502,6 +1531,27 @@ class TestEligibility:
         assert results["loops"].status == "passed"
         assert results["loops"].trials_run == 100
 
+    def test_a_passed_check_names_the_variants_it_left_out(self):
+        source = """\
+        type Rule = Below(n: Int) | Test(f: (Int) -> Bool) | All(rules: List[Rule])
+
+        func rule(r: Option[Rule]) -> Int
+            example None -> 1
+            return 1
+        end func
+
+        func plain(n: Option[Int]) -> Int
+            example None -> 1
+            return 1
+        end func
+        """
+        results = check(source)
+        assert (results["rule"].status, results["rule"].note) == (
+            "passed",
+            "never generated: Rule.Test (needs (Int) -> Bool)",
+        )
+        assert results["plain"].note is None
+
     def test_a_bound_int_cannot_satisfy_is_skipped_with_a_note(self, results):
         assert results["shown"].status == "skipped"
         assert results["shown"].note == (
@@ -1607,6 +1657,46 @@ class TestProjectMode:
         assert by_name["twice"].status == "failed"
         assert by_name["twice"].counterexample is not None
         assert by_name["twice"].counterexample.arguments == "-1"
+
+    @pytest.mark.parametrize(
+        "imports",
+        [
+            "import Shapes (Shape)",
+            "import Shapes (Shape, Inner)",
+            "import Shapes\ntype Shape2 = Shape",
+            # The module's own Inner is not the one a Shape holds.
+            "import Shapes (Shape)\ntype Inner = Inner(a: String, b: String)",
+        ],
+    )
+    def test_types_the_module_does_not_import_are_generated(self, tmp_path, imports):
+        from geno.test_runner import run_test_suite
+
+        (tmp_path / "Leaves.geno").write_text(
+            "export type Leaf = Leaf(size: Int) | Bare\n"
+        )
+        (tmp_path / "Shapes.geno").write_text(
+            "import Leaves (Leaf)\n"
+            "export type Shape = Dot | Sq(s: Int, inner: Inner)\n"
+            "export type Inner = Inner(leaf: Leaf)\n"
+        )
+        param = "Shape2" if "Shape2" in imports else "Shape"
+        main = tmp_path / "Main.geno"
+        main.write_text(
+            f"{imports}\n"
+            f"func has_no_leaf(shape: {param}) -> Bool\n"
+            "    ensures result\n"
+            "    example Dot -> true\n"
+            "    match shape with\n"
+            "        | Dot -> return true\n"
+            '        | Sq(_, inner) -> return to_string(inner.leaf) == "Bare"\n'
+            "    end match\n"
+            "end func\n"
+        )
+        [result] = run_test_suite([main], properties=PropertyConfig()).property_results
+
+        assert result.status == "failed"
+        assert result.counterexample is not None
+        assert result.counterexample.arguments == "Sq(0, Inner(Leaf(0)))"
 
     def test_module_checkers_are_not_kept_by_default(self, tmp_path):
         from geno.project_resolution import resolve_project_context

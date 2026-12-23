@@ -136,6 +136,21 @@ def _test_block_failure_detail(exc: Exception) -> str:
     return _test_error_detail(exc)
 
 
+def source_error_message(exc: Exception) -> str:
+    """The error of a file or project whose sources do not read or parse."""
+    from .lexer import LexerError
+    from .parser import ParseError, ParseErrors
+
+    if isinstance(exc, LexerError):
+        return f"Lexer Error: {exc}"
+    if isinstance(exc, (ParseError, ParseErrors)):
+        return f"Parse Error: {exc}"
+    if isinstance(exc, UnicodeError):
+        return f"Module Error: {exc}"
+    # What reading geno.toml raises.
+    return f"Manifest Error: {exc}"
+
+
 def _failure_location(exc: BaseException) -> SourceLocation | None:
     location = getattr(exc, "location", None)
     return location if isinstance(location, SourceLocation) else None
@@ -288,7 +303,7 @@ def _run_examples(
                     continue
                 with interp._execution_deadline(interp.sandbox_config.timeout):
                     input_val = interp.eval_example_input(example, interp.global_env)
-                    expected = interp.eval_expr(example.output_expr, interp.global_env)
+                    expected = interp.expected_value(example, interp.global_env)
 
                     call_args = example_call_args(
                         input_val,
@@ -300,7 +315,7 @@ def _run_examples(
                         ),
                     )
                     try:
-                        actual = interp._call_function(func, call_args)
+                        actual = interp.call_example(func, call_args)
                     except ContractViolationError as violation:
                         # This path runs examples itself rather than going
                         # through ``Interpreter._verify_examples``, so the
@@ -390,7 +405,7 @@ def _panics_example_reason(
 
     def call() -> object:
         with interp._execution_deadline(timeout):
-            return interp._call_function(func, call_args)
+            return interp.call_example(func, call_args)
 
     return evaluate_panics_call(
         call, example.panic_message, render=interp._format_value
@@ -847,6 +862,8 @@ def run_project_test_suite(
     """
     from .dependency_graph import DependencyGraphError
     from .interpreter import Interpreter
+    from .lexer import LexerError
+    from .parser import ParseError, ParseErrors
     from .project_graph import ProjectGraphError
     from .project_resolution import ProjectResolutionError, resolve_project_context
     from .sandbox import SandboxError
@@ -900,17 +917,20 @@ def run_project_test_suite(
         ProjectResolutionError,
     ) as e:
         return _project_error_result(_project_error_message(e))
-    pg = context.project
+    except (LexerError, ParseError, ParseErrors, ValueError) as e:
+        return _project_error_result(source_error_message(e))
     dg = context.dependency_graph
-    target_names: list[str] = (
-        [target] if target is not None else resolve_manifest_targets(pg.root)
-    )
-    check_targets: list[str | None] = list(target_names) if target_names else [None]
 
     # Type check all modules for each declared target. Property checks read
     # each module's resolved types from the last target's module checkers.
     module_checkers: dict[str, TypeChecker] = {}
     try:
+        target_names: list[str] = (
+            [target]
+            if target is not None
+            else resolve_manifest_targets(context.project.root)
+        )
+        check_targets: list[str | None] = list(target_names) if target_names else [None]
         for target_name in check_targets:
             target_profile = (
                 TargetProfile.load(target_name) if target_name is not None else None
@@ -1178,10 +1198,9 @@ def _test_file(
         )
 
     except (LexerError, ParseError, ParseErrors) as e:
-        label = "Lexer Error" if isinstance(e, LexerError) else "Parse Error"
         return FileTestResult(
             path=str(filepath),
-            error=f"{label}: {e}",
+            error=source_error_message(e),
             elapsed_ms=(time.monotonic() - file_start) * 1000,
         )
     except TargetValidationError as e:

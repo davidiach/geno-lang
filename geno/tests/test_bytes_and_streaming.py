@@ -380,6 +380,37 @@ end func
         )
 
 
+def test_a_callback_taking_builtin_matches_its_own_type() -> None:
+    TypeChecker().check_program(
+        parse(
+            """
+func main() -> Unit
+    let readers = [fs_each_line, fs_each_line]
+    var each = fs_each_line
+    each = readers[0]
+    print(length(readers))
+end func
+"""
+        )
+    )
+    # A call through the list is still charged for its callback.
+    with pytest.raises(GenoTypeError, match="undeclared effects: io"):
+        TypeChecker().check_program(
+            parse(
+                """
+@untested("reads a file")
+func bad(path: String) -> Result[Unit, String] with fs
+    let readers = [fs_each_line]
+    return readers[0](path, fn(line: String) do
+        print(line)
+        return Ok(true)
+    end fn)
+end func
+"""
+            )
+        )
+
+
 def test_streaming_callback_effects_propagate_soundly() -> None:
     # Calling print inside fs_each_line requires `io` in addition to `fs`.
     with pytest.raises(GenoTypeError, match="undeclared effects: io"):

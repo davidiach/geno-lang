@@ -479,6 +479,7 @@ end func
 
 ```geno
 func process(data: Option[String]) -> Option[Int]
+    example Some("42") -> Some(42)
     let s: String = data?         // returns None if data is None
     return parse_int(s)           // Option[Int], so it can be returned directly
 end func
@@ -719,7 +720,7 @@ Every collection has `length()`. `xs.sort()` sorts in natural order and
 ```geno
 // Array[T] -- fixed size
 let arr: Array[Int] = array_new(size: 10, default: 0)
-array_set(arr, 0, 42)
+array_set(array: arr, index: 0, value: 42)  // or arr[0] = 42
 
 // Vec[T] -- growable
 let v: Vec[Int] = vec_new()
@@ -728,7 +729,7 @@ vec_push(v, 2)
 
 // MutableMap[K, V]
 let mm: MutableMap[String, Int] = mutable_map_new()
-mutable_map_set(mm, "key", 42)
+mutable_map_set(map: mm, key: "key", value: 42)  // or mm["key"] = 42
 ```
 
 ## JSON
@@ -738,12 +739,9 @@ Parse and generate JSON using the built-in `JsonValue` type:
 ```geno
 let parsed: Result[JsonValue, String] = json_parse(text: "{\"name\": \"Alice\"}")
 match parsed with
-    | Ok(val) ->
-        match val with
-            | JsonObject(entries) -> // work with entries
-            | _ -> // handle other types
-        end match
-    | Err(msg) -> // handle parse error
+    | Ok(JsonObject(entries)) -> print(f"{length(entries)} entries")
+    | Ok(_) -> print("some other JSON value")
+    | Err(msg) -> print(f"parse error: {msg}")
 end match
 
 let output: String = json_stringify(value: JsonObject([("key", JsonString("value"))]))
@@ -825,12 +823,13 @@ let config: Result[JsonValue, String] = toml_parse("title = \"My App\"\nport = 8
 
 ## Process Execution
 
-Run shell commands with the `process` capability:
+Run a program with the `process` capability. Give the executable's absolute
+path; no shell is involved:
 
 ```geno
 // geno run myfile.geno --unsafe --cap process
 func main() -> String
-    let result: Result[ProcessResult, String] = exec("echo hello")
+    let result: Result[ProcessResult, String] = exec("/bin/echo hello")
     match result with
         | Ok(pr) ->
             match pr with

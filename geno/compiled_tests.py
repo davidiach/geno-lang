@@ -199,7 +199,14 @@ def _main():
         }}
 
     def finish(value):
-        return asyncio.run(value) if inspect.iscoroutine(value) else value
+        # An async function's coroutine, or the Async a sync function returns.
+        if not inspect.isawaitable(value):
+            return value
+
+        async def settle():
+            return await value
+
+        return asyncio.run(settle())
 
     _GENO_FAILURES = (
         RuntimeError, ArithmeticError, LookupError, ValueError, MemoryError
@@ -222,7 +229,7 @@ def _main():
                     wanted = None
                     if expected is not None:
                         phase = "expected"
-                        wanted = expected()
+                        wanted = finish(expected())
                     phase = "call"
                     actual = finish(function(*values))
                     phase = "compare"
@@ -399,7 +406,7 @@ _JS_DRIVER = f"""
                 let wanted = null;
                 if (expected !== null) {{
                     phase = "expected";
-                    wanted = expected();
+                    wanted = await expected();
                 }}
                 phase = "call";
                 const actual = await fn(...values);
@@ -982,7 +989,7 @@ def run_compiled_project(
         TargetProfile,
         resolve_manifest_targets,
     )
-    from .test_runner import FileTestResult
+    from .test_runner import FileTestResult, source_error_message
     from .typechecker import TypeChecker, TypeError
 
     started = time.monotonic()
@@ -1004,15 +1011,19 @@ def run_compiled_project(
     try:
         context = resolve_project_context(project_path)
     except (LexerError, ParseError, ParseErrors) as exc:
-        return error_result(f"Parse Error: {exc}")
+        return error_result(source_error_message(exc))
     except (
         OSError,
         DependencyGraphError,
         ProjectGraphError,
         ProjectResolutionError,
     ) as exc:
-        label = "Module Error" if entry_only else "Project Error"
+        # As the interpreter's runners label the same failure.
+        graph_error = isinstance(exc, (DependencyGraphError, ProjectGraphError))
+        label = "Project Error" if graph_error or not entry_only else "Module Error"
         return error_result(f"{label}: {describe_project_resolution_error(exc)}")
+    except ValueError as exc:
+        return error_result(source_error_message(exc))
     dep_graph = context.dependency_graph
 
     try:

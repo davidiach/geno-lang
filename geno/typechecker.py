@@ -621,12 +621,14 @@ def _closest_name(
     Swapping two adjacent letters counts as one edit, so ``lenght`` is
     nearest ``length`` rather than ``height``. A short name allows fewer
     edits: two of the three letters of `sum` are not a near miss of `m`.
+    Of two equally near names the first in the alphabet wins: the candidates
+    are often a set, whose order differs between runs.
     """
     max_dist = min(max_dist, max(1, len(name) // 2))
     best, best_dist = None, max_dist + 1
     for c in candidates:
         d = _transposition_distance(name, c)
-        if d < best_dist:
+        if d < best_dist or (d == best_dist and best is not None and c < best):
             best, best_dist = c, d
     if best is not None and best_dist <= max_dist:
         return best
@@ -1705,6 +1707,11 @@ class TypeChecker(ExhaustivenessMixin):
         error = TypeError(message, location, error_code, fixes)
         self.errors.append(error)
         return error
+
+    def _already_reported(self, type_: Type) -> bool:
+        """Whether an expression has no type because of an error in it, such as
+        an undefined name: what uses it then reports nothing further."""
+        return isinstance(type_, AnyType) and bool(self.errors)
 
     @contextmanager
     def _with_declared_type_defs(
@@ -6415,11 +6422,12 @@ class TypeChecker(ExhaustivenessMixin):
         iterable_type = self._check_expression(stmt.iterable, env)
 
         if not isinstance(iterable_type, (ListType, ArrayType)):
-            self._error(
-                f"For loop requires List or Array, got {iterable_type}"
-                f"{_iteration_hint(iterable_type)}",
-                stmt.location,
-            )
+            if not self._already_reported(iterable_type):
+                self._error(
+                    f"For loop requires List or Array, got {iterable_type}"
+                    f"{_iteration_hint(iterable_type)}",
+                    stmt.location,
+                )
             elem_type: Type = AnyType()
         else:
             elem_type = iterable_type.element_type
@@ -7984,10 +7992,11 @@ class TypeChecker(ExhaustivenessMixin):
                 target = self._overload_target(expr, arg_type, env)
                 if target is not None:
                     return self._check_overloaded_call(expr, target, env)
-                self._error(
-                    f"Argument 1 type mismatch: expected List[T], String, Bytes, or Array[T], got {arg_type}",
-                    arguments[0].value.location,
-                )
+                if not self._already_reported(arg_type):
+                    self._error(
+                        f"Argument 1 type mismatch: expected List[T], String, Bytes, or Array[T], got {arg_type}",
+                        arguments[0].value.location,
+                    )
             return _INT_TYPE
 
         if builtin_name == "sort" and len(arguments) == 1:
@@ -8104,6 +8113,11 @@ class TypeChecker(ExhaustivenessMixin):
             return _ANY_TYPE
 
         func_type = self._check_expression(func_expr, env)
+
+        if self._already_reported(func_type):
+            for argument in arguments:
+                self._check_expression(argument.value, env)
+            return _ANY_TYPE
 
         if not isinstance(func_type, FuncType):
             self._error(
@@ -8822,6 +8836,8 @@ class TypeChecker(ExhaustivenessMixin):
                 )
                 return _ANY_TYPE
             return target_type.element_types[position]
+        elif self._already_reported(target_type):
+            return target_type
         else:
             self._error(
                 f"Cannot index into {target_type}"
@@ -9084,6 +9100,9 @@ class TypeChecker(ExhaustivenessMixin):
             self._record_propagated_type(expr, operand_type, self.current_return_type)
             return operand_type.ok_type
 
+        elif self._already_reported(operand_type):
+            return operand_type
+
         else:
             self._error(
                 f"'?' operator requires Option or Result type, got {operand_type}",
@@ -9256,6 +9275,13 @@ class TypeChecker(ExhaustivenessMixin):
                 self._classify_builtin_write(
                     stage, mutated_stage_argument(stage, piped_value), env
                 )
+            if self._already_reported(func_type):
+                for arg_expr in stage.arguments:
+                    if not isinstance(arg_expr, PlaceholderExpr):
+                        self._check_expression(arg_expr, env)
+                current_type = _ANY_TYPE
+                piped_value = None
+                continue
             if not isinstance(func_type, FuncType):
                 self._error(
                     f"Pipeline stage must be function, got {func_type}", stage.location
@@ -10062,6 +10088,12 @@ class TypeChecker(ExhaustivenessMixin):
                 type_name = "Result"
                 type_info = self.type_defs.get(type_name)
 
+            if self._already_reported(expected_type):
+                for name in sorted(pattern_bound_names(pattern)):
+                    self._bind_local(
+                        name, _ANY_TYPE, env, pattern.location, mutable=mutable
+                    )
+                return
             if type_info is None:
                 self._error(
                     f"Constructor pattern {pattern.constructor} is not valid for type {expected_type}",
@@ -10590,8 +10622,10 @@ class TypeChecker(ExhaustivenessMixin):
             ret_ok = matches(expected.return_type, actual.return_type)
             # Effect subtyping: actual effects must be a subset of expected effects
             # (a function that does less is acceptable where more is expected)
+            # A polymorphic function also has its callback's effects, which a
+            # caller through a polymorphic expected type is charged for anyway.
             actual_effects = actual.effects
-            if actual.effect_polymorphic:
+            if actual.effect_polymorphic and not expected.effect_polymorphic:
                 actual_effects = actual_effects | frozenset().union(
                     *(
                         param.effects
@@ -10903,8 +10937,10 @@ class TypeChecker(ExhaustivenessMixin):
             )
             ret_ok = recurse(expected.return_type, actual.return_type)
             # Effect subtyping: actual effects must be subset of expected
+            # A polymorphic function also has its callback's effects, which a
+            # caller through a polymorphic expected type is charged for anyway.
             actual_effects = actual.effects
-            if actual.effect_polymorphic:
+            if actual.effect_polymorphic and not expected.effect_polymorphic:
                 actual_effects = actual_effects | frozenset().union(
                     *(
                         param.effects

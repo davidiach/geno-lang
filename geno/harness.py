@@ -555,17 +555,16 @@ def run_harness_from_source(source: str, check_examples: bool = True) -> Harness
             method_closure = impl_closures.get(harness.base_name)
             if method_closure is None:
                 return None
-            return lambda *args, _mc=method_closure: interp._call_function(
+            return lambda *args, _mc=method_closure: interp.call_example(
                 _mc, list(args)
             )
         closure = interp.global_env.lookup(name)
         if closure is _UNBOUND:
             return None
-        return lambda *args, _c=closure: interp._call_function(_c, list(args))
+        return lambda *args, _c=closure: interp.call_example(_c, list(args))
 
     def eval_output(example: ExampleClause) -> Any:
-        assert example.output_expr is not None  # a panics example has none
-        return interp.eval_expr(example.output_expr, interp.global_env)
+        return interp.expected_value(example, interp.global_env)
 
     runner = HarnessRunner(
         get_func,
@@ -588,6 +587,9 @@ def run_harness_from_compiled(source: str) -> HarnessResult:
     primary ``geno test`` runner uses the interpreter path and covers
     those; this helper stays scoped to top-level functions.
     """
+    import asyncio
+    import inspect
+
     from .compiler import compile_and_exec, compiled_python_name
     from .interpreter import Interpreter
     from .lexer import Lexer
@@ -613,7 +615,21 @@ def run_harness_from_compiled(source: str) -> HarnessResult:
 
     # Create runner that gets functions from compiled globals
     def get_func(name: str) -> Callable | None:
-        return globals_dict.get(compiled_python_name(program, name))
+        func = globals_dict.get(compiled_python_name(program, name))
+        if func is None:
+            return None
+
+        def call(*args: Any) -> Any:
+            value = func(*args)
+            if not inspect.isawaitable(value):
+                return value
+
+            async def settle() -> Any:
+                return await value
+
+            return asyncio.run(settle())
+
+        return call
 
     def eval_compiled_input(example: ExampleClause) -> Any:
         return _coerce_value_for_compiled_harness(
@@ -622,10 +638,8 @@ def run_harness_from_compiled(source: str) -> HarnessResult:
         )
 
     def eval_compiled_output(example: ExampleClause) -> Any:
-        assert example.output_expr is not None  # a panics example has none
         return _coerce_value_for_compiled_harness(
-            evaluator.eval_expr(example.output_expr, evaluator.global_env),
-            globals_dict,
+            evaluator.expected_value(example, evaluator.global_env), globals_dict
         )
 
     from .panic_outcome import classify_compiled_failure

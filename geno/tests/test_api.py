@@ -392,6 +392,28 @@ class TestRunErrors:
         result = run(source, RunConfig(max_steps=200))
         assert [d.code for d in result.diagnostics] == [ErrorCode.SANDBOX_STEP_LIMIT]
 
+    @pytest.mark.parametrize(
+        ("limits", "message"),
+        [
+            ({"timeout": 0.2}, "Execution timed out after 0.2 seconds"),
+            ({"max_steps": 300}, "Step limit exceeded (300 steps)"),
+        ],
+    )
+    def test_a_limit_message_never_contains_the_location(self, limits, message):
+        source = """
+        func main() -> Int
+            var x = 0
+            while true do
+                x = x + 1
+            end while
+            return x
+        end func
+        """
+        [diagnostic] = run(source, RunConfig(**limits)).diagnostics
+        assert diagnostic.message == message
+        assert diagnostic.location is not None
+        assert [frame.function for frame in diagnostic.stack.frames] == ["main"]
+
     def test_runtime_error(self):
         source = """
         func main() -> Int

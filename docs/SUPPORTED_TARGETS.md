@@ -67,10 +67,10 @@ pytest backend parity suites.
 
 | Target | Runtime | Entry Command | Compile Command |
 |--------|---------|---------------|-----------------|
-| `python-cli` | Python | `geno run` | `geno compile -o app.py` |
-| `node-cli` | Node.js | `geno compile --target js -o app.js && node app.js` | `geno compile --target js -o app.js` |
-| `browser` | Browser | `geno build` | `geno build -o dist/` |
-| `python-hosted` | Python | `geno serve` | `geno compile -o handler.py` |
+| `python-cli` | Python | `geno run Main.geno` | `geno compile Main.geno -o app.py` |
+| `node-cli` | Node.js | `geno compile Main.geno --target js -o app.js && node app.js` | `geno compile Main.geno --target js -o app.js` |
+| `browser` | Browser | `geno build Main.geno` | `geno build Main.geno -o dist/` |
+| `python-hosted` | Python | `geno serve` | `geno compile Main.geno -o handler.py` |
 
 ### python-cli
 
@@ -229,27 +229,23 @@ geno check --target browser myapp.geno
 If `myapp.geno` calls `fs_read_text`, the typechecker will reject it:
 
 ```
-error: `fs_read_text` is not available on target `browser`
-  --> myapp.geno:5:12
-  |
-5 |     let data = fs_read_text("config.txt")
-  |                ^^^^^^^^^^^^
-  = help: `fs_read_text` requires the `fs` capability, which is not supported
-    on the `browser` target. Use `python-cli` or `node-cli` instead.
+Type Error (target: browser): myapp.geno:2:16: 'fs_read_text' is not available on the 'browser' target. Available on: node-cli, python-cli, python-hosted
+      let data = fs_read_text("config.txt")
+                 ^
 ```
 
 ### Compiling for a target
 
 ```bash
 # Python CLI
-geno compile -o app.py && python app.py --cap fs --cap http
+geno compile Main.geno -o app.py && python app.py --cap fs --cap http
 
 # Node.js CLI
-geno compile --target js -o app.js && node app.js
+geno compile Main.geno --target js -o app.js && node app.js
 
 # Browser app
-geno build -o dist/
+geno build Main.geno -o dist/
 
 # Hosted server
-geno serve --cap fs --cap http
+geno serve --allow-capability fs --allow-capability http
 ```

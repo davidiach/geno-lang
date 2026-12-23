@@ -101,9 +101,9 @@ code easier to constrain, validate, and ship.
 
 | Surface | Start here | Status | Boundary |
 |---|---|---|---|
-| Python CLI | `geno run`, `geno test`, `geno compile -o app.py` | Beta | Effectful builtins require explicit capabilities |
-| Node.js CLI | `geno compile --target js -o app.js` | Beta | Generated JavaScript is for trusted execution; capability flags do not confine Node.js APIs |
-| Browser app | `geno build -o dist/` | Beta | Produces static HTML/JS artifacts with browser-specific capabilities |
+| Python CLI | `geno run`, `geno test`, `geno compile Main.geno -o app.py` | Beta | Effectful builtins require explicit capabilities |
+| Node.js CLI | `geno compile Main.geno --target js -o app.js` | Beta | Generated JavaScript is for trusted execution; capability flags do not confine Node.js APIs |
+| Browser app | `geno build Main.geno -o dist/` | Beta | Produces static HTML/JS artifacts with browser-specific capabilities |
 | Hosted runtime | `geno serve` | Beta | Provides an HTTP API with isolated execution, auth, rate limiting, and metrics |
 
 The parser, typechecker, test runner, docs generator, formatter (`geno fmt`),

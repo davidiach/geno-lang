@@ -16,6 +16,7 @@ from geno.builtin_registry import source_builtin_specs
 from geno.compiler import compile_to_python
 from geno.dependency_graph import DependencyGraph
 from geno.js_compiler import compile_to_js
+from geno.parser import parse
 from geno.project_graph import ProjectGraph
 from geno.target_profile import (
     TARGETS_TOML,
@@ -26,7 +27,7 @@ from geno.target_profile import (
     tomllib,
 )
 from geno.typechecker import TypeChecker
-from geno.types import GenoTypeError
+from geno.types import GenoTypeError, TypeErrors
 
 # =========================================================================
 # TargetProfile loading
@@ -240,6 +241,28 @@ class TestTargetAwareTypechecking:
 
         assert "fs_read_text" in str(exc_info.value)
         assert "browser" in str(exc_info.value)
+
+    @pytest.mark.parametrize(
+        "use",
+        [
+            'let data = fs_read_text("a")',
+            'let read = fs_read_text\n    print(read("a"))',
+            'print("a" |> fs_read_text)',
+            'print(length(fs_read_text("a")))',
+            'print(fs_read_text("a")[0])',
+            'for c in fs_read_text("a") do\n        print(c)\n    end for',
+            'match fs_read_text("a") with\n        | Ok(text) -> print(text)\n'
+            "        | Err(e) -> print(e)\n    end match",
+        ],
+    )
+    def test_a_rejected_builtin_is_the_only_error(self, use):
+        program = parse(f"func main() -> Unit\n    {use}\n    return ()\nend func\n")
+        with pytest.raises(GenoTypeError) as excinfo:
+            TypeChecker(target_profile=TargetProfile.load("browser")).check_program(
+                program
+            )
+        assert "'fs_read_text' is not available" in str(excinfo.value)
+        assert not isinstance(excinfo.value, TypeErrors), str(excinfo.value)
 
     def test_is_key_down_rejected_on_python_cli(self, tmp_path):
         """is_key_down on python-cli target produces a type error."""

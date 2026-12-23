@@ -72,7 +72,8 @@ Key syntax rules:
   too: `map(opt, f)` is `opt.map(f)`
 - Membership: `x in xs`, `c in "aeiou"`, `key in m`, `x not in xs`. Lists
   concatenate with `+`: `xs + [4]`
-- Every collection has `length()` and `is_empty()`. Maps: `m.get(k)` (Option),
+- Every collection has `length()`, and all but `Vec` and `Array` have
+  `is_empty()`. Maps: `m.get(k)` (Option),
   `m.get(k, default)`, `m.contains_key(k)`, `m.insert(k, v)`, `m.remove(k)`,
   `m.keys()`, `m.values()`. `xs.sort()` needs no comparator. Lists:
   `xs.sum()`, `xs.min()` and `xs.max()` (Option), `xs.index_of(x)` (Option),

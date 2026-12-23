@@ -114,7 +114,6 @@ from .runtime_report import (
     TEST_ORIGIN,
     CapturedStack,
     contract_message,
-    format_position,
 )
 from .sandbox import (
     RecursionLimitError,
@@ -2181,11 +2180,8 @@ class Interpreter:
         if time.perf_counter() <= self._deadline:
             return
 
-        # ``format_position`` shows a standard-library file as ``std/...``, so
-        # the message never names the installed library's host path.
-        loc_str = f" at {format_position(location)}" if location else ""
         error = SandboxTimeout(
-            f"Execution timed out after {self.sandbox_config.timeout} seconds{loc_str}"
+            f"Execution timed out after {self.sandbox_config.timeout} seconds"
         )
         error.location = location
         raise error
@@ -2200,6 +2196,18 @@ class Interpreter:
         """Call a function with an optional cooperative timeout."""
         with self._execution_deadline(timeout):
             return self._call_function(func, args, location)
+
+    def call_example(self, func: Any, args: list[Any]) -> Any:
+        """Make an example's call. An ``Async`` it returns is awaited: an
+        example states the value a call resolves to."""
+        return self._execute_async_value(self._call_function(func, args), None)
+
+    def expected_value(self, example: ExampleClause, env: Environment) -> Any:
+        """The value *example* expects, awaited as ``call_example`` awaits."""
+        assert example.output_expr is not None  # a panics example has none
+        return self._execute_async_value(
+            self.eval_expr(example.output_expr, env), example.location
+        )
 
     def get_output(self) -> str:
         """Get captured output."""
@@ -2250,11 +2258,11 @@ class Interpreter:
                     if example.output_expr is None:
                         self._verify_panics_example(name, func, call_args, example)
                         continue
-                    expected = self.eval_expr(example.output_expr, example_env)
+                    expected = self.expected_value(example, example_env)
 
                     # Call function with input
                     try:
-                        actual = self._call_function(func, call_args)
+                        actual = self.call_example(func, call_args)
                     except ContractViolationError as violation:
                         explained = _explain_rejection_example(
                             name, expected, violation
@@ -2329,7 +2337,7 @@ class Interpreter:
         E412). A call that returns, or panics with another message, is E409.
         """
         reason = evaluate_panics_call(
-            lambda: self._call_function(func, call_args),
+            lambda: self.call_example(func, call_args),
             example.panic_message,
             render=self._format_value,
             reraise_unsatisfying=True,
@@ -2528,10 +2536,7 @@ class Interpreter:
         if self._interrupted:
             raise KeyboardInterrupt
         if self.max_steps is not None and self.steps > self.max_steps:
-            loc_str = f" at {format_position(location)}" if location else ""
-            error = StepLimitExceeded(
-                f"Step limit exceeded ({self.max_steps} steps){loc_str}"
-            )
+            error = StepLimitExceeded(f"Step limit exceeded ({self.max_steps} steps)")
             error.location = location
             raise error
 

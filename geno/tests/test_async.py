@@ -177,6 +177,25 @@ end func
             + "; ".join(d.message for d in result.diagnostics)
         )
 
+    def test_examples_of_an_async_function_are_awaited(self):
+        """`geno run` and the embedding API verify the resolved value."""
+        source = """
+async func half(x: Int) -> Int
+  example 1 -> {expected}
+  example 0 panics "zero"
+  return 2 / x
+end func
+
+async func main() -> Int
+  return await half(2)
+end func
+"""
+        assert run(source.replace("{expected}", "2")) == 1
+        wrong = geno.run(source.replace("{expected}", "3"))
+        assert [d.message for d in wrong.diagnostics] == [
+            "Example verification failed for half: expected 3, got 2"
+        ]
+
     # -----------------------------------------------------------------
     # Type-checking: negative cases
     # -----------------------------------------------------------------
