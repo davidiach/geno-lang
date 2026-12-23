@@ -40,6 +40,7 @@ from ._backend_fastpath import (
     needs_structural_equality,
 )
 from ._definition_index import collect_definitions
+from ._module_names import resolve_module_names
 from ._prelude_bindings import PRELUDE_BINDING_NAMES, PRELUDE_SOURCE_SHA256
 from .ast_nodes import (  # Types; Expressions; Patterns; Statements; Definitions; Program
     FLOAT_PROMOTION_UNKNOWN,
@@ -1214,79 +1215,18 @@ class Compiler(BaseCompiler, ASTVisitor):
         if self._shares_trait_names(dep_graph.parsed.values()):
             self._shared_impl_table = self._fresh_temp()
             self._writeln(f"{self._shared_impl_table} = {{}}")
-        module_own_exports: dict[str, list[str]] = {}
-        module_public_exports: dict[str, list[str]] = {}
-        module_runtime_exports: dict[str, list[str]] = {}
-        module_type_variants: dict[str, dict[str, list[str]]] = {}
-        module_reexport_bindings: dict[str, dict[str, tuple[str, str]]] = {}
-
-        for mod_name in dep_graph.sorted_modules:
-            program = dep_graph.parsed[mod_name]
-            self._register_module_param_names(mod_name, program)
-            public_exports = self._module_runtime_exports(program)
-            module_own_exports[mod_name] = public_exports
-            module_type_variants[mod_name] = self._collect_module_type_variants(
-                program, module_type_variants
-            )
-            extra_reexports, reexport_bindings, _ = (
-                self._collect_reexported_runtime_names(
-                    program,
-                    module_public_exports,
-                    module_type_variants,
-                    set(public_exports),
-                )
-            )
-            all_public = public_exports + extra_reexports
-            module_public_exports[mod_name] = all_public
-            module_reexport_bindings[mod_name] = reexport_bindings
-            module_runtime_exports[mod_name] = all_public
+        self._module_names = resolve_module_names(
+            (mod_name, dep_graph.parsed[mod_name])
+            for mod_name in dep_graph.sorted_modules
+        )
 
         # Compile each module in topological order
         for mod_name in dep_graph.sorted_modules:
             program = dep_graph.parsed[mod_name]
-            runtime_exports = module_runtime_exports[mod_name]
-            own_export_names = set(module_own_exports[mod_name])
-            # A module constant is a local top-level name, so an imported name
-            # it collides with must not be re-emitted beside it: the local one
-            # wins, as it does for a locally defined function.
-            own_local_names = own_export_names | {
-                defn.name
-                for defn in program.definitions
-                if isinstance(defn, ModuleConstant)
-            }
-            active_module_bindings = {
-                (defn.alias or defn.module_name): module_bindings[defn.module_name]
-                for defn in program.definitions
-                if isinstance(defn, ImportStatement)
-                and defn.items is None
-                and defn.module_name in module_bindings
-            }
-            export_collisions = own_export_names & active_module_bindings.keys()
-            if export_collisions:
-                collision = min(export_collisions)
-                raise CompileError(
-                    f"Imported module '{collision}' conflicts with a local export"
-                )
-            self._active_module_bindings = active_module_bindings
-
-            imported_runtime_names = self._collect_imported_runtime_bindings(
-                program,
-                dep_graph,
-                module_runtime_exports,
-                module_type_variants,
-                own_local_names,
+            names = self._module_names[mod_name]
+            imported_members = self._open_module_scope(
+                program, names, module_bindings, CompileError
             )
-            for local_name, binding in module_reexport_bindings[mod_name].items():
-                if local_name not in own_local_names:
-                    imported_runtime_names.setdefault(local_name, binding)
-
-            self._validate_reserved_local_names(
-                program,
-                active_module_bindings.keys(),
-                CompileError,
-                imported_names=imported_runtime_names.keys(),
-            )
-            self._validate_renamed_identifiers(program, CompileError)
 
             self.output.write(f"\n\n# === Module: {mod_name} ===\n")
             self._display_module = None if mod_name == entrypoint else mod_name
@@ -1295,23 +1235,12 @@ class Compiler(BaseCompiler, ASTVisitor):
             self._writeln(f"def {factory_name}():")
             self._indent()
 
-            for local_name, (imported_module, src_name) in sorted(
-                imported_runtime_names.items()
-            ):
-                self._writeln(
-                    f"{self._mangle_name(local_name)} = "
-                    f"getattr({module_bindings[imported_module]}, {src_name!r})"
-                )
-
-            # First pass: collect definitions
-            self._register_import_alias_param_names(program)
-            self._start_module_traits(
-                {*module_own_exports[mod_name], *imported_runtime_names}
-            )
-            collect_definitions(program, into=self._definition_index)
+            for local_name, (imported_module, name) in sorted(imported_members.items()):
+                member = self._module_member(module_bindings[imported_module], name)
+                self._writeln(f"{self._mangle_name(local_name)} = {member}")
 
             self._compile_module_constants(program)
-            self._collect_constructor_named_types(program, imported_runtime_names)
+            self._collect_constructor_named_types(program, names.imports)
 
             # Compile definitions
             for defn in program.definitions:
@@ -1329,7 +1258,10 @@ class Compiler(BaseCompiler, ASTVisitor):
             self._emit_global_aliases()
 
             # Emit module namespace object for qualified access
-            attrs = ", ".join(f"{n!r}: {self._mangle_name(n)}" for n in runtime_exports)
+            members = self._module_members(
+                mod_name, module_bindings, is_entry=mod_name == entrypoint
+            )
+            attrs = ", ".join(f"{key!r}: {value}" for key, value in members.items())
             self._writeln(
                 f"return _SimpleNamespace(**{{{attrs}}})"
                 if attrs
@@ -1368,6 +1300,9 @@ class Compiler(BaseCompiler, ASTVisitor):
         if location and location.filename:
             filename = str(location.filename).encode("unicode_escape").decode("ascii")
             self._writeln(f"# geno:{filename}:{location.line}")
+
+    def _module_member(self, module_object: str, name: str) -> str:
+        return f"getattr({module_object}, {name!r})"
 
     # -- Syntax token hooks (BaseCompiler) ------------------------------------
 
@@ -2985,9 +2920,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             if type_identifier.name == "None":
                 return "None_"
             # Check if this is a nullary constructor (type variant with no fields)
-            variant = self._constructor_to_variant.get(
-                type_identifier._resolved_constructor or type_identifier.name
-            )
+            variant = self._constructor_to_variant.get(type_identifier.name)
             name = self._mangle_name(type_identifier.name)
             if variant is not None and not variant.fields:
                 return f"{name}()"
@@ -3164,9 +3097,7 @@ class Compiler(BaseCompiler, ASTVisitor):
                 return self._active_module_bindings[expr.name]
             if expr.name == "None":
                 return "None_"
-            variant = self._constructor_to_variant.get(
-                expr._resolved_constructor or expr.name
-            )
+            variant = self._constructor_to_variant.get(expr.name)
             name = self._mangle_name(expr.name)
             if variant is not None and not variant.fields:
                 return f"{name}()"

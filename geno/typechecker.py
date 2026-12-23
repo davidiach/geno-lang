@@ -2597,7 +2597,10 @@ class TypeChecker(ExhaustivenessMixin):
         modules: Mapping[str, Union[Program, _ModuleImportSummary]] | None,
         import_summaries: Mapping[str, _ModuleImportSummary] | None = None,
     ) -> dict[str, tuple[str, ...]]:
-        """Map each function name two unaliased imports both export to them.
+        """Map each name unaliased imports give to two functions to those.
+
+        The functions are named as an importer qualifies them, ``Module.name``.
+        One function reached by two paths is not ambiguous.
 
         The compilers drop such a name from the importer's unqualified scope
         (``Compiler.compile_project``), so a bare use must be rejected here
@@ -2616,7 +2619,7 @@ class TypeChecker(ExhaustivenessMixin):
         for defn in program.definitions:
             if isinstance(defn, (TraitDef, ImplDef)):
                 local_names.update(method.name for method in defn.methods)
-        sources: dict[str, list[str]] = {}
+        sources: dict[str, dict[tuple[str, str], str]] = {}
         for defn in program.definitions:
             if not isinstance(defn, ImportStatement) or defn.alias:
                 continue
@@ -2631,7 +2634,7 @@ class TypeChecker(ExhaustivenessMixin):
             if defn.items is not None:
                 if isinstance(entry, _ModuleImportSummary):
                     names = [
-                        item.local_name
+                        (item.local_name, item.name)
                         for item in defn.items
                         if item.name in entry.module_param_names
                     ]
@@ -2644,27 +2647,37 @@ class TypeChecker(ExhaustivenessMixin):
                         and (fn.exported or not has_exports)
                     }
                     names = [
-                        item.local_name
+                        (item.local_name, item.name)
                         for item in defn.items
                         if item.name in exported_funcs
                     ]
             elif isinstance(entry, _ModuleImportSummary):
-                names = list(entry.functions)
+                names = [(name, name) for name in entry.functions]
             else:
                 has_exports = self._program_has_explicit_exports(entry)
                 names = [
-                    item.name
+                    (item.name, item.name)
                     for item in entry.definitions
                     if isinstance(item, FunctionDef)
                     and (item.exported or not has_exports)
                     and binds_unqualified(entry, item.name)
                 ]
-            for name in names:
-                owners = sources.setdefault(name, [])
-                if name not in local_names and defn.module_name not in owners:
-                    owners.append(defn.module_name)
+            origins = (
+                entry.function_origins
+                if isinstance(entry, _ModuleImportSummary)
+                else {}
+            )
+            for name, exported in names:
+                if name in local_names:
+                    continue
+                origin = origins.get(exported, (defn.module_name, exported))
+                sources.setdefault(name, {}).setdefault(
+                    origin, f"{defn.module_name}.{exported}"
+                )
         return {
-            name: tuple(owners) for name, owners in sources.items() if len(owners) > 1
+            name: tuple(owners.values())
+            for name, owners in sources.items()
+            if len(owners) > 1
         }
 
     @staticmethod
@@ -2705,15 +2718,21 @@ class TypeChecker(ExhaustivenessMixin):
             scope = scope.parent
         if scope is not self.global_env:
             return False  # A local binding shadows the imports.
-        qualified = " or ".join(f"{owner}.{name}" for owner in owners)
-        modules_text = (
-            f"both {owners[0]} and {owners[1]}"
-            if len(owners) == 2
-            else ", ".join(owners)
+        qualified = " or ".join(owners)
+        if all(owner.endswith(f".{name}") for owner in owners):
+            described = [owner[: -len(name) - 1] for owner in owners]
+            relation, advice = "is exported by", ""
+        else:
+            described = list(owners)
+            relation, advice = "stands for", ", or import it under another name"
+        described_text = (
+            f"both {described[0]} and {described[1]}"
+            if len(described) == 2
+            else ", ".join(described)
         )
         self._error(
-            f"'{name}' is ambiguous: it is exported by {modules_text}. "
-            f"Qualify it as {qualified}",
+            f"'{name}' is ambiguous: it {relation} {described_text}. "
+            f"Qualify it as {qualified}{advice}",
             location,
             ErrorCode.TYPE_UNDEFINED_FUNC,
         )
@@ -2818,6 +2837,7 @@ class TypeChecker(ExhaustivenessMixin):
                             )
                         for dname, dcount in src.module_default_counts.items():
                             module_default_counts[dname] = dcount
+                        function_origins.update(src.function_origins)
                         for gname, gsig in src.generic_functions.items():
                             generic_functions[gname] = dataclasses.replace(
                                 gsig, module=gsig.module or defn.module_name
@@ -2839,6 +2859,7 @@ class TypeChecker(ExhaustivenessMixin):
                                 module_param_names[exp] = list(
                                     src.module_param_names[orig]
                                 )
+                                function_origins[exp] = src.function_origins[orig]
                                 if orig in src.module_default_counts:
                                     func_default_counts[exp] = (
                                         src.module_default_counts[orig]
@@ -3301,6 +3322,7 @@ class TypeChecker(ExhaustivenessMixin):
                         field_name
                     ]
             variants[variant.name] = fields
+            variant._field_types = tuple(field_type for _, field_type in fields)
 
         info = TypeDefInfo(
             name=defn.name,
@@ -3930,6 +3952,7 @@ class TypeChecker(ExhaustivenessMixin):
                 continue
             param_types = tuple(self._resolve_type(p.param_type) for p in method.params)
             return_type = self._resolve_type(method.return_type)
+            method.__dict__["_resolved_return_type"] = return_type
             effects = frozenset(method.effects) if method.effects else frozenset()
             method_types[method.name] = FuncType(param_types, return_type, effects)
 

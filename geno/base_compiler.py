@@ -11,13 +11,14 @@ from __future__ import annotations
 
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Iterable, Iterator, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from io import StringIO
 from typing import Any, cast
 
-from ._definition_index import DefinitionIndex
+from ._definition_index import DefinitionIndex, collect_definitions
+from ._module_names import ModuleNames, Symbol
 from .ast_nodes import (
     AssignStatement,
     CallArg,
@@ -72,7 +73,6 @@ from .copy_elision import CopyElisionPlan
 from .entrypoint import _awaits_directly
 from .host_names import HOST_NAME_SUFFIX, geno_runtime_names
 from .parser_patterns import pattern_bound_names
-from .stdlib_scope import binds_unqualified
 from .tokens import SourceLocation
 from .types import TupleType, UserType
 
@@ -133,6 +133,9 @@ def top_level_runtime_shadows(program: Program) -> frozenset[str]:
     )
 
 
+# The functions a compiled project's own code calls in the entry module.
+_HOST_ENTRY_NAMES = frozenset({"main", "init", "update", "render"})
+
 # The array compiled output registers its examples and test blocks in, when it
 # is built for `geno test --backend python|js` (proposal 0024).
 TEST_REGISTRY_NAME = "_geno_tests"
@@ -186,6 +189,10 @@ class BaseCompiler(ABC):
         self.trait_defs: dict[str, TraitDef] = {}
         self.impl_defs: dict[tuple[str, str], ImplDef] = {}
         self.trait_dispatch: dict[str, list[tuple[str, str]]] = {}
+        # What the names of a project's modules stand for, by module.
+        self._module_names: dict[str, ModuleNames] = {}
+        # The parameters of the functions the module being compiled reaches
+        # through each module it can qualify.
         self._module_param_names: dict[str, dict[str, list[str]]] = {}
         self._constructor_to_variant: dict[str, TypeVariant] = {}
         self._reserved_temp_names: set[str] = set()
@@ -286,7 +293,8 @@ class BaseCompiler(ABC):
         self.trait_defs.clear()
         self.impl_defs.clear()
         self.trait_dispatch.clear()
-        self._module_param_names.clear()
+        self._module_names = {}
+        self._module_param_names = {}
         self._imported_func_param_names.clear()
         self._copy_elision_plan = CopyElisionPlan.conservative()
         self._in_pure_leaf_function = False
@@ -714,45 +722,106 @@ class BaseCompiler(ABC):
                     check_constant_collision(trait_method.name)
                     visit_trait_method(trait_method)
 
-    def _register_module_param_names(self, module_name: str, program) -> None:
-        """Record function parameter names exported by one module (including re-exports)."""
-        params_map: dict[str, list[str]] = {}
-        for defn in program.definitions:
-            if isinstance(defn, ImportStatement) and defn.exported:
-                src_params = self._module_param_names.get(defn.module_name, {})
-                if defn.items is None:
-                    params_map.update(src_params)
-                else:
-                    for item in defn.items:
-                        if item.name in src_params:
-                            params_map[item.local_name] = list(src_params[item.name])
-            elif isinstance(defn, FunctionDef):
-                params_map[defn.name] = [param.name for param in defn.params]
-        self._module_param_names[module_name] = params_map
+    def _open_module_scope(
+        self,
+        program: Program,
+        names: ModuleNames,
+        module_bindings: Mapping[str, str],
+        error_type: type[Exception],
+    ) -> dict[str, tuple[str, str]]:
+        """Start compiling a project module: forget the previous module's names
+        and record this one's.
 
-    def _register_import_alias_param_names(self, program) -> None:
-        """Record local import aliases and selective imports for named calls."""
-        local_funcs = {
-            defn.name for defn in program.definitions if isinstance(defn, FunctionDef)
+        Returns the unqualified names to import, each with the module it comes
+        from and its key in that module's object.
+        """
+        self._active_module_bindings = {
+            local: module_bindings[module]
+            for local, module in names.namespaces.items()
+            if module in module_bindings
         }
-        imported_params: dict[str, list[str]] = {}
-        for defn in program.definitions:
-            if not isinstance(defn, ImportStatement):
-                continue
-            src_params = self._module_param_names.get(defn.module_name)
-            if src_params is None:
-                continue
-            if defn.alias is not None:
-                self._module_param_names[defn.alias] = src_params
-            elif defn.items is not None:
-                for item in defn.items:
-                    if item.name in src_params and item.local_name not in local_funcs:
-                        imported_params[item.local_name] = list(src_params[item.name])
-            else:
-                for fname, pnames in src_params.items():
-                    if fname not in local_funcs:
-                        imported_params[fname] = list(pnames)
-        self._imported_func_param_names = imported_params
+        if collisions := self._active_module_bindings.keys() & names.own:
+            raise error_type(
+                f"Imported module '{min(collisions)}' conflicts with a local export"
+            )
+        imported = self._members_with_copies(names.imports)
+        self._validate_reserved_local_names(
+            program,
+            self._active_module_bindings.keys(),
+            error_type,
+            imported_names=imported.keys(),
+        )
+        self._validate_renamed_identifiers(program, error_type)
+
+        self._module_param_names = {
+            local: self._function_param_names(self._module_names[module].exports)
+            for local, module in names.namespaces.items()
+        }
+        self._imported_func_param_names = self._function_param_names(names.imports)
+        self.type_defs.clear()
+        self.type_aliases.clear()
+        self.func_param_names.clear()
+        self.func_param_names.update(builtin_param_name_lists())
+        self.func_param_names.update(self._imported_func_param_names)
+        self._constructor_to_variant.clear()
+        for variant in _BUILTIN_VARIANTS:
+            self._constructor_to_variant[variant.name] = variant
+        for name, symbol in names.imports.items():
+            if isinstance(symbol.definition, TypeVariant):
+                self._constructor_to_variant[name] = symbol.definition
+        self._start_module_traits({*names.own, *names.imports})
+        collect_definitions(program, into=self._definition_index)
+        return imported
+
+    @staticmethod
+    def _function_param_names(symbols: Mapping[str, Symbol]) -> dict[str, list[str]]:
+        return {
+            name: [param.name for param in symbol.definition.params]
+            for name, symbol in symbols.items()
+            if isinstance(symbol.definition, FunctionDef)
+        }
+
+    def _function_copies(self, module: str, name: str) -> list[str]:
+        """The names of the extra copies of a function (see _js_generics.py)."""
+        return []
+
+    def _members_with_copies(
+        self, symbols: Mapping[str, Symbol]
+    ) -> dict[str, tuple[str, str]]:
+        """Each name's module and key there; a function brings its copies."""
+        members: dict[str, tuple[str, str]] = {}
+        for name, symbol in symbols.items():
+            members[name] = (symbol.module, symbol.name)
+            if isinstance(symbol.definition, FunctionDef):
+                for copy in self._function_copies(symbol.module, symbol.name):
+                    members[copy] = (symbol.module, copy)
+        return members
+
+    def _module_members(
+        self, module: str, module_bindings: Mapping[str, str], *, is_entry: bool
+    ) -> dict[str, str]:
+        """The object a compiled module returns: its keys and their values.
+
+        A re-export is read from its defining module, not from this module's
+        scope, where the name can be a private definition's. The host also
+        reaches the entry module's private definitions (`main`).
+        """
+        names = self._module_names[module]
+        members = {
+            key: self._mangle_name(name)
+            if source == module
+            else self._module_member(module_bindings[source], name)
+            for key, (source, name) in self._members_with_copies(names.exports).items()
+        }
+        if is_entry:
+            for name in names.own:
+                if name in _HOST_ENTRY_NAMES or name not in members:
+                    members[name] = self._mangle_name(name)
+        return members
+
+    @abstractmethod
+    def _module_member(self, module_object: str, name: str) -> str:
+        """Read the member *name* of a compiled module's object."""
 
     def _param_names_for_function_call(
         self, expr: FunctionCall, func_name: str | None
@@ -766,7 +835,10 @@ class BaseCompiler(ABC):
             trait_name = cast(Identifier, expr.function)._trait
             if trait_name is not None:
                 return self._trait_param_names(trait_name, func_name)
-            if func_name in self.trait_dispatch:
+            if (
+                func_name in self.trait_dispatch
+                and func_name not in self._module_function_names
+            ):
                 trait_params = self._trait_dispatch_param_names_for_call(
                     func_name, expr.arguments
                 )
@@ -783,140 +855,6 @@ class BaseCompiler(ABC):
             return module_params.get(expr.function.field_name)
 
         return None
-
-    @staticmethod
-    def _collect_module_type_variants(
-        program: Program,
-        prior_type_variants: dict[str, dict[str, list[str]]],
-    ) -> dict[str, list[str]]:
-        """Map exported type names to their variant constructor names (including re-exports)."""
-        variants: dict[str, list[str]] = {}
-        for defn in program.definitions:
-            if isinstance(defn, ImportStatement) and defn.exported:
-                src = prior_type_variants.get(defn.module_name, {})
-                if defn.items is None:
-                    variants.update(src)
-                else:
-                    for item in defn.items:
-                        if item.name in src and item.alias is None:
-                            variants[item.name] = list(src[item.name])
-            elif isinstance(defn, TypeDef):
-                variants[defn.name] = [variant.name for variant in defn.variants]
-        return variants
-
-    @staticmethod
-    def _collect_reexported_runtime_names(
-        program: Program,
-        module_public_exports: dict[str, list[str]],
-        module_type_variants: dict[str, dict[str, list[str]]],
-        own_export_names: set[str],
-        extra_spec_map: dict[str, dict[str, list[str]]] | None = None,
-    ) -> tuple[list[str], dict[str, tuple[str, str]], dict[str, list[str]]]:
-        """Collect runtime names re-exported via ``export import``.
-
-        Returns ``(extra_public_exports, reexport_bindings, reexported_spec_map)``
-        where ``reexport_bindings`` maps ``local_export_name -> (source_mod, source_name)``
-        and ``reexported_spec_map`` maps each re-exported function name to its
-        JS specialization export names.
-        """
-        extra_exports: list[str] = []
-        extra_seen: set[str] = set(own_export_names)
-        bindings: dict[str, tuple[str, str]] = {}
-        spec_map: dict[str, list[str]] = {}
-
-        def add(local_name: str, src_mod: str, src_name: str) -> None:
-            if local_name in own_export_names:
-                return
-            if local_name not in extra_seen:
-                extra_seen.add(local_name)
-                extra_exports.append(local_name)
-            bindings[local_name] = (src_mod, src_name)
-
-        for defn in program.definitions:
-            if not (isinstance(defn, ImportStatement) and defn.exported):
-                continue
-            src_mod = defn.module_name
-            src_exports = module_public_exports.get(src_mod, [])
-            src_export_set = set(src_exports)
-            src_variants = module_type_variants.get(src_mod, {})
-            src_spec_map = (extra_spec_map or {}).get(src_mod, {})
-            if defn.items is None:
-                for name in src_exports:
-                    add(name, src_mod, name)
-                    specs = src_spec_map.get(name)
-                    if specs:
-                        spec_map[name] = list(specs)
-                        for spec_name in specs:
-                            add(spec_name, src_mod, spec_name)
-            else:
-                for item in defn.items:
-                    orig = item.name
-                    local = item.local_name
-                    if orig in src_export_set:
-                        add(local, src_mod, orig)
-                        specs = src_spec_map.get(orig)
-                        if specs:
-                            spec_map[local] = list(specs)
-                            for spec_name in specs:
-                                add(spec_name, src_mod, spec_name)
-                    if orig in src_variants and item.alias is None:
-                        for vname in src_variants[orig]:
-                            if vname in src_export_set:
-                                add(vname, src_mod, vname)
-        return extra_exports, bindings, spec_map
-
-    @staticmethod
-    def _collect_imported_runtime_bindings(
-        program: Program,
-        dep_graph: Any,
-        module_runtime_exports: dict[str, list[str]],
-        module_type_variants: dict[str, dict[str, list[str]]],
-        own_local_names: set[str],
-        extra_spec_map: dict[str, dict[str, list[str]]] | None = None,
-    ) -> dict[str, tuple[str, str]]:
-        """Map local runtime names to ``(source_module, source_export_name)``."""
-        bindings: dict[str, tuple[str, str]] = {}
-        ambiguous: set[str] = set()
-
-        def bind(local_name: str, src_mod: str, src_name: str) -> None:
-            if local_name in own_local_names:
-                return
-            existing = bindings.get(local_name)
-            if existing is not None and existing != (src_mod, src_name):
-                ambiguous.add(local_name)
-            else:
-                bindings[local_name] = (src_mod, src_name)
-
-        for defn in program.definitions:
-            if not isinstance(defn, ImportStatement) or defn.alias:
-                continue
-            src_mod = defn.module_name
-            src_exports = module_runtime_exports.get(src_mod, [])
-            src_export_set = set(src_exports)
-            src_variants = module_type_variants.get(src_mod, {})
-            src_spec_map = (extra_spec_map or {}).get(src_mod, {})
-            if defn.items is not None:
-                for item in defn.items:
-                    orig = item.name
-                    local = item.local_name
-                    if orig in src_export_set:
-                        bind(local, src_mod, orig)
-                        for spec_name in src_spec_map.get(orig, ()):
-                            bind(spec_name, src_mod, spec_name)
-                    if orig in src_variants and item.alias is None:
-                        for vname in src_variants[orig]:
-                            if vname in src_export_set:
-                                bind(vname, src_mod, vname)
-            else:
-                imported_program = dep_graph.parsed.get(src_mod)
-                for export_name in src_exports:
-                    if not binds_unqualified(imported_program, export_name):
-                        continue  # see geno/stdlib_scope.py
-                    bind(export_name, src_mod, export_name)
-
-        for name in ambiguous:
-            bindings.pop(name, None)
-        return bindings
 
     def _pattern_destructure_bindings(
         self, pattern: Pattern, scrutinee: str
@@ -1013,7 +951,7 @@ class BaseCompiler(ABC):
                     else (
                         pattern._constructor_field_names[i]
                         if i < len(pattern._constructor_field_names)
-                        else self._get_constructor_field_name(ctor, i)
+                        else self._get_constructor_field_name(pattern.constructor, i)
                     )
                 )
                 sub_annot = self._resolve_variant_field_hint(
@@ -1153,7 +1091,7 @@ class BaseCompiler(ABC):
         resolved_ctor = expr._resolved_constructor or expr.constructor
         field_names = expr._constructor_field_names
         if not field_names:
-            variant = self._constructor_to_variant.get(resolved_ctor)
+            variant = self._constructor_to_variant.get(expr.constructor)
             field_names = (
                 tuple(fn for fn, _ in variant.fields) if variant is not None else ()
             )
@@ -1531,6 +1469,8 @@ class BaseCompiler(ABC):
                 closing_name=None,
                 effects=method.effects,
             )
+            if checked := method.__dict__.get("_resolved_return_type"):
+                mangled_def.__dict__["_resolved_return_type"] = checked
             self._display_name_override = f"{defn.target_type}.{method.name}"
             self._test_impl = (defn.target_type, defn.trait_name, method.name)
             try:
@@ -2014,21 +1954,6 @@ class BaseCompiler(ABC):
     # subsequent iterations can lift more of the overlapping visitor
     # methods using the same pattern.
     # =========================================================================
-
-    @staticmethod
-    def _module_runtime_exports(program: Program) -> list[str]:
-        """The names a compiled module must expose to its importers.
-
-        Its impl helpers and dispatchers are not among them: traits and
-        impls cannot be imported.
-        """
-        exports: list[str] = []
-        for defn in program.definitions:
-            if isinstance(defn, FunctionDef):
-                exports.append(defn.name)
-            elif isinstance(defn, TypeDef):
-                exports.extend(variant.name for variant in defn.variants)
-        return exports
 
     def _emit_trait_dispatchers(self) -> None:
         """Emit the module's dispatch wrapper functions for trait methods."""
