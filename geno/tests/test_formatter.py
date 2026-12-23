@@ -994,6 +994,43 @@ func main() -> Unit
     print(y)
 end func
 """,
+    "operators and comments that start a continuation line": """\
+func f(a: Int, b: Int) -> Bool
+    example 1, 2 -> true
+    requires a > 0
+        and b > 0
+    if a > 1
+        and b > 2
+        // the header is indented once
+        or a - b
+        == 3 then
+        return true
+    end if
+    let y = if a > 1 then 1 else 2 end if
+        - 1
+        // twice
+        * -2
+    let z = max(a
+        - 1,
+        -1)
+    match a
+        + 1 with
+        | 1 -> return b
+            in [1]
+        | x when x > 1
+            and x < 3 ->
+            let q = [x]
+                // the first
+                .length()
+                - 1
+            return -q
+                != 1
+        | _ ->
+            return y
+                not in [z]
+    end match
+end func
+""",
     "if expressions inside brackets": """\
 func main() -> Unit
     let xs = [1, 2]
