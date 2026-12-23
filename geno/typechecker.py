@@ -463,6 +463,11 @@ def _same_type_def(left: TypeDefInfo, right: TypeDefInfo) -> bool:
     )
 
 
+def _is_prompt_type(info: TypeDefInfo) -> bool:
+    """Whether *info* was defined at the REPL prompt, which is in no module."""
+    return info.json_constructor_scope == f".{info.name}"
+
+
 # Proposal 0019: where a write's root binding lives, relative to the unit
 # (function or lambda body) that contains the write.
 _WriteLocality = Literal["unit-local", "captured", "unresolved"]
@@ -3061,9 +3066,17 @@ class TypeChecker(ExhaustivenessMixin):
     ) -> None:
         """Give constructor *name* its meaning, which must be its only one."""
         existing = self._constructors.get(name)
-        if existing is not None and (
-            existing.name != binding.name
-            or not _same_type_def(existing.owner, binding.owner)
+        if (
+            existing is not None
+            and (
+                existing.name != binding.name
+                or not _same_type_def(existing.owner, binding.owner)
+            )
+            # An import replaces what would hide it as a later definition.
+            and not (
+                _is_prompt_type(existing.owner)
+                and (binding.name != name or existing.owner.name == binding.owner.name)
+            )
         ):
             owner = existing.owner
             module = owner.json_constructor_scope.rpartition(".")[0]
@@ -3079,6 +3092,50 @@ class TypeChecker(ExhaustivenessMixin):
             )
         self._constructors[name] = binding
 
+    def _replace_prompt_type(self, name: str) -> None:
+        """Drop the type or alias *name* of the prompt, which an import redefines.
+
+        The REPL checks every input with one checker, so an import can follow
+        a definition there, and the later of the two wins.
+        """
+        alias = self.type_aliases.get(name)
+        if alias is not None and isinstance(alias[1], TypeAnnotation):
+            del self.type_aliases[name]
+        info = self.type_defs.get(name)
+        if info is None or not _is_prompt_type(info):
+            return
+        del self.type_defs[name]
+        for constructor, bound in list(self._constructors.items()):
+            if _same_type_def(bound.owner, info):
+                del self._constructors[constructor]
+        for key in [key for key in self.impl_registry if key[1] == name]:
+            del self.impl_registry[key]
+
+    def _refresh_imported_types(
+        self, module_name: str, summary: _ModuleImportSummary
+    ) -> None:
+        """Bring the types of an earlier REPL import up to date.
+
+        *summary* is the module as it is now, which may have been edited since
+        an earlier input imported it.
+        """
+        previous = self._module_summaries.get(module_name)
+        if previous is None or previous is summary:
+            return
+        for name, (_params, target) in previous.type_aliases.items():
+            alias = self.type_aliases.get(name)
+            if name in summary.type_defs and alias and alias[1] is target:
+                del self.type_aliases[name]
+        for name, bound in list(self._constructors.items()):
+            owner = previous.type_defs.get(bound.owner.name)
+            if owner is None or not _same_type_def(owner, bound.owner):
+                continue
+            current = summary.type_defs.get(owner.name)
+            if current is None or bound.name not in current.variants:
+                del self._constructors[name]
+            else:
+                self._constructors[name] = dataclasses.replace(bound, owner=current)
+
     def _apply_module_import_summary(
         self,
         module_name: str,
@@ -3092,6 +3149,7 @@ class TypeChecker(ExhaustivenessMixin):
         An indirect import binds no names. It only makes its type definitions
         known, for the values that reach this program (see ``_resolve_import``).
         """
+        self._refresh_imported_types(module_name, summary)
         self._module_summaries[module_name] = summary
         for info in summary.type_defs.values():
             self._scoped_type_defs[info.json_constructor_scope] = info
@@ -3110,6 +3168,8 @@ class TypeChecker(ExhaustivenessMixin):
 
         alias = import_stmt.alias
         if alias is None:
+            for name in {*summary.type_aliases, *summary.type_defs}:
+                self._replace_prompt_type(name)
             for alias_name, alias_info in summary.type_aliases.items():
                 self.type_aliases[alias_name] = (list(alias_info[0]), alias_info[1])
             for type_name, type_info in summary.type_defs.items():
@@ -3201,6 +3261,9 @@ class TypeChecker(ExhaustivenessMixin):
                 ),
             )
             return
+
+        if orig in summary.type_defs or orig in summary.type_aliases:
+            self._replace_prompt_type(local)
 
         if orig in summary.type_defs:
             type_info = summary.type_defs[orig]

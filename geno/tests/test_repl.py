@@ -995,6 +995,99 @@ class TestReplImports:
             "=> 7",
         ]
 
+    COLORS = (
+        "type Color = Red | Green\ntype Hue = Int\n\n"
+        "func hue(c: Color) -> Hue\n    example Green -> 2\n"
+        "    match c with\n        | Red -> return 1\n"
+        "        | Green -> return 2\n    end match\nend func\n"
+    )
+    USE_COLOR = (
+        "func twice(c: Color) -> Hue\n    example Red -> 2\n"
+        "    return hue(c) * 2\nend func\ntwice(Green)"
+    )
+
+    @pytest.mark.parametrize(
+        ("statement", "redefinition", "uses"),
+        [
+            ("import Colors", "type Color = Blue | Red", USE_COLOR + "\nRed\nBlue"),
+            ("import Colors", "type Color = Red(x: Int)", USE_COLOR + "\nRed"),
+            ("import Colors", "type Color = Int", USE_COLOR),
+            ("import Colors", "type Hue = Hue(x: Int)", USE_COLOR + "\nHue(1)"),
+            ("import Colors (Color, hue)", "type Color = Red | Blue", "hue(Green)"),
+            ("import Colors (Red)", "type Color = Red | Blue", "Red"),
+            ("import Colors (Red as R)", "type Other = R(x: Int)", "R"),
+        ],
+    )
+    def test_importing_again_undoes_a_redefinition(
+        self, tmp_path, monkeypatch, statement, redefinition, uses
+    ):
+        (tmp_path / "Colors.geno").write_text(self.COLORS, encoding="utf-8")
+        monkeypatch.chdir(tmp_path)
+        fresh = repl_session(make_repl(), f"{statement}\n{uses}")
+        again = repl_session(
+            make_repl(), f"{statement}\n{redefinition}\n{statement}\n{uses}"
+        )
+        assert set(again[: -len(fresh)]) <= {"Imported.", "Defined."}
+        assert again[-len(fresh) :] == fresh
+
+    def test_importing_again_drops_the_impls_of_a_redefinition(
+        self, tmp_path, monkeypatch
+    ):
+        (tmp_path / "Colors.geno").write_text(self.COLORS, encoding="utf-8")
+        monkeypatch.chdir(tmp_path)
+        impl = (
+            "impl Tr for Color\n    func go(self) -> Int\n"
+            "        example Red -> {0}\n        return {0}\n    end func\nend impl\n"
+        )
+        outputs = repl_session(
+            make_repl(),
+            "import Colors\ntrait Tr\n    func go(self) -> Int\nend trait\n"
+            "type Color = Red | Blue\n" + impl.format(5) + "go(Red)\n"
+            "import Colors\ngo(Red)\n" + impl.format(6) + "go(Green)",
+        )
+        assert outputs[4:6] == ["=> 5", "Imported."]
+        assert outputs[6].startswith("Type Error")
+        assert outputs[7:] == ["Defined.", "=> 6"]
+
+    @pytest.mark.parametrize(
+        ("statement", "before", "after", "uses"),
+        [
+            ("import M", "type P = A | B", "type Q = A | C", "A\nB\nC"),
+            ("import M", "type P = A(x: Int)", 'type P = A(y: String = "")', "A().y"),
+            ("import M", "type P = A(x: Int)", "type P = Int", "A(1)"),
+            (
+                "import M",
+                "type P = Int",
+                "type P = A(x: Int)",
+                "func f(p: P) -> Int\n    example A(1) -> 1\n    return p.x\n"
+                "end func\nf(A(2))",
+            ),
+            ("import M (A as K)", "type P = A | B", "type Q = A(x: Int)", "K(1)"),
+        ],
+    )
+    def test_importing_an_edited_module_again(
+        self, tmp_path, monkeypatch, statement, before, after, uses
+    ):
+        module = tmp_path / "M.geno"
+        monkeypatch.chdir(tmp_path)
+        repl = make_repl()
+        module.write_text(before + "\n", encoding="utf-8")
+        assert repl_session(repl, statement) == ["Imported."]
+        module.write_text(after + "\n", encoding="utf-8")
+        fresh = repl_session(make_repl(), f"{statement}\n{uses}")
+        again = repl_session(repl, f"{statement}\n{uses}")
+        assert again == fresh
+
+    def test_a_file_that_redefines_an_imported_type_loads_twice(self, tmp_path):
+        (tmp_path / "Colors.geno").write_text(self.COLORS, encoding="utf-8")
+        path = tmp_path / "Main.geno"
+        path.write_text("import Colors\n\ntype Color = Red(x: Int)\n", "utf-8")
+        loaded, again, value = repl_session(
+            make_repl(), f":load {path}\n:load {path}\nRed(2)"
+        )
+        assert loaded == again
+        assert value == "=> Red(x: 2)"
+
     def test_load_resolves_imports_next_to_the_file(self, tmp_path):
         (tmp_path / "Shapes.geno").write_text(self.SHAPES, encoding="utf-8")
         path = tmp_path / "Main.geno"
