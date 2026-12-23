@@ -20,6 +20,7 @@ import time
 import warnings
 from dataclasses import asdict, dataclass, field, replace
 from itertools import pairwise
+from numbers import Number
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -57,6 +58,7 @@ from .project_resolution import (
     resolve_project_context,
 )
 from .tokens import SourceLocation
+from .types import FloatType, IntType, ListType, OptionType, ResultType, StringType
 
 if TYPE_CHECKING:
     from .ast_nodes import Program
@@ -1787,6 +1789,58 @@ class _HostFunction:
         return repr(self.value)
 
 
+def _made_by(value: Any, *constructors: str) -> bool:
+    from .values import ConstructorValue
+
+    return isinstance(value, ConstructorValue) and value.constructor in constructors
+
+
+# What a callback returns, by the type its builtin returns. A Bool or Unit
+# builtin takes any value, and the four of _RESULT_HOST_CALLBACKS are wrapped.
+_HOST_RESULT_KINDS: tuple[tuple[type, str, Callable[[Any], bool]], ...] = (
+    (
+        OptionType,
+        "ConstructorValue Some or None",
+        lambda value: _made_by(value, "Some", "None"),
+    ),
+    (
+        ResultType,
+        "ConstructorValue Ok or Err",
+        lambda value: _made_by(value, "Ok", "Err"),
+    ),
+    (StringType, "a str", lambda value: isinstance(value, str)),
+    (ListType, "a list", lambda value: isinstance(value, list)),
+    (IntType, "a number", lambda value: isinstance(value, Number)),
+    (FloatType, "a number", lambda value: isinstance(value, Number)),
+)
+
+
+def _checked_host_callback(name: str, callback: Callable) -> Callable:
+    from .builtin_registry import source_builtin_specs
+    from .values import ConstructorValue
+    from .values import RuntimeError as GenoRuntimeError
+
+    signature = source_builtin_specs()[name].signature
+    result = None if signature is None else signature.return_type
+    checks = [kind[1:] for kind in _HOST_RESULT_KINDS if isinstance(result, kind[0])]
+    if not checks:
+        return callback
+    [(expected, accepts)] = checks
+
+    def call(*args: Any) -> Any:
+        value = callback(*args)
+        if accepts(value):
+            return value
+        kind = f"a Python {type(value).__name__}"
+        if isinstance(value, ConstructorValue):
+            kind = f"ConstructorValue {value.constructor}"
+        raise GenoRuntimeError(
+            f"The host callback for '{name}' must return {expected}, not {kind}"
+        )
+
+    return call
+
+
 def _function_host_callback(
     interp: Interpreter, name: str, callback: Callable
 ) -> Callable:
@@ -1837,7 +1891,9 @@ def _install_host_callbacks(
         if isinstance(current, BuiltinFunction):
             if name in _RESULT_HOST_CALLBACKS:
                 callback = _result_host_callback(callback)
-            elif name in _FUNCTION_HOST_CALLBACKS:
+            else:
+                callback = _checked_host_callback(name, callback)
+            if name in _FUNCTION_HOST_CALLBACKS:
                 callback = _function_host_callback(interp, name, callback)
             env.bindings[name] = BuiltinFunction(
                 name=current.name,

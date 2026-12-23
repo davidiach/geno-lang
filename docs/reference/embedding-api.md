@@ -286,18 +286,50 @@ result = geno.run(
 
 The same explicit-callback rule applies to `fs_metadata`,
 `fs_symlink_metadata`, and `fs_canonicalize`; granting `fs` never installs
-ambient filesystem access in `geno.run()`. Metadata callbacks return the usual
-interpreter `Result` and built-in ADT values (`ConstructorValue` instances), so
-embedders retain full control over path policy and reported metadata.
+ambient filesystem access in `geno.run()`, so embedders retain full control over
+path policy and reported metadata.
+
+### What a callback returns
+
+A callback returns the value that its builtin returns in Geno. For an `Option`,
+a `Result` or a record such as `FileMetadata`, that is a `ConstructorValue` with
+the fields of the Geno type:
+
+| The builtin returns | The callback returns |
+|---------------------|----------------------|
+| `Result`: `fs_read_text`, `fs_write_text`, `http_fetch`, `http_post` | The plain success value. An `OSError`, `ValueError` or `RuntimeError` that it raises becomes `Err(message)`. An `Ok` or `Err` `ConstructorValue` also works. |
+| `Result`: every other builtin, such as `fs_list_dir` or `stdin_read_all` | `ConstructorValue("Ok", {"value": value})` or `ConstructorValue("Err", {"error": "message"})` |
+| `Option`: `env_get`, `clock_parse` | `ConstructorValue("Some", {"value": value})` or `ConstructorValue("None", {})` |
+| `String`, `List`, `Int`, `Float`, `Bool` | `str`, `list`, `int`, `float`, `bool` |
+| `Unit` | `None` |
+
+```python
+import os
+
+from geno.values import ConstructorValue
+
+
+def env_get(name):
+    value = os.environ.get(name)
+    if value is None:
+        return ConstructorValue("None", {})
+    return ConstructorValue("Some", {"value": value})
+```
+
+A callback that returns another kind of value ends the run with an error that
+names it: `The host callback for 'env_get' must return ConstructorValue Some or
+None, not a Python str`. The value inside an `Ok` or a `Some` is not checked,
+nor is that of a `Bool` or `Unit` builtin.
+Except for the four builtins of the first row, an exception in a callback ends
+the run too.
+
+### Callbacks that get a function
 
 The callbacks of `fs_each_line`, `fs_each_chunk`, `stdin_each_line` and
 `http_route` get a Geno function as their last argument and can call it with
 Geno values. Its `Result` is a `ConstructorValue`:
 
 ```python
-from geno.values import ConstructorValue
-
-
 def each_line(path, function):
     for line in ["first", "second"]:
         outcome = function(line)
@@ -312,6 +344,8 @@ A handler given to `http_route` takes an `HttpRequest` `ConstructorValue` and
 returns an `HttpResponse`. It can also be called after the run, and each call
 has a time limit and a step budget of its own. Call a function only on the
 thread that runs the program, or one call at a time after the run.
+
+### Trust
 
 Host callbacks run as trusted code inside the interpreter. They are **not**
 subject to the execution timeout. Implement your own timeouts for I/O

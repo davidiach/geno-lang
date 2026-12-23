@@ -1665,6 +1665,79 @@ class TestHostCallbacks:
         ]
         assert len(missing) > 0
 
+    @pytest.mark.parametrize(
+        ("name", "call", "returned", "message"),
+        [
+            (
+                "env_get",
+                'env_get("A")',
+                "v",
+                "ConstructorValue Some or None, not a Python str",
+            ),
+            (
+                "env_get",
+                'env_get("A")',
+                None,
+                "ConstructorValue Some or None, not a Python NoneType",
+            ),
+            (
+                "fs_list_dir",
+                'fs_list_dir("A")',
+                ["f"],
+                "ConstructorValue Ok or Err, not a Python list",
+            ),
+            (
+                "stdin_read_all",
+                "stdin_read_all()",
+                ConstructorValue("Some", {"value": "v"}),
+                "ConstructorValue Ok or Err, not ConstructorValue Some",
+            ),
+            (
+                "fs_each_line",
+                'fs_each_line("A", fn(l: String) -> Ok(true))',
+                None,
+                "ConstructorValue Ok or Err, not a Python NoneType",
+            ),
+            (
+                "env_get_or",
+                'env_get_or("A", "b")',
+                None,
+                "a str, not a Python NoneType",
+            ),
+            ("cli_args", "cli_args()", ("a",), "a list, not a Python tuple"),
+            ("clock_now", "clock_now()", "1", "a number, not a Python str"),
+        ],
+    )
+    def test_the_error_for_a_wrong_result_names_the_callback(
+        self, name, call, returned, message
+    ):
+        config = RunConfig(
+            capabilities={"print", "fs", "env", "stdin", "clock"},
+            host_callbacks={name: lambda *args: returned},
+        )
+        result = run(f"func main() -> Unit\n    print({call})\nend func", config=config)
+        assert [(d.message, d.location.line) for d in result.diagnostics] == [
+            (f"The host callback for '{name}' must return {message}", 2)
+        ]
+
+    @pytest.mark.parametrize(
+        ("name", "call", "returned", "output"),
+        [
+            ("env_get", 'env_get("A")', ConstructorValue("None", {}), "None"),
+            ("fs_exists", 'fs_exists("A") and true', None, "false"),
+            ("clock_now", "clock_now()", 1.5, "1.5"),
+            ("random_float", "random_float()", 1, "1"),
+            ("sleep_ms", "sleep_ms(1)", 7, "7"),
+        ],
+    )
+    def test_the_results_a_callback_may_return(self, name, call, returned, output):
+        config = RunConfig(
+            capabilities={"print", "fs", "env", "clock", "random"},
+            host_callbacks={name: lambda *args: returned},
+        )
+        result = run(f"func main() -> Unit\n    print({call})\nend func", config=config)
+        assert result.output == output + "\n", result.diagnostics
+
     @staticmethod
     def _each(*args):
         """fs_each_line, fs_each_chunk and stdin_each_line of a host."""
