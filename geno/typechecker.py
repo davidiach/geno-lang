@@ -3170,6 +3170,7 @@ class TypeChecker(ExhaustivenessMixin):
                         field_name
                     ]
             variants[variant.name] = fields
+            variant._field_types = tuple(field_type for _, field_type in fields)
 
         info = TypeDefInfo(
             name=defn.name,
@@ -3744,6 +3745,7 @@ class TypeChecker(ExhaustivenessMixin):
                 continue
             param_types = tuple(self._resolve_type(p.param_type) for p in method.params)
             return_type = self._resolve_type(method.return_type)
+            method.__dict__["_resolved_return_type"] = return_type
             effects = frozenset(method.effects) if method.effects else frozenset()
             method_types[method.name] = FuncType(param_types, return_type, effects)
 

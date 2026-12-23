@@ -1165,6 +1165,11 @@ class TypeVariant:
     field_defaults: dict[str, Expression] = field(default_factory=dict)
     field_json_names: dict[str, str] = field(default_factory=dict)
     json_name: str | None = None
+    # The checked types of the fields, resolved in the defining module. A type
+    # parameter is a TypeVar of its name.
+    _field_types: tuple[Any, ...] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
 
 @dataclass

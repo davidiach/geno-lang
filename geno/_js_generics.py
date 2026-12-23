@@ -16,6 +16,7 @@ passes a ``Float`` through a type parameter compiles exactly as before.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -64,7 +65,9 @@ def float_key(type_: Type) -> str:
     children = [float_key(child) for child in parts[0]]
     if all(child == _ERASED for child in children):
         return _ERASED
-    label = type(type_).__name__ + str(getattr(type_, "name", ""))
+    # Two modules can each define a type of one name.
+    name = getattr(type_, "definition_scope", "") or getattr(type_, "name", "")
+    label = type(type_).__name__ + str(name)
     return f"{label}[{','.join(children)}]"
 
 
@@ -98,19 +101,12 @@ class SpecializationPlan:
     _generic_defs: dict[tuple[str | None, str], FunctionDef] = field(
         default_factory=dict
     )
+    # Copies planned so far of all functions of a name. A module can reach
+    # copies from several modules, so their names differ project-wide.
+    _copies: Counter[str] = field(default_factory=Counter)
 
     def specializations(self, module: str | None, name: str) -> list[Specialization]:
         return list(self.by_function.get((module, name), {}).values())
-
-    def export_names(self, module: str | None, names: Iterable[str]) -> list[str]:
-        """Exported names for the copies of the functions in *names*."""
-        exported = set(names)
-        return [
-            spec.export_name
-            for (spec_module, name), specs in self.by_function.items()
-            if spec_module == module and name in exported
-            for spec in specs.values()
-        ]
 
     def lookup(
         self,
@@ -162,8 +158,9 @@ class SpecializationPlan:
         if len(specs) >= MAX_SPECIALIZATIONS_PER_FUNCTION:
             return None
         defn = self._generic_defs[target]
+        self._copies[defn.name] += 1
         spec = Specialization(
-            export_name=f"{defn.name}$g{len(specs) + 1}",
+            export_name=f"{defn.name}$g{self._copies[defn.name]}",
             subst={
                 param: substitute_type_params(arg, subst)
                 for param, arg in zip(defn.type_params, instance.type_args)

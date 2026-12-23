@@ -9,7 +9,7 @@ import base64 as _base64
 import html as _html
 import json as _json
 import re as _re
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -33,6 +33,7 @@ from ._js_generics import (
     plan_specializations,
     substitute_type_params,
 )
+from ._module_names import resolve_module_names
 from .ast_nodes import (
     FORMAT_OPERATOR,
     SLICE_OPERATOR,
@@ -166,6 +167,7 @@ from .types import (
     UnitType,
     UserType,
     VecType,
+    map_type,
 )
 
 # ---------------------------------------------------------------------------
@@ -699,6 +701,24 @@ class _JSBlockScope:
     overrides: dict[str, str] = field(default_factory=dict)
 
 
+def _type_defs_by_scope(programs: Iterable[Program]) -> dict[str, TypeDef]:
+    return {
+        defn._json_constructor_scope: defn
+        for program in programs
+        for defn in program.definitions
+        if isinstance(defn, TypeDef) and defn._json_constructor_scope
+    }
+
+
+def _bind_type_params(type_: Type, bindings: Mapping[str, Type]) -> Type:
+    """Replace a definition's own type parameters, rigid or not, in *type_*."""
+    if not bindings:
+        return type_
+    if isinstance(type_, (TypeVar, TypeParam)):
+        return bindings.get(type_.name, type_)
+    return map_type(type_, lambda child: _bind_type_params(child, bindings))
+
+
 class JSCompiler(BaseCompiler):
     """Compiles Geno AST to JavaScript source code."""
 
@@ -726,6 +746,9 @@ class JSCompiler(BaseCompiler):
         # replace its type parameters and the name it is emitted under.
         self._spec_plan = SpecializationPlan()
         self._current_module: str | None = None
+        # Every type definition of the program or project, by its scope
+        # (``UserType.definition_scope``): two modules can share a type name.
+        self._scoped_type_defs: dict[str, TypeDef] = {}
         self._type_subst: dict[str, Type] = {}
         self._function_name_override: str | None = None
         # Proposal 0022: the self tail calls of the function being compiled,
@@ -1190,6 +1213,7 @@ class JSCompiler(BaseCompiler):
 
         # First pass: collect type, function, trait, and impl definitions
         collect_definitions(program, into=self._definition_index)
+        self._scoped_type_defs = _type_defs_by_scope([program])
         self._spec_plan = plan_specializations(
             [(None, program)], examples=self.test_cases is not None
         )
@@ -1430,117 +1454,27 @@ class JSCompiler(BaseCompiler):
         if self._shares_trait_names(dep_graph.parsed.values()):
             self._shared_impl_table = self._fresh_temp()
             self._writeln(f"const {self._shared_impl_table} = new Map();")
-        module_own_exports: dict[str, list[str]] = {}
-        module_public_exports: dict[str, list[str]] = {}
-        module_spec_exports: dict[str, list[str]] = {}
-        module_spec_map: dict[str, dict[str, list[str]]] = {}
-        module_runtime_exports: dict[str, list[str]] = {}
-        module_type_variants: dict[str, dict[str, list[str]]] = {}
-        module_reexport_bindings: dict[str, dict[str, tuple[str, str]]] = {}
-        for mod_name in dep_graph.sorted_modules:
-            program = dep_graph.parsed[mod_name]
-            self._register_module_param_names(mod_name, program)
-            public_exports = self._module_runtime_exports(program)
-            own_specs = self._spec_plan.export_names(mod_name, public_exports)
-            own_spec_map: dict[str, list[str]] = {}
-            for exp_name in public_exports:
-                exp_specs = [
-                    spec.export_name
-                    for spec in self._spec_plan.specializations(mod_name, exp_name)
-                ]
-                if exp_specs:
-                    own_spec_map[exp_name] = exp_specs
-            module_own_exports[mod_name] = public_exports + own_specs
-            module_type_variants[mod_name] = self._collect_module_type_variants(
-                program, module_type_variants
-            )
-            extra_reexports, reexport_bindings, reexported_spec_map = (
-                self._collect_reexported_runtime_names(
-                    program,
-                    module_public_exports,
-                    module_type_variants,
-                    set(public_exports) | set(own_specs),
-                    extra_spec_map=module_spec_map,
-                )
-            )
-            reexported_specs = [n for n in extra_reexports if "$g" in n]
-            reexported_public = [n for n in extra_reexports if "$g" not in n]
-            module_public_exports[mod_name] = public_exports + reexported_public
-            module_spec_exports[mod_name] = own_specs + reexported_specs
-            combined_spec_map = dict(reexported_spec_map)
-            combined_spec_map.update(own_spec_map)
-            module_spec_map[mod_name] = combined_spec_map
-            module_reexport_bindings[mod_name] = reexport_bindings
-            module_runtime_exports[mod_name] = (
-                module_public_exports[mod_name] + module_spec_exports[mod_name]
-            )
+        self._scoped_type_defs = _type_defs_by_scope(dep_graph.parsed.values())
+        self._module_names = resolve_module_names(
+            (mod_name, dep_graph.parsed[mod_name])
+            for mod_name in dep_graph.sorted_modules
+        )
 
         # Compile each module in topological order
         for mod_name in dep_graph.sorted_modules:
             program = dep_graph.parsed[mod_name]
-            runtime_exports = module_runtime_exports[mod_name]
-            own_export_names = set(module_own_exports[mod_name])
-            # A module constant is a local top-level name, so an imported name
-            # it collides with must not be re-emitted beside it: the local one
-            # wins, as it does for a locally defined function.
-            own_local_names = own_export_names | {
-                defn.name
-                for defn in program.definitions
-                if isinstance(defn, ModuleConstant)
-            }
-            active_module_bindings = {
-                (defn.alias or defn.module_name): module_bindings[defn.module_name]
-                for defn in program.definitions
-                if isinstance(defn, ImportStatement)
-                and defn.items is None
-                and defn.module_name in module_bindings
-            }
-            export_collisions = own_export_names & active_module_bindings.keys()
-            if export_collisions:
-                collision = min(export_collisions)
-                raise JSCompileError(
-                    f"Imported module '{collision}' conflicts with a local export"
-                )
-            self._active_module_bindings = active_module_bindings
-
-            imported_runtime_names = self._collect_imported_runtime_bindings(
-                program,
-                dep_graph,
-                module_runtime_exports,
-                module_type_variants,
-                own_local_names,
-                extra_spec_map=module_spec_map,
+            names = self._module_names[mod_name]
+            imported_members = self._open_module_scope(
+                program, names, module_bindings, JSCompileError
             )
-            for local_name, binding in module_reexport_bindings[mod_name].items():
-                if local_name not in own_local_names:
-                    imported_runtime_names.setdefault(local_name, binding)
-
-            self._validate_reserved_local_names(
-                program,
-                active_module_bindings.keys(),
-                JSCompileError,
-                imported_names=imported_runtime_names.keys(),
-            )
-            self._validate_renamed_identifiers(program, JSCompileError)
 
             self._write(f"\n\n// === Module: {mod_name} ===\n")
             self._writeln(f"const {module_bindings[mod_name]} = (() => {{")
             self._indent()
 
-            for local_name, (imported_module, src_name) in sorted(
-                imported_runtime_names.items()
-            ):
-                self._writeln(
-                    f"const {self._mangle_name(local_name)} = "
-                    f"{module_bindings[imported_module]}[{src_name!r}];"
-                )
-
-            # First pass: collect definitions
-            self._register_import_alias_param_names(program)
-            self._start_module_traits(
-                {*module_own_exports[mod_name], *imported_runtime_names}
-            )
-            collect_definitions(program, into=self._definition_index)
+            for local_name, (imported_module, name) in sorted(imported_members.items()):
+                member = self._module_member(module_bindings[imported_module], name)
+                self._writeln(f"const {self._mangle_name(local_name)} = {member};")
 
             self._current_module = mod_name
             self._test_module = mod_name
@@ -1563,7 +1497,10 @@ class JSCompiler(BaseCompiler):
             self._current_module = None
             self._display_module = None
 
-            attrs = ", ".join(f"{n}: {self._mangle_name(n)}" for n in runtime_exports)
+            members = self._module_members(
+                mod_name, module_bindings, is_entry=mod_name == entrypoint
+            )
+            attrs = ", ".join(f"{key}: {value}" for key, value in members.items())
             self._writeln(f"return {{{attrs}}};" if attrs else "return {};")
             self._dedent()
             self._writeln("})();")
@@ -1965,17 +1902,18 @@ class JSCompiler(BaseCompiler):
         active_type = UserType(
             defn.name,
             tuple(TypeVar(name) for name in defn.type_params),
+            defn._json_constructor_scope,
         )
+        fields = self._variant_fields(variant, bindings)
         field_shapes = ", ".join(
             "["
             + self._js_string_literal(name)
             + ", "
             + self._compile_fstring_shape(
-                self._annotation_to_type(annotation, bindings),
-                active_user_types=frozenset({active_type}),
+                field_type, active_user_types=frozenset({active_type})
             )
             + "]"
-            for name, annotation in variant.fields
+            for name, field_type in fields
         )
         shape = (
             '["record", {'
@@ -1992,11 +1930,10 @@ class JSCompiler(BaseCompiler):
             return
 
         field_parts: list[str] = []
-        for field_name, field_type in variant.fields:
-            resolved_field_type = self._annotation_to_type(field_type, bindings)
+        for field_name, field_type in fields:
             field_value = self._compile_formatted_value(
                 f"value.{field_name}",
-                resolved_field_type,
+                field_type,
                 mode="stringify",
                 top_level=False,
                 active_user_types=frozenset({active_type}),
@@ -2277,11 +2214,9 @@ class JSCompiler(BaseCompiler):
             expected = f"() => {self._compile_expr(example.output_expr)}"
         if instance is not None:
             bindings = dict(zip(instance.type_params, instance.type_args))
-            result_type = self._annotation_to_type(defn.return_type, bindings)
+            result_type = self._declared_return_type(defn, bindings)
         else:
-            result_type = defn.__dict__.get("_resolved_return_type")
-            if result_type is None:
-                result_type = self._annotation_to_type(defn.return_type)
+            result_type = self._declared_return_type(defn, {})
         shape = self._compile_example_shape(result_type)
         self._writeln(
             f"{TEST_REGISTRY_NAME}.push([{arguments_thunk}, {function_ref}, "
@@ -2464,12 +2399,8 @@ class JSCompiler(BaseCompiler):
                 self._writeln(
                     f"if ({result_name} instanceof _GenoTailCall) return {result_name};"
                 )
-            result_shape = self._contract_display_shape(
-                None
-                if defn.type_params
-                else defn.__dict__.get("_resolved_return_type"),
-                defn.return_type,
-                type_bindings,
+            result_shape = self._compile_fstring_shape(
+                self._declared_return_type(defn, type_bindings)
             )
             shown_result = (result_name, result_shape)
             checked = (
@@ -2712,8 +2643,7 @@ class JSCompiler(BaseCompiler):
         list, so a contract failure renders them through the f-string
         writer with the static shape, as ``to_string`` does (``2.0``,
         ``(1, "x")``). The checked type is used when the checker recorded
-        one (an impl method's rewritten definition has only its
-        annotation).
+        one.
         """
         if checked_type is None:
             checked_type = self._annotation_to_type(annotation, bindings)
@@ -2780,6 +2710,13 @@ class JSCompiler(BaseCompiler):
                 self._compile_function_def(defn)
             finally:
                 self._type_subst, self._function_name_override = previous
+
+    def _module_member(self, module_object: str, name: str) -> str:
+        return f"{module_object}[{name!r}]"
+
+    def _function_copies(self, module: str, name: str) -> list[str]:
+        specs = self._spec_plan.specializations(module, name)
+        return [spec.export_name for spec in specs]
 
     def _specialized_name(self, expr: Expression) -> str | None:
         """Name of the generic function copy *expr* refers to, if not the base."""
@@ -2984,25 +2921,49 @@ class JSCompiler(BaseCompiler):
             }
 
         if isinstance(resolved_type, UserType):
-            type_def = self.type_defs.get(resolved_type.name)
+            type_def = (
+                self._scoped_type_defs.get(resolved_type.definition_scope)
+                if resolved_type.definition_scope
+                else self.type_defs.get(resolved_type.name)
+            )
             if type_def is None:
                 return None
 
-            bindings = {
-                name: resolved_type.type_args[index]
-                for index, name in enumerate(type_def.type_params)
-                if index < len(resolved_type.type_args)
+            bindings = dict(zip(type_def.type_params, resolved_type.type_args))
+            return {
+                variant.name: self._variant_fields(variant, bindings)
+                for variant in type_def.variants
             }
 
-            variants: dict[str, list[tuple[str, Type | None]]] = {}
-            for variant in type_def.variants:
-                variants[variant.name] = [
-                    (field_name, self._annotation_to_type(field_type, bindings))
-                    for field_name, field_type in variant.fields
-                ]
-            return variants
-
         return None
+
+    def _variant_fields(
+        self, variant: TypeVariant, bindings: dict[str, Type]
+    ) -> list[tuple[str, Type | None]]:
+        """The fields of *variant* and their types.
+
+        The checker resolved the types where the variant is defined; its
+        annotations can name other types in the module being compiled.
+        """
+        names = [name for name, _annotation in variant.fields]
+        if variant._field_types is not None:
+            return [
+                (name, _bind_type_params(type_, bindings))
+                for name, type_ in zip(names, variant._field_types)
+            ]
+        return [
+            (name, self._annotation_to_type(annotation, bindings))
+            for name, annotation in variant.fields
+        ]
+
+    def _declared_return_type(
+        self, defn: FunctionDef, bindings: dict[str, Type]
+    ) -> Type | None:
+        """The return type of *defn* with its type parameters bound."""
+        checked = defn.__dict__.get("_resolved_return_type")
+        if isinstance(checked, Type):
+            return _bind_type_params(checked, bindings)
+        return self._annotation_to_type(defn.return_type, bindings)
 
     def _compile_runtime_formatted_value(
         self,
@@ -3633,13 +3594,14 @@ class JSCompiler(BaseCompiler):
             return f"json_to_string({value_ref})"
 
         if isinstance(resolved_type, UserType):
-            if resolved_type.name in active_user_types:
+            definition = resolved_type.definition_scope or resolved_type.name
+            if definition in active_user_types:
                 return None
             variants = self._variant_field_types(resolved_type)
             if variants is None:
                 return None
             return self._compile_json_variant_value(
-                value_ref, variants, active_user_types | frozenset({resolved_type.name})
+                value_ref, variants, active_user_types | {definition}
             )
 
         return None
@@ -4082,9 +4044,7 @@ class JSCompiler(BaseCompiler):
                 return self._active_module_bindings[expr.name]
             if expr.name == "None":
                 return "None_"
-            variant = self._constructor_to_variant.get(
-                expr._resolved_constructor or expr.name
-            )
+            variant = self._constructor_to_variant.get(expr.name)
             name = self._mangle_name(expr.name)
             if variant is not None and not variant.fields:
                 return f"{name}()"
