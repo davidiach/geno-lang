@@ -904,8 +904,8 @@ class _HttpHeadLines:
         self.stream = stream
         self._line_number = 0
 
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self.stream, name)
+    def close(self) -> None:
+        self.stream.close()
 
     def readline(self, limit: int) -> bytes:
         from http.client import HTTPException
@@ -1025,9 +1025,13 @@ def _open_validated_http_request(
             raise RuntimeError(f"{fn_name}: too many interim responses")
 
         def begin(self) -> None:
-            self.fp: Any = _HttpHeadLines(self.fp)
-            super().begin()
-            self.fp = self.fp.stream
+            stream = self.fp
+            self.fp: Any = _HttpHeadLines(stream)
+            try:
+                super().begin()
+            finally:
+                if self.fp is not None:  # http.client closed it otherwise.
+                    self.fp = stream
             # http.client keeps the line breaks and trailing blanks of a value,
             # and reads past a Content-Length it cannot parse.
             fields = [
