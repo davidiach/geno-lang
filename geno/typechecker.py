@@ -6180,15 +6180,19 @@ class TypeChecker(ExhaustivenessMixin):
     ) -> None:
         """Type check a tuple destructuring statement."""
         if isinstance(stmt.type_annotation, InferredType):
+            errors_before = len(self.errors)
             actual_type = self._check_expression(stmt.value, env)
             if self._has_type_vars(actual_type) or self._contains_any(actual_type):
-                if not isinstance(actual_type, AnyType):
+                if len(self.errors) == errors_before and not isinstance(
+                    actual_type, AnyType
+                ):
                     self._error(
                         "Cannot infer the element types of this tuple "
                         f"destructuring from {_display_type(actual_type)}; add a "
                         "type annotation, as in `let (a, b): (Int, String) = ...`",
                         stmt.location,
                     )
+                self._bind_tuple_names(stmt, actual_type, env)
                 return
             stmt.type_annotation._inferred = actual_type
             declared_type = actual_type
@@ -6205,37 +6209,50 @@ class TypeChecker(ExhaustivenessMixin):
             )
 
         if not isinstance(declared_type, TupleType):
-            self._error(
-                f"Tuple destructuring requires a tuple type, got {declared_type}",
-                stmt.location,
-            )
-            return
-
-        if len(stmt.names) != len(declared_type.element_types):
+            if not self._already_reported(declared_type):
+                self._error(
+                    f"Tuple destructuring requires a tuple type, got {declared_type}",
+                    stmt.location,
+                )
+        elif len(stmt.names) != len(declared_type.element_types):
             self._error(
                 f"Tuple has {len(declared_type.element_types)} elements, "
                 f"but destructuring has {len(stmt.names)} names",
                 stmt.location,
             )
-            return
+        self._bind_tuple_names(stmt, declared_type, env)
 
-        for name, elem_type in zip(stmt.names, declared_type.element_types):
-            self._bind_local(name, elem_type, env, stmt.location, mutable=stmt.mutable)
+    def _bind_tuple_names(
+        self, stmt: TupleDestructureStatement, value_type: Type, env: TypeEnv
+    ) -> None:
+        """Bind the names of a tuple destructuring, those without a type to Any.
+
+        An error left them without one. They are declared all the same, so
+        their uses add no "Undefined variable" error (or a rename fix).
+        """
+        types = value_type.element_types if isinstance(value_type, TupleType) else ()
+        for index, name in enumerate(stmt.names):
+            type_ = types[index] if index < len(types) else _ANY_TYPE
+            self._bind_local(name, type_, env, stmt.location, mutable=stmt.mutable)
 
     def _check_pattern_destructure(
         self, stmt: PatternDestructureStatement, env: TypeEnv
     ) -> None:
         """Type check an irrefutable record destructuring statement."""
         if isinstance(stmt.type_annotation, InferredType):
+            errors_before = len(self.errors)
             actual_type = self._check_expression(stmt.value, env)
             if self._has_type_vars(actual_type) or self._contains_any(actual_type):
-                if not isinstance(actual_type, AnyType):
+                if len(self.errors) == errors_before and not isinstance(
+                    actual_type, AnyType
+                ):
                     self._error(
                         "Cannot infer the type of this record destructuring "
                         f"from {_display_type(actual_type)}; add an explicit "
                         "type annotation",
                         stmt.location,
                     )
+                self._bind_untyped_names(stmt.pattern, env, mutable=stmt.mutable)
                 return
             stmt.type_annotation._inferred = actual_type
             declared_type = actual_type
@@ -10635,6 +10652,17 @@ class TypeChecker(ExhaustivenessMixin):
             return bound.name, True
         return pattern.constructor, False
 
+    def _bind_untyped_names(
+        self, pattern: Pattern, env: TypeEnv, *, mutable: bool
+    ) -> None:
+        """Bind the names of a pattern whose types an error leaves unknown.
+
+        The names still exist, so their uses do not add "Undefined variable"
+        errors (or a rename fix) to that one.
+        """
+        for name in sorted(pattern_bound_names(pattern)):
+            self._bind_local(name, _ANY_TYPE, env, pattern.location, mutable=mutable)
+
     def _check_pattern(
         self,
         pattern: Pattern,
@@ -10674,10 +10702,7 @@ class TypeChecker(ExhaustivenessMixin):
                 type_info = self.type_defs.get(type_name)
 
             if self._already_reported(expected_type):
-                for name in sorted(pattern_bound_names(pattern)):
-                    self._bind_local(
-                        name, _ANY_TYPE, env, pattern.location, mutable=mutable
-                    )
+                self._bind_untyped_names(pattern, env, mutable=mutable)
                 return
             if type_info is None:
                 self._error(
@@ -10685,6 +10710,7 @@ class TypeChecker(ExhaustivenessMixin):
                     pattern.location,
                     ErrorCode.TYPE_PATTERN_MISMATCH,
                 )
+                self._bind_untyped_names(pattern, env, mutable=mutable)
                 return
 
             ctor_name, in_scope = self._pattern_constructor(pattern, type_info)
@@ -10697,6 +10723,7 @@ class TypeChecker(ExhaustivenessMixin):
                     pattern.location,
                     ErrorCode.TYPE_PATTERN_MISMATCH,
                 )
+                self._bind_untyped_names(pattern, env, mutable=mutable)
                 return
 
             # Build type parameter substitution map
@@ -10715,6 +10742,7 @@ class TypeChecker(ExhaustivenessMixin):
             if pattern.field_names is not None and not self._order_named_fields(
                 pattern, [name for name, _type in fields]
             ):
+                self._bind_untyped_names(pattern, env, mutable=mutable)
                 return
             if len(pattern.subpatterns) != len(fields):
                 self._error(
@@ -10727,6 +10755,8 @@ class TypeChecker(ExhaustivenessMixin):
                 self._check_pattern(
                     subpat, resolved, env, pattern.location, mutable=mutable
                 )
+            for subpat in pattern.subpatterns[len(fields) :]:
+                self._bind_untyped_names(subpat, env, mutable=mutable)
         elif isinstance(pattern, ListPattern):
             if isinstance(expected_type, ListType):
                 for elem_pattern in pattern.elements:
@@ -10749,11 +10779,13 @@ class TypeChecker(ExhaustivenessMixin):
                             mutable=mutable,
                         )
             else:
-                self._error(
-                    f"List pattern used with non-list type: {expected_type}",
-                    pattern.location,
-                    ErrorCode.TYPE_PATTERN_MISMATCH,
-                )
+                if not self._already_reported(expected_type):
+                    self._error(
+                        f"List pattern used with non-list type: {expected_type}",
+                        pattern.location,
+                        ErrorCode.TYPE_PATTERN_MISMATCH,
+                    )
+                self._bind_untyped_names(pattern, env, mutable=mutable)
         elif isinstance(pattern, TuplePattern):
             if isinstance(expected_type, TupleType):
                 if len(pattern.elements) != len(expected_type.element_types):
@@ -10769,6 +10801,10 @@ class TypeChecker(ExhaustivenessMixin):
                     self._check_pattern(
                         elem_pattern, elem_type, env, pattern.location, mutable=mutable
                     )
+                for elem_pattern in pattern.elements[
+                    len(expected_type.element_types) :
+                ]:
+                    self._bind_untyped_names(elem_pattern, env, mutable=mutable)
             else:
                 # Any is a value that already failed to check (such as the
                 # element of `for (a, b) in 5`), reported where it failed.
@@ -10778,12 +10814,7 @@ class TypeChecker(ExhaustivenessMixin):
                         pattern.location,
                         ErrorCode.TYPE_PATTERN_MISMATCH,
                     )
-                # The names still exist in the arm, so their uses do not add
-                # "Undefined variable" errors (or a rename fix) to this one.
-                for name in sorted(pattern_bound_names(pattern)):
-                    self._bind_local(
-                        name, _ANY_TYPE, env, pattern.location, mutable=mutable
-                    )
+                self._bind_untyped_names(pattern, env, mutable=mutable)
         elif isinstance(pattern, RestPattern):
             # Rest pattern at top level (shouldn't happen, but handle gracefully)
             if pattern.name is not None:

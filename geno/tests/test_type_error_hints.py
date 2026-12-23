@@ -329,3 +329,58 @@ def test_void_and_none_returns_become_unit() -> None:
         source = f'func f(x: Int) -> {name} with io\n    example (1) -> ()\n    print("a")\nend func\n'
         fixed = geno.fix(source)
         assert "-> Unit with io" in fixed.source
+
+
+@pytest.mark.parametrize(
+    ("statement", "message"),
+    [
+        ("let (n, x2) = nope(1)", "Undefined function: nope"),
+        ("var (n, x2) = nope(1)", "Undefined function: nope"),
+        ("let (n, x2) = (nope(1), None)", "Undefined function: nope"),
+        ("let (n, x2) = (5, None)", "Cannot infer the element types"),
+        ("let (n, x2) = 5", "requires a tuple type, got Int"),
+        ("let (n, x2): Int = 5", "requires a tuple type, got Int"),
+        ("let (n, x2) = (1, 2, 3)", "Tuple has 3 elements"),
+        ("let (n, n2, x2) = (1, 2)", "Tuple has 2 elements"),
+        ("let Pt(n, x2) = nope(1)", "Undefined function: nope"),
+        ("let Pt(n, x2) = One(1)", "Constructor Pt does not belong to type One"),
+        ("let One(n, x2) = One(1)", "Constructor One expects 1 fields, got 2"),
+        ("let Pt(px: n, z: x2) = Pt(1, 2)", "Constructor Pt has no field 'z'"),
+    ],
+)
+def test_a_wrong_destructuring_still_declares_its_names(
+    statement: str, message: str
+) -> None:
+    source = (
+        "type Pt = Pt(px: Int, py: Int)\ntype One = One(n: Int)\n"
+        f"func main() -> Unit\n    let x = 100\n    {statement}\n"
+        "    print(x2)\n    print(n + x)\nend func\n"
+    )
+    (error,) = geno.check(source).diagnostics
+    assert message in error.message
+    assert not error.fixes
+
+
+@pytest.mark.parametrize(
+    ("scrutinee", "pattern", "message"),
+    [
+        ("One(1)", "One(n, x2)", "Constructor One expects 1 fields, got 2"),
+        ("One(1)", "Two(x2)", "Constructor Two does not belong to type One"),
+        ("5", "Some(x2)", "Constructor pattern Some is not valid for type Int"),
+        ("5", "[x2]", "List pattern used with non-list type: Int"),
+        ("(1, 2)", "(n, m, x2)", "Tuple pattern expects 2 elements, got 3"),
+        ("nope(1)", "[x2]", "Undefined function: nope"),
+    ],
+)
+def test_a_wrong_pattern_still_declares_its_names(
+    scrutinee: str, pattern: str, message: str
+) -> None:
+    source = (
+        "type One = One(n: Int)\n"
+        f"func main() -> Unit\n    let x = 100\n    match {scrutinee} with\n"
+        f"        | {pattern} -> print(x2)\n        | _ -> print(x)\n"
+        "    end match\nend func\n"
+    )
+    (error,) = geno.check(source).diagnostics
+    assert message in error.message
+    assert not error.fixes
