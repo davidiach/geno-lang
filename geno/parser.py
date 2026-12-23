@@ -668,11 +668,13 @@ class Parser(
         # `self` has the implementing type.
         methods: list[FunctionDef] = []
         self._self_type = target_type
+        self._self_type_location = type_name_token.location
         try:
             while not (self._check(TokenType.END) or self._check(TokenType.EOF)):
                 methods.append(self._parse_function_def())
         finally:
             self._self_type = None
+            self._self_type_location = None
 
         # Closing: end impl
         self._expect_end(TokenType.IMPL)
@@ -1022,7 +1024,10 @@ class Parser(
             params.append(
                 Parameter(
                     name="self",
-                    param_type=SimpleType(location=location, name=self._self_type),
+                    param_type=SimpleType(
+                        location=self._self_type_location or location,
+                        name=self._self_type,
+                    ),
                     location=location,
                 )
             )

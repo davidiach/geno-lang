@@ -620,6 +620,14 @@ end func
         assert str(trait.methods[0].params[0].param_type) == "Self"
         assert str(impl.methods[0].params[0].param_type) == "Point"
 
+    def test_a_misspelled_target_is_fixed_where_it_is_written(self) -> None:
+        source = self.SOURCE.replace("Describe for Point", "Describe for Piont")
+        (error,) = geno.check(source).diagnostics
+        assert error.location is not None
+        assert (error.location.line, error.location.column) == (8, 19)
+        assert "Did you mean 'Point'?" in error.message
+        assert geno.api.fix(source).source == self.SOURCE
+
     def test_a_free_function_still_types_its_parameters(self) -> None:
         source = "func f(self) -> Int\n    example 1 -> 1\n    return 1\nend func\n"
         assert not geno.check(source).ok

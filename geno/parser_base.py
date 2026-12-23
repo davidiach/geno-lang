@@ -463,6 +463,8 @@ class ParserBase:
         # Inside a trait or impl, the type a method's untyped `self` has:
         # `Self` in a trait, the implementing type in an impl.
         self._self_type: str | None = None
+        # Where an impl writes that type; a trait's `Self` is written nowhere.
+        self._self_type_location: SourceLocation | None = None
         # "Needs a return type" errors, with the annotation that stands in for
         # the missing type, to receive a fix once the program is parsed.
         self._missing_return_types: list[tuple[ParseError, InferredType]] = []

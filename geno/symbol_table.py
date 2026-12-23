@@ -886,8 +886,10 @@ class SymbolTableBuilder:
         """Bind parameters in *scope* and resolve their types and defaults."""
         for param, symbol in zip(params, _parameter_symbols(params)):
             self._define(scope, symbol)
-            # A method's bare `self` stands for its own type as well.
-            if param.param_type.location != param.location:
+            # A bare `self` writes no type: its type has the place of the
+            # impl's own type name, or of `self` in a trait.
+            written, name = param.param_type.location, param.location
+            if (written.line, written.column) > (name.line, name.column):
                 self._resolve_type_annotation(param.param_type, scope)
             if param.default_value is not None:
                 self._resolve_expr(param.default_value, scope)
