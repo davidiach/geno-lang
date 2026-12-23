@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from geno.api import RunConfig, run
 from geno.float_promotion import float_shape, promotion_shape
 from geno.tests.test_backend_parity import (
     HAS_NODE,
@@ -530,6 +531,60 @@ end func
         "1.0\n1.5\n2\n1.0\n3.0\n",
         id="clamp",
     ),
+    pytest.param(
+        """type Order = Order(total: Float, sizes: List[Float], best: Option[Float])
+type Shop = Shop(order: Order, count: Int)
+func main() -> Unit with io, mutation
+    let i = 7
+    let ints = [1, 2]
+    var a: Array[Float] = array_new(1, 0.5)
+    a[0] = i
+    print(a[0] / 2)
+    var rows: Array[List[Float]] = array_new(1, [0.5])
+    rows[0] = ints
+    print(rows)
+    var v: Vec[Float] = vec_new()
+    v.vec_push(0.5)
+    v[0] = i
+    print(v)
+    var m: MutableMap[Float, Float] = mutable_map_new()
+    m[i] = i
+    print(m)
+    var shop = Shop(order: Order(total: 0.5, sizes: [], best: None), count: 1)
+    shop.order.total = i
+    shop.order.sizes = ints
+    shop.order.best = Some(i)
+    shop.count = i
+    print(shop.order.total / 2)
+    print(shop)
+    var pair = (shop.order, 1)
+    pair.0.total = 9
+    print(pair.0.total / 2)
+end func
+""",
+        "3.5\nArray([[1.0, 2.0]])\nVec([7.0])\nMutableMap({7.0: 7.0})\n3.5\n"
+        "Shop(order: Order(total: 7.0, sizes: [1.0, 2.0], best: Some(value: 7.0)), "
+        "count: 7)\n4.5\n",
+        id="index_and_field_assignment",
+    ),
+    pytest.param(
+        """type Rule = Rule(rate: (Int) -> Float)
+func half(x: Float) -> Float
+    example 1.0 -> 0.5
+    return x / 2
+end func
+func main() -> Unit
+    let double = fn(x: Int) -> x * 2
+    let halves: List[(Int) -> Float] = [half]
+    let rates: List[(Int) -> Float] = [double]
+    print((halves, rates))
+    print(f"{Rule(double)}")
+    print(to_string(rates[0]) + to_string(rates[0](1)))
+end func
+""",
+        "([<function>], [<function>])\nRule(rate: <function>)\n<function>2.0\n",
+        id="function_display",
+    ),
 ]
 
 
@@ -545,6 +600,40 @@ def test_int_is_widened_wherever_the_type_says_float(
     if HAS_NODE:
         outputs["javascript"] = _compiled_js_output(source)
     assert outputs == dict.fromkeys(outputs, expected)
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        "let x: Float = n",
+        "print(half(n))",
+        "print(Box(n))",
+        "box.v = n",
+        "cells[0] = n",
+        "print(Box(0.5) with (v: n))",
+        "let xs: List[Float] = [n]",
+    ],
+)
+def test_int_too_large_to_widen_is_a_located_runtime_error(use: str) -> None:
+    """The interpreter let Python's OverflowError through to its caller."""
+    source = f"""type Box = Box(v: Float)
+func half(x: Float) -> Float
+    example 1.0 -> 0.5
+    return x / 2
+end func
+func main() -> Unit with io, mutation
+    let n = 10 ** 400
+    var box = Box(0.5)
+    var cells: Array[Float] = array_new(1, 0.5)
+    {use}
+end func
+"""
+    result = run(source, RunConfig(capabilities={"print"}))
+    assert not result.ok
+    [diagnostic] = result.diagnostics
+    assert diagnostic.message == "int too large to convert to float"
+    assert diagnostic.location is not None
+    assert diagnostic.location.line == 10
 
 
 def test_promotion_shape_of_recursive_user_type() -> None:

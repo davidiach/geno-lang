@@ -634,6 +634,59 @@ REVIEW_SCOPE_CASES = [
         113,
         id="closures_of_a_block_keep_their_own_bindings",
     ),
+    # Each name of a destructuring may shadow a binding a closure keeps.
+    pytest.param(
+        "    let a: Int = 1\n"
+        "    let b: Int = 2\n"
+        "    let c: Int = 3\n"
+        "    if a == 1 then\n"
+        "        let f = fn() -> a + b + c\n"
+        "        let (a, b, c): (Int, Int, Int) = (40, 50, 60)\n"
+        "        let sum: Int = a + b + c\n"
+        "        return sum + f()\n"
+        "    end if\n"
+        "    return 0",
+        156,
+        id="destructuring_shadows_several_captured_bindings",
+    ),
+    # Blocks side by side bind different variables. Compiled Python has one
+    # scope for them, so a closure read the last binding of the name.
+    pytest.param(
+        "    var fs: List[() -> Int] = []\n"
+        "    match Some(1) with\n"
+        "        | Some(n) -> fs = append(fs, fn() -> n)\n"
+        "        | None -> return 0\n"
+        "    end match\n"
+        "    if fs[0]() == 1 then\n"
+        "        let n: Int = 2\n"
+        "        fs = append(fs, fn() -> n)\n"
+        "    else\n"
+        '        let n: String = "no"\n'
+        "    end if\n"
+        "    let n: Int = 3\n"
+        "    return fs[0]() * 100 + fs[1]() * 10 + n",
+        123,
+        id="closures_of_sibling_blocks_keep_their_own_bindings",
+    ),
+    pytest.param(
+        "    var adders: List[() -> Int with mutation] = []\n"
+        "    if true then\n"
+        "        var kept: Int = 1\n"
+        "        adders = append(adders, fn() do\n"
+        "            kept = kept + 1\n"
+        "            return kept\n"
+        "        end fn)\n"
+        "    end if\n"
+        "    var kept: Int = 5\n"
+        "    adders = append(adders, fn() do\n"
+        "        kept = kept + 1\n"
+        "        return kept\n"
+        "    end fn)\n"
+        "    let sum: Int = adders[0]() + adders[0]() * 10 + adders[1]() * 30\n"
+        "    return sum + kept",
+        218,
+        id="closure_writes_the_binding_of_its_own_block",
+    ),
 ]
 
 

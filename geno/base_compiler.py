@@ -1310,8 +1310,8 @@ class BaseCompiler(ABC):
         JS in ``_js_runtime_support.js`` — so the call emitted here is
         identical across targets except for the trailing terminator."""
         target = self._compile_expr(stmt.target)
-        index = self._compile_expr(stmt.index)
-        value = self._snapshot_value(self._compile_expr(stmt.value), stmt.value)
+        index = self._compile_stored_value(stmt.index)
+        value = self._snapshot_value(self._compile_stored_value(stmt.value), stmt.value)
         self._writeln(
             f"_safe_index_set({target}, {index}, {value}){self._statement_terminator()}"
         )
@@ -1866,7 +1866,7 @@ class BaseCompiler(ABC):
         return self._with_expr_emit(target, updates, awaits)
 
     def _compile_stored_value(self, value: Expression) -> str:
-        """Compile the value of a constructor field or a ``with`` update."""
+        """Compile a value that a field or an item takes, or a map's key."""
         return self._compile_expr(value)
 
     @abstractmethod

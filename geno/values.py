@@ -408,7 +408,8 @@ class Environment:
         self.mutable = mutable
         # Whether a closure refers to this environment; see ``declare``.
         self.captured = False
-        # The environment the rest of this block runs in, if not this one.
+        # The environment the rest of this block runs in, if not this one. It
+        # may have a ``rest`` too, once a statement has declared several names.
         self.rest: Environment | None = None
 
     def lookup(self, name: str) -> Any:
@@ -776,7 +777,9 @@ def _value_to_json(value: Any, seen: set[int]) -> Any:
             seen.remove(value_id)
     if isinstance(value, Closure):
         return {"_function": value.name or "anonymous"}
-    if isinstance(value, BuiltinFunction):
+    if isinstance(value, (BuiltinFunction, TraitMethod)):
         return {"_function": value.name}
+    if isinstance(value, PromotedFunction):
+        return _value_to_json(value.function, seen)
     # Fallback: string representation
     return str(value)
