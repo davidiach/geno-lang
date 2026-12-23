@@ -277,8 +277,9 @@ below, but those checks do not sandbox the artifact. See
   `GENO_HTTP_ALLOW_PRIVATE=1` only for trusted local development. Node's own
   parser is stricter than the Python lanes about some odd responses: it also
   returns `Err` for a repeated `Content-Length` with one value, for
-  `Content-Length` together with `Transfer-Encoding`, and for a header value
-  folded over several lines, which the Python lanes join into one line.
+  `Content-Length` together with `Transfer-Encoding`, for header lines that end
+  in a line feed without a carriage return, and for a header value folded over
+  several lines, which the Python lanes join into one line.
   A request that takes too long returns `Err("timed out")`: the Python lanes
   allow 30 seconds for each connection attempt and each wait for more data,
   Node 30 seconds for the whole request, so a long download that keeps

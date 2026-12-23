@@ -893,6 +893,45 @@ def _write_http_request(
     )
 
 
+class _HttpHeadLines:
+    """The stream of a response while ``http.client`` reads its head.
+
+    ``http.client`` drops every header after a line it cannot parse and takes a
+    bare CR for a line end, which can lose the length of the body.
+    """
+
+    def __init__(self, stream: Any) -> None:
+        self.stream = stream
+        self._line_number = 0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.stream, name)
+
+    def readline(self, limit: int) -> bytes:
+        from http.client import HTTPException
+
+        line = cast(bytes, self.stream.readline(limit))
+        self._line_number += 1
+        if len(line) == limit or (not line and self._line_number == 1):
+            return line  # http.client refuses both.
+        if not line.endswith(b"\n"):
+            raise HTTPException("incomplete headers")
+        text = line[:-1].removesuffix(b"\r").decode("latin-1")
+        valid = _HEADER_VALUE_RE.fullmatch(text)
+        if self._line_number == 1:
+            pass  # The status line, whose fields http.client checks.
+        elif not text:
+            self._line_number = 0  # Another head follows an interim response.
+        elif text[0] in " \t":
+            valid = valid and self._line_number > 2  # Folds the line before it.
+        else:
+            name, colon, _ = text.partition(":")
+            valid = valid and colon and _HEADER_NAME_RE.fullmatch(name)
+        if not valid:
+            raise HTTPException("malformed header line")
+        return line
+
+
 class _HttpResponseReader:
     """A received response whose read failures the builtins return as ``Err``.
 
@@ -985,7 +1024,9 @@ def _open_validated_http_request(
             raise RuntimeError(f"{fn_name}: too many interim responses")
 
         def begin(self) -> None:
+            self.fp: Any = _HttpHeadLines(self.fp)
             super().begin()
+            self.fp = self.fp.stream
             # http.client keeps the line breaks and trailing blanks of a value,
             # and reads past a Content-Length it cannot parse.
             fields = [

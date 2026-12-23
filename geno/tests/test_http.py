@@ -991,6 +991,8 @@ class TestCompiledHttpListenHardening:
 
 _EARLY_HINTS = b"HTTP/1.1 103 Early Hints\r\nLocation: /ssh\r\n\r\n"
 _FINAL = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfinal"
+# The end of a response whose body is shorter than its Content-Length.
+_LONGER = b"\r\nContent-Length: 100\r\n\r\nabc"
 
 # Raw responses of ``_raw_http_server`` by path; every other path echoes the
 # request line, its headers in name order and its body.
@@ -1034,6 +1036,19 @@ _RAW_RESPONSES = {
     b"Content-Length: 0\r\n\r\n",
     b"/folded-value": b"HTTP/1.1 200 OK\r\nX-A: a \r\n  b\r\n\tc\r\n"
     b"Content-Length: 0\r\n\r\n",
+    b"/bare-lf": b"HTTP/1.1 200 OK\nX-A: a\nContent-Length: 0\n\n",
+    b"/multipart": b"HTTP/1.1 200 OK\r\nContent-Type: multipart/mixed\r\n"
+    b"Content-Length: 3\r\n\r\nabc",
+    b"/line-without-colon": b"HTTP/1.1 200 OK\r\nbroken line" + _LONGER,
+    b"/line-without-name": b"HTTP/1.1 200 OK\r\n: a" + _LONGER,
+    b"/line-blank-before-colon": b"HTTP/1.1 200 OK\r\nX-A : a" + _LONGER,
+    b"/line-bare-cr": b"HTTP/1.1 200 OK\r\nX-A: a\rb" + _LONGER,
+    b"/line-control": b"HTTP/1.1 200 OK\r\nX-A: a\0b" + _LONGER,
+    b"/line-indented": b"HTTP/1.1 200 OK\r\n X-A: a" + _LONGER,
+    b"/line-status": b"HTTP/1.1 200 OK\rX-A: a" + _LONGER,
+    b"/line-interim": b"HTTP/1.1 103 Early Hints\r\nbroken line\r\n\r\n" + _FINAL,
+    b"/cut-head": b"HTTP/1.1 200 OK\r\nX-A: a\r\n",
+    b"/cut-line": b"HTTP/1.1 200 OK\r\nContent-Length: 0",
 }
 
 
@@ -1092,6 +1107,8 @@ def _http_request_call(method: str, path: str, headers: str = "[]", body: str = 
 
 
 _BAD_LENGTH = "ERR http_fetch: invalid HTTP response: bad Content-Length header"
+_BAD_LINE = "ERR http_fetch: invalid HTTP response: malformed header line"
+_CUT_HEAD = "ERR http_fetch: invalid HTTP response: incomplete headers"
 _TWICE = '[("X-A", "1"), ("Content-Type", "t"), ("X-A", "2")]'
 
 # (call, the line every backend prints); an "ERR" line's text is the Python
@@ -1122,6 +1139,17 @@ _HTTP_CLIENT_CASES = [
     ('http_fetch("{base}/close")', "OK until close"),
     ('http_fetch("{base}/bom")', "OK \ufeffhi"),
     (_http_request_call("GET", "/upgrade"), "OK 101 "),
+    ('http_fetch("{base}/multipart")', "OK abc"),
+    ('http_fetch("{base}/line-without-colon")', _BAD_LINE),
+    ('http_fetch("{base}/line-without-name")', _BAD_LINE),
+    ('http_fetch("{base}/line-blank-before-colon")', _BAD_LINE),
+    ('http_fetch("{base}/line-bare-cr")', _BAD_LINE),
+    ('http_fetch("{base}/line-control")', _BAD_LINE),
+    ('http_fetch("{base}/line-indented")', _BAD_LINE),
+    ('http_fetch("{base}/line-status")', _BAD_LINE),
+    ('http_fetch("{base}/line-interim")', _BAD_LINE),
+    ('http_fetch("{base}/cut-head")', _CUT_HEAD),
+    ('http_fetch("{base}/cut-line")', _CUT_HEAD),
     # Interim responses.
     ('http_fetch("{base}/103")', "OK final"),
     ('http_post("{base}/103", "b")', "OK final"),
@@ -1301,16 +1329,18 @@ def test_response_header_values_have_no_surrounding_blanks(tmp_path, lane):
         | Err(error) -> print("ERR")
     end match
 """.replace("{base}", f"http://127.0.0.1:{port}")
-            for path in ("/blank-value", "/folded-value")
+            for path in ("/blank-value", "/folded-value", "/bare-lf")
         )
         source = f"func main() -> Unit\n{calls}end func\n"
         (tmp_path / "c.geno").write_text(source, encoding="utf-8")
-        blank, folded = _run_http_client_lane(lane, tmp_path)
+        blank, folded, bare_lf = _run_http_client_lane(lane, tmp_path)
     assert blank == '[("X-A", "a b"), ("X-B", ""), ("Content-Length", "0")]'
-    # Node's parser refuses a folded value.
-    assert folded == (
-        "ERR" if lane == "node" else '[("X-A", "a b c"), ("Content-Length", "0")]'
-    )
+    # Node's parser refuses a folded value and a bare line feed.
+    if lane == "node":
+        assert (folded, bare_lf) == ("ERR", "ERR")
+    else:
+        assert folded == '[("X-A", "a b c"), ("Content-Length", "0")]'
+        assert bare_lf == '[("X-A", "a"), ("Content-Length", "0")]'
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not available")
