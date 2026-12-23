@@ -1005,14 +1005,33 @@ def all_(lst: list, pred: Callable) -> bool:
     return all(pred(x) for x in lst)
 
 
+# How many ``sort`` calls may run inside one another's comparators, as in the
+# interpreter: ``sorted`` takes about 6 KiB of C stack that Python's recursion
+# limits do not account for, so unbounded nesting would kill the process.
+_MAX_NESTED_COMPARATOR_SORTS = 500
+_comparator_sorts = [0]
+
+
 def sort(lst: list, cmp: Callable | None = None) -> list:
     if cmp is None:
         return sorted(lst, key=_geno_sort_key)
-    return sorted(lst, key=cmp_to_key(cmp))
+    if _comparator_sorts[0] >= _MAX_NESTED_COMPARATOR_SORTS:
+        raise RecursionError(
+            f"Maximum depth of nested sorts exceeded ({_MAX_NESTED_COMPARATOR_SORTS})."
+            " Check for infinite recursion."
+        )
+    _comparator_sorts[0] += 1
+    try:
+        return sorted(lst, key=cmp_to_key(cmp))
+    finally:
+        _comparator_sorts[0] -= 1
 
 
 def sort_by(lst: list, key_fn: Callable) -> list:
-    return sorted(lst, key=lambda x: _geno_sort_key(key_fn(x)))
+    # Keys first: a callback inside sorted() recurses through its C frame,
+    # which is large enough to overflow the stack before Python's limit.
+    keys = [_geno_sort_key(key_fn(x)) for x in lst]
+    return [lst[i] for i in sorted(range(len(lst)), key=keys.__getitem__)]
 
 
 def split(s: str, sep: str) -> list:

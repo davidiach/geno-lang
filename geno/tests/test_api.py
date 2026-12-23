@@ -196,6 +196,25 @@ class TestRunErrors:
         assert "Invalid module name" in result.diagnostics[0].message
         assert result.timing.total_ms > 0
 
+    def test_deep_recursion_through_a_callback(self):
+        """Calls made by `map` nest as deeply as direct calls do."""
+        source = (
+            '@untested("x")\nfunc f(n: Int) -> Int\n  if n == 0 then\n    return 0\n'
+            "  end if\n  return 1 + [n - 1].map(fn(x: Int) -> f(x))[0]\nend func\n"
+            "func main() -> Int\n  return f({depth})\nend func\n"
+        )
+        assert run(source.replace("{depth}", "3000")).value_raw == 3000
+        (diagnostic,) = run(source.replace("{depth}", "20000")).diagnostics
+        assert diagnostic.code == ErrorCode.SANDBOX_RECURSION_LIMIT
+
+    def test_a_builtin_size_error_has_one_label(self):
+        result = run(
+            'func main() -> Int\n  let s = "x".repeat(6000000)\n'
+            '  return length(join([s, s], ","))\nend func\n'
+        )
+        (diagnostic,) = result.diagnostics
+        assert diagnostic.message.startswith("join: String size exceeds limit")
+
     def test_runtime_error_keeps_output_printed_before_it(self):
         """A failed run still reports what the program printed (#130)."""
         source = """
@@ -1776,6 +1795,19 @@ class TestRuntimeStacks:
         ]
         assert "stack_omitted" not in payload
         assert "contract" not in payload
+
+    def test_a_failure_in_a_builtin_callback_locates_every_frame(self) -> None:
+        source = (
+            "func main() -> Int\n"
+            "    let ys = range(0, 300000).map(fn(x: Int) -> x + 1)\n"
+            "    return length(ys)\n"
+            "end func\n"
+        )
+        limits = RunConfig(max_steps=1000), RunConfig(timeout=0.7)
+        for config in limits:
+            (diagnostic,) = run(source, config).diagnostics
+            for frame in diagnostic.to_dict()["stack"]:
+                assert frame["location"]["line"] == 2
 
     def test_a_contract_failure_has_contract_details(self) -> None:
         source = (

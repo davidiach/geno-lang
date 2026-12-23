@@ -15,6 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
 from geno.interpreter import Interpreter, interpret
 from geno.interpreter import RuntimeError as GenoRuntimeError
 from geno.parser import parse
+from geno.sandbox import RecursionLimitError, ResourceLimitExceeded
 from geno.typechecker import TypeChecker
 
 
@@ -1429,6 +1430,30 @@ class TestBuiltinInternalErrorLogging:
         assert not any(
             "Internal error in builtin" in rec.message for rec in caplog.records
         )
+
+    @pytest.mark.parametrize(
+        ("raised", "expected", "message"),
+        [
+            # A host callback's own report of a user or policy error.
+            (RuntimeError("port 80 is in use"), GenoRuntimeError, "port 80 is in use"),
+            (RecursionError("too deep"), RecursionLimitError, "Host recursion limit"),
+            (MemoryError(), ResourceLimitExceeded, "Memory limit exceeded"),
+        ],
+        ids=["host-callback", "recursion", "memory"],
+    )
+    def test_host_errors_keep_their_category_and_are_not_logged(
+        self, caplog, raised, expected, message
+    ):
+        from geno.values import BuiltinFunction
+
+        def fails():
+            raise raised
+
+        interp = Interpreter()
+        with caplog.at_level("ERROR", logger="geno.interpreter"):
+            with pytest.raises(expected, match=message):
+                interp.call_function(BuiltinFunction("fails", fails, 0, []), [])
+        assert caplog.records == []
 
 
 class TestRecursionLimitThreadSafety:

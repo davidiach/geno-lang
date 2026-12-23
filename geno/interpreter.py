@@ -6,6 +6,7 @@ Runtime interpreter for Geno programs.
 Executes AST nodes and manages program state.
 """
 
+import builtins as _python
 import logging
 import math
 import sys
@@ -15,7 +16,7 @@ from collections.abc import Callable, Collection, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
-from types import MappingProxyType
+from types import MappingProxyType, MethodType
 from typing import Any, TypeVar, cast
 
 from . import builtins as _builtins
@@ -116,6 +117,7 @@ from .runtime_report import (
 )
 from .sandbox import (
     RecursionLimitError,
+    ResourceLimitExceeded,
     SandboxConfig,
     SandboxError,
     StepLimitExceeded,
@@ -289,8 +291,8 @@ _COLLECTION_LIMITED_BUILTINS = frozenset(
 # builtin-call catch-all is an internal toolchain defect, not user error, so
 # it is logged with its traceback before being surfaced. Base classes only —
 # subclasses (KeyError/IndexError ⊂ LookupError, ZeroDivisionError ⊂
-# ArithmeticError) are covered transitively; RuntimeError subclasses such as
-# NotImplementedError are handled by the earlier RuntimeError re-raise.
+# ArithmeticError) are covered transitively. Python's own RuntimeError has its
+# own arm there, because of its subclass RecursionError.
 _EXPECTED_BUILTIN_ERRORS = (
     ValueError,
     TypeError,
@@ -299,6 +301,12 @@ _EXPECTED_BUILTIN_ERRORS = (
     LookupError,
     OSError,
 )
+
+
+# How many ``sort`` calls may run inside one another's comparators. Each holds
+# about 6 KiB of C stack in ``sorted``, which Python's recursion limits do not
+# account for: unbounded nesting would overflow the stack and kill the process.
+_MAX_NESTED_COMPARATOR_SORTS = 500
 
 
 class _ModuleNamespace:
@@ -587,6 +595,7 @@ class Interpreter:
             or self.MAX_RECURSION_DEPTH
         )
         self.call_depth = 0
+        self._comparator_sorts = 0
         # One (display name, call site) entry per active Geno call; the name is
         # None for a lambda, which reports do not show as a frame (0018).
         self._call_stack: list[tuple[str | None, SourceLocation | None]] = []
@@ -1623,15 +1632,23 @@ class Interpreter:
         def comparator(a, b):
             return self._call_function(cmp, [a, b])
 
-        return sorted(lst, key=functools.cmp_to_key(comparator))
+        if self._comparator_sorts >= _MAX_NESTED_COMPARATOR_SORTS:
+            raise RecursionLimitError(
+                f"Maximum depth of nested sorts exceeded "
+                f"({_MAX_NESTED_COMPARATOR_SORTS}). Check for infinite recursion."
+            )
+        self._comparator_sorts += 1
+        try:
+            return sorted(lst, key=functools.cmp_to_key(comparator))
+        finally:
+            self._comparator_sorts -= 1
 
     def _builtin_sort_by(self, lst: Any, key_fn: Any) -> list:
         if not isinstance(lst, list):
             raise RuntimeError(f"sort_by expects list, got {type(lst).__name__}")
-        return sorted(
-            lst,
-            key=lambda x: _builtins._geno_sort_key(self._call_function(key_fn, [x])),
-        )
+        # Keys first: a callback inside sorted() recurses through its C frame.
+        keys = [_builtins._geno_sort_key(self._call_function(key_fn, [x])) for x in lst]
+        return [lst[i] for i in sorted(range(len(lst)), key=keys.__getitem__)]
 
     def _builtin_print(self, value: Any) -> None:
         """Print a value, capturing to output buffer only.
@@ -1701,9 +1718,12 @@ class Interpreter:
             SandboxTimeout: If execution exceeds timeout
             RuntimeError: For runtime errors
         """
-        return self.run_with_recursion_room(
-            lambda: self._run_program(program, modules, execute_main)
-        )
+        try:
+            return self.run_with_recursion_room(
+                lambda: self._run_program(program, modules, execute_main)
+            )
+        except MemoryError:
+            raise self._memory_limit_error() from None
 
     def run_with_recursion_room(self, body: Callable[[], _T]) -> _T:
         """Run ``body`` with the Python stack this interpreter's depth needs.
@@ -3272,8 +3292,15 @@ class Interpreter:
                 )
             ]
             self._step()
+            implementation = func.func
             try:
-                result = func.func(*args)
+                # Python runs a bound method called as ``method(*args)`` in a
+                # new C frame, and its C recursion limit would stop nested
+                # callbacks far short of ``max_recursion_depth``.
+                if type(implementation) is MethodType:
+                    result = implementation.__func__(implementation.__self__, *args)
+                else:
+                    result = implementation(*args)
                 if result is None:
                     result = ()
             # These arms run only once a builtin has failed, so a successful
@@ -3289,6 +3316,16 @@ class Interpreter:
                 # (proposal 0013).
                 self._locate_builtin_failure(e, location)
                 raise
+            except RecursionError as e:
+                # A limit, not a panic: Python's own stack ran out first, in a
+                # callback or in the builtin itself.
+                raise self._host_recursion_error(e, location) from None
+            except MemoryError:
+                raise self._memory_limit_error(location) from None
+            except _python.RuntimeError as e:
+                # How a host callback (geno/_serve.py, an embedder's) reports
+                # a refusal or a failure. Chained for GENO_TRACEBACK=host.
+                raise RuntimeError(str(e), location) from e
             except _EXPECTED_BUILTIN_ERRORS as e:
                 # Ordinary user-facing error from a builtin (bad argument,
                 # arithmetic, lookup): surface as a Geno runtime error with no
@@ -3428,6 +3465,24 @@ class Interpreter:
         error.location = location
         return error
 
+    @staticmethod
+    def _host_recursion_error(
+        cause: RecursionError, location: SourceLocation | None
+    ) -> RecursionLimitError:
+        """The limit error for Python's own recursion limit, hit at *location*."""
+        error = RecursionLimitError(f"Host recursion limit exceeded: {cause}")
+        error.location = location
+        return error
+
+    @staticmethod
+    def _memory_limit_error(
+        location: SourceLocation | None = None,
+    ) -> ResourceLimitExceeded:
+        """The limit error for memory that ran out at *location*."""
+        error = ResourceLimitExceeded("Memory limit exceeded")
+        error.location = location
+        return error
+
     def _locate_builtin_failure(
         self, error: GenoRuntimeError | SandboxError, location: SourceLocation | None
     ) -> None:
@@ -3448,7 +3503,14 @@ class Interpreter:
                 error.location = location
         captured = error.geno_stack
         if isinstance(captured, CapturedStack):
-            captured.locate_entry(len(self._call_stack), location)
+            depth = len(self._call_stack)
+            captured.locate_entry(depth, location)
+            if captured.location is None and all(
+                name is None for name, _site in captured.entries[depth:]
+            ):
+                # A lambda is not a report frame, so the innermost frame is the
+                # one that called the builtin.
+                captured.location = location
 
     def _check_requires(self, func: Closure, env: Environment, args: list[Any]) -> None:
         """Check all requires (precondition) clauses."""

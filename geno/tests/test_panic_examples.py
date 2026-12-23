@@ -12,6 +12,8 @@ never needs to read a Geno-facing message.
 from __future__ import annotations
 
 import ast
+import subprocess
+import sys
 import textwrap
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -673,6 +675,38 @@ class TestGenoTest:
         )
         assert result.success, _messages(result)
         assert result.passed == 1
+
+    @pytest.mark.parametrize("backend", ["interpreter", "python"])
+    @pytest.mark.parametrize(
+        "recurse",
+        [
+            "[n].map(fn(x: Int) -> f(x + 1))[0]",
+            "length([n].sort_by(fn(x: Int) -> f(x + 1)))",
+            "length([n, n + 1].sort(fn(x: Int, y: Int) -> f(x + 1)))",
+        ],
+        ids=["map", "sort_by", "sort"],
+    )
+    def test_recursion_through_a_callback_is_a_limit(
+        self, tmp_path: Path, recurse: str, backend: str
+    ) -> None:
+        """The builtin's own C frames neither hide the limit nor crash the host."""
+        program = tmp_path / "Main.geno"
+        program.write_text(
+            "func f(n: Int) -> Int\n"
+            "    example 0 panics\n"
+            f"    return {recurse}\n"
+            "end func\n" + textwrap.dedent(_MAIN),
+            encoding="utf-8",
+        )
+        result = subprocess.run(
+            [sys.executable, "-m", "geno", "test", "--backend", backend, str(program)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "(a resource limit is not a panic)" in result.stdout
+        assert "Traceback" not in result.stderr
 
     def test_requires_and_ensures_failures_are_panics(self, tmp_path: Path) -> None:
         result = _suite(
