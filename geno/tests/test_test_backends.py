@@ -328,6 +328,31 @@ def test_an_example_awaits_an_async_result(tmp_path, backend):
     assert (harness.total, harness.failed) == (11, 4)
 
 
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_an_awaited_float_is_compared_with_the_tolerance(tmp_path, backend):
+    source = """
+async func third() -> Float
+    example () -> 0.333333333333
+    return 1.0 / 3.0
+end func
+
+func start(x: Int) -> Async[Float]
+    example 1 -> later(0.333333333333)
+    example 2 -> later(2.0)
+    return third()
+end func
+
+async func later(x: Float) -> Float
+    example 1.0 -> 1.0
+    return x
+end func
+"""
+    harness = _suite(_write(tmp_path, source), backend).file_results[0].harness_result
+
+    assert (harness.total, harness.failed) == (4, 1)
+    assert harness.violations[0].message == "expected 2.0, got 0.3333333333333333"
+
+
 SLOW = """
 func stuck(n: Int) -> Int
     example 1 -> 1

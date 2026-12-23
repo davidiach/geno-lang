@@ -4716,6 +4716,9 @@ class JSCompiler(BaseCompiler):
 
     def _compile_example_shape(self, result_type: Type | None) -> str:
         """A comparison shape retains Float fields through recursive records."""
+        result_type = self._static_type(result_type)
+        if isinstance(result_type, AsyncType):  # The driver awaits the call.
+            result_type = result_type.result_type
         definitions: dict[UserType, tuple[str, str]] = {}
         shape = self._compile_fstring_shape(result_type, definitions=definitions)
         if not definitions:
