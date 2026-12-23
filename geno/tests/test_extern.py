@@ -260,6 +260,31 @@ async def async_boom():
     raise ValueError("async failure")
 
 
+_tasks = {}
+
+
+async def _times_ten(n):
+    await _asyncio.sleep(0.01)
+    return n * 10
+
+
+async def start_task(n):
+    _tasks[n] = _asyncio.ensure_future(_times_ten(n))
+    return n
+
+
+async def join_task(n):
+    return await _tasks[n]
+
+
+async def async_cancelled(n):
+    raise _asyncio.CancelledError(f"task {n}")
+
+
+def sync_cancelled(n):
+    raise _asyncio.CancelledError(f"task {n}")
+
+
 async def async_count_calls():
     global _async_call_count
     await _asyncio.sleep(0)
@@ -320,6 +345,7 @@ not_callable = 42
 JS_HOST = """
 "use strict";
 let _asyncCallCount = 0;
+const _tasks = new Map();
 module.exports = {
     echo: value => value,
     boom: () => { throw new Error("bad input"); },
@@ -327,6 +353,11 @@ module.exports = {
     asyncDouble: async n => { await Promise.resolve(); return n * 2; },
     asyncEcho: async value => { await Promise.resolve(); return value; },
     asyncBoom: async () => { await Promise.resolve(); throw new Error("async failure"); },
+    startTask: async n => {
+        _tasks.set(n, new Promise(done => setTimeout(() => done(n * 10), 10)));
+        return n;
+    },
+    joinTask: n => _tasks.get(n),
     asyncRejectString: () => Promise.reject("plain rejection"),
     asyncCountCalls: async () => { await Promise.resolve(); _asyncCallCount += 1; return _asyncCallCount; },
     userMissingField: () => ({ name: "Ada" }),
@@ -2113,6 +2144,94 @@ def test_async_extern_resolves_rejects_and_runs_once(
         )
     )
     assert _run(backend, source, host_dir) == (True, "42\ntrue\n9\ntrue\n1\n1\n")
+
+
+def _started_tasks(result: str) -> str:
+    return (
+        _extern(
+            "start",
+            "(n: Int) -> Int",
+            "ffi_host:start_task",
+            "./ffi_host.js#startTask",
+            is_async=True,
+        )
+        + _extern(
+            "join",
+            f"(n: Int) -> {result}",
+            "ffi_host:join_task",
+            "./ffi_host.js#joinTask",
+            is_async=True,
+        )
+        + textwrap.dedent(
+            """\
+            async func both(n: Int) -> Int with ffi
+                let started = await start(n)
+                match await join(started) with
+                    | Ok(v) -> return v
+                    | Err(msg) -> return 0
+                end match
+            end func
+
+            func main() -> Unit with ffi, io
+                print(await start(2))
+                print(await join(2))
+                print(await both(3))
+                print(await start(4))
+            end func
+            """
+        )
+    )
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_awaits_of_a_run_share_one_event_loop(backend: str, host_dir: Path) -> None:
+    """A host task started in one await is still running in the next."""
+    source = _started_tasks("Result[Int, String]")
+    assert _run(backend, source, host_dir) == (True, "2\nOk(value: 20)\n30\n4\n")
+
+
+@pytest.mark.parametrize("depth", [50, 1000])
+def test_awaits_share_one_event_loop_inside_a_running_one(
+    host_dir: Path, depth: int
+) -> None:
+    import asyncio
+    import threading
+
+    source = _started_tasks("Result[Int, String]")
+
+    async def embed() -> api.RunResult:
+        config = api.RunConfig(
+            capabilities={"ffi", "print"}, allow_ffi=True, max_recursion_depth=depth
+        )
+        return api.run(source, config=config)
+
+    threads = threading.active_count()
+    result = asyncio.run(embed())
+    assert result.output == "2\nOk(value: 20)\n30\n4\n", result.diagnostics
+    assert threading.active_count() == threads
+
+
+@pytest.mark.parametrize("backend", ["interpreter", "python"])
+@pytest.mark.parametrize("is_async", [True, False])
+def test_a_cancelled_error_of_the_host_is_a_host_failure(
+    backend: str, is_async: bool, host_dir: Path
+) -> None:
+    """asyncio.CancelledError is no Exception, but the host raised it."""
+    if is_async and sys.version_info < (3, 11):
+        pytest.skip("Python 3.10 cannot tell it from a cancelled run")
+    binding = "ffi_host:async_cancelled" if is_async else "ffi_host:sync_cancelled"
+    call = "await cancelled(1)" if is_async else "cancelled(1)"
+    for result, expected in (
+        ("Result[Int, String]", (True, 'Err(error: "CancelledError: task 1")\n')),
+        (
+            "Int",
+            (False, "Extern function 'cancelled' failed: CancelledError: task 1"),
+        ),
+    ):
+        source = _extern(
+            "cancelled", f"(n: Int) -> {result}", binding, None, is_async=is_async
+        ) + (f"func main() -> Unit with ffi, io\n    print({call})\nend func\n")
+        assert _run(backend, source, host_dir) == expected
 
 
 @pytest.mark.parametrize("backend", BACKENDS)

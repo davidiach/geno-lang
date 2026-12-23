@@ -5639,6 +5639,24 @@ def _geno_extern_load(name: str, binding: Any) -> Any:
     return target
 
 
+def _geno_host_cancelled(exc: Any) -> bool:
+    """Whether *exc* is an asyncio.CancelledError that the host raised.
+
+    It is no Exception. When the calling task is itself being cancelled, it is
+    the canceller's and must pass; Python 3.10 cannot tell the two apart.
+    """
+    import asyncio
+
+    if not isinstance(exc, asyncio.CancelledError):
+        return False
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:  # no loop runs: a synchronous extern
+        return True
+    cancelling = getattr(task, "cancelling", None)
+    return cancelling is not None and not cancelling()
+
+
 class _GenoExternBoundary:
     """Shared host-call error boundary for sync and async extern functions."""
 
@@ -5655,7 +5673,9 @@ class _GenoExternBoundary:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
-        if exc is None or not isinstance(exc, Exception):
+        if exc is None:
+            return False
+        if not isinstance(exc, Exception) and not _geno_host_cancelled(exc):
             return False
         if isinstance(exc, _GenoExternFailure):
             return False

@@ -700,6 +700,7 @@ class Interpreter:
         # isolated `geno run` lane charges it to `main` (one budget per run).
         self.example_output_length = 0
         self._deadline: float | None = None
+        self._event_loop: _ExternEventLoop | None = None
         self._interrupted = False
 
         # Reverse index: constructor name -> parent type name (O(1) lookup)
@@ -2156,27 +2157,46 @@ class Interpreter:
 
     @contextmanager
     def _execution_deadline(self, timeout: float | None) -> Generator[None, None, None]:
-        """Apply a cooperative execution deadline for the current call chain."""
+        """Apply a cooperative execution deadline for the current call chain.
+
+        The chain's async extern calls also share one event loop."""
         previous_deadline = self._deadline
 
-        if timeout is None:
+        with self._extern_event_loop():
+            if timeout is None:
+                try:
+                    yield
+                finally:
+                    self._deadline = previous_deadline
+                return
+
+            deadline = time.perf_counter() + timeout
+            if previous_deadline is not None:
+                deadline = min(deadline, previous_deadline)
+
+            self._deadline = deadline
+            self._check_timeout()
             try:
                 yield
+                self._check_timeout()
             finally:
                 self._deadline = previous_deadline
+
+    @contextmanager
+    def _extern_event_loop(self) -> Generator["_ExternEventLoop", None, None]:
+        """The event loop of the outermost block, which closes it.
+
+        Compiled Python runs a whole ``main`` in one loop, so a host task or a
+        connection that one await leaves open is there for the next."""
+        if self._event_loop is not None:
+            yield self._event_loop
             return
-
-        deadline = time.perf_counter() + timeout
-        if previous_deadline is not None:
-            deadline = min(deadline, previous_deadline)
-
-        self._deadline = deadline
-        self._check_timeout()
+        self._event_loop = _ExternEventLoop()
         try:
-            yield
-            self._check_timeout()
+            yield self._event_loop
         finally:
-            self._deadline = previous_deadline
+            event_loop, self._event_loop = self._event_loop, None
+            event_loop.close()
 
     @contextmanager
     def step_allowance(self, steps: int) -> Generator[None, None, None]:
@@ -4400,17 +4420,17 @@ class Interpreter:
         )
         try:
             if defn.is_async:
-                value = _run_coro_sync(
-                    _runtime._geno_extern_invoke_async(
-                        defn.name,
-                        binding,
-                        arguments,
-                        shapes.params,
-                        shapes.result,
-                        ops,
-                        shapes.types,
-                    )
+                call = _runtime._geno_extern_invoke_async(
+                    defn.name,
+                    binding,
+                    arguments,
+                    shapes.params,
+                    shapes.result,
+                    ops,
+                    shapes.types,
                 )
+                with self._extern_event_loop() as event_loop:
+                    value = event_loop.run(call)
             else:
                 value = _runtime._geno_extern_invoke(
                     defn.name,
@@ -4992,19 +5012,63 @@ class _ExternCall(Statement):
         raise NotImplementedError
 
 
-def _run_coro_sync(coro: Any) -> Any:
-    """Drive an async extern coroutine to completion from the interpreter."""
-    import asyncio
-    import builtins
+class _ExternEventLoop:
+    """An event loop that opens with the first async extern call.
 
-    try:
-        asyncio.get_running_loop()
-    except builtins.RuntimeError:
-        return asyncio.run(coro)
-    import concurrent.futures
+    It runs on a thread of its own when the caller's thread already has a
+    running loop, as in an async application that embeds Geno.
+    """
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result()
+    def __init__(self) -> None:
+        self._loop: Any = None
+        self._thread: Any = None
+
+    def run(self, coro: Any) -> Any:
+        """Drive *coro* to completion."""
+        import asyncio
+        import builtins
+
+        if self._loop is None:
+            self._loop = asyncio.new_event_loop()
+            try:
+                asyncio.get_running_loop()
+            except builtins.RuntimeError:
+                pass
+            else:
+                import concurrent.futures
+
+                self._thread = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        return self._call(self._loop.run_until_complete, coro)
+
+    def _call(self, function: Any, *args: Any) -> Any:
+        if self._thread is None:
+            return function(*args)
+        return self._thread.submit(function, *args).result()
+
+    def close(self) -> None:
+        """Cancel the tasks that are left, as ``asyncio.run`` does, and close."""
+        if self._loop is None:
+            return
+        try:
+            self._call(self._shut_down)
+        finally:
+            if self._thread is not None:
+                self._thread.shutdown()
+
+    def _shut_down(self) -> None:
+        import asyncio
+
+        loop = self._loop
+        try:
+            tasks = asyncio.all_tasks(loop)
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                loop.run_until_complete(asyncio.gather(*tasks, return_exceptions=True))
+            loop.run_until_complete(loop.shutdown_asyncgens())
+            loop.run_until_complete(loop.shutdown_default_executor())
+        finally:
+            loop.close()
 
 
 def _function_body(defn: FunctionDef) -> list[Statement]:
