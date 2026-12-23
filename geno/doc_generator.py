@@ -33,8 +33,8 @@ from .ast_nodes import (
 from .lexer import Lexer
 from .panic_outcome import quote_panic_message
 from .parser import Parser
-from .parser_base import code_on_one_line
-from .tokens import SourceLocation, Token, TokenType
+from .parser_base import code_on_one_line, skip_annotations
+from .tokens import SourceLocation, Token
 
 if TYPE_CHECKING:
     from .dependency_graph import DependencyGraph
@@ -149,20 +149,7 @@ def _definition_doc_comments(source: str, tokens: Sequence[Token]) -> Dict[int, 
         while index < len(tokens) - 1 and tokens[index].location.line < line:
             index += 1
         result[tokens[index].location.line] = text
-        after = index
-        while tokens[after].type is TokenType.AT:
-            after += 2  # `@` and the annotation's name
-            depth = 0
-            while after < len(tokens) - 1:
-                if tokens[after].type is TokenType.LPAREN:
-                    depth += 1
-                elif tokens[after].type is TokenType.RPAREN:
-                    depth -= 1
-                elif depth == 0:
-                    break
-                after += 1
-        if after < len(tokens):
-            result[tokens[after].location.line] = text
+        result[tokens[skip_annotations(tokens, index)].location.line] = text
     return result
 
 

@@ -76,12 +76,21 @@ geno repl
 Try evaluating expressions:
 
 ```
-geno> 2 + 3
+>>> 2 + 3
 => 5
-geno> let x: Int = 10
-geno> x * 2
+>>> let x: Int = 10
+Defined.
+>>> x * 2
 => 20
+>>> import Math
+Imported.
+>>> Math.sqrt(16.0)
+=> 4.0
 ```
+
+`import` finds a standard module, or one in the current directory.
+`:load Main.geno` loads a file with everything it imports, and `:help` lists
+the other commands.
 
 ## Type Checking
 

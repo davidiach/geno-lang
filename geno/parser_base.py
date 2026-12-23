@@ -9,7 +9,7 @@ and the ParseError/ParseErrors exception classes.
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, Callable, TypeVar
+from typing import TYPE_CHECKING, Callable, Sequence, TypeVar
 
 from .diagnostics import ErrorCode, Fix, TextEdit, insert_fix, replace_fix
 from .lexer import string_literal_end
@@ -33,6 +33,23 @@ if TYPE_CHECKING:
 
 # A whitespace run that contains a line break.
 _LINE_BREAK_RUN = re.compile(r"\s*\n\s*")
+
+
+def skip_annotations(tokens: Sequence[Token], index: int) -> int:
+    """The index of the first token after the annotations at *index*."""
+    last = len(tokens) - 1
+    while index < last and tokens[index].type is TokenType.AT:
+        index = min(index + 2, last)  # `@` and the annotation's name
+        depth = 0
+        while index < last:
+            if tokens[index].type is TokenType.LPAREN:
+                depth += 1
+            elif tokens[index].type is TokenType.RPAREN:
+                depth -= 1
+            elif depth == 0:
+                break
+            index += 1
+    return index
 
 
 def contract_clause_text(raw: str) -> str | None:

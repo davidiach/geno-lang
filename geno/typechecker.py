@@ -2114,7 +2114,6 @@ class TypeChecker(ExhaustivenessMixin):
             if isinstance(defn, ImportStatement) and defn.items is None
         }
         self._import_summaries = {}
-        self._constructor_aliases = {}
 
         # Resolve imports: load type defs and function sigs from modules
         import_summaries: dict[str, _ModuleImportSummary] = {}
@@ -3536,6 +3535,8 @@ class TypeChecker(ExhaustivenessMixin):
         self.func_param_names[name] = list(param_names)
         if num_defaults > 0:
             self.func_default_counts[name] = num_defaults
+        else:
+            self.func_default_counts.pop(name, None)
         if generic is not None:
             self._generic_functions[name] = generic
         else:
