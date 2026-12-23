@@ -8164,7 +8164,8 @@ class TypeChecker(ExhaustivenessMixin):
         builtin, member_type = member
         if not self._types_compatible(member_type, element_type):
             self._error(
-                f"'in' on {container_type} needs {member_type}, got {element_type}",
+                f"'in' on {container_type} "
+                + _mismatch(member_type, element_type, "needs {}, got {}"),
                 expr.location,
             )
         elif builtin != "contains" and self._has_type_vars(member_type):
@@ -9864,10 +9865,13 @@ class TypeChecker(ExhaustivenessMixin):
                 self.current_return_type.err_type, operand_type.err_type
             ):
                 self._error(
-                    f"Error type mismatch in '?': function returns "
-                    f"Result[_, {self.current_return_type.err_type}] "
-                    f"but '?' propagates {operand_type.err_type}. Convert the "
-                    "error first: value.map_err(fn(e) -> ...)?",
+                    "Error type mismatch in '?': function returns "
+                    + _mismatch(
+                        self.current_return_type.err_type,
+                        operand_type.err_type,
+                        "Result[_, {}] but '?' propagates {}",
+                    )
+                    + ". Convert the error first: value.map_err(fn(e) -> ...)?",
                     expr.location,
                 )
             self._record_propagated_type(expr, operand_type, self.current_return_type)
@@ -10388,7 +10392,11 @@ class TypeChecker(ExhaustivenessMixin):
                     ):
                         self._error(
                             "Error type mismatch in '?': lambda returns "
-                            f"{return_type} but '?' propagates {propagated.err_type}",
+                            + _mismatch(
+                                return_type,
+                                propagated.err_type,
+                                "{} but '?' propagates {}",
+                            ),
                             expr.location,
                         )
             return_type = self._apply_substitutions(return_type, substitutions)

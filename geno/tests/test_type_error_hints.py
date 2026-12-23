@@ -573,6 +573,11 @@ _ITEM_MODULES = {
             'let x: (Item, Int) = (U.mk(1), "a")',
             "declared type ({}, Int), but the value has type ({}, String)",
         ),
+        ("print(U.mk(1) in [item])", "'in' on List[Item] needs {}, got {}"),
+        (
+            "print(U.mk(1) in {item: 1})",
+            "'in' on Map[Item, Int] needs {}, got {}",
+        ),
     ],
 )
 def test_types_of_two_modules_with_one_name_are_told_apart(
@@ -588,6 +593,37 @@ def test_types_of_two_modules_with_one_name_are_told_apart(
     (error,) = geno.check(source, modules=_ITEM_MODULES).diagnostics
     names = "Item of module 'Eu'", "Item of module 'Us'"
     assert error.message.endswith(message.format(*names))
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        (
+            "return Ok(parsed?)",
+            "function returns Result[_, {}] but '?' propagates {}. "
+            "Convert the error first: value.map_err(fn(e) -> ...)?",
+        ),
+        (
+            "let f = fn(n: Int) do\n"
+            "        if n > 1 then\n            return Err(E.mk(n))\n"
+            "        end if\n        return Ok(parsed? + n)\n    end fn\n"
+            "    return f(1)",
+            "lambda returns Result[Int, {}] but '?' propagates {}",
+        ),
+    ],
+)
+def test_errors_of_two_modules_with_one_name_are_told_apart(
+    body: str, message: str
+) -> None:
+    source = (
+        "import Eu as E\nimport Us as U\nimport Eu (Item)\n"
+        '@untested("t")\nfunc f(text: String) -> Result[Int, Item]\n'
+        "    let parsed = parse_int(text).to_result(U.mk(1))\n"
+        f"    {body}\nend func\n"
+    )
+    (error,) = geno.check(source, modules=_ITEM_MODULES).diagnostics
+    names = "Item of module 'Eu'", "Item of module 'Us'"
+    assert error.message == "Error type mismatch in '?': " + message.format(*names)
 
 
 def test_a_type_of_this_file_is_told_apart_from_an_imported_one() -> None:
