@@ -758,7 +758,8 @@ function _genoSortKey(value, seen) {
 
     if (value === null || value === undefined) return [0];
     if (typeof value === 'boolean') return [1, value];
-    if (typeof value === 'number') return [2, value];
+    // nan sorts after every other number: nothing compares less or greater.
+    if (typeof value === 'number') return _GENO_NUMBER.isNaN(value) ? [3] : [2, value];
     if (typeof value === 'string') return [4, value];
     if (Array.isArray(value)) {
         return [5, value.map(item => _genoSortKey(item, seen))];
@@ -1173,6 +1174,10 @@ function _float_sub(a, b) { return a - b; }
 function _float_mul(a, b) { return a * b; }
 
 function _float_power(a, b) {
+    if (!_GENO_NUMBER.isFinite(a) || !_GENO_NUMBER.isFinite(b)) {
+        // IEEE pow, which JavaScript's ** follows except for a base of 1.
+        return a === 1 || (a === -1 && !_GENO_NUMBER.isNaN(b)) ? 1 : a ** b;
+    }
     if (b < 0 && a === 0) _divZero();
     return _checkPowerNumberResult(a ** b);
 }
@@ -2942,10 +2947,10 @@ function set_from_list(lst) {
     if (!Array.isArray(lst)) throw new Error("set_from_list expects list");
     const data = new _GENO_MAP();
     for (const item of lst) {
+        // Of equal elements the first is kept, so 0.0 is not replaced by -0.0.
         const key = _setKey(item);
-        if (!data.has(key)) {
-            _checkCollectionKind("Set", data.size + 1);
-        }
+        if (data.has(key)) continue;
+        _checkCollectionKind("Set", data.size + 1);
         data.set(key, _deepCopy(item));
     }
     return new GenoSet(data);
@@ -2956,8 +2961,8 @@ function set_add(s, item) {
     const key = _setKey(item);
     if (!s._data.has(key)) {
         _checkCollectionKind("Set", s._data.size + 1);
+        s._data.set(key, _deepCopy(item));
     }
-    s._data.set(key, _deepCopy(item));
     return null;
 }
 
@@ -2996,7 +3001,9 @@ function set_union(a, b) {
     }
     _checkCollectionKind("Set", expected);
     const result = new _GENO_MAP(a._data);
-    for (const [k, v] of b._data) result.set(k, v);
+    for (const [k, v] of b._data) {
+        if (!result.has(k)) result.set(k, v);
+    }
     return new GenoSet(result);
 }
 
@@ -6777,9 +6784,11 @@ function string_split_once(text, delimiter) {
 }
 
 function math_abs(x) { return _GENO_MATH.abs(x); }
-function math_min(a, b) { return _GENO_MATH.min(a, b); }
-function math_max(a, b) { return _GENO_MATH.max(a, b); }
-function math_clamp(v, lo, hi) { return _GENO_MATH.max(lo, _GENO_MATH.min(hi, v)); }
+// Python's min and max: the first operand unless the second is strictly
+// smaller or larger. Math.min and Math.max differ on nan and on -0.0.
+function math_min(a, b) { return b < a ? b : a; }
+function math_max(a, b) { return b > a ? b : a; }
+function math_clamp(v, lo, hi) { return math_max(lo, math_min(hi, v)); }
 function math_floor(x) { return _requireSafeJsInt(_GENO_MATH.floor(x), "math_floor result"); }
 function math_ceil(x) { return _requireSafeJsInt(_GENO_MATH.ceil(x), "math_ceil result"); }
 function math_round(x) { return _roundNearest(x, "math_round result"); }
@@ -6801,8 +6810,14 @@ function math_log(x) {
     }
     return _GENO_MATH.log(x);
 }
-function math_sin(x) { return _GENO_MATH.sin(x); }
-function math_cos(x) { return _GENO_MATH.cos(x); }
+function _requireNotInfinite(name, x) {
+    if (_GENO_MATH.abs(x) === _GENO_NUMBER.POSITIVE_INFINITY) {
+        throw new Error(name + ": argument must be finite");
+    }
+    return x;
+}
+function math_sin(x) { return _GENO_MATH.sin(_requireNotInfinite("math_sin", x)); }
+function math_cos(x) { return _GENO_MATH.cos(_requireNotInfinite("math_cos", x)); }
 function math_pi() { return _GENO_MATH.PI; }
 function math_e() { return _GENO_MATH.E; }
 function math_random_int(lo, hi) {
@@ -7161,5 +7176,5 @@ function list_map(xs, transform) {
 function list_filter(xs, predicate) { return xs.filter(predicate); }
 
 function clamp(value, min_val, max_val) {
-    return _GENO_MATH.max(min_val, _GENO_MATH.min(max_val, value));
+    return math_clamp(value, min_val, max_val);
 }

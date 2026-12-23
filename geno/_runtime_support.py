@@ -210,7 +210,8 @@ def _geno_sort_key(value: Any, _seen: tuple[Any, ...] | None = None) -> tuple[An
     if isinstance(value, bool):
         return (1, value)
     if isinstance(value, (int, float)):
-        return (2, value)
+        # nan sorts after every other number: nothing compares less or greater.
+        return (2, value) if value == value else (3,)
     if isinstance(value, str):
         return (4, value)
     if isinstance(value, _GenoBytes):
@@ -5834,10 +5835,14 @@ def math_log(x):
 
 
 def math_sin(x):
+    if math.isinf(x):
+        raise RuntimeError("math_sin: argument must be finite")
     return math.sin(x)
 
 
 def math_cos(x):
+    if math.isinf(x):
+        raise RuntimeError("math_cos: argument must be finite")
     return math.cos(x)
 
 

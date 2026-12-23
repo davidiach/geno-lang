@@ -853,7 +853,8 @@ def _geno_sort_key(value: Any, _seen: set[int] | None = None) -> tuple[Any, ...]
     if isinstance(value, bool):
         return (1, value)
     if isinstance(value, (int, float)):
-        return (2, value)
+        # nan sorts after every other number: nothing compares less or greater.
+        return (2, value) if value == value else (3,)
     if isinstance(value, str):
         return (4, value)
     if isinstance(value, bytes):
@@ -3722,6 +3723,8 @@ def builtin_math_sin(x: int | float) -> float:
 
     if not isinstance(x, (int, float)):
         raise RuntimeError(f"math_sin: expected number, got {type(x).__name__}")
+    if math.isinf(x):
+        raise RuntimeError("math_sin: argument must be finite")
     return math.sin(x)
 
 
@@ -3731,6 +3734,8 @@ def builtin_math_cos(x: int | float) -> float:
 
     if not isinstance(x, (int, float)):
         raise RuntimeError(f"math_cos: expected number, got {type(x).__name__}")
+    if math.isinf(x):
+        raise RuntimeError("math_cos: argument must be finite")
     return math.cos(x)
 
 

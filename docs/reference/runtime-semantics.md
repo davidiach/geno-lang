@@ -30,6 +30,18 @@ same program must run on every backend.
 
 Ordered comparisons with a `nan` Float operand (`<`, `<=`, `>`, and `>=`)
 are always `false`, including comparisons between two NaN values.
+`sort`, `sort_by`, `list_max`, `list_min` and the display order of a `Set` place
+`nan` after every other number.
+
+`math_min(a, b)` and `math_max(a, b)` return `a` unless `b` is strictly smaller
+or larger, so with a `nan` operand they return `a`. `min(a, b)` and `max(a, b)`
+return `b` in that case. `clamp` and `math_clamp` turn a `nan` value into the
+upper bound. `math_sin` and `math_cos` of an infinity are runtime errors.
+
+As a `Set` element or `Map` key, `0.0` and `-0.0` are equal, and `inf`, `-inf`
+and `nan` are three distinct values. Two exceptions depend on the backend, so
+do not rely on them: whether one `nan` element or key equals another, and the
+sign of a `-0.0` Map key, which JavaScript stores as `0.0`.
 
 ## Values and copies
 
