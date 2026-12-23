@@ -606,6 +606,11 @@ func half_of_five() -> Option[Float]
     return Some(possible()?(5.0))
 end func
 
+@untested("takes a function")
+func used_at[A, B](f: (A) -> B, x: A) -> B
+    return f(x)
+end func
+
 @untested("returns a function")
 func nested[T](x: T) -> String
     return same(to_string)(x) + shower()(x)
@@ -638,6 +643,10 @@ end func
         ("(await promised())(5.0)", "2.5"),
         ("half_of_five()", "Some(value: 2.5)"),
         ("([shower()] + [shower()])[1](4.0)", "4.0"),
+        # The value taken out of a list, a record or a tuple is passed on.
+        ("later([to_string, shower()][1])()(4.0)", "4.0"),
+        ("later(Shower(shower()).show)()(4.0)", "4.0"),
+        ("(1, to_string).1 |> used_at(4.0)", "4.0"),
         # A tuple's elements do not share a type parameter: halver takes a Num.
         ('(to_string, halver()).0("a")', "a"),
         ('same((halver(), to_string)).1("a")', "a"),
@@ -857,8 +866,6 @@ def test_a_piped_function_is_typed_by_the_stage_that_takes_it(
     _assert_parity(
         SHOW + CALLED_AT_ONCE + '@untested("takes a function")\n'
         "func at_four(f: (Float) -> String) -> String\n    return f(4.0)\nend func\n"
-        '@untested("takes a function")\n'
-        "func used_at[A, B](f: (A) -> B, x: A) -> B\n    return f(x)\nend func\n"
         f"func main() -> Unit\n    print({expression})\nend func\n",
         f"{expected}\n",
     )

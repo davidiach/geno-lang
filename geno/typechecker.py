@@ -7101,9 +7101,6 @@ class TypeChecker(ExhaustivenessMixin):
         if isinstance(expr, Pipeline):
             self._settle_pipeline(expr, len(expr.stages), expected)
             return
-        if isinstance(expr, (AwaitExpr, PropagateExpr, BinaryOp)):
-            self._settle_operands(expr, expected)
-            return
         if isinstance(expr, MatchExpr):
             for arm in expr.arms:
                 if len(arm.body) == 1 and isinstance(arm.body[0], ReturnStatement):
@@ -7168,6 +7165,9 @@ class TypeChecker(ExhaustivenessMixin):
                 update_field_type = field_types.get(field_name)
                 if update_field_type is not None:
                     self._record_expected_runtime_type(value, update_field_type)
+            return
+
+        self._settle_operands(expr, expected)
 
     def _generic_target(
         self, expr: Expression, env: TypeEnv
@@ -8882,15 +8882,16 @@ class TypeChecker(ExhaustivenessMixin):
 
         In `id(to_string)(2.0)` the outer call says what `to_string` takes.
         """
-        while isinstance(callee, (FieldAccess, IndexAccess)):
-            callee = callee.target
-        type_ = getattr(callee, "_resolved_type", None)
-        if (
-            substitutions
-            and not isinstance(callee, Identifier)
-            and isinstance(type_, Type)
-        ):
-            self._settle_open(callee, self._apply_substitutions(type_, substitutions))
+        if not isinstance(callee, Identifier) and callee._generic_target is None:
+            self._settle_from_part(callee, substitutions)
+
+    def _settle_from_part(
+        self, expr: Expression, substitutions: dict[str, Type]
+    ) -> None:
+        """Settle *expr* from what the use of a part of its value decides."""
+        type_ = expr._resolved_type
+        if substitutions and isinstance(type_, Type):
+            self._settle_open(expr, self._apply_substitutions(type_, substitutions))
 
     def _settle_open(self, expr: Expression, expected: Type) -> None:
         """Settle *expr* if its type is open; what uses its value widens it."""
@@ -8898,11 +8899,16 @@ class TypeChecker(ExhaustivenessMixin):
             self._record_expected_runtime_type(expr, expected)
             expr._float_promotion = None
 
-    def _settle_operands(
-        self, expr: AwaitExpr | PropagateExpr | BinaryOp, expected: Type
-    ) -> None:
+    def _settle_operands(self, expr: Expression, expected: Type) -> None:
         """Settle an operand whose value, or part of it, is the value of *expr*."""
-        if isinstance(expr, AwaitExpr):
+        if isinstance(expr, (FieldAccess, IndexAccess)):
+            substitutions: dict[str, Type] = {}
+            part = expr._resolved_type
+            if isinstance(part, Type) and self._types_compatible_with_subs(
+                part, expected, substitutions
+            ):
+                self._settle_from_part(expr.target, substitutions)
+        elif isinstance(expr, AwaitExpr):
             self._settle_open(expr.expr, AsyncType(expected))
         elif isinstance(expr, PropagateExpr):
             wrapper = expr.operand._resolved_type
@@ -8910,7 +8916,7 @@ class TypeChecker(ExhaustivenessMixin):
                 self._settle_open(expr.operand, OptionType(expected))
             elif isinstance(wrapper, ResultType):
                 self._settle_open(expr.operand, ResultType(expected, wrapper.err_type))
-        elif isinstance(expected, ListType):  # `xs + ys`
+        elif isinstance(expr, BinaryOp) and isinstance(expected, ListType):
             self._settle_open(expr.left, expected)
             self._settle_open(expr.right, expected)
 
