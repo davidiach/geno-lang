@@ -259,7 +259,7 @@
   var CAPS_SRC = [
     "func main() -> Unit",
     '    let notes = fs_read_text("notes.txt")',
-    '    let count = length(split(notes, "\\n"))',
+    '    let count = length(split(notes.unwrap_or(""), "\\n"))',
     '    let user = env_get_or("USER", "anon")',
     '    print(f"{user} has {count} notes")',
     "    return ()",
@@ -314,7 +314,12 @@
       if (!denied) text += "ada has 3 notes";
       else {
         var grant = (list.length ? list : ["clock", "print", "random"]).concat([denied.cap]).sort();
+        var at = CAPS_SRC[denied.line - 1];
         text +=
+          "Stack trace (most recent call last):\n" +
+          "  notes.geno:" + denied.line + ":" + denied.col + " in main\n" +
+          "  " + at + "\n" +
+          "  " + " ".repeat(denied.col - 1) + "^\n" +
           "Runtime Error: Capability denied: '" +
           denied.fn +
           "' requires the '" +
