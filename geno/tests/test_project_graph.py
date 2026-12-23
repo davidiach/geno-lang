@@ -13,6 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
 
 from geno.project_graph import ProjectGraph, ProjectGraphError
 from geno.project_resolution import resolve_project_context
+from geno.test_runner import discover_files
 from geno.tests.project_resolution_fixture_helpers import (
     write_dependency_private_collision_fixture,
     write_dependency_private_package_name_collision_fixture,
@@ -287,6 +288,20 @@ class TestFoldersNamedLikeSources:
             (tmp_path / "geno.toml").write_text(manifest)
 
         assert ProjectGraph.discover(tmp_path).module_names == ["Main"]
+
+    @pytest.mark.parametrize("manifest", [None, 'entrypoint = "Main"\n'])
+    def test_a_dangling_link_is_an_error(self, tmp_path, manifest):
+        """Only folders are passed over: a file that is gone must be reported."""
+        (tmp_path / "Main.geno").write_text(
+            "func main() -> Int\n  return 0\nend func\n"
+        )
+        _symlink_or_skip(tmp_path / "Util.geno", tmp_path / "gone.geno")
+        if manifest is not None:
+            (tmp_path / "geno.toml").write_text(manifest)
+
+        with pytest.raises(FileNotFoundError):
+            resolve_project_context(tmp_path)
+        assert tmp_path / "Util.geno" in discover_files(tmp_path)
 
     @pytest.mark.parametrize("manifest", [None, 'entrypoint = "Main"\n'])
     def test_folder_does_not_hide_a_standard_module(self, tmp_path, manifest):
