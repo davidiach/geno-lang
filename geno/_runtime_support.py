@@ -8225,6 +8225,7 @@ def _http_client_request(
 
 def _open_http_url(request, *, timeout: int, fn_name: str):
     import http.client as _http_client
+    import socket as _socket
     import ssl as _ssl
     import time as _time
     from urllib.parse import urljoin
@@ -8252,7 +8253,7 @@ def _open_http_url(request, *, timeout: int, fn_name: str):
                 _http_client.parse_headers(self.fp)
                 # The socket timeout restarts with every read.
                 if _time.monotonic() - started > self._interim_seconds:
-                    raise TimeoutError("timed out")
+                    raise _socket.timeout("timed out")
             raise RuntimeError(f"{fn_name}: too many interim responses")
 
     class _ExactRequest:

@@ -721,6 +721,8 @@ end func
     ("definitions", "argument", "hint"),
     [
         pytest.param("", "run_it(5)", "of 'run_it'", id="no_trait_here"),
+        pytest.param("", 'Lib.run_it("a")', "of 'run_it'", id="qualified_call"),
+        pytest.param("", "[[1]].map(run_it)", "of 'run_it'", id="function_value"),
         pytest.param(
             "type D = D(a: Int)\n",
             "run_it(D(1))",
