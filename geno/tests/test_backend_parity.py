@@ -5250,3 +5250,69 @@ end func
         py_out=_compiled_python_output(source),
         js_out=_compiled_js_output(source) if HAS_NODE else expected,
     )
+
+
+def test_a_long_else_if_chain_is_not_nested() -> None:
+    """The branches exceed the 100 levels of indentation Python accepts."""
+    chain = "".join(
+        f"    else if n == {i} then\n        return {i}\n" for i in range(1, 120)
+    )
+    source = f"""
+@untested("test")
+func pick(n: Int) -> Int
+    if n == 0 then
+        return 0
+{chain}    else
+        return -1
+    end if
+end func
+
+func main() -> Unit
+    print([pick(0), pick(119), pick(120)])
+end func
+"""
+    expected = "[0, 119, -1]\n"
+    _assert_expected_backend_outputs(
+        label="long else if chain",
+        context=source,
+        expected=expected,
+        interp_out=_interpreter_output(source),
+        py_out=_compiled_python_output(source),
+        js_out=_compiled_js_output(source) if HAS_NODE else expected,
+    )
+
+
+def test_else_if_conditions_run_in_order_parity() -> None:
+    """A condition's lambda is defined, and its panic raised, in its own branch."""
+    source = """
+@untested("test")
+func pick(xs: List[Int], n: Int) -> String
+    if n == 0 then
+        return "zero"
+    else if length(filter(xs, fn(x: Int) do
+        let y = 10 / n
+        return x == y
+    end fn)) > 0 then
+        let n = "ten"
+        return n
+    else if length(xs) == 1 then
+        let n = "one"
+        return n
+    else if 10 / (n - 3) == 5 then
+        return to_string(n)
+    end if
+    return "none"
+end func
+
+func main() -> Unit
+    for n in [0, 5, 7] do
+        print(pick([2], n))
+    end for
+    for n in [5, 7, 3] do
+        print(pick([], n))
+    end for
+end func
+"""
+    for name, (stdout, stderr, _) in _failing_backend_runs(source).items():
+        assert stdout == "zero\nten\none\n5\nnone\n", name
+        assert "Division by zero" in stderr, name

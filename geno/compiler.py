@@ -2399,6 +2399,36 @@ class Compiler(BaseCompiler, ASTVisitor):
             return f"_geno_own_index({parent}, {index})"
         return self._compile_expr(expr)
 
+    def _compile_else_body(self, body: list[Statement]) -> None:
+        """Compile an `else if` to `elif`: Python limits levels of indentation."""
+        stmt = body[0]
+        if len(body) > 1 or not isinstance(stmt, IfStatement):
+            super()._compile_else_body(body)
+            return
+        with self._block_scope(statements=body), self._traced_statement(stmt.location):
+            outer_output = self.output
+            self.output = StringIO()
+            self._indent()
+            try:
+                cond = self._compile_expr(stmt.condition)
+                definitions = self.output.getvalue()
+            finally:
+                self._dedent()
+                self.output = outer_output
+            if definitions:
+                # The condition's lambdas are defined where it is evaluated.
+                self._writeln(self._else_open())
+                self._indent()
+                self._emit_source_location(stmt.location)
+                self._write(definitions)
+                self._writeln(self._if_open(cond))
+                self._compile_if_branches(stmt)
+                self._dedent()
+            else:
+                self._emit_source_location(stmt.location)
+                self._writeln(f"el{self._if_open(cond)}")
+                self._compile_if_branches(stmt)
+
     def _compile_while_statement(self, stmt: WhileStatement) -> None:
         self._loop_capture_names.append(self._loop_lambda_names(stmt.body))
         try:

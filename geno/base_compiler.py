@@ -1228,6 +1228,10 @@ class BaseCompiler(ABC):
         """Compile an if statement — shared control-flow logic."""
         cond = self._compile_expr(stmt.condition)
         self._writeln(self._if_open(cond))
+        self._compile_if_branches(stmt)
+        self._emit_block_close()
+
+    def _compile_if_branches(self, stmt: IfStatement) -> None:
         self._indent()
         if stmt.then_body:
             with self._block_scope(statements=stmt.then_body):
@@ -1238,13 +1242,15 @@ class BaseCompiler(ABC):
         self._dedent()
 
         if stmt.else_body:
-            self._writeln(self._else_open())
-            self._indent()
-            with self._block_scope(statements=stmt.else_body):
-                for s in stmt.else_body:
-                    self._compile_statement(s)
-            self._dedent()
-        self._emit_block_close()
+            self._compile_else_body(stmt.else_body)
+
+    def _compile_else_body(self, body: list[Statement]) -> None:
+        self._writeln(self._else_open())
+        self._indent()
+        with self._block_scope(statements=body):
+            for s in body:
+                self._compile_statement(s)
+        self._dedent()
 
     def _compile_while_statement(self, stmt: WhileStatement) -> None:
         """Compile a while loop — shared control-flow logic."""
