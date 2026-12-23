@@ -348,7 +348,7 @@ def build_parser() -> argparse.ArgumentParser:
     check_parser = subparsers.add_parser(
         "check", help="Check types and target compatibility"
     )
-    check_parser.add_argument("file", help="Source file to check")
+    check_parser.add_argument("file", help="Source file or project to check")
     check_parser.add_argument(
         "--target",
         choices=["python-cli", "node-cli", "browser", "python-hosted"],

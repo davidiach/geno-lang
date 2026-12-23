@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import errno
 import os
+import shlex
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, NoReturn, TextIO
+from typing import TYPE_CHECKING, Any, NoReturn, TextIO
 
 from ..execution_limits import deep_nesting_message
 from ..version_support import is_supported_python, unsupported_python_message
@@ -32,6 +33,22 @@ def _format_source_snippet(location) -> str:
         return ""
 
 
+def _fix_note(error: Any, *, indent: str) -> str:
+    """The line that offers the first fix of *error*, or "".
+
+    It names the command for the file with the error, which need not be the one
+    that the user passed. An installed package is not for the user to edit."""
+    if not getattr(error, "fixes", ()):
+        return ""
+    note = f"\n{indent}fix: {error.fixes[0].title}"
+    path = Path(error.location.filename)
+    if not path.is_file() or "geno_modules" in path.parts:
+        return note
+    if path.is_relative_to(Path.cwd()):
+        path = path.relative_to(Path.cwd())
+    return f"{note} (`geno check --fix {shlex.quote(str(path))}` applies it)"
+
+
 def _format_error(label: str, error) -> str:
     """Format an error under ``label`` with source snippets if available.
 
@@ -43,10 +60,7 @@ def _format_error(label: str, error) -> str:
 
     lines = []
     for err in getattr(error, "errors", None) or [error]:
-        fix_notes = "".join(
-            f"\n  fix: {fix.title} (`geno check --fix` applies it)"
-            for fix in getattr(err, "fixes", ())[:1]
-        )
+        fix_notes = _fix_note(err, indent="  ")
         for location, message in error_parts(err):
             where = f"{location}: " if location is not None else ""
             snippet = _format_source_snippet(location)

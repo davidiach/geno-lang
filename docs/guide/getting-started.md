@@ -106,8 +106,9 @@ geno check hello.geno
 
 When an error has an unambiguous correction, such as a misspelled name, the
 message says so (`fix: Change 'lenght' to 'length'`). `geno check --fix
-hello.geno` applies every such fix and then checks again; editors offer them
-as quick fixes.
+hello.geno` applies every such fix and then checks again. Given a directory, it
+fixes the files of that project, but not those of installed packages. Editors
+offer the fixes as quick fixes.
 
 ## Formatting
 
