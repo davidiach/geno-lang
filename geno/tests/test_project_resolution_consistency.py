@@ -1367,12 +1367,12 @@ class TestProjectResolutionConsistency:
                 )
             )
 
+        # The API locates the error in Alt; the LSP shows it in that file.
         latest = {uri: diags for uri, diags in published}
-        assert latest[app_file.as_uri()]
-        assert any(
-            "String" in diag.message and "Int" in diag.message
-            for diag in latest[app_file.as_uri()]
-        )
+        [diag] = latest[alt_file.as_uri()]
+        assert "String" in diag.message and "Int" in diag.message
+        assert diag.range.start.line == 2
+        assert latest[app_file.as_uri()] == []
 
     @pytest.mark.skipif(not HAS_PYGLS, reason="pygls not installed")
     def test_local_dependency_name_collisions_fail_consistently_across_surfaces(
