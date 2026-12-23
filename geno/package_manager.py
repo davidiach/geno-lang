@@ -1147,6 +1147,13 @@ def _remove_undeclared_dependencies(
     checkout goes before the caller saves the lockfile: if that is interrupted,
     the entry is still there for the next install.
     """
+
+    def is_as_installed(directory: Path, locked: LockedDependency) -> bool:
+        try:
+            return _locked_content_hash_matches(directory, locked)
+        except (OSError, RuntimeError):
+            return False  # A tree that cannot be hashed was changed too.
+
     declared = [
         modules_dir / name
         for name in manifest.dependencies
@@ -1163,7 +1170,7 @@ def _remove_undeclared_dependencies(
             and not dep_dir.is_symlink()
             and not any(dep_dir.samefile(path) for path in declared)
         )
-        if installed and not _locked_content_hash_matches(dep_dir, locked):
+        if installed and not is_as_installed(dep_dir, locked):
             _LOGGER.warning(
                 "Dependency '%s' is no longer declared in geno.toml, but %s has "
                 "changed since it was installed. Keeping the directory; delete it "
@@ -1544,7 +1551,7 @@ _GIT_REPOSITORY_ENV_VARS = (
 )
 
 _GIT_CONFIG_OVERRIDES = (
-    # Hooks a repository or a global init.templateDir would supply.
+    # Hooks a repository would supply.
     ("core.hooksPath", os.devnull),
     # geno.lock hashes the files as checked out, so a commit must check out the
     # same bytes whatever line endings the user's own configuration asks for.
@@ -1561,6 +1568,7 @@ def _git_environment(caller_env: Mapping[str, str] | None = None) -> dict[str, s
         env.pop(name, None)
     env.update(caller_env or {})
     env["GIT_ATTR_NOSYSTEM"] = "1"
+    env["GIT_TEMPLATE_DIR"] = ""  # a template can hold info/attributes
     env["GIT_TERMINAL_PROMPT"] = "0"
     # Command-scope configuration overrides every file, and its last entry wins.
     inherited = env.get("GIT_CONFIG_COUNT", "")

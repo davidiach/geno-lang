@@ -4046,21 +4046,30 @@ class TestInstallWithGit:
         assert (git_project.dep / hook).exists()
         assert not (git_project.dep / "ran").exists()
 
-    @pytest.mark.parametrize("setting", ["autocrlf", "eol", "attributesFile"])
+    @pytest.mark.parametrize(
+        "setting",
+        ["core.autocrlf", "core.eol", "core.attributesFile", "init.templateDir"],
+    )
     def test_locked_files_ignore_line_ending_settings(
         self, git_project, tmp_path, setting
     ):
-        if setting == "eol":
+        if setting == "core.eol":
             git_project.commit(git_project.remote, ".gitattributes", "* text=auto\n")
             git_project.git(git_project.remote, "tag", "-f", "v1.0.0")
-        attributes = tmp_path / "attributes"
+        attributes = tmp_path / "template" / "info" / "attributes"
+        attributes.parent.mkdir(parents=True)
         attributes.write_text("* text eol=crlf\n")
         assert install(git_project.root) == ["dep"]
         lock = (git_project.root / "geno.lock").read_bytes()
         shutil.rmtree(git_project.dep)
 
-        value = {"autocrlf": "true", "eol": "crlf", "attributesFile": attributes}
-        git_project.configure(f"core.{setting}", str(value[setting]))
+        value = {
+            "core.autocrlf": "true",
+            "core.eol": "crlf",
+            "core.attributesFile": attributes,
+            "init.templateDir": attributes.parents[1],
+        }
+        git_project.configure(setting, str(value[setting]))
         assert install(git_project.root) == ["dep"]
         assert (git_project.dep / "Dep.geno").read_bytes() == b"tagged\n"
         assert (git_project.root / "geno.lock").read_bytes() == lock
@@ -4088,6 +4097,20 @@ class TestInstallWithGit:
         assert install(git_project.root) == []
         assert git_project.locked() == {}
         assert (git_project.dep / "Dep.geno").read_text() == "my edit\n"
+        assert "Keeping the directory" in caplog.text
+
+    @pytest.mark.parametrize("command", [install, update])
+    def test_undeclared_dependency_that_cannot_be_hashed_is_kept(
+        self, git_project, command, caplog
+    ):
+        install(git_project.root)
+        original = git_project.dep / "Dep.geno"
+        os.link(original, git_project.root / "linked")
+        git_project.declare(pin="")
+
+        assert command(project_root=git_project.root) == []
+        assert git_project.locked() == {}
+        assert original.exists()
         assert "Keeping the directory" in caplog.text
 
     def test_undeclared_dependency_survives_a_failed_install(self, git_project):
