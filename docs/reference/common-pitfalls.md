@@ -17,7 +17,9 @@ let result: String = replace(text: "hello world", old: "world", new: "geno")
 ```
 
 **Why:** Named arguments prevent argument-order bugs in functions with many
-parameters. Functions with 1-2 parameters can be called positionally.
+parameters. Functions with 1-2 parameters can be called positionally, and so can
+a function value (a parameter, a local variable, a field), which has no parameter
+names to give.
 
 ## 2. Capability Denied
 

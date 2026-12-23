@@ -1294,8 +1294,9 @@ func check_call_general(cs: CheckerState, func_expr: Expr, args: List[CallArg], 
             end if
             // Get parameter names if available
             let param_names: List[String] = get_func_param_names(cs: cs, func_expr: func_expr)
-            // Named argument enforcement: 3+ params require named args
-            if length(param_types) >= 3 then
+            // Named argument enforcement: 3+ params require named args, unless
+            // the callee is a function value, which has no parameter names
+            if length(param_types) >= 3 and length(param_names) > 0 then
                 let pos_count: Int = count_positional_args(args)
                 if pos_count > 0 then
                     let fname: String = get_func_name(func_expr)

@@ -8898,10 +8898,11 @@ class TypeChecker(ExhaustivenessMixin):
 
         # For LLM-friendliness: a call that writes, or must write, three or more
         # arguments names them. A method call's receiver is written before the
-        # dot, so it is not one of them: `xs.fold(0, f)` stays positional.
+        # dot, so it is not one of them: `xs.fold(0, f)` stays positional. A
+        # function value has no parameter names to write.
         receiver = 1 if expr._method_call is not None else 0
         required_param_count = max(len(arguments), min_args) - receiver
-        if required_param_count >= 3 and not _is_stage_call(expr):
+        if required_param_count >= 3 and param_names and not _is_stage_call(expr):
             positional_count = sum(
                 1 for arg in arguments[receiver:] if arg.name is None
             )

@@ -228,6 +228,43 @@ def test_named_argument_rule_counts_arguments_after_the_receiver() -> None:
     )
 
 
+def test_a_function_value_takes_any_number_of_positional_arguments() -> None:
+    """Its type has no parameter names to write; a function's own name keeps them."""
+    add3 = (
+        "func add3(a: Int, b: Int, c: Int) -> Int\n"
+        "    example 1, 2, 3 -> 6\n"
+        "    return a + b + c\n"
+        "end func\n"
+    )
+    _assert_parity(
+        "type Op = Op(f: (Int, Int, Int) -> Int)\n" + add3 + '@untested("callback")\n'
+        "func apply(f: (Int, Int, Int) -> Int) -> Int\n"
+        "    return f(1, 2, 3)\n"
+        "end func\n"
+        '@untested("returns a closure")\n'
+        "func scaled(n: Int) -> (Int, Int, Int) -> Int\n"
+        "    return fn(a, b, c) -> n * (a + b + c)\n"
+        "end func\n"
+        "func main() -> Unit\n"
+        "    print(apply(fn(a, b, c) -> a - b - c))\n"
+        "    let g = add3\n"
+        "    print(g(1, 2, 3))\n"
+        "    let op = Op(scaled(10))\n"
+        "    print(op.f(1, 2, 3))\n"
+        "    print(scaled(2)(1, 2, 3))\n"
+        "    print([g][0](1, 2, 4))\n"
+        "    print((fn(a: Int, b: Float, c: Float) -> a + b + c)(1, 2, 3))\n"
+        "end func\n",
+        "-4\n6\n60\n12\n7\n6.0\n",
+    )
+
+    main = "func main() -> Unit\n    let g = add3\n    print({})\nend func\n"
+    (error,) = _errors(add3 + main.format("add3(1, 2, 3)"))
+    assert "use named arguments for clarity: add3(a: ..." in error.message
+    (error,) = _errors(add3 + main.format("g(a: 1, b: 2, c: 3)"))
+    assert "Named arguments are only supported" in error.message
+
+
 def test_argument_numbers_skip_the_receiver() -> None:
     errors = _errors('func main() -> Unit\n    print([1].take("x"))\nend func\n')
     assert errors[0].message.startswith("Argument 1 type mismatch")
