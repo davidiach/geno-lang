@@ -32,7 +32,7 @@ def _roots_from_env(name: str):
     import os
 
     raw = os.environ.get(name)
-    if not raw:
+    if raw is None:
         return None
     return [item for item in raw.split(os.pathsep) if item]
 

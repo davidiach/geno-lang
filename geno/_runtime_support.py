@@ -6945,7 +6945,7 @@ def _geno_env_list(name: str):
     import os as _os
 
     raw = _os.environ.get(name)
-    if not raw:
+    if raw is None:
         return None
     return [item for item in raw.split(_os.pathsep) if item]
 

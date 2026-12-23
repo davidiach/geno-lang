@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import http.server
+import os
 import socket
 import sys
 import threading
@@ -327,6 +328,21 @@ def test_process_callbacks_honor_executable_allowlist(tmp_path):
 
     assert result.constructor == "Err"
     assert "allowlist" in result.fields["error"]
+
+
+@pytest.mark.parametrize("executables", ["", os.pathsep])
+def test_an_empty_executable_allowlist_allows_no_program(monkeypatch, executables):
+    from geno import _runtime_support as rs
+    from geno._serve import install_process_callbacks
+
+    monkeypatch.setattr(rs, "_GENO_CAPS", {"process"})
+    monkeypatch.setenv("GENO_PROCESS_EXECUTABLES", executables)
+    interpreter = Interpreter()
+    install_process_callbacks(interpreter)
+
+    for spawn in (rs.spawn, _callback(interpreter, "spawn")):
+        result = spawn(sys.executable, ["-c", ""])
+        assert "not in the configured allowlist" in _err_message(result)
 
 
 def test_compiled_runtime_fs_policy_rejects_absolute_path(monkeypatch, tmp_path):
