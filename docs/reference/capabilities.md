@@ -184,6 +184,19 @@ If you omit `--cap` with `--unsafe`, the interpreter grants the same defaults
 as the default lane: `clock`, `print` and `random`. No lane leaves capability
 gating disabled.
 
+### Programs that serve HTTP (`http_listen`)
+
+`http_listen(port)` serves the registered routes on `127.0.0.1`, with `geno run
+--unsafe` and in compiled Python, until the program is stopped. Port 0 takes a
+free port; the `Listening on` line shows the one in use.
+
+The server handles one connection at a time, so handlers never run at the same
+time. A client that connects and sends nothing, or sends its request slowly,
+keeps every other client waiting for up to 30 seconds. It is meant for local
+tools and development: put a buffering reverse proxy in front of it if clients
+you do not control can reach it, or run code through [`geno serve`](../deploy/hosted.md),
+which is concurrent.
+
 ### JSON mode (`geno run --json`)
 
 Uses the embedding API in the current process, with cooperative timeout checks.
