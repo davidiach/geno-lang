@@ -397,6 +397,11 @@ class SymbolTable:
             locs.append(r.location)
         return list(dict.fromkeys(locs))
 
+    def has_name_at(self, location: SourceLocation) -> bool:
+        """Whether the name of a known symbol is written at *location*."""
+        at = (location.filename, location.line, location.column)
+        return self.name_at(*at) is not None or self.ref_at(*at) is not None
+
     def occurrences(self, defn: SymbolDef) -> list[tuple[str, SourceLocation]]:
         """Every place *defn* is named, and the name used there.
 

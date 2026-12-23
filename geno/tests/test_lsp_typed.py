@@ -12,6 +12,8 @@ import pytest
 types = pytest.importorskip("lsprotocol.types")
 workspace = pytest.importorskip("pygls.workspace")
 
+from pygls.exceptions import JsonRpcException  # noqa: E402
+
 from geno.lsp_server import create_server  # noqa: E402
 
 SOURCE = """type Shape = Circle(radius: Float) | Square(side: Float)
@@ -374,11 +376,11 @@ def test_a_top_level_function_keeps_off_builtin_names(tmp_path) -> None:
     path = tmp_path / "Main.geno"
     path.write_text(source, encoding="utf-8")
     editor = _Editor(source, path.as_uri())
-    result = editor._handler(types.TEXT_DOCUMENT_RENAME)(
-        types.RenameParams(
-            text_document=editor.document,
-            position=editor.position("helper(n"),
-            new_name="count",
+    with pytest.raises(JsonRpcException, match="'count' is a builtin"):
+        editor._handler(types.TEXT_DOCUMENT_RENAME)(
+            types.RenameParams(
+                text_document=editor.document,
+                position=editor.position("helper(n"),
+                new_name="count",
+            )
         )
-    )
-    assert result is None
