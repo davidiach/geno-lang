@@ -9,6 +9,7 @@ step counting, timing, capabilities, error codes, and JSON serialization.
 import json
 import sys
 import time
+from copy import copy
 from pathlib import Path
 
 import pytest
@@ -1663,6 +1664,104 @@ class TestHostCallbacks:
             if d.code == ErrorCode.RUNTIME_HOST_CALLBACK_MISSING
         ]
         assert len(missing) > 0
+
+    @staticmethod
+    def _each(*args):
+        """fs_each_line, fs_each_chunk and stdin_each_line of a host."""
+        for item in ("a", "stop", "b") if len(args) < 3 else (b"a", b"stop", b"b"):
+            outcome = args[-1](item)
+            if outcome.constructor == "Err":
+                return outcome
+            if outcome.fields["value"] is False:
+                break
+        return ConstructorValue("Ok", {"value": None})
+
+    def test_a_callback_can_call_the_function_it_is_given(self):
+        source = """
+        @untested("io")
+        func show(line: String) -> Result[Bool, String] with io
+            print(line)
+            return Ok(line != "stop")
+        end func
+
+        func refuse(line: String) -> Result[Bool, String]
+            requires line != "stop"
+            example "a" -> Ok(true)
+            return Ok(true)
+        end func
+
+        @untested("io")
+        func main() -> Unit with io, fs, stdin
+            print(fs_each_line("x", show))
+            print(stdin_each_line(fn(line: String) -> Err("no " + line)))
+            print(fs_each_chunk(path: "x", chunk_size: 4, callback: fn(b: Bytes) -> Ok(bytes_length(b) > 1)))
+            print(fs_each_line("x", refuse))
+        end func
+        """
+        names = ("fs_each_line", "fs_each_chunk", "stdin_each_line")
+        config = RunConfig(
+            capabilities={"print", "fs", "stdin"},
+            host_callbacks=dict.fromkeys(names, self._each),
+        )
+        result = run(source, config=config)
+        assert result.output == (
+            'a\nstop\nOk(value: ())\nErr(error: "no a")\nOk(value: ())\n'
+        )
+        # An error of the function goes through the callback to the program.
+        assert [d.message for d in result.diagnostics] == [
+            'Precondition failed: refuse(line: "stop") requires line != "stop"'
+        ]
+
+    def test_a_route_handler_can_be_called_during_and_after_the_run(self):
+        """Every call has its own step budget and enough stack."""
+        source = """
+        func depth(n: Int) -> Int
+            example 2 -> 2
+            if n == 0 then
+                return 0
+            end if
+            return 1 + depth(n - 1)
+        end func
+
+        @untested("http")
+        func handle(req: HttpRequest) -> HttpResponse with http
+            return http_respond(
+                status: 200,
+                headers: [],
+                body: req.path + to_string(depth(2000))
+            )
+        end func
+
+        @untested("http")
+        func main() -> Unit with http
+            http_route(method: "GET", path: "/", handler: handle)
+            http_listen(80)
+        end func
+        """
+        handlers = []
+        bodies = []
+
+        def request(path):
+            fields = {"method": "GET", "path": path, "query": "", "headers": []}
+            response = handlers[0](
+                ConstructorValue("HttpRequest", {**fields, "body": ""})
+            )
+            bodies.append(response.fields["body"])
+
+        config = RunConfig(
+            capabilities={"serve", "http"},
+            host_callbacks={
+                "http_route": lambda method, path, handler: handlers.append(handler),
+                "http_listen": lambda port: [request("/a") for _ in range(4)][4:],
+            },
+            max_steps=60_000,
+        )
+        result = run(source, config=config)
+        assert result.ok, result.diagnostics
+        request("/late")
+        assert bodies == ["/a2000"] * 4 + ["/late2000"]
+        assert (handlers[0].name, repr(handlers[0])) == ("handle", "<function handle>")
+        assert copy(handlers[0]).value is handlers[0].value
 
 
 class TestTimeoutBehavior:

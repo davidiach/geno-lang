@@ -290,6 +290,29 @@ ambient filesystem access in `geno.run()`. Metadata callbacks return the usual
 interpreter `Result` and built-in ADT values (`ConstructorValue` instances), so
 embedders retain full control over path policy and reported metadata.
 
+The callbacks of `fs_each_line`, `fs_each_chunk`, `stdin_each_line` and
+`http_route` get a Geno function as their last argument and can call it with
+Geno values. Its `Result` is a `ConstructorValue`:
+
+```python
+from geno.values import ConstructorValue
+
+
+def each_line(path, function):
+    for line in ["first", "second"]:
+        outcome = function(line)
+        if outcome.constructor == "Err":
+            return outcome
+        if outcome.fields["value"] is False:
+            break
+    return ConstructorValue("Ok", {"value": None})
+```
+
+A handler given to `http_route` takes an `HttpRequest` `ConstructorValue` and
+returns an `HttpResponse`. It can also be called after the run, and each call
+has a time limit and a step budget of its own. Call a function only on the
+thread that runs the program, or one call at a time after the run.
+
 Host callbacks run as trusted code inside the interpreter. They are **not**
 subject to the execution timeout. Implement your own timeouts for I/O
 operations.

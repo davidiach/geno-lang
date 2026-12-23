@@ -1733,6 +1733,11 @@ _RESULT_HOST_CALLBACKS = frozenset(
     {"fs_read_text", "fs_write_text", "http_fetch", "http_post"}
 )
 
+# Builtins that take a function, which their host callback calls.
+_FUNCTION_HOST_CALLBACKS = frozenset(
+    {"fs_each_line", "fs_each_chunk", "stdin_each_line", "http_route"}
+)
+
 
 def _result_host_callback(callback: Callable) -> Callable:
     from .values import ConstructorValue
@@ -1745,6 +1750,57 @@ def _result_host_callback(callback: Callable) -> Callable:
         if isinstance(value, ConstructorValue) and value.constructor in {"Ok", "Err"}:
             return value
         return ConstructorValue("Ok", {"value": value})
+
+    return call
+
+
+class _HostFunction:
+    """A Geno function as a host callback gets it: the host can call it.
+
+    ``value`` is the interpreter's function value; its attributes show through.
+    """
+
+    def __init__(self, interp: Interpreter, value: Any, *, route: bool) -> None:
+        self.value = value
+        self._interp = interp
+        self._route = route
+
+    def __call__(self, *args: Any) -> Any:
+        interp, value = self._interp, self.value
+        if not self._route:
+            return interp._call_function(value, list(args))
+        # A route handler outlives the call that installs it, and can outlive
+        # the run: each request has its own budget and stack, as under
+        # `geno run --unsafe`.
+        from ._serve import _run_serve_handler
+
+        return interp.run_with_recursion_room(
+            lambda: _run_serve_handler(interp, value, *args)
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__"):  # copy looks these up before `value` is set
+            raise AttributeError(name)
+        return getattr(self.value, name)
+
+    def __repr__(self) -> str:
+        return repr(self.value)
+
+
+def _function_host_callback(
+    interp: Interpreter, name: str, callback: Callable
+) -> Callable:
+    from .builtins import _FUNCTION_VALUES
+
+    def call(*args: Any) -> Any:
+        return callback(
+            *(
+                _HostFunction(interp, arg, route=name == "http_route")
+                if isinstance(arg, _FUNCTION_VALUES)
+                else arg
+                for arg in args
+            )
+        )
 
     return call
 
@@ -1779,13 +1835,13 @@ def _install_host_callbacks(
         # Only install if the builtin exists in the environment
         current = env.bindings.get(name)
         if isinstance(current, BuiltinFunction):
+            if name in _RESULT_HOST_CALLBACKS:
+                callback = _result_host_callback(callback)
+            elif name in _FUNCTION_HOST_CALLBACKS:
+                callback = _function_host_callback(interp, name, callback)
             env.bindings[name] = BuiltinFunction(
                 name=current.name,
-                func=(
-                    _result_host_callback(callback)
-                    if name in _RESULT_HOST_CALLBACKS
-                    else callback
-                ),
+                func=callback,
                 arity=current.arity,
                 param_names=current.param_names,
             )
