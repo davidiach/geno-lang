@@ -2922,6 +2922,26 @@ class TestGenoBundle:
             )
             assert result.returncode == 0
 
+    def test_bundle_rejects_an_import_of_a_missing_module(self, tmp_path):
+        """The artifact would lack the module, so nothing is written."""
+        (tmp_path / "geno.toml").write_text('entrypoint = "Main"\n')
+        main = tmp_path / "Main.geno"
+        main.write_text(
+            "import Nope\nfunc main() -> Int\n    return Nope.f()\nend func\n"
+        )
+
+        result = subprocess.run(
+            [sys.executable, "-m", "geno", "bundle", "-o", "bundle.json"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            cwd=tmp_path,
+        )
+
+        assert result.returncode == 1
+        assert f"Type Error: {main}:1:1: Unknown module: 'Nope'" in result.stderr
+        assert not (tmp_path / "bundle.json").exists()
+
     def test_bundle_invalid_manifest_field_type_is_rejected(self):
         """Bundle should use shared manifest validation for known fields."""
         with tempfile.TemporaryDirectory() as tmp:
