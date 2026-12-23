@@ -298,6 +298,34 @@ def test_docker_build_context_and_copy_are_allowlisted():
     )
 
 
+def test_docker_build_context_is_exactly_the_files_the_image_needs():
+    # Docker applies the last matching pattern, and one that matches a
+    # directory admits everything in it: only single files may be listed.
+    repo_root = Path(__file__).resolve().parents[2]
+    package = repo_root / "geno"
+    lines = (repo_root / ".dockerignore").read_text(encoding="utf-8").splitlines()
+    first, *exceptions = [line for line in lines if not line.startswith("#")]
+    package_data = _pyproject()["tool"]["setuptools"]["package-data"]["geno"]
+    needed = {path for name in package_data for path in package.glob(name)}
+    needed |= {
+        path for path in package.rglob("*.py") if package / "tests" not in path.parents
+    }
+
+    assert first == "*"
+    assert sorted(exceptions) == sorted(
+        "!" + name
+        for name in (
+            "Dockerfile",
+            "LICENSE",
+            "README.md",
+            "pyproject.toml",
+            "requirements-release.lock",
+            "requirements.lock",
+            *(path.relative_to(repo_root).as_posix() for path in needed),
+        )
+    )
+
+
 def test_installed_smoke_accepts_empty_public_catalog():
     from scripts import smoke_installed_geno
 
