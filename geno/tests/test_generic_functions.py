@@ -592,6 +592,21 @@ func labels[A, B](a: A) -> (B) -> String
 end func
 
 @untested("returns a function")
+async func promised[T: Num]() -> (T) -> T
+    return halver()
+end func
+
+@untested("returns a function")
+func possible[T: Num]() -> Option[(T) -> T]
+    return Some(halver())
+end func
+
+@untested("propagates")
+func half_of_five() -> Option[Float]
+    return Some(possible()?(5.0))
+end func
+
+@untested("returns a function")
 func nested[T](x: T) -> String
     return same(to_string)(x) + shower()(x)
 end func
@@ -620,6 +635,9 @@ end func
         ("halver()(5.0)", "2.5"),
         ("halver()(5)", "2"),
         ("nested(4.0)", "4.04.0"),
+        ("(await promised())(5.0)", "2.5"),
+        ("half_of_five()", "Some(value: 2.5)"),
+        ("([shower()] + [shower()])[1](4.0)", "4.0"),
         # A tuple's elements do not share a type parameter: halver takes a Num.
         ('(to_string, halver()).0("a")', "a"),
         ('same((halver(), to_string)).1("a")', "a"),
