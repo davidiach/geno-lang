@@ -407,6 +407,37 @@ def test_a_pattern_adds_no_error_to_a_type_nothing_decides(pattern: str) -> None
     assert "Cannot infer a concrete type for 'let n'" in error.message
 
 
+@pytest.mark.parametrize(
+    "other",
+    [
+        'let y: Int = "s"',
+        "let n = []\n    for (a, b) in n do\n        print(a)\n    end for",
+    ],
+)
+def test_an_error_elsewhere_does_not_hide_a_pattern_on_an_undecided_type(
+    other: str,
+) -> None:
+    source = (
+        "func main() -> Unit\n    match None with\n"
+        "        | Some([x]) -> print(1)\n        | _ -> print(2)\n"
+        f"    end match\n    {other}\nend func\n"
+    )
+    pattern, unrelated = geno.check(source).diagnostics
+    assert pattern.message == "List pattern used with non-list type: _"
+    assert "in 'let y'" in unrelated.message or "for 'let n'" in unrelated.message
+
+
+def test_a_pattern_in_a_lambda_adds_no_error_to_an_undecided_json_type() -> None:
+    source = (
+        "func main() -> Unit\n    print([1].map(fn(n) do\n"
+        '        match json_decode("[3]") with\n'
+        "            | Ok([x]) -> return n\n            | _ -> return 0\n"
+        "        end match\n    end fn))\nend func\n"
+    )
+    (error,) = geno.check(source).diagnostics
+    assert "Cannot tell which type json_decode produces here" in error.message
+
+
 def test_a_pattern_on_an_undecided_type_is_reported_when_nothing_else_is() -> None:
     source = (
         "func main() -> Unit\n    match None with\n"

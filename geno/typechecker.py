@@ -1549,8 +1549,10 @@ class TypeChecker(ExhaustivenessMixin):
         # ``_local_lambdas`` is defined in, by ``id`` of its lambda.
         self._local_lambda_scopes: dict[int, TypeEnv] = {}
         self.errors: list[TypeError] = []
-        # Errors of patterns matched against a type that nothing has decided.
-        self._open_pattern_errors: list[TypeError] = []
+        # Errors of patterns matched against a type that nothing has decided,
+        # with its variable, and the variables reported where they come from.
+        self._open_pattern_errors: list[tuple[TypeError, str]] = []
+        self._reported_open_types: set[str] = set()
         # Opt-in for tools (the language server): every local the checker
         # binds, as (location of its binding construct, name, type). When set,
         # check_project_graph also keeps each module's checker here.
@@ -1834,6 +1836,19 @@ class TypeChecker(ExhaustivenessMixin):
         error = TypeError(message, location, error_code, fixes)
         self.errors.append(error)
         return error
+
+    def _open_type_error(
+        self,
+        type_: Type,
+        message: str,
+        location: SourceLocation,
+        error_code: ErrorCode | None = ErrorCode.TYPE_MISMATCH,
+    ) -> None:
+        """Report, where a value of *type_* comes from, that nothing decides it."""
+        variables: dict[str, TypeVar] = {}
+        self._freshen_type_vars(type_, "", variables)
+        self._reported_open_types.update(variables)
+        self._error(message, location, error_code)
 
     def _already_reported(self, type_: Type) -> bool:
         """Whether an expression has no type because of an error in it, such as
@@ -2265,6 +2280,7 @@ class TypeChecker(ExhaustivenessMixin):
         """
         self.errors = []
         self._open_pattern_errors = []
+        self._reported_open_types.clear()
         self.effects_settled = False
         self._resolved_type_cache.clear()
         self._unit_owned_names.clear()
@@ -6281,7 +6297,8 @@ class TypeChecker(ExhaustivenessMixin):
             if len(self.errors) == errors_before and (
                 self._contains_any(actual_type) or self._has_type_vars(actual_type)
             ):
-                self._error(
+                self._open_type_error(
+                    actual_type,
                     f"Cannot infer a concrete type for 'let {stmt.name}' from "
                     f"{actual_type}; add an explicit type annotation"
                     + _annotation_example("let", stmt.name, actual_type),
@@ -6330,7 +6347,8 @@ class TypeChecker(ExhaustivenessMixin):
             if len(self.errors) == errors_before and (
                 self._contains_any(actual_type) or self._has_type_vars(actual_type)
             ):
-                self._error(
+                self._open_type_error(
+                    actual_type,
                     f"Cannot infer a concrete type for 'let {defn.name}' from "
                     f"{actual_type}; add an explicit type annotation"
                     + _annotation_example("let", defn.name, actual_type),
@@ -6373,7 +6391,8 @@ class TypeChecker(ExhaustivenessMixin):
             if len(self.errors) == errors_before and (
                 self._contains_any(actual_type) or self._has_type_vars(actual_type)
             ):
-                self._error(
+                self._open_type_error(
+                    actual_type,
                     f"Cannot infer a concrete type for 'var {stmt.name}' from "
                     f"{actual_type}; add an explicit type annotation"
                     + _annotation_example("var", stmt.name, actual_type),
@@ -6393,7 +6412,8 @@ class TypeChecker(ExhaustivenessMixin):
                 if len(self.errors) == errors_before and not isinstance(
                     actual_type, AnyType
                 ):
-                    self._error(
+                    self._open_type_error(
+                        actual_type,
                         "Cannot infer the element types of this tuple "
                         f"destructuring from {actual_type}; add a "
                         "type annotation, as in `let (a, b): (Int, String) = ...`",
@@ -6452,7 +6472,8 @@ class TypeChecker(ExhaustivenessMixin):
                 if len(self.errors) == errors_before and not isinstance(
                     actual_type, AnyType
                 ):
-                    self._error(
+                    self._open_type_error(
+                        actual_type,
                         "Cannot infer the type of this record destructuring "
                         f"from {actual_type}; add an explicit "
                         "type annotation",
@@ -7168,7 +7189,10 @@ class TypeChecker(ExhaustivenessMixin):
             expr._json_target = target
             return ResultType(target, _STRING_TYPE)
         # Fresh for each call: two calls in one expression, as in a tuple,
-        # may decode different types.
+        # may decode different types. A lambda's body is checked again.
+        previous = expr._resolved_type
+        if isinstance(previous, ResultType) and isinstance(previous.ok_type, TypeVar):
+            return previous
         return ResultType(self._fresh_type_var(), _STRING_TYPE)
 
     def _record_json_target(self, expr: Expression, target: Type) -> None:
@@ -7209,7 +7233,8 @@ class TypeChecker(ExhaustivenessMixin):
             if name == "json_decode":
                 target = call._json_target
                 if target is None:
-                    self._error(
+                    self._open_type_error(
+                        call._resolved_type,
                         "Cannot tell which type json_decode produces here; name "
                         "it, as in json_decode[User](text), or give the result a "
                         "type, as in `let user: User = json_decode(text)?`",
@@ -7757,21 +7782,20 @@ class TypeChecker(ExhaustivenessMixin):
         A pattern matched against a type that nothing has decided is not
         reported beside the error that says so where the type comes from.
         """
-        open_patterns = set(map(id, self._open_pattern_errors))
-        decided = [error for error in self.errors if id(error) not in open_patterns]
-        if decided:
-            self.errors = decided
-        seen: set[tuple[str, int, int, str]] = set()
+
+        def key(error: TypeError) -> tuple[str, int, int, str]:
+            at = error.location
+            return str(at.filename), at.line, at.column, error.message
+
+        seen = {
+            key(error)
+            for error, open_type in self._open_pattern_errors
+            if open_type in self._reported_open_types
+        }
         unique: list[TypeError] = []
         for error in self.errors:
-            key = (
-                str(error.location.filename),
-                error.location.line,
-                error.location.column,
-                error.message,
-            )
-            if key not in seen:
-                seen.add(key)
+            if key(error) not in seen:
+                seen.add(key(error))
                 unique.append(error)
         self.errors = unique
 
@@ -11204,7 +11228,7 @@ class TypeChecker(ExhaustivenessMixin):
         """Report a pattern that no value of *expected_type* has the form of."""
         error = self._error(message, pattern.location, ErrorCode.TYPE_PATTERN_MISMATCH)
         if isinstance(expected_type, TypeVar):
-            self._open_pattern_errors.append(error)
+            self._open_pattern_errors.append((error, expected_type.name))
 
     def _check_pattern(
         self,
