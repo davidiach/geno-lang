@@ -5568,7 +5568,7 @@ class TypeChecker(ExhaustivenessMixin):
         elif stmt_type is AssertStatement:
             assert_stmt = cast(AssertStatement, stmt)
             expr_type = self._check_expression(assert_stmt.expression, env)
-            if expr_type != _BOOL_TYPE and not isinstance(expr_type, TypeVar):
+            if not isinstance(expr_type, (BoolType, NeverType, TypeVar)):
                 self._error(
                     f"Assert expression must be Bool, got {expr_type}",
                     stmt.location,
@@ -7869,7 +7869,9 @@ class TypeChecker(ExhaustivenessMixin):
                 arguments, ["list"], expr.location
             )
             arg_type = self._check_expression(arguments[0].value, env)
-            if not isinstance(arg_type, (ListType, StringType, BytesType, ArrayType)):
+            if not isinstance(
+                arg_type, (ListType, StringType, BytesType, ArrayType, NeverType)
+            ):
                 target = self._overload_target(expr, arg_type, env)
                 if target is not None:
                     return self._check_overloaded_call(expr, target, env)
@@ -7886,7 +7888,7 @@ class TypeChecker(ExhaustivenessMixin):
                 arguments, ["list"], expr.location
             )
             arg_type = self._check_expression(arguments[0].value, env)
-            if isinstance(arg_type, ListType):
+            if isinstance(arg_type, (ListType, NeverType)):
                 return arg_type
             target = self._overload_target(expr, arg_type, env)
             if target is not None:
@@ -9382,9 +9384,10 @@ class TypeChecker(ExhaustivenessMixin):
                     and expected_return is not None
                     and not self._has_type_vars(expected_return)
                 ):
-                    # A body that only panics fits any result. Without a known
-                    # one it stays Unit, which leaves nothing to infer.
-                    return_type = NeverType()
+                    # A body that only panics fits any result, and a `?` in it
+                    # must still fit that one. Without a known one it stays
+                    # Unit, which leaves nothing to infer.
+                    return_type = expected_return
             else:
                 return_type = return_types[0]
                 for rt in return_types[1:]:
@@ -9680,10 +9683,11 @@ class TypeChecker(ExhaustivenessMixin):
         """Type check a match expression."""
         scrutinee_type = self._check_expression(expr.scrutinee, env)
         if expr.from_if and not isinstance(scrutinee_type, (BoolType, AnyType)):
-            self._error(
-                f"If condition must be Bool, got {_display_type(scrutinee_type)}",
-                expr.scrutinee.location,
-            )
+            if not isinstance(scrutinee_type, NeverType):
+                self._error(
+                    f"If condition must be Bool, got {_display_type(scrutinee_type)}",
+                    expr.scrutinee.location,
+                )
             scrutinee_type = _BOOL_TYPE
 
         errors_before = len(self.errors)

@@ -678,6 +678,18 @@ class TestTypecheckerLambdas:
             f"func main() -> Unit\n{binding}\nend func\n"
         )
 
+    def test_block_lambda_that_propagates_and_then_panics(self):
+        def source(result):
+            return (
+                f"func main() -> Unit\n let f: () -> {result} = fn() do\n"
+                ' let x: Int = parse_int("1")?\n panic("no")\n end fn\nend func\n'
+            )
+
+        check_program(source("Option[Int]"))
+        # The `?` returns None, which is no Int.
+        error = expect_type_error(source("Int"))
+        assert "requires enclosing lambda to return Option type" in error.message
+
     def test_block_lambda_with_a_value_must_return_on_all_paths(self):
         error = expect_type_error(
             "func main() -> Unit\n let f = fn(x: Int) do\n if x > 0 then\n"
@@ -3438,6 +3450,9 @@ class TestNeverType:
             ('panic("x") + panic("y")', "Int"),
             ('[n][panic("x")]', "Int"),
             ('range(panic("x"))', "List[Int]"),
+            ('length(panic("x"))', "Int"),
+            ('sort(panic("x"))', "List[Int]"),
+            ('if panic("x") then n else 0 end if', "Int"),
         ],
     )
     def test_never_is_an_operand_of_any_type(self, expression, type_):
@@ -3445,6 +3460,11 @@ class TestNeverType:
             f'@untested("test")\nfunc f(n: Int) -> {type_}\n'
             f"    return {expression}\nend func\n"
         )
+
+    def test_never_can_be_asserted(self):
+        check_program('test "t"\n    assert panic("x")\nend test\n')
+        error = expect_type_error('test "t"\n    assert 1\nend test\n')
+        assert "Assert expression must be Bool, got Int" in error.message
 
     @pytest.mark.parametrize(
         "expression", ['"a" - panic("x")', 'n and panic("x")', '~"a" + panic("x")']
