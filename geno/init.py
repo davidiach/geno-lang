@@ -215,7 +215,7 @@ _TEMPLATES: Dict[str, Dict[str, str]] = {
             'files = [\n    "Main",\n    "Routes",\n]\n'
         ),
         "Main.geno": (
-            "/// HTTP API server entry point.\n"
+            "/// Shows the response to one request.\n"
             "\n"
             "import Routes\n"
             "\n"
@@ -252,7 +252,10 @@ _TEMPLATES: Dict[str, Dict[str, str]] = {
         "README.md": (
             "# {name}\n"
             "\n"
-            "An API server built with [Geno](https://github.com/davidiach/geno-lang).\n"
+            "The request routing of an API, built with "
+            "[Geno](https://github.com/davidiach/geno-lang).\n"
+            "`Routes.geno` maps a path to its response, and `main` prints the\n"
+            "response to `/hello`. Nothing listens for HTTP requests yet.\n"
             "\n"
             "## Run\n"
             "\n"
@@ -273,10 +276,11 @@ _TEMPLATES: Dict[str, Dict[str, str]] = {
             "geno compile Main.geno --target js  # JavaScript\n"
             "```\n"
             "\n"
-            "## Deploy\n"
+            "## Serve\n"
             "\n"
-            "Compile to Python and run behind a reverse proxy, or compile to JS\n"
-            "and deploy to a serverless platform (AWS Lambda, Cloudflare Workers).\n"
+            "To answer HTTP requests, call the routes from a program that uses\n"
+            "`http_listen`, such as [geno-snap](https://github.com/davidiach/"
+            "geno-lang/tree/main/examples/apps/geno-snap).\n"
         ),
     },
     # ---- lib ----
