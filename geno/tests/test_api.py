@@ -1704,7 +1704,7 @@ class TestHostCallbacks:
                 None,
                 "a str, not a Python NoneType",
             ),
-            ("cli_args", "cli_args()", ("a",), "a list, not a Python tuple"),
+            ("cli_args", "cli_args()", "a", "a list, not a Python str"),
             ("clock_now", "clock_now()", "1", "a number, not a Python str"),
         ],
     )
@@ -1725,6 +1725,7 @@ class TestHostCallbacks:
         [
             ("env_get", 'env_get("A")', ConstructorValue("None", {}), "None"),
             ("fs_exists", 'fs_exists("A") and true', None, "false"),
+            ("cli_args", "cli_args().length()", ("a", "b"), "2"),
             ("clock_now", "clock_now()", 1.5, "1.5"),
             ("random_float", "random_float()", 1, "1"),
             ("sleep_ms", "sleep_ms(1)", 7, "7"),

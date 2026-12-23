@@ -300,7 +300,7 @@ the fields of the Geno type:
 | `Result`: `fs_read_text`, `fs_write_text`, `http_fetch`, `http_post` | The plain success value. An `OSError`, `ValueError` or `RuntimeError` that it raises becomes `Err(message)`. An `Ok` or `Err` `ConstructorValue` also works. |
 | `Result`: every other builtin, such as `fs_list_dir` or `stdin_read_all` | `ConstructorValue("Ok", {"value": value})` or `ConstructorValue("Err", {"error": "message"})` |
 | `Option`: `env_get`, `clock_parse` | `ConstructorValue("Some", {"value": value})` or `ConstructorValue("None", {})` |
-| `String`, `List`, `Int`, `Float`, `Bool` | `str`, `list`, `int`, `float`, `bool` |
+| `String`, `List`, `Int`, `Float`, `Bool` | `str`, `list` or `tuple`, `int`, `float`, `bool` |
 | `Unit` | `None` |
 
 ```python

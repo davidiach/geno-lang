@@ -1829,6 +1829,8 @@ def _checked_host_callback(name: str, callback: Callable) -> Callable:
 
     def call(*args: Any) -> Any:
         value = callback(*args)
+        if isinstance(value, tuple) and isinstance(result, ListType):
+            value = list(value)
         if accepts(value):
             return value
         kind = f"a Python {type(value).__name__}"
