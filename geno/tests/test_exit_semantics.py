@@ -467,6 +467,24 @@ def test_ctrl_c_ends_a_command_without_a_traceback(
         assert result.stdout == stdout
 
 
+def test_a_second_ctrl_c_ends_a_command_as_the_first_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`npm run` passes Ctrl+C on to a command that the terminal interrupts too."""
+    from geno import __main__ as cli
+
+    presses = iter([True, True, False])
+
+    def press(*_args: object) -> int:
+        if next(presses):
+            raise KeyboardInterrupt
+        return 130
+
+    monkeypatch.setattr(cli, "dispatch_args", press)
+    monkeypatch.setattr(cli, "end_by_interrupt", press)
+    assert cli.main(["check", "App.geno"]) == 130
+
+
 def _compiled_command(tmp_path: Path, backend: str, source: str) -> list[str]:
     """Compile *source* and return the command that runs it, output unbuffered."""
     if backend == "python":

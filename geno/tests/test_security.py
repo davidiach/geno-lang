@@ -2140,6 +2140,32 @@ sys.addaudithook(observe_compile)
         assert killed is True
 
     @pytest.mark.skipif(os.name != "posix", reason="POSIX process groups only")
+    def test_a_second_interrupt_during_cleanup_is_an_interrupt(self, monkeypatch):
+        """`npm run` passes Ctrl+C on to a command the terminal interrupts too."""
+        from geno.sandbox import ProcessSandbox, ProcessSandboxConfig
+
+        sandbox = ProcessSandbox(ProcessSandboxConfig(timeout=5.0, strict=False))
+        real_popen = subprocess.Popen
+        processes = []
+
+        def interrupt(*_args, **_kwargs):
+            raise KeyboardInterrupt
+
+        def popen(*args, **kwargs):
+            process = real_popen(*args, **kwargs)
+            monkeypatch.setattr(process, "wait", interrupt)
+            processes.append(process)
+            return process
+
+        monkeypatch.setattr(subprocess, "Popen", popen)
+        monkeypatch.setattr(sandbox, "_wait_for_worker_tree", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            sandbox._run_worker(
+                [sys.executable, "-c", "import time; time.sleep(30)"], ""
+            )
+        assert real_popen.wait(processes[0], timeout=10) == -9  # SIGKILL
+
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX process groups only")
     def test_worker_descendants_are_killed_after_normal_exit(self, tmp_path):
         """A child inheriting worker pipes must not survive a normal worker exit."""
         from geno.sandbox import ProcessSandbox, ProcessSandboxConfig

@@ -940,7 +940,11 @@ def main(argv: list[str] | None = None) -> int | None:
         return end_without_stdout(exc)
     except KeyboardInterrupt:
         # The commands have stopped their workers and servers on the way here.
-        return end_by_interrupt()
+        while True:
+            try:
+                return end_by_interrupt()
+            except KeyboardInterrupt:  # a second Ctrl+C, just before it took effect
+                pass
     return status
 
 

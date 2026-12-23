@@ -2202,6 +2202,10 @@ class ProcessSandbox:
                 if started_thread is not None and started_thread.is_alive():
                     started_thread.join(timeout=1.0)
 
+            if isinstance(cleanup_error, KeyboardInterrupt):
+                # Ctrl+C came twice, as when `npm run` passes it on to a command
+                # that the terminal interrupts too. The worker is killed.
+                raise cleanup_error
             if cleanup_error is not None:
                 raise SandboxError(
                     "Failed to terminate sandbox worker after interrupted execution"
