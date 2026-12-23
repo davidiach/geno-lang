@@ -117,47 +117,77 @@ export func percent_decode(text: String) -> Result[String, String]
     return bytes_to_utf8(decoded_bytes)
 end func
 
-func parse_port(port_str: String) -> Result[Int, String]
-    example "8080" -> Ok(8080)
+func parse_port(port_str: String) -> Result[Option[Int], String]
+    example "8080" -> Ok(Some(8080))
+    example "0080" -> Ok(Some(80))
+    example "" -> Ok(None)
     example "0" -> Err("Invalid URL port: 0")
     example "99999" -> Err("Invalid URL port: 99999")
     example "+8080" -> Err("Invalid URL port: +8080")
     example "abc" -> Err("Invalid URL port: abc")
     let n: Int = length(port_str)
     if n == 0 then
-        return Err("Invalid URL port: " + port_str)
+        return Ok(None)
     end if
+    var port_num: Int = 0
     var i: Int = 0
     while i < n do
         let c: Int = char_code(string_char_at(port_str, i))
         if c < 48 or c > 57 then
             return Err("Invalid URL port: " + port_str)
         end if
+        port_num = port_num * 10 + (c - 48)
+        if port_num > 65535 then
+            return Err("Invalid URL port: " + port_str)
+        end if
         i += 1
     end while
-    match parse_int(port_str) with
-        | None -> return Err("Invalid URL port: " + port_str)
-        | Some(port_num) ->
-            if port_num < 1 or port_num > 65535 then
-                return Err("Invalid URL port: " + port_str)
-            end if
-            return Ok(port_num)
-    end match
+    if port_num == 0 then
+        return Err("Invalid URL port: " + port_str)
+    end if
+    return Ok(Some(port_num))
+end func
+
+// The host, if it is not empty and holds only characters RFC 3986 allows in
+// one. Other letters than ASCII ones pass, for internationalized names.
+func check_host(host: String, extra: String) -> Result[String, String]
+    example "example.com", "" -> Ok("example.com")
+    example "café.example", "" -> Ok("café.example")
+    example "::1", ":" -> Ok("::1")
+    example "", "" -> Err("URL host cannot be empty")
+    example "h:80", "" -> Err("Invalid character ':' in URL host: h:80")
+    if host == "" then
+        return Err("URL host cannot be empty")
+    end if
+    let allowed: String = "!$&'()*+,;=%" + extra
+    for ch in to_chars(host) do
+        let c: Int = char_code(ch)
+        if c < 128 and not is_unreserved_byte(c) and not string_contains(allowed, ch) then
+            return Err("Invalid character '" + ch + "' in URL host: " + host)
+        end if
+    end for
+    return Ok(host)
 end func
 
 func parse_authority(authority: String) -> Result[Tuple[String, Option[Int]], String]
     example "example.com:8080" -> Ok(("example.com", Some(8080)))
     example "example.com" -> Ok(("example.com", None))
     example "[::1]:443" -> Ok(("[::1]", Some(443)))
+    example "example.com:" -> Ok(("example.com", None))
     example "example.com:99999" -> Err("Invalid URL port: 99999")
+    example "example.com:80:90" -> Err("Invalid character ':' in URL host: example.com:80")
+    example "user:secret@example.com" -> Err("URL user information (before '@') is not supported")
     if authority == "" then
         return Err("URL authority cannot be empty")
+    end if
+    if string_contains(authority, "@") then
+        return Err("URL user information (before '@') is not supported")
     end if
     if string_starts_with(authority, "[") then
         match string_index_of(authority, "]") with
             | None -> return Err("Unterminated IPv6 host in URL")
             | Some(close_idx) ->
-                let host: String = authority[:close_idx + 1]
+                let host: String = "[" + check_host(authority[1:close_idx], ":")? + "]"
                 let tail: String = authority[close_idx + 1:]
                 if tail == "" then
                     return Ok((host, None))
@@ -165,20 +195,14 @@ func parse_authority(authority: String) -> Result[Tuple[String, Option[Int]], St
                 if not string_starts_with(tail, ":") then
                     return Err("Invalid characters after IPv6 host")
                 end if
-                let port_num: Int = parse_port(tail[1:])?
-                return Ok((host, Some(port_num)))
+                return Ok((host, parse_port(tail[1:])?))
         end match
     end if
     match string_last_index_of(authority, ":") with
-        | None -> return Ok((authority, None))
+        | None -> return Ok((check_host(authority, "")?, None))
         | Some(colon_idx) ->
-            let host: String = authority[:colon_idx]
-            let port_str: String = authority[colon_idx + 1:]
-            if host == "" then
-                return Err("URL host cannot be empty")
-            end if
-            let port_num: Int = parse_port(port_str)?
-            return Ok((host, Some(port_num)))
+            let host: String = check_host(authority[:colon_idx], "")?
+            return Ok((host, parse_port(authority[colon_idx + 1:])?))
     end match
 end func
 
