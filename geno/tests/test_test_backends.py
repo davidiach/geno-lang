@@ -728,6 +728,40 @@ def test_the_guard_becomes_its_command(tmp_path, kernel_request):
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="PR_SET_PDEATHSIG")
+def test_the_guard_watches_a_command_that_loses_the_kernel_request(tmp_path):
+    """The kernel clears the request at the exec of a privileged file, such as
+    a `node` with cap_net_bind_service. Here the command clears it itself."""
+    from geno.compiled_tests import _PARENT_DEATH_SCRIPT
+
+    command = tmp_path / "command"
+    command.write_text(
+        f"#!{sys.executable}\n"
+        "import ctypes, time\n"
+        "ctypes.CDLL(None).prctl(1, 0, 0, 0, 0)\n"
+        "print('ready', flush=True)\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    command.chmod(0o2755)
+    process = subprocess.Popen(
+        [sys.executable, "-I", "-S", str(_PARENT_DEATH_SCRIPT), str(os.getpid())]
+        + [str(command)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert process.stdin is not None and process.stdout is not None
+    try:
+        assert process.stdout.readline() == "ready\n"
+        process.stdin.close()  # as the end of the parent does
+        assert process.wait(timeout=10) == -signal.SIGKILL
+    finally:
+        process.kill()
+        process.wait()
+        process.stdout.close()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="PR_SET_PDEATHSIG")
 def test_the_guard_ends_when_the_parent_is_already_gone():
     from geno.compiled_tests import _PARENT_DEATH_SCRIPT
 
