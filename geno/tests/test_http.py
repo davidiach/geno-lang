@@ -1514,9 +1514,13 @@ end func
 def test_a_failing_handler_is_logged_as_a_geno_report(tmp_path, lane, switch):
     """The host traceback needs the documented GENO_TRACEBACK=host (0018)."""
     with _listening(tmp_path, lane, _FAILING_HANDLER, GENO_TRACEBACK=switch) as server:
+        # The query is the client's text, here with a terminal control sequence.
+        assert server.exchange("GET", "/boom?\x1b[2J")[0] == 500
         assert server.exchange("GET", "/boom") == (500, b"Internal Server Error")
         log = server.stderr.read_text(encoding="utf-8")
 
+    assert "\x1b" not in log
+    log = log[log.rindex("Unhandled error") :]
     report, header, host = log.partition("Host traceback (GENO_TRACEBACK=host):\n")
     lines = report.splitlines()
     assert lines[:2] == [

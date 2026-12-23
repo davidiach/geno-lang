@@ -1988,7 +1988,7 @@ def install_serve_callbacks(interpreter):
                             logger.error(
                                 "Unhandled error in serve handler for %s %s\n%s",
                                 self.command,
-                                self.path,
+                                path,
                                 "\n".join(report),
                                 exc_info=host_traceback,
                             )

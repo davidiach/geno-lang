@@ -6709,7 +6709,7 @@ def http_listen(port):
                     except Exception as exc:
                         print(
                             "Unhandled error in serve handler for "
-                            f"{self.command} {self.path}",
+                            f"{self.command} {path}",
                             file=sys.stderr,
                         )
                         _geno_report_uncaught(exc, trace[0], trace[1], sys.stderr)
