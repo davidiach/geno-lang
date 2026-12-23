@@ -4005,9 +4005,7 @@ class JSCompiler(BaseCompiler):
         right = self._compile_expr(expr.right)
         if expr.operator == "in":
             member = expr._resolved_builtin_name
-            runtime = (
-                "undefined" if member is None else self._builtin_reference(member)
-            )
+            runtime = "undefined" if member is None else self._builtin_reference(member)
             return f"_geno_in({left}, {right}, {runtime})"
         both_int = self._is_int_expr(expr.left) and self._is_int_expr(expr.right)
         both_numeric = self._is_numeric_expr(expr.left) and self._is_numeric_expr(
