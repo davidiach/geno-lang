@@ -1190,9 +1190,9 @@ class GenoLanguageServer:
         # the line being typed does not.
         self._analyses: _BoundedDict = _BoundedDict(_DOC_CACHE_MAX)
         self._parsed_analyses: _BoundedDict = _BoundedDict(_DOC_CACHE_MAX)
-        # Files whose last published diagnostics were not empty: URI -> (the
-        # open document whose check found them, the refresh that ran it).
-        self._published: dict[str, tuple[str, int]] = {}
+        # Files whose last published diagnostics were not empty: URI -> each
+        # open document whose check found some, and the refresh that ran it.
+        self._published: dict[str, dict[str, int]] = {}
         self._refresh_count = 0
         # The pending debounced refresh per URI (#253).
         self._debounce_timers: dict[str, _DebouncedRefresh] = {}
@@ -1252,7 +1252,8 @@ class GenoLanguageServer:
     ) -> None:
         """Publish one file's diagnostics, found by checking *checked_from*."""
         if diagnostics:
-            self._published[uri] = (checked_from or uri, self._refresh_count)
+            checks = self._published.setdefault(uri, {})
+            checks[checked_from or uri] = self._refresh_count
         else:
             self._published.pop(uri, None)
         self.server.publish_diagnostics(
@@ -1739,11 +1740,15 @@ class GenoLanguageServer:
         self._retire_covered_refreshes(affected_uris, covered_paths)
 
     def _clear_outdated_diagnostics(self, refreshed_uris: list[str]) -> None:
-        """Clear what a refreshed or closed document's check no longer reports."""
-        for uri, (checked_from, refresh) in list(self._published.items()):
-            if refresh < self._refresh_count and (
-                checked_from in refreshed_uris or checked_from not in self._open_docs
-            ):
+        """Clear what no open document's last check reports any more."""
+        for uri, checks in list(self._published.items()):
+            for checked_from, refresh in list(checks.items()):
+                if refresh < self._refresh_count and (
+                    checked_from in refreshed_uris
+                    or checked_from not in self._open_docs
+                ):
+                    del checks[checked_from]
+            if not checks:
                 self._send_diagnostics(uri, [])
 
     def _retire_covered_refreshes(
@@ -2310,9 +2315,9 @@ class GenoLanguageServer:
         if method_location is not None:
             return method_location
 
-        result = self._checked_occurrences(uri, doc.source, line, char, word)
-        if result:
-            defn = result[0].origin
+        defn = self._symbol_at(uri, doc.source, line, char, word)
+        if defn is not None:
+            defn = defn.origin
             def_path = self._resolved_path_for_symbol_filename(
                 uri, defn.location.filename
             )
@@ -2406,16 +2411,18 @@ class GenoLanguageServer:
 
         filename = str(_uri_to_path_or_none(uri))
         result = self._semantic_locations(uri, doc.source, line, char, word=word)
-        if result:
-            _defn, locs = result
+        # The uses of a field or method are known only once types are checked,
+        # which takes too long for a request made at every cursor move.
+        if result and result[0].kind not in {"field", "method"}:
+            _defn, occurrences = result
             semantic_highlights: list[types.DocumentHighlight] = []
             seen: set[tuple[str, int, int, int, int]] = set()
-            for loc in locs:
+            for name, loc in occurrences:
                 if loc.filename != filename:
                     continue
                 highlight_range = _symbol_range_from_lines(
                     lines,
-                    word,
+                    name,
                     loc.line,
                     loc.column,
                 )
@@ -3064,8 +3071,11 @@ class GenoLanguageServer:
 
     def _semantic_locations(
         self, uri: str, source: str, line: int, char: int, word: str
-    ) -> tuple | None:
-        """Find the symbol at cursor and all its locations via the symbol table."""
+    ) -> tuple[SymbolDef, list[tuple[str, SourceLocation]]] | None:
+        """The symbol at the cursor, and each name used for it and where.
+
+        Without checking types, so the uses of fields and methods are missing.
+        """
         table = self._build_symbol_table(uri, source)
         if not table:
             return None
@@ -3075,7 +3085,24 @@ class GenoLanguageServer:
         if not defn:
             return None
 
-        return defn.origin, table.all_locations(defn)
+        return defn.origin, table.occurrences(defn)
+
+    def _symbol_at(
+        self, uri: str, source: str, line: int, char: int, word: str
+    ) -> SymbolDef | None:
+        """The symbol at the cursor, checking types only to resolve a member."""
+        path = _uri_to_path_or_none(uri)
+        if path is None:
+            return None
+        table = self._build_symbol_table(uri, source)
+        if table is not None:
+            text = _source_lines(source)[line]
+            defn = _symbol_named_at(table, str(path), text, line, char, word)
+            at = SourceLocation(line + 1, _word_start(text, char) + 1, str(path))
+            if defn is not None or at not in table.unresolved_members:
+                return defn
+        checked = self._checked_occurrences(uri, source, line, char, word)
+        return checked[0] if checked is not None else None
 
     def _checked_occurrences(
         self, uri: str, source: str, line: int, char: int, word: str
