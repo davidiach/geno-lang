@@ -2231,6 +2231,14 @@ class TestPrivateModuleNames:
         assert message in completed.stderr
         assert "GenoDep" not in completed.stderr
 
+    def test_a_name_that_only_looks_generated_is_shown_as_written(self, tmp_path):
+        main = tmp_path / "Main.geno"
+        main.write_text("import GenoDepFFFFFFFFF__41\n", encoding="utf-8")
+
+        completed = _run_cli("check", str(tmp_path))
+        assert completed.returncode == 1
+        assert "Unknown module: 'GenoDepFFFFFFFFF__41'" in completed.stderr
+
     def test_typescript_declarations_name_the_module(self, tmp_path):
         """Two foreign types of one name are told apart by their module."""
         token = (

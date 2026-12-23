@@ -108,7 +108,7 @@ def std_private_graph_name(module_name: str) -> str:
 
 
 _PRIVATE_GRAPH_NAME_RE = re.compile(
-    r"GenoDep(Empty|[0-9A-F]+(?:_[0-9A-F]+)*)__([0-9A-F]+(?:_[0-9A-F]+)*)"
+    r"GenoDep(Empty|[0-9A-F]{2}(?:_[0-9A-F]{2})*)__([0-9A-F]{2}(?:_[0-9A-F]{2})*)"
 )
 
 
