@@ -9,6 +9,7 @@ and the ParseError/ParseErrors exception classes.
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
 from collections.abc import Callable, Collection, Sequence
 from typing import TYPE_CHECKING, TypeVar
 
@@ -203,6 +204,9 @@ _VALUE_STARTS = frozenset(
         TokenType.FALSE,
     }
 )
+
+# How many tokens `_line_reaches` looks at, unless told otherwise.
+_LINE_SEARCH_LIMIT = 200
 
 # Tokens that can follow a statement on its line.
 _STATEMENT_ENDS = frozenset(
@@ -440,6 +444,9 @@ class ParserBase:
         # The token index of each `if`, `while`, `for` and `match` statement
         # being parsed, outermost first.
         self._open_blocks: list[int] = []
+        # The index of every `func`, `test`, `impl` and `trait` token, once a
+        # missing `end` asks for them.
+        self._declarations: dict[TokenType, list[int]] | None = None
         # Tuple bindings need names stable under formatting and distinct from
         # user identifiers. F-string text includes nested interpolation names.
         self._synthetic_names = [0]
@@ -817,11 +824,19 @@ class ParserBase:
         """
         if keyword not in _DECLARATION_KEYWORDS:
             return None
-        for index in range(self.pos - 1, -1, -1):
-            if self.tokens[index].type is keyword:
-                closes = index > 0 and self.tokens[index - 1].type is TokenType.END
-                return None if closes else index
-        return None
+        if self._declarations is None:
+            # Read once: a scan back from every missing `end` is quadratic.
+            self._declarations = {kind: [] for kind in _DECLARATION_KEYWORDS}
+            for index, token in enumerate(self.tokens):
+                if token.type in self._declarations:
+                    self._declarations[token.type].append(index)
+        written = self._declarations[keyword]
+        before = bisect_left(written, self.pos)
+        if before == 0:
+            return None
+        last = written[before - 1]
+        closes = last > 0 and self.tokens[last - 1].type is TokenType.END
+        return None if closes else last
 
     def _line_start(self, index: int) -> Token:
         """The first token on the line of the token at ``index``."""
@@ -1033,16 +1048,23 @@ class ParserBase:
         return SourceLocation(start.line, start.column + width, start.filename)
 
     def _line_reaches(
-        self, offset: int, targets: Collection[TokenType], *, wraps: bool = False
+        self,
+        offset: int,
+        targets: Collection[TokenType],
+        *,
+        wraps: bool = False,
+        limit: int = _LINE_SEARCH_LIMIT,
     ) -> Token | None:
         """The first of ``targets`` on this line from ``offset`` on, outside
         brackets and before anything that starts or ends a statement.
 
-        With ``wraps``, a target that starts a following line counts too.
+        With ``wraps``, a target that starts a following line counts too. The
+        search ends after ``limit`` tokens: each statement of a block written
+        on one line may ask.
         """
         line = self._current().location.line
         depth = 0
-        while True:
+        for _searched in range(limit):
             token = self._peek(offset)
             if depth == 0 and token.type in targets:
                 if wraps or token.location.line == line:
@@ -1064,6 +1086,7 @@ class ParserBase:
                 if depth < 0:
                     return None
             offset += 1
+        return None
 
     def _is_expression(self, start: int, stop: int) -> bool:
         """Whether the tokens from ``start`` up to ``stop`` are one expression."""
@@ -1657,7 +1680,10 @@ class ParserBase:
         ):
             stop = upper.strip()
             if inclusive:
-                if self._line_reaches(upper_offset, _LOOSER_THAN_PLUS) is not None:
+                looser = self._line_reaches(
+                    upper_offset, _LOOSER_THAN_PLUS, limit=self._tokens_len
+                )
+                if looser is not None:
                     stop = f"({stop})"
                 stop += " + 1"
             text = f"range({lower.strip()}, {stop}) "

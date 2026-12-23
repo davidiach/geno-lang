@@ -40,7 +40,8 @@ from geno.ast_nodes import (
     WildcardPattern,
 )
 from geno.diagnostics import ErrorCode, apply_fix
-from geno.parser import ParseError, ParseErrors, parse
+from geno.lexer import Lexer
+from geno.parser import ParseError, ParseErrors, Parser, parse
 
 
 def parse_source(source: str) -> Program:
@@ -1421,3 +1422,42 @@ class TestFStringInterpolationLocations:
             error = error.errors[0]
         assert (error.location.line, error.location.column) == (3, 34)
         assert "f-string" in error.message
+
+
+class _CountedTokens(list):
+    """A token list that counts how often a token is looked up."""
+
+    lookups = 0
+
+    def __getitem__(self, index):  # type: ignore[no-untyped-def]
+        self.lookups += 1
+        return super().__getitem__(index)
+
+
+def _token_lookups(source: str) -> int:
+    tokens = _CountedTokens(Lexer(source).tokenize())
+    try:
+        Parser(tokens, source).parse_program()
+    except ParseErrors:
+        pass
+    return tokens.lookups
+
+
+@pytest.mark.parametrize(
+    "source_with",
+    [
+        # Each missing `end` asks for the declarations around it.
+        lambda count: (
+            "func f(x: Int) -> Unit\n    while x == 1 do\n        g()\nend func\n"
+            * count
+        ),
+        # Each `?` asks whether a ternary's `:` follows on the line.
+        lambda count: (
+            "func f() -> Unit\n    let k = fn() do " + "g(x)? " * count + "end fn\n"
+            "end func\n"
+        ),
+    ],
+    ids=["missing-ends", "propagations-on-one-line"],
+)
+def test_parsing_time_grows_with_the_source(source_with) -> None:
+    assert _token_lookups(source_with(200)) < 3 * _token_lookups(source_with(100))
