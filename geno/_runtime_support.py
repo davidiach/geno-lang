@@ -449,6 +449,8 @@ def _geno_format(
             for k, v in value.items()
         )
         return f"{{{items}}}"
+    if callable(value):
+        return "<function>"
     return _geno_scalar_text(value)
 
 
@@ -1962,6 +1964,8 @@ class _GenoFString:
             self.append("{")
             self._append_mapping(value, seen)
             self.append("}")
+        elif callable(value):
+            self.append("<function>")
         else:
             self.append(_geno_scalar_text(value))
 
@@ -5517,7 +5521,7 @@ def _geno_value_to_python(value):
         return value
     if value is None:
         return None
-    return str(value)
+    return _geno_format(value)
 
 
 def json_to_string(value) -> str:

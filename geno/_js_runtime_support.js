@@ -315,7 +315,7 @@ class _GenoFString {
             return;
         }
         if (typeof value !== "object") {
-            this.append(_GENO_STRING(value));
+            this.append(typeof value === "function" ? "<function>" : _GENO_STRING(value));
             return;
         }
         if (value instanceof globalThis.Uint8Array) {
@@ -931,6 +931,7 @@ function _formatBytes(value) {
 function _formatValue(value) {
     if (value === null || value === undefined) return '()';
     if (typeof value === 'boolean') return _GENO_STRING(value);
+    if (typeof value === 'function') return "<function>";
     if (typeof value === 'string') return _reprString(value);
     if (typeof value === 'number') {
         return _GENO_NUMBER.isFinite(value) ? _GENO_STRING(value) : _formatFloat(value);
@@ -988,6 +989,7 @@ function _stringifyValue(value, seen, topLevel = true) {
     if (value === null || value === undefined) return "()";
     if (typeof value === 'string') return topLevel ? value : _reprString(value);
     if (typeof value === 'boolean') return _GENO_STRING(value);
+    if (typeof value === 'function') return "<function>";
     if (typeof value === 'number') {
         return _GENO_NUMBER.isFinite(value) ? _GENO_STRING(value) : _formatFloat(value);
     }

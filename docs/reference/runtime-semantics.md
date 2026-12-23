@@ -161,6 +161,12 @@ Non-finite `Float` values use `inf`, `-inf`, and `nan` in text output and
 `to_string`, including when nested in collections. These display strings do not
 change the separate JSON serialization rules for non-finite numbers.
 
+A function value is written `<function>`.
+
+`json_to_string` writes a `Map` key that is not a `String`, `Bool`, `Int` or
+`Float` as the text `to_string` returns for it: `{(1, "a"): 2}` becomes
+`{"(1, \"a\")":2}`.
+
 ## Entrypoint results and imports
 
 In the Geno 0.5 series `main()`'s return value is the process status at an

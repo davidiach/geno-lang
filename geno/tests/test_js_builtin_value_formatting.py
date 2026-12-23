@@ -219,6 +219,27 @@ end func
         '{"1.0":1}\n',
         id="json_map_keys",
     ),
+    pytest.param(
+        """type Rule = Rule(check: (Int) -> Int)
+@untested("t")
+func foo(x: Int) -> Int
+    return x
+end func
+func main() -> Unit
+    let add_one = fn(x: Int) -> x + 1
+    let floor_it: (Float) -> Int = floor
+    print(foo)
+    print([foo, add_one])
+    print(to_string(floor_it))
+    print(f"{foo}")
+    print(Rule(foo))
+    print(json_to_string([foo]))
+end func
+""",
+        "<function>\n[<function>, <function>]\n<function>\n<function>\n"
+        'Rule(check: <function>)\n["<function>"]\n',
+        id="function_values",
+    ),
 ]
 
 
