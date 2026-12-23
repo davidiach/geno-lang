@@ -2335,6 +2335,17 @@ def test_every_command_agrees_on_the_entry_module(tmp_path, capsys, mains, entry
         assert "Entrypoint module 'Main' not found" in capsys.readouterr().err
 
 
+def test_a_main_module_without_main_is_not_chosen_before_modules_with_one(tmp_path):
+    """Running it would print nothing: the last module runs, as in 0.7.0."""
+    (tmp_path / "Main.geno").write_text(APP_MATH, encoding="utf-8")
+    for name in ("App", "Zed"):
+        (tmp_path / f"{name}.geno").write_text(
+            f'func main() -> Unit\n    print("{name}")\nend func\n', encoding="utf-8"
+        )
+    for flags in ([], ["--unsafe"]):
+        assert _run_cli("run", *flags, str(tmp_path)).stdout == "Zed\n"
+
+
 @pytest.mark.parametrize("helper", ["Rates", "Main"])
 def test_an_imported_main_with_parameters_is_an_ordinary_function(tmp_path, helper):
     """The importer passes it arguments, so no command starts the program there."""
