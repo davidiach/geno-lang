@@ -412,12 +412,16 @@ def test_a_module_is_not_a_value(use) -> None:
             "name one of its functions, as in Aa.h, or call the constructor, "
             "as in Aa(...)",
         ),
+        # `Aa.h` is ambiguous, so it is no way out.
+        (
+            FACADE["Fac"] + _func("k", 1),
+            "name one of its functions, as in Aa.k",
+        ),
     ],
 )
 def test_the_error_for_a_module_used_as_a_value_names_the_fix(module, fix) -> None:
     checker = TypeChecker()
+    modules = {name: parse(source) for name, source in {**BB_CC, "Aa": module}.items()}
     with pytest.raises(GenoTypeError) as error:
-        checker.check_program(
-            parse(_main("import Aa", "print(Aa)")), modules={"Aa": parse(module)}
-        )
+        checker.check_program(parse(_main("import Aa", "print(Aa)")), modules=modules)
     assert error.value.message == f"'Aa' is a module, not a value: {fix}"

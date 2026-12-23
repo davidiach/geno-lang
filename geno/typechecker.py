@@ -7798,7 +7798,10 @@ class TypeChecker(ExhaustivenessMixin):
         ways = [
             f"name one of its functions, as in {name}.{symbol}"
             for symbol, type_ in self._module_exports[name].items()
-            if isinstance(type_, FuncType) and not symbol[0].isupper()
+            if isinstance(type_, FuncType)
+            and type_.unavailable is None
+            and symbol not in self._module_ambiguous_names[name]
+            and not symbol[0].isupper()
         ][:1]
         if is_constructor:
             ways.append(f"call the constructor, as in {name}(...)")
