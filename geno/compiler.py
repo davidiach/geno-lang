@@ -2974,9 +2974,6 @@ class Compiler(BaseCompiler, ASTVisitor):
 
         if expr_type is TypeIdentifier:
             type_identifier = cast(TypeIdentifier, expr)
-            module_binding = self._active_module_bindings.get(type_identifier.name)
-            if module_binding is not None:
-                return module_binding
             if type_identifier.name == "None":
                 return "None_"
             # Check if this is a nullary constructor (type variant with no fields)
@@ -3024,7 +3021,7 @@ class Compiler(BaseCompiler, ASTVisitor):
 
         if expr_type is FieldAccess:
             field_access = cast(FieldAccess, expr)
-            target = self._compile_expr(field_access.target)
+            target = self._compile_member_target(field_access.target)
             return f"get_field({target}, {field_access.field_name!r})"
 
         if expr_type is Pipeline:
@@ -3153,8 +3150,6 @@ class Compiler(BaseCompiler, ASTVisitor):
             return self._compiled_identifier_name(expr.name)
 
         if isinstance(expr, TypeIdentifier):
-            if expr.name in self._active_module_bindings:
-                return self._active_module_bindings[expr.name]
             if expr.name == "None":
                 return "None_"
             variant = self._constructor_to_variant.get(expr.name)
@@ -3188,7 +3183,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             return f"_safe_index({target}, {index})"
 
         if isinstance(expr, FieldAccess):
-            target = self._compile_expr(expr.target)
+            target = self._compile_member_target(expr.target)
             return f"get_field({target}, {expr.field_name!r})"
 
         if isinstance(expr, Pipeline):

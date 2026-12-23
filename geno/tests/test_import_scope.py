@@ -47,6 +47,13 @@ export func mk(n: Int) -> Pt
 end func
 """
 ITEM_ALIAS = "export type Item = Int\n"
+TOKEN = """export type Token = Token | Other
+
+export func size(t: Token) -> Int
+    example Token -> 1
+    return match t with | Token -> 1 | Other -> 2 end match
+end func
+"""
 
 
 def _func(name: str, value: int, params: str = "") -> str:
@@ -138,6 +145,23 @@ ACCEPTED = {
             "end match",
         ),
         "3",
+    ),
+    # Before a `.` the name is the module, anywhere else the constructor.
+    "constructor-named-like-its-module": (
+        {"Token": TOKEN},
+        _main(
+            "import Token",
+            'let t: Token = Token\nprint(f"{t}{size(Token)}{Token.size(Other)}")',
+        ),
+        "Token12",
+    ),
+    "constructor-named-like-another-module": (
+        {"Token": TOKEN, "Aa": _func("h", 7)},
+        _main(
+            "import Token\nimport Aa as Other",
+            'print(f"{Other}{Other.h()}{Token.size(Other)}")',
+        ),
+        "Other72",
     ),
     # A module's private imports stay private, so their names are free.
     "indirect-constructor-name-is-free": (
@@ -342,3 +366,58 @@ def test_import_scope_rejections(tmp_path: Path, path, modules, main, message) -
         checker.check_project_graph(
             DependencyGraph.resolve(ProjectGraph.discover(tmp_path))
         )
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        "print(Math)",
+        "let m = Math",
+        "let m: Int = Math",
+        "var n = 1\nn = Math",
+        "return Math",
+        'print(f"{Math}")',
+        "let m = [Math]",
+        "let m = [1, Math]",
+        'let m = {"a": Math}',
+        "let m = (1, Math)",
+        "let m = Some(Math)",
+        "let m = [Math for x in [1]]",
+        "let m = fn (x: Int) -> Math",
+        "print(Math == Math)",
+        "Math |> print",
+        "4.0 |> Math |> print",
+        "match Math with\n    | m -> print(1)\nend match",
+        "Math",
+    ],
+)
+def test_a_module_is_not_a_value(use) -> None:
+    checker = TypeChecker()
+    math = "export type Unused = Unused(x: Int)\n" + _func("sqrt", 2)
+    with pytest.raises(GenoTypeError) as error:
+        checker.check_program(
+            parse(_main("import Math", use)), modules={"Math": parse(math)}
+        )
+    assert error.value.message == (
+        "'Math' is a module, not a value: name one of its functions, as in Math.sqrt"
+    )
+
+
+@pytest.mark.parametrize(
+    ("module", "fix"),
+    [
+        (CORE, "use one of the names it exports"),
+        (
+            "export type Aa = Aa(x: Int)\n" + _func("h", 1),
+            "name one of its functions, as in Aa.h, or call the constructor, "
+            "as in Aa(...)",
+        ),
+    ],
+)
+def test_the_error_for_a_module_used_as_a_value_names_the_fix(module, fix) -> None:
+    checker = TypeChecker()
+    with pytest.raises(GenoTypeError) as error:
+        checker.check_program(
+            parse(_main("import Aa", "print(Aa)")), modules={"Aa": parse(module)}
+        )
+    assert error.value.message == f"'Aa' is a module, not a value: {fix}"

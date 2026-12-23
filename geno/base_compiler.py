@@ -1842,6 +1842,18 @@ class BaseCompiler(ABC):
     # Expression compilation (partial — incremental #622 hoist)
     # =========================================================================
 
+    def _compile_member_target(self, target: Expression) -> str:
+        """Compile what stands before the ``.`` of a field access.
+
+        Only there does a capitalized name mean an imported module; anywhere
+        else it is a constructor, even one named like its module.
+        """
+        if isinstance(target, TypeIdentifier):
+            module_binding = self._active_module_bindings.get(target.name)
+            if module_binding is not None:
+                return module_binding
+        return self._compile_expr(target)
+
     def _compile_with_expr(self, expr: WithExpr) -> str:
         """Compile ``target with (field = value, ...)``.
 

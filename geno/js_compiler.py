@@ -3853,8 +3853,6 @@ class JSCompiler(BaseCompiler):
             return self._compiled_identifier_name(expr.name)
 
         if isinstance(expr, TypeIdentifier):
-            if expr.name in self._active_module_bindings:
-                return self._active_module_bindings[expr.name]
             if expr.name == "None":
                 return "None_"
             variant = self._constructor_to_variant.get(expr.name)
@@ -3903,7 +3901,7 @@ class JSCompiler(BaseCompiler):
             return f"_safe_index({target}, {index}{show_key})"
 
         if isinstance(expr, FieldAccess):
-            target = self._compile_expr(expr.target)
+            target = self._compile_member_target(expr.target)
             field_name = self._specialized_name(expr) or expr.field_name
             return f"get_field({target}, {field_name!r})"
 

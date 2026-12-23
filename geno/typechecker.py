@@ -7497,6 +7497,14 @@ class TypeChecker(ExhaustivenessMixin):
 
     def _check_type_identifier(self, expr: TypeIdentifier, env: TypeEnv) -> Type:
         """Type check a type identifier (constructor with no args or module ref)."""
+        # Before a `.`, an imported module's name is that module, even when a
+        # nullary constructor, which has no fields, shares the name.
+        if (
+            expr.name in self._module_exports
+            and self._member_read_from(expr) is not None
+        ):
+            return ModuleType(expr.name)
+
         # Check if it's a nullary constructor (O(1) lookup via reverse index)
         ctor_name = expr.name
         bound = self._constructors.get(ctor_name)
@@ -7522,9 +7530,12 @@ class TypeChecker(ExhaustivenessMixin):
                     type_name, definition_scope=type_info.json_constructor_scope
                 )
 
-        # Check if it's a module namespace (for qualified access)
         if expr.name in self._module_exports:
-            return ModuleType(expr.name)
+            self._error(
+                self._module_value_message(expr.name, bound is not None),
+                expr.location,
+            )
+            return _ANY_TYPE
 
         if expr.name in ("True", "False"):
             lowercase = expr.name.lower()
@@ -7572,6 +7583,18 @@ class TypeChecker(ExhaustivenessMixin):
             fixes,
         )
         return _ANY_TYPE
+
+    def _module_value_message(self, name: str, is_constructor: bool) -> str:
+        """What to report where the imported module *name* is used as a value."""
+        ways = [
+            f"name one of its functions, as in {name}.{symbol}"
+            for symbol, type_ in self._module_exports[name].items()
+            if isinstance(type_, FuncType) and not symbol[0].isupper()
+        ][:1]
+        if is_constructor:
+            ways.append(f"call the constructor, as in {name}(...)")
+        fix = ", or ".join(ways) or "use one of the names it exports"
+        return f"'{name}' is a module, not a value: {fix}"
 
     def _check_list_literal(self, expr: ListLiteral, env: TypeEnv) -> Type:
         """Type check a list literal."""
