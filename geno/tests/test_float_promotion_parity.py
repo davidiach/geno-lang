@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from geno.api import RunConfig, run
 from geno.float_promotion import float_shape, promotion_shape
 from geno.tests.test_backend_parity import (
     HAS_NODE,
@@ -599,6 +600,40 @@ def test_int_is_widened_wherever_the_type_says_float(
     if HAS_NODE:
         outputs["javascript"] = _compiled_js_output(source)
     assert outputs == dict.fromkeys(outputs, expected)
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        "let x: Float = n",
+        "print(half(n))",
+        "print(Box(n))",
+        "box.v = n",
+        "cells[0] = n",
+        "print(Box(0.5) with (v: n))",
+        "let xs: List[Float] = [n]",
+    ],
+)
+def test_int_too_large_to_widen_is_a_located_runtime_error(use: str) -> None:
+    """The interpreter let Python's OverflowError through to its caller."""
+    source = f"""type Box = Box(v: Float)
+func half(x: Float) -> Float
+    example 1.0 -> 0.5
+    return x / 2
+end func
+func main() -> Unit with io, mutation
+    let n = 10 ** 400
+    var box = Box(0.5)
+    var cells: Array[Float] = array_new(1, 0.5)
+    {use}
+end func
+"""
+    result = run(source, RunConfig(capabilities={"print"}))
+    assert not result.ok
+    [diagnostic] = result.diagnostics
+    assert diagnostic.message == "int too large to convert to float"
+    assert diagnostic.location is not None
+    assert diagnostic.location.line == 10
 
 
 def test_promotion_shape_of_recursive_user_type() -> None:

@@ -105,7 +105,7 @@ from .diagnostics import ErrorCode
 from .execution_limits import DEFAULT_MAX_RECURSION_DEPTH, call_with_recursion_room
 from .extern import python_binding
 from .float_promotion import float_shape
-from .format_spec import format_value, runtime_kind
+from .format_spec import INT_TOO_LARGE_FOR_FLOAT, format_value, runtime_kind
 from .harness import example_call_args, example_numbers_match
 from .panic_outcome import evaluate_panics_call
 from .runtime_report import (
@@ -406,6 +406,26 @@ def _put_tuple_element(
     put_parent((*items[:position], value, *items[position + 1 :]))
 
 
+def _widened(value: Any) -> Any:
+    """An Int as the Float it is used as; any other value as it is."""
+    if type(value) is not int:
+        return value
+    try:
+        return float(value)
+    except OverflowError:
+        raise RuntimeError(INT_TOO_LARGE_FOR_FLOAT) from None
+
+
+def _promote_value_of(source: Any, value: Any, shape: Any) -> Any:
+    """Promote the *value* of *source* along *shape*, locating a failure there."""
+    try:
+        return _promote_to_float_shape(value, shape)
+    except RuntimeError as error:
+        if error.location is None:
+            error.location = getattr(source, "location", None)
+        raise
+
+
 def _promote_int_to_expected_float(
     value: Any, expected_type: Any, source: Any = None
 ) -> Any:
@@ -418,13 +438,13 @@ def _promote_int_to_expected_float(
     positions whose static type is not already ``Float``.
     """
     if type(value) is int and _expected_runtime_type_is_float(expected_type):
-        return float(value)
+        return _promote_value_of(source, value, "F")
     shape = getattr(source, "_float_promotion", FLOAT_PROMOTION_UNKNOWN)
     if shape is FLOAT_PROMOTION_UNKNOWN:
         shape = float_shape(expected_type)
     if shape is None or shape == "F":
         return value
-    return _promote_to_float_shape(value, shape)
+    return _promote_value_of(source, value, shape)
 
 
 def _promote_stored(value: Any, source: Expression) -> Any:
@@ -442,7 +462,7 @@ def _promote_to_float_shape(
     if shape is None:
         return value
     if shape == "F":
-        return float(value) if type(value) is int else value
+        return _widened(value)
     kind = shape[0]
     if kind == "L" and isinstance(value, ArrayValue):
         value = value._elements  # an array only gets here to be iterated over
@@ -2982,7 +3002,7 @@ class Interpreter:
         value = self.eval_expr(expr, env)
         shape = expr._float_promotion
         if shape is not None and shape is not FLOAT_PROMOTION_UNKNOWN:
-            value = _promote_to_float_shape(value, shape)
+            value = _promote_value_of(expr, value, shape)
         return _snapshot_call_argument(value, expr._resolved_type)
 
     def _reorder_evaluated_args(
