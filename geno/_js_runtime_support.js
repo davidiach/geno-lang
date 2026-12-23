@@ -4446,12 +4446,19 @@ function _syncFetch(method, url, headers, body, builtinName, binary = false) {
         _GENO_NUMBER.MAX_SAFE_INTEGER,
         _MAX_COLLECTION_SIZE * (binary ? 2 : 6) + 65536
     );
-    const result = cp.execFileSync(process.execPath, ["-e", script], {
-        encoding: "utf-8",
-        input: envelope,
-        timeout: 30000,
-        maxBuffer,
-    });
+    let result;
+    try {
+        result = cp.execFileSync(process.execPath, ["-e", script], {
+            encoding: "utf-8",
+            input: envelope,
+            timeout: 30000,
+            maxBuffer,
+        });
+    } catch (error) {
+        // Its message names this child process, not the request.
+        if (error.code === "ETIMEDOUT") throw new Error("timed out");
+        throw error;
+    }
     const parsed = _GENO_JSON.parse(result);
     if (parsed.limitError) {
         const error = new Error(parsed.error);

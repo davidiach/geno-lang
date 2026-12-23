@@ -266,6 +266,10 @@ below, but those checks do not sandbox the artifact. See
   returns `Err` for a repeated `Content-Length` with one value, for
   `Content-Length` together with `Transfer-Encoding`, and for a header value
   folded over several lines, which the Python lanes join into one line.
+  A request that takes too long returns `Err("timed out")`: the Python lanes
+  allow 30 seconds for each connection attempt and each wait for more data,
+  Node 30 seconds for the whole request, so a long download that keeps
+  arriving can succeed on the first and time out on the second.
 - `process` callbacks require absolute executable paths by default and run
   with a minimal environment unless `env` is also granted. Set
   `GENO_PROCESS_EXECUTABLES` to an `os.pathsep`-separated executable allowlist

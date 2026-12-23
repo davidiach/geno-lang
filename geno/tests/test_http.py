@@ -18,6 +18,7 @@ import pytest
 from geno.api import RunConfig, run
 from geno.compiler import compile_to_python
 from geno.diagnostics import ErrorCode
+from geno.js_compiler import compile_to_js
 
 
 @contextmanager
@@ -1300,6 +1301,29 @@ def test_response_header_values_have_no_surrounding_blanks(tmp_path, lane):
     assert folded == (
         "ERR" if lane == "node" else '[("X-A", "a b c"), ("Content-Length", "0")]'
     )
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not available")
+@pytest.mark.parametrize("builtin", ["http_fetch", "http_fetch_bytes"])
+def test_a_node_request_that_times_out_says_so(tmp_path, builtin):
+    """Not that Geno's own child process was stopped."""
+    with socket.create_server(("127.0.0.1", 0)) as silent:
+        url = f"http://127.0.0.1:{silent.getsockname()[1]}/"
+        source = f'func main() -> Unit\n    print({builtin}("{url}"))\nend func\n'
+        code = compile_to_js(source)
+        assert "timeout: 30000," in code
+        program = tmp_path / "app.js"
+        program.write_text(
+            code.replace("timeout: 30000,", "timeout: 1000,"), encoding="utf-8"
+        )
+        result = subprocess.run(
+            ["node", str(program), "--cap", "http,print"],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "GENO_HTTP_ALLOW_PRIVATE": "1"},
+            timeout=60,
+        )
+    assert result.stdout == 'Err(error: "timed out")\n', result.stderr
 
 
 @pytest.mark.parametrize("lane", ["interpreter", "compiled"])
