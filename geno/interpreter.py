@@ -2788,6 +2788,16 @@ class Interpreter:
                     args = self._reorder_named_args(
                         expr.arguments, param_names, env, expr.location
                     )
+                # A builtin sees an omitted optional parameter as a shorter
+                # argument list.
+                while args and args[-1] is _UNFILLED:
+                    args.pop()
+                for name, arg in zip(param_names, args):
+                    if arg is _UNFILLED:
+                        raise RuntimeError(
+                            f"Missing argument for parameter '{name}'",
+                            expr.location,
+                        )
             else:
                 # Named args not supported for other callable types
                 raise RuntimeError(

@@ -168,6 +168,17 @@ def test_sort_without_a_comparator_uses_the_natural_order() -> None:
     )
 
 
+def test_sort_takes_named_arguments_with_or_without_the_comparator() -> None:
+    _assert_parity(
+        _main(
+            "    print(sort(list: [2, 1]))\n"
+            "    print(sort(list: [1, 2], comparator: fn(a: Int, b: Int) -> b - a))\n"
+            "    print(sort(comparator: fn(a: Int, b: Int) -> b - a, list: [1, 2]))\n"
+        ),
+        "[1, 2]\n[2, 1]\n[2, 1]\n",
+    )
+
+
 def test_sort_without_a_comparator_needs_a_list() -> None:
     errors = _errors(_main("    print(sort(3))\n"))
     assert errors[0].message == "Argument 1 type mismatch: expected List[T], got Int"
