@@ -453,6 +453,15 @@ that relied on the gap is rejected with E310 or E300.
    Its expected output is unchanged and 0.7.0 accepts the corrected source; and
 5. the release owner records it in release evidence.
 
+### After 0.7.0: `geno run` checks the examples of `impl` methods
+
+Spec 5.3.1 says that `geno run`, the embedding API with `check_examples` and
+the hosted server check a program's examples. 0.7.0 checked those of functions
+only there, so a false example of an `impl` method was reported by `geno test`
+alone. It now stops the run with E409, as a function's does. This is a defect
+fix, so it has no proposal of its own. Correct the example or the method;
+`geno run --no-check-examples` still runs the program without checking any.
+
 ## Frozen Conformance Corpus
 
 `conformance/v0.4/manifest.toml` is the first frozen compatibility baseline. It

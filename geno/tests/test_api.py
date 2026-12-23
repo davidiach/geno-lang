@@ -196,6 +196,35 @@ class TestRunErrors:
         assert "Invalid module name" in result.diagnostics[0].message
         assert result.timing.total_ms > 0
 
+    IMPL_EXAMPLE = (
+        "trait Dbl\n  func dbl(self: Self) -> Int\nend trait\n"
+        "type Box = Box(n: Int)\n"
+        "impl Dbl for Box\n  func dbl(self: Box) -> Int\n"
+        "    example Box(2) {expected}\n    return self.n * 2\n"
+        "  end func\nend impl\n"
+        "func main() -> Int\n  return Box(2).dbl()\nend func\n"
+    )
+
+    @pytest.mark.parametrize(
+        ("expected", "message"),
+        [
+            ("-> 4", None),
+            ("-> 5", "Example verification failed for Box.Dbl.dbl: expected 5, got 4"),
+            ("panics", "Box.Dbl.dbl"),
+        ],
+    )
+    def test_impl_method_examples_are_verified(self, expected, message):
+        source = self.IMPL_EXAMPLE.replace("{expected}", expected)
+        result = run(source)
+        if message is None:
+            assert (result.value_raw, result.diagnostics) == (4, [])
+        else:
+            (diagnostic,) = result.diagnostics
+            assert diagnostic.code == ErrorCode.RUNTIME_EXAMPLE_FAILED
+            assert message in diagnostic.message
+            assert diagnostic.location.line == 7
+        assert run(source, RunConfig(check_examples=False)).value_raw == 4
+
     def test_a_program_nested_too_deeply_gets_a_diagnostic(self, tmp_path):
         chain = "".join(
             f"  else if x == {i} then\n    return {i}\n" for i in range(1, 2000)

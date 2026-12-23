@@ -12,7 +12,7 @@ import math
 import sys
 import threading
 import time
-from collections.abc import Callable, Collection, Generator, Sequence
+from collections.abc import Callable, Collection, Generator, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
@@ -2138,26 +2138,36 @@ class Interpreter:
         self.output_buffer.clear()
         self._output_length = 0
 
+    def _callables_with_examples(self) -> Iterator[tuple[str, FunctionDef | Closure]]:
+        """Every function, then every impl method, with the name errors give it."""
+        yield from self.functions.items()
+        for (trait, target), methods in self.trait_impls.items():
+            for method_name, closure in methods.items():
+                # The name `geno test` reports for the same method.
+                yield f"{target}.{trait}.{method_name}", closure
+
     def _verify_examples(self) -> None:
-        """Verify all example clauses in function definitions."""
-        for name, func_def in self.functions.items():
-            for example in func_def.specs.examples:
+        """Verify all example clauses of functions and impl methods."""
+        for name, definition in list(self._callables_with_examples()):
+            for example in definition.specs.examples if definition.specs else ():
                 try:
                     # Examples resolve names in the defining module, just like
                     # the function body and its default arguments.
-                    func = self._function_closures.get(name)
-                    if func is None:
-                        func = self.global_env.lookup(name)
+                    func: Any = definition
+                    if isinstance(definition, FunctionDef):
+                        func = self._function_closures.get(name)
+                        if func is None:
+                            func = self.global_env.lookup(name)
                     example_env = (
                         func.env if isinstance(func, Closure) else self.global_env
                     )
                     input_val = self.eval_expr(example.input_expr, example_env)
                     call_args = example_call_args(
                         input_val,
-                        param_count=len(func_def.params),
+                        param_count=len(definition.params),
                         required_count=sum(
                             1
-                            for param in func_def.params
+                            for param in definition.params
                             if param.default_value is None
                         ),
                     )
