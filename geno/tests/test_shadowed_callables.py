@@ -639,6 +639,82 @@ def test_a_function_hides_a_builtin_only_from_what_it_accepts(
     assert outputs == dict.fromkeys(outputs, expected)
 
 
+def _exports(function: str, result: str) -> str:
+    return (
+        f'export @untested("t")\nfunc {function}(n: Int) -> Int\n'
+        f"    return {result}\nend func\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("program", "expected"),
+    [
+        pytest.param(
+            {
+                "Lib": _exports("reverse", "n"),
+                "Other": _exports("reverse_g", "n + 100"),
+                "Main": """import Lib
+import Other
+func main() -> Unit
+    print(reverse(5) + Other.reverse_g(1000))
+end func
+""",
+            },
+            "1105\n",
+            id="two_imports",
+        ),
+        pytest.param(
+            {
+                "Lib": _exports("max_g", "n"),
+                "Main": """import Lib
+@untested("t")
+func max(n: Int) -> Int
+    return n + 100
+end func
+func main() -> Unit
+    print(max(5) + Lib.max_g(1000))
+end func
+""",
+            },
+            "1105\n",
+            id="own_function_and_import",
+        ),
+        pytest.param(
+            {
+                "Lib": _exports("max_g", "n"),
+                "Main": """import Lib
+let max = 5
+func main() -> Unit
+    print(max + Lib.max_g(1000))
+end func
+""",
+            },
+            "1005\n",
+            id="own_constant_and_import",
+        ),
+        pytest.param(
+            {
+                "Lib": _exports("length", "n"),
+                "Main": """import Lib
+func main() -> Unit
+    let length_g = 7
+    print([1].length() + length_g + Lib.length(1000))
+end func
+""",
+            },
+            "1008\n",
+            id="own_local_and_import_that_hides_a_builtin",
+        ),
+    ],
+)
+def test_a_name_and_an_import_spelled_like_its_host_name(
+    program: dict[str, str], expected: str
+) -> None:
+    """`max` compiles to `max_g`: an import of that name stays reachable."""
+    outputs = _outputs(program)
+    assert outputs == dict.fromkeys(outputs, expected)
+
+
 def test_a_same_named_builtin_keeps_its_effects_and_capability() -> None:
     source = """type W = W(n: Int)
 @untested("t")

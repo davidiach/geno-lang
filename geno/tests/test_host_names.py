@@ -355,6 +355,32 @@ def test_host_names_across_modules() -> None:
     )
 
 
+def test_an_import_named_like_another_ones_host_name() -> None:
+    """Bound only if the module spells it; spelling both is rejected."""
+    modules = {
+        "Lib": "export type Fault = Error(n: Int)\n"
+        'export @untested("t")\n'
+        "func fault(n: Int) -> Fault\n"
+        "    return Error(n)\n"
+        "end func\n",
+        "Other": "export type Slip = Error_g(n: Int)\n",
+    }
+    source = (
+        "import Lib\n"
+        "import Other\n"
+        "func main() -> Unit\n"
+        "    match fault(3) with\n"
+        "        | Error(n) -> print({})\n"
+        "    end match\n"
+        "end func\n"
+    )
+    assert _compiled_python_project_output(source.format("n"), modules) == "3\n"
+    if HAS_NODE:
+        assert _compiled_js_project_output(source.format("n"), modules) == "3\n"
+        with pytest.raises(JSCompileError, match="'Error' and 'Error_g' would both"):
+            _compiled_js_project_output(source.format("Error_g(n)"), modules)
+
+
 @pytest.mark.parametrize(
     ("compile_fn", "error_type", "name"),
     [

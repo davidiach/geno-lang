@@ -547,11 +547,12 @@ class BaseCompiler(ABC):
 
     def _validate_renamed_identifiers(
         self, program: Program, error_type: type[Exception]
-    ) -> None:
+    ) -> dict[str, str]:
         """Reject two source names that compile to one target name.
 
         A name renamed away from a host name (``len`` becomes ``len_g``, see
         host_names.py) must not meet a name the program spells that way.
+        Returns the source name of each target name.
         """
         names: set[str] = set()
         named_types = {
@@ -583,7 +584,7 @@ class BaseCompiler(ABC):
                 continue
             if vtype in named_types:
                 vname = value.name
-                if vname:
+                if vname and not (vtype is Identifier and value._builtin_callee):
                     names.add(vname)
                 if (
                     vtype is Identifier
@@ -595,6 +596,8 @@ class BaseCompiler(ABC):
                 names.add(value.variable)
             elif vtype is TupleDestructureStatement:
                 names.update(value.names)
+            elif vtype is ConstructorCall or vtype is ConstructorPattern:
+                names.add(value.constructor)
             field_names = get_fields(vtype)
             if field_names:
                 for fname in field_names:
@@ -612,6 +615,7 @@ class BaseCompiler(ABC):
                     f"'{renamed}' and '{spelled}' would both compile to "
                     f"'{emitted}'; rename one of them"
                 )
+        return sources
 
     def _validate_reserved_local_names(
         self,
@@ -783,15 +787,22 @@ class BaseCompiler(ABC):
             for local, module in names.namespaces.items()
             if module in module_bindings
         }
-        imported = self._members_with_copies(names.imports)
         self._shadow_runtime_names(program, names.imports)
+        sources = self._validate_renamed_identifiers(program, error_type)
+        # An import can share its target name with another name (`max_g` with a
+        # `max` defined here) only if the module never spells one of the two.
+        # That one stays unbound.
+        imported = {
+            name: member
+            for name, member in self._members_with_copies(names.imports).items()
+            if sources.setdefault(self._mangle_name(name), name) == name
+        }
         self._validate_reserved_local_names(
             program,
             self._active_module_bindings.keys(),
             error_type,
             imported_names=imported.keys(),
         )
-        self._validate_renamed_identifiers(program, error_type)
 
         self._module_param_names = {
             local: self._function_param_names(self._module_names[module].exports)
