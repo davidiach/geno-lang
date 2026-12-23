@@ -420,7 +420,7 @@ end func parse_call_arg
 // The value of an integer literal. ``parse_int`` stops at 64 bits.
 func int_literal(digits: String) -> Int
     example "42" -> 42
-    example "100000000000000000000" -> 100000000000000000000
+    example "9007199254740991" -> 9007199254740991
     var value: Int = 0
     for digit: String in to_chars(digits) do
         value = value * 10 + char_code(digit) - 48
