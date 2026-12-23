@@ -241,6 +241,12 @@ def test_a_declaration_habit_gets_a_hint(declaration: str, message: str, title) 
             "if (x == 1) then\n        print(1)\n    else if (x == 2) then\n"
             "        print(2)\n    end if",
         ),
+        (
+            "if x == 1 then\n        print(1)\n    elsif let Some(y) = xs.get(0) then\n"
+            "        print(y)\n    end if",
+            "if x == 1 then\n        print(1)\n    else if let Some(y) = xs.get(0) then\n"
+            "        print(y)\n    end if",
+        ),
     ],
 )
 def test_a_fix_reads_the_code_around_it(body: str, fixed: str) -> None:

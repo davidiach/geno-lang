@@ -9,12 +9,13 @@ and the ParseError/ParseErrors exception classes.
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
 from collections.abc import Callable, Collection, Sequence
 from typing import TYPE_CHECKING, TypeVar
 
 from .ast_nodes import BinaryOp, StringLiteral
 from .diagnostics import ErrorCode, Fix, TextEdit, insert_fix, replace_fix
-from .lexer import _NUMBER_RE, Lexer, string_literal_end
+from .lexer import _NUMBER_RE, Lexer, LexerError, string_literal_end
 from .runtime_report import CLAUSE_TEXT_LIMIT, truncate_display
 from .tokens import SourceLocation, Token, TokenType, token_type_to_str
 
@@ -203,6 +204,9 @@ _VALUE_STARTS = frozenset(
         TokenType.FALSE,
     }
 )
+
+# How many tokens `_line_reaches` looks at, unless told otherwise.
+_LINE_SEARCH_LIMIT = 200
 
 # Tokens that can follow a statement on its line.
 _STATEMENT_ENDS = frozenset(
@@ -440,6 +444,11 @@ class ParserBase:
         # The token index of each `if`, `while`, `for` and `match` statement
         # being parsed, outermost first.
         self._open_blocks: list[int] = []
+        # The index of every `func`, `test`, `impl` and `trait` token, once a
+        # missing `end` asks for them.
+        self._declarations: dict[TokenType, list[int]] | None = None
+        # Whether the `{` at a token index opens a map literal.
+        self._map_literals: dict[int, bool] = {}
         # Tuple bindings need names stable under formatting and distinct from
         # user identifiers. F-string text includes nested interpolation names.
         self._synthetic_names = [0]
@@ -668,13 +677,20 @@ class ParserBase:
     def _map_literal_follows(self) -> bool:
         """Whether the current ``{`` opens a map literal rather than a block."""
         start = self.pos
+        known = self._map_literals.get(start)
+        if known is not None:
+            return known
         try:
             self._parse_expression()
+            known = True
         except ParseError:
-            return False
+            known = False
         finally:
             self._restore_postfix_position(start)
-        return True
+        # The literal is parsed again, and may hold others: without the answers
+        # each level of nesting would double the work.
+        self._map_literals[start] = known
+        return known
 
     def _expect_end(self, keyword: TokenType, opener: int | None = None) -> None:
         """Consume ``end <keyword>``, which closes a block.
@@ -817,11 +833,19 @@ class ParserBase:
         """
         if keyword not in _DECLARATION_KEYWORDS:
             return None
-        for index in range(self.pos - 1, -1, -1):
-            if self.tokens[index].type is keyword:
-                closes = index > 0 and self.tokens[index - 1].type is TokenType.END
-                return None if closes else index
-        return None
+        if self._declarations is None:
+            # Read once: a scan back from every missing `end` is quadratic.
+            self._declarations = {kind: [] for kind in _DECLARATION_KEYWORDS}
+            for index, token in enumerate(self.tokens):
+                if token.type in self._declarations:
+                    self._declarations[token.type].append(index)
+        written = self._declarations[keyword]
+        before = bisect_left(written, self.pos)
+        if before == 0:
+            return None
+        last = written[before - 1]
+        closes = last > 0 and self.tokens[last - 1].type is TokenType.END
+        return None if closes else last
 
     def _line_start(self, index: int) -> Token:
         """The first token on the line of the token at ``index``."""
@@ -1015,14 +1039,10 @@ class ParserBase:
             return None
         if token.type in (TokenType.STRING, TokenType.FSTRING):
             # The value has its escapes decoded: read the literal again.
-            lexer = Lexer("\n".join(lines[start.line - 1 :]), start.filename)
-            lexer.pos = start.column - 1
-            lexer.line, lexer.column = start.line, start.column
-            if token.type is TokenType.STRING:
-                lexer._read_string()
-            else:
-                lexer._read_fstring()
-            return lexer._current_location()
+            try:
+                return self._literal_end(token, lines[start.line - 1])
+            except LexerError:  # It goes on below this line.
+                return self._literal_end(token, "\n".join(lines[start.line - 1 :]))
         if token.type in (TokenType.INTEGER, TokenType.FLOAT):
             number = _NUMBER_RE.match(lines[start.line - 1], start.column - 1)
             if number is None:
@@ -1032,17 +1052,37 @@ class ParserBase:
             width = len(str(token.value))
         return SourceLocation(start.line, start.column + width, start.filename)
 
+    @staticmethod
+    def _literal_end(token: Token, text: str) -> SourceLocation:
+        """Where the string literal ``token`` ends; ``text`` starts at its line."""
+        start = token.location
+        lexer = Lexer(text, start.filename)
+        lexer.pos = start.column - 1
+        lexer.line, lexer.column = start.line, start.column
+        if token.type is TokenType.STRING:
+            lexer._read_string()
+        else:
+            lexer._read_fstring()
+        return lexer._current_location()
+
     def _line_reaches(
-        self, offset: int, targets: Collection[TokenType], *, wraps: bool = False
+        self,
+        offset: int,
+        targets: Collection[TokenType],
+        *,
+        wraps: bool = False,
+        limit: int = _LINE_SEARCH_LIMIT,
     ) -> Token | None:
         """The first of ``targets`` on this line from ``offset`` on, outside
         brackets and before anything that starts or ends a statement.
 
-        With ``wraps``, a target that starts a following line counts too.
+        With ``wraps``, a target that starts a following line counts too. The
+        search ends after ``limit`` tokens: each statement of a block written
+        on one line may ask.
         """
         line = self._current().location.line
         depth = 0
-        while True:
+        for _searched in range(limit):
             token = self._peek(offset)
             if depth == 0 and token.type in targets:
                 if wraps or token.location.line == line:
@@ -1064,6 +1104,7 @@ class ParserBase:
                 if depth < 0:
                     return None
             offset += 1
+        return None
 
     def _is_expression(self, start: int, stop: int) -> bool:
         """Whether the tokens from ``start`` up to ``stop`` are one expression."""
@@ -1657,7 +1698,10 @@ class ParserBase:
         ):
             stop = upper.strip()
             if inclusive:
-                if self._line_reaches(upper_offset, _LOOSER_THAN_PLUS) is not None:
+                looser = self._line_reaches(
+                    upper_offset, _LOOSER_THAN_PLUS, limit=self._tokens_len
+                )
+                if looser is not None:
                     stop = f"({stop})"
                 stop += " + 1"
             text = f"range({lower.strip()}, {stop}) "

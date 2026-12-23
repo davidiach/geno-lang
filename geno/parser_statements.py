@@ -196,9 +196,18 @@ class StatementParserMixin(ParserBase):
             following.type is TokenType.NOT and self._peek(2).type is not TokenType.IN
         )
         if not starts_condition:
+            offset = 1
+            if following.type is TokenType.LET:
+                # `elif let Some(x) = o then`: the `then` follows the value.
+                assign = self._line_reaches(2, (TokenType.ASSIGN,))
+                if assign is None:
+                    return
+                while self._peek(offset) is not assign:
+                    offset += 1
+                offset += 1
             # Stop at an `if`, whose `then` it would be.
             marker = self._line_reaches(
-                1, (TokenType.THEN, TokenType.COLON, TokenType.IF)
+                offset, (TokenType.THEN, TokenType.COLON, TokenType.IF)
             )
             if marker is None or marker.type is TokenType.IF:
                 return
