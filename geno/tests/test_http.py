@@ -1122,6 +1122,21 @@ _HTTP_CLIENT_CASES = [
         _http_request_call("patch", "/e", '[("Host", "x.test")]', "é"),
         "OK 200 PATCH /e | Content-Length: 2 | Host: x.test | é",
     ),
+    # Header values are Latin-1, whatever the body: these two characters are
+    # the UTF-8 bytes of the echoed "é".
+    (_http_request_call("GET", "/e", '[("X-A", "Ã©")]'), "OK 200 GET /e | X-A: é | "),
+    (
+        _http_request_call("POST", "/e", '[("X-A", "Ã©")]'),
+        "OK 200 POST /e | Content-Length: 0 | X-A: é | ",
+    ),
+    (
+        _http_request_call("POST", "/e", '[("X-A", "Ã©")]', "é"),
+        "OK 200 POST /e | Content-Length: 2 | X-A: é | é",
+    ),
+    (
+        _http_request_call("GET", "/e", '[("X-A", "€")]'),
+        "ERR http_request: invalid value for header 'X-A'",
+    ),
     (_http_request_call("", "/e"), "ERR http_request: invalid HTTP method ''"),
     (_http_request_call("G T", "/e"), "ERR http_request: invalid HTTP method 'G T'"),
     (

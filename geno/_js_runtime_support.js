@@ -4239,7 +4239,8 @@ function _nodeHttpBridgeMain() {
                 socket.destroy();
                 resolve(response);
             });
-            if (body !== null && body !== undefined) req.write(String(body));
+            // With a string body, Node would write the headers as UTF-8 too.
+            if (body !== null && body !== undefined) req.write(Buffer.from(String(body)));
             req.end();
         });
     }
