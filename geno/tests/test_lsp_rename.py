@@ -656,6 +656,39 @@ def test_an_importer_that_cannot_be_edited_stops_the_rename(tmp_path, other, mes
         project.rename("Util", util.index("area"), "size")
 
 
+def test_an_application_with_a_package_can_be_renamed_in(tmp_path):
+    # The package imports a private module, and the standard library's Math.
+    kit = "import Deep\nimport Math\n\nexport func root(x: Float) -> Float\n"
+    package = tmp_path / "geno_modules" / "vec-kit"
+    package.mkdir(parents=True)
+    twice = (
+        "export func twice(x: Int) -> Int\n    example 1 -> 2\n"
+        "    return x * 2\nend func\n"
+    )
+    _write(
+        package,
+        {
+            "VecKit": kit + "    example 4.0 -> 2.0\n"
+            "    return Math.sqrt(x)\nend func\n",
+            "Deep": twice,
+        },
+        manifest=False,
+    )
+    (tmp_path / "geno.toml").write_text(
+        '[dependencies.vec-kit]\ngit = "https://example.test/vec-kit.git"\n'
+    )
+    main = (
+        "import VecKit\nimport Math\n\nfunc main() -> Unit\n"
+        "    print(Math.twice(2))\n    print(root(9.0))\nend func\n"
+    )
+    project = _Project(tmp_path, {"Main": main, "Math": twice})
+    renamed = project.rename("Math", twice.index("twice"), "double")
+    assert renamed == {
+        "Main": main.replace("twice", "double"),
+        "Math": twice.replace("twice", "double"),
+    }
+
+
 def test_an_import_alias_is_renamed_apart_from_what_it_names(tmp_path):
     project = _Project(tmp_path, {"Main": MAIN, "Util": UTIL, "Picked": PICKED})
     renamed = project.rename("Picked", PICKED.index("size(shape)"), "extent")
