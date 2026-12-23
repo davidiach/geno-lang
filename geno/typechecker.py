@@ -5533,10 +5533,11 @@ class TypeChecker(ExhaustivenessMixin):
         elif isinstance(expr, Pipeline):
             effects |= self._infer_expr_effects(expr.initial, env)
             piped: Expression | None = expr.initial
+            piped_type: Type | None = None  # what the stage before returns
             for stage in expr.stages:
                 if stage._call is not None:
                     effects |= self._infer_expr_effects(stage._call, env)
-                    piped = None
+                    piped, piped_type = None, stage._resolved_type
                     continue
                 effects |= self._infer_expr_effects(stage.function, env)
                 callee_type = stage._trait_method_type or self._check_expression(
@@ -5553,14 +5554,26 @@ class TypeChecker(ExhaustivenessMixin):
                         partial(self._describe_stage, stage, piped),
                     )
                     if callee_type.effect_polymorphic:
-                        effects |= self._callback_expr_effects(expr.initial, env, stage)
+                        if piped is not None:
+                            effects |= self._callback_expr_effects(piped, env, stage)
+                        elif isinstance(piped_type, FuncType):
+                            effects |= piped_type.effects
+                            self._note_effect_origin(
+                                piped_type.effects,
+                                stage.location,
+                                partial(
+                                    self._describe_callback,
+                                    PlaceholderExpr(stage.location),
+                                    stage,
+                                ),
+                            )
                         for stage_arg in stage.arguments:
                             effects |= self._callback_expr_effects(
                                 stage_arg, env, stage
                             )
                 for stage_arg in stage.arguments:
                     effects |= self._infer_expr_effects(stage_arg, env)
-                piped = None
+                piped, piped_type = None, stage._resolved_type
 
         elif isinstance(expr, ConstructorCall):
             for ctor_arg in expr.arguments:

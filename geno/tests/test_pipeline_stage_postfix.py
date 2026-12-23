@@ -387,6 +387,25 @@ end func
     ),
     pytest.param(
         """
+@untested("t")
+func printer(prefix: String) -> (String) -> Result[Bool, String] with io
+    return fn(line: String) do
+        print(prefix + line)
+        return Ok(true)
+    end fn
+end func
+
+@untested("t")
+func each(path: String) -> Unit with fs
+    let r = "> " |> printer |> fs_each_line(path, _)
+end func
+""",
+        "Function 'each' performs undeclared effects: io. Declared effects: fs. "
+        "First use: 'io' from passing a function to 'fs_each_line'",
+        id="effects_of_a_callback_an_earlier_stage_returns",
+    ),
+    pytest.param(
+        """
 func main() -> Unit
     let s = [[1]] |> set_from_list()
 end func
