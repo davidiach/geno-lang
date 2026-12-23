@@ -421,6 +421,7 @@ _JS_RESERVED = frozenset(
         "throw",
         "try",
         "typeof",
+        "null",
         "var",
         "void",
         "while",
@@ -477,7 +478,12 @@ _JS_EMITTED_LOCAL_HELPER_NAMES = frozenset(
         "_stringSubstring",
     }
 )
-_JS_HOST_INTRINSIC_NAMES = frozenset(
+# CommonJS module scope. Node loads a file that declares one of these at its
+# top level as an ES module instead, where `require` does not exist.
+_JS_COMMONJS_NAMES = frozenset(
+    {"__dirname", "__filename", "exports", "module", "require"}
+)
+_JS_HOST_INTRINSIC_NAMES = _JS_COMMONJS_NAMES | frozenset(
     {
         "Array",
         "BigInt",
@@ -485,6 +491,7 @@ _JS_HOST_INTRINSIC_NAMES = frozenset(
         "Error",
         "fetch",
         "document",
+        "Infinity",
         "JSON",
         "Map",
         "Math",
@@ -497,13 +504,13 @@ _JS_HOST_INTRINSIC_NAMES = frozenset(
         "Set",
         "String",
         "Symbol",
+        "XMLHttpRequest",
         "console",
         "globalThis",
-        "module",
-        "require",
         "process",
         "undefined",
         "requestAnimationFrame",
+        "window",
     }
 )
 _JS_FIXED_GLOBAL_NAMES = frozenset(
@@ -633,7 +640,9 @@ def _js_host_names() -> frozenset[str]:
     names = (JS_RESERVED_PRELUDE_NAMES | _JS_LOCAL_RESERVED_NAMES) - (
         geno_runtime_names() | _JS_RESERVED
     )
-    return frozenset(name for name in names if not name.startswith("_"))
+    return frozenset(
+        name for name in names if not name.startswith("_") or name in _JS_COMMONJS_NAMES
+    )
 
 
 @lru_cache(maxsize=1)
@@ -5318,8 +5327,12 @@ def _wrap_html(
     title: str = "Geno App",
     source_map_json: str | None = None,
 ) -> str:
-    """Wrap compiled JS code in a self-contained HTML shell with Canvas."""
-    script_prefix = _browser_canvas_prologue()
+    """Wrap compiled JS code in a self-contained HTML shell with Canvas.
+
+    The program runs in a function: a top-level `const top` or
+    `function location` in a classic script clashes with the page's own.
+    """
+    script_prefix = _browser_canvas_prologue() + "(() => {"
     sm_comment = ""
     if source_map_json:
         source_map_json = _offset_source_map_lines(
@@ -5333,7 +5346,7 @@ def _wrap_html(
         title=title,
         width=width,
         height=height,
-        body_script=f"<script>{script_prefix}{js_code}{sm_comment}</script>",
+        body_script=f"<script>{script_prefix}{js_code}}})();\n{sm_comment}</script>",
     )
 
 
