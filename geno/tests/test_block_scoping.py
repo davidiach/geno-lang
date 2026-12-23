@@ -634,6 +634,21 @@ REVIEW_SCOPE_CASES = [
         113,
         id="closures_of_a_block_keep_their_own_bindings",
     ),
+    # Each name of a destructuring may shadow a binding a closure keeps.
+    pytest.param(
+        "    let a: Int = 1\n"
+        "    let b: Int = 2\n"
+        "    let c: Int = 3\n"
+        "    if a == 1 then\n"
+        "        let f = fn() -> a + b + c\n"
+        "        let (a, b, c): (Int, Int, Int) = (40, 50, 60)\n"
+        "        let sum: Int = a + b + c\n"
+        "        return sum + f()\n"
+        "    end if\n"
+        "    return 0",
+        156,
+        id="destructuring_shadows_several_captured_bindings",
+    ),
     # Blocks side by side bind different variables. Compiled Python has one
     # scope for them, so a closure read the last binding of the name.
     pytest.param(

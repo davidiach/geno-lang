@@ -3281,7 +3281,7 @@ class Interpreter:
                             block_env = call_env
                             for stmt in func.body:
                                 self.exec_stmt(stmt, block_env)
-                                if block_env.rest is not None:
+                                while block_env.rest is not None:
                                     block_env = block_env.rest
                             result = ()  # No explicit return (Unit)
                         except ReturnException as ret:
@@ -3937,7 +3937,7 @@ class Interpreter:
                 block_env = call_env
                 for stmt in func.body:
                     self.exec_stmt(stmt, block_env)
-                    if block_env.rest is not None:
+                    while block_env.rest is not None:
                         block_env = block_env.rest
                 result = ()
             except ReturnException as ret:
@@ -4628,13 +4628,13 @@ class Interpreter:
             block_env = env.child()
             for s in stmt.then_body:
                 self.exec_stmt(s, block_env)
-                if block_env.rest is not None:
+                while block_env.rest is not None:
                     block_env = block_env.rest
         else:
             block_env = env.child()
             for s in stmt.else_body:
                 self.exec_stmt(s, block_env)
-                if block_env.rest is not None:
+                while block_env.rest is not None:
                     block_env = block_env.rest
 
     def _exec_while(self, stmt: WhileStatement, env: Environment) -> None:
@@ -4644,7 +4644,7 @@ class Interpreter:
             try:
                 for s in stmt.body:
                     self.exec_stmt(s, body_env)
-                    if body_env.rest is not None:
+                    while body_env.rest is not None:
                         body_env = body_env.rest
             except BreakException:
                 break
@@ -4673,7 +4673,7 @@ class Interpreter:
             try:
                 for s in stmt.body:
                     self.exec_stmt(s, body_env)
-                    if body_env.rest is not None:
+                    while body_env.rest is not None:
                         body_env = body_env.rest
             except BreakException:
                 break
@@ -4699,7 +4699,7 @@ class Interpreter:
 
                 for s in arm.body:
                     self.exec_stmt(s, arm_env)
-                    if arm_env.rest is not None:
+                    while arm_env.rest is not None:
                         arm_env = arm_env.rest
                 return
 

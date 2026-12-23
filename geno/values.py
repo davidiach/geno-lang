@@ -408,7 +408,8 @@ class Environment:
         self.mutable = mutable
         # Whether a closure refers to this environment; see ``declare``.
         self.captured = False
-        # The environment the rest of this block runs in, if not this one.
+        # The environment the rest of this block runs in, if not this one. It
+        # may have a ``rest`` too, once a statement has declared several names.
         self.rest: Environment | None = None
 
     def lookup(self, name: str) -> Any:
