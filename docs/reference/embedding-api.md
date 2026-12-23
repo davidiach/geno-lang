@@ -99,6 +99,7 @@ print(result.unclosed_blocks)  # ("func",)
 | `host_callbacks` | `dict[str, Callable] \| None` | `None` | Host-provided builtin implementations. |
 | `modules` | `dict[str, str] \| None` | `None` | In-memory module sources for `import` resolution. |
 | `check_examples` | `bool` | `True` | Verify example clauses at runtime. |
+| `example_policy` | `str \| None` | `None` | Which functions need an example clause: `"all"`, `"exported"` or `"off"`. `None` means the project's `[checks] examples` in `geno.run_path()` and `"all"` in `geno.run()`. |
 | `monitoring_hook` | `Callable \| None` | `None` | Receives `RunMetrics` after every run. |
 
 The JavaScript backend has the tighter portable `Int` range
