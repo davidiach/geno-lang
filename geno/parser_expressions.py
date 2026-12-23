@@ -1409,8 +1409,8 @@ class ExpressionParserMixin(ParserBase):
             ]
             arms.extend(self._or_pattern_arms(patterns, guard, body, arm_location))
 
+        self._reject_case_arm()
         if not arms:
-            self._reject_case_arm()
             raise self._error(
                 "Match must have at least one arm (each arm starts with '|')"
             )
