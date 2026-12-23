@@ -3712,7 +3712,8 @@ class TestCliWatchResolution:
         monkeypatch.setattr(run_mod, "run_file", fake_run_file)
         monkeypatch.setattr(time, "sleep", stop_watch)
 
-        watch_run(str(app))
+        with pytest.raises(KeyboardInterrupt):
+            watch_run(str(app))
 
         assert calls
         assert calls[0][1]["unsafe"] is False
@@ -3738,7 +3739,8 @@ class TestCliWatchResolution:
         monkeypatch.setattr(run_mod, "run_file", fake_run_file)
         monkeypatch.setattr(time, "sleep", stop_watch)
 
-        watch_run(str(app), unsafe=True)
+        with pytest.raises(KeyboardInterrupt):
+            watch_run(str(app), unsafe=True)
 
         assert calls
         assert calls[0][1]["unsafe"] is True

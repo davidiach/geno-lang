@@ -51,6 +51,12 @@ first two lines of the program's code, after the runtime prelude, so
 `--source-map` mappings move down by those two lines; the map format is
 unchanged. Libraries without `main` and browser builds carry no table.
 
+## Interrupting a program
+
+Ctrl+C ends a program without a report: `geno run`, `geno test`, `geno watch`,
+`geno serve` and both compiled artifacts end by SIGINT, which a shell shows as
+status 130. On Windows the Python lanes exit 130.
+
 ## Environment variables
 
 | Variable | Read by | Effect |

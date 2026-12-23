@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 from .._cli_format import dim as _dim
 from .._cli_format import green as _green
 from .._cli_format import red as _red
+from ..exit_status import end_by_interrupt
 
 _DEV_MAX_CONNECTIONS = 64
 _DEV_MAX_SSE_CLIENTS = 16
@@ -253,7 +254,10 @@ def hosted_main() -> None:
         from ..server import main
     except ValueError as exc:  # The module validates the GENO_* settings.
         raise SystemExit(f"Error: {exc}") from exc
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        raise SystemExit(end_by_interrupt()) from None
 
 
 def serve_runtime(
@@ -503,6 +507,7 @@ def dev_server(
     except KeyboardInterrupt:
         print()
         print(_dim("Dev server stopped."))
+        raise
     finally:
         server.stop()
         server.server_close()

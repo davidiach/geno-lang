@@ -85,7 +85,9 @@ On SIGTERM or keyboard interrupt the server stops accepting connections and
 allows active requests to finish for `GENO_SHUTDOWN_GRACE_SECONDS` (default 5
 seconds). At the deadline it closes remaining request sockets and terminates
 their workers, with at most 2 additional seconds for cleanup. Configure the
-deployment's termination grace period to exceed both budgets.
+deployment's termination grace period to exceed both budgets. The process then
+exits 0 after SIGTERM and ends by SIGINT (status 130 in a shell) after a
+keyboard interrupt.
 
 ### POST /run
 

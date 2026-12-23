@@ -14,6 +14,10 @@ has a process status is compared against the others in ``conformance/v0.5``.
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import signal
+import socket
 import subprocess
 import sys
 import time
@@ -22,9 +26,11 @@ from pathlib import Path
 import pytest
 
 from geno.api import RunConfig, run
-from geno.compiler import compile_and_exec
+from geno.compiler import compile_and_exec, compile_to_python
 from geno.entrypoint import EntrypointResultKind
 from geno.exit_status import exit_status_for_int_result
+from geno.js_compiler import compile_to_js
+from geno.tests._script_runner import GENERATED_PROGRAM_TIMEOUT
 
 _MODE_ARGS = [
     pytest.param((), id="process"),
@@ -365,8 +371,167 @@ def test_watch_reports_a_nonzero_status_and_keeps_watching(
     # sleeps and the poll below is the only caller.
     monkeypatch.setattr(time, "sleep", stop_after_the_first_run)
 
-    watch_command.watch_run(str(app), unsafe=True)
+    with pytest.raises(KeyboardInterrupt):  # `main` ends the process by SIGINT
+        watch_command.watch_run(str(app), unsafe=True)
 
     captured = capsys.readouterr().out
     assert "Process exited with status 7" in captured
     assert "Watch mode stopped." in captured
+
+
+# ---------------------------------------------------------------------------
+# Ctrl+C
+# ---------------------------------------------------------------------------
+
+_SPIN = """func spin(n: Int) -> Int
+    example 1 -> 1
+    var i = n
+    while true do
+        i = (i + 1) % 1000
+    end while
+    return i
+end func
+
+{prefix}func main() -> Unit
+    print("start")
+    print(spin(1))
+end func
+"""
+
+# Runs a host program and presses Ctrl+C, for this process alone, once the
+# main thread is inside the function named by the first argument.
+_CTRL_C = """
+import os, signal, sys, threading, time
+
+def press(name):
+    main_thread = threading.main_thread().ident
+    while True:
+        frame = sys._current_frames()[main_thread]
+        while frame is not None:
+            if frame.f_code.co_name == name:
+                os.kill(os.getpid(), signal.SIGINT)
+                return
+            frame = frame.f_back
+        time.sleep(0.01)
+
+threading.Thread(target=press, args=(sys.argv.pop(1),), daemon=True).start()
+from geno.__main__ import main
+raise SystemExit(main(sys.argv[1:]))
+"""
+
+
+def _assert_ended_by_ctrl_c(status: int, stderr: str) -> None:
+    assert stderr == ""
+    # Ended by the signal itself, which a shell reports as status 130.
+    assert status == (-signal.SIGINT if os.name == "posix" else 130)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
+@pytest.mark.parametrize(
+    ("command", "inside", "stdout"),
+    [
+        pytest.param(["run"], "_wait_for_worker_tree", "", id="run"),
+        pytest.param(["run", "--unsafe"], "_exec_while", "start\n", id="unsafe"),
+        pytest.param(
+            ["run", "--json", "--cap", "print", "--max-steps", "999999999"],
+            "_exec_while",
+            "",
+            id="json",
+        ),
+        pytest.param(["test"], "_exec_while", "", id="test"),
+        pytest.param(
+            ["test", "--backend", "python"], "_run_cases", "", id="test-python"
+        ),
+        pytest.param(["test", "--watch"], "_exec_while", None, id="test-watch"),
+        pytest.param(["watch"], "_wait_for_worker_tree", None, id="watch"),
+        pytest.param(["watch", "--unsafe"], "_exec_while", None, id="watch-unsafe"),
+    ],
+)
+def test_ctrl_c_ends_a_command_without_a_traceback(
+    tmp_path: Path, command: list[str], inside: str, stdout: str | None
+) -> None:
+    app = tmp_path / "App.geno"
+    app.write_text(_SPIN.format(prefix=""), encoding="utf-8")
+    if command[0] == "run":
+        command = [*command, "--no-check-examples"]
+    result = subprocess.run(
+        [sys.executable, "-c", _CTRL_C, inside, *command, str(app)],
+        capture_output=True,
+        text=True,
+        timeout=GENERATED_PROGRAM_TIMEOUT,
+    )
+    _assert_ended_by_ctrl_c(result.returncode, result.stderr)
+    if stdout is None:
+        assert result.stdout.endswith("\nWatch mode stopped.\n")
+    else:
+        assert result.stdout == stdout
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
+@pytest.mark.parametrize("prefix", ["", "async "], ids=["sync", "async"])
+@pytest.mark.parametrize("backend", ["python", "js"])
+def test_ctrl_c_ends_a_compiled_program_without_a_traceback(
+    tmp_path: Path, backend: str, prefix: str
+) -> None:
+    """An async ``main`` ends too: ``asyncio.run`` would only cancel its task."""
+    source = _SPIN.format(prefix=prefix)
+    if backend == "python":
+        artifact = tmp_path / "app.py"
+        artifact.write_text(compile_to_python(source), encoding="utf-8")
+        command = [sys.executable, "-u", str(artifact), "--cap", "print"]
+    else:
+        if shutil.which("node") is None:
+            pytest.skip("Node.js not found")
+        artifact = tmp_path / "app.js"
+        artifact.write_text(compile_to_js(source), encoding="utf-8")
+        command = ["node", str(artifact), "--cap", "print"]
+    process = subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    try:
+        assert process.stdout is not None
+        assert process.stdout.readline() == "start\n"
+        process.send_signal(signal.SIGINT)
+        _, stderr = process.communicate(timeout=GENERATED_PROGRAM_TIMEOUT)
+    finally:
+        process.kill()
+        process.wait()
+    _assert_ended_by_ctrl_c(process.returncode, stderr)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
+@pytest.mark.parametrize(
+    "program",
+    [
+        "from geno.__main__ import main; raise SystemExit(main(['serve', *argv]))",
+        "from geno.cli.serve import hosted_main; hosted_main()",
+    ],
+    ids=["geno-serve-command", "geno-serve-script"],
+)
+def test_ctrl_c_ends_the_hosted_server_after_its_shutdown(program: str) -> None:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = str(probe.getsockname()[1])
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            f"from sys import argv; argv = argv[1:]; {program}",
+            "--port",
+            port,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "GENO_SKIP_STARTUP_CHECKS": "1"},
+    )
+    try:
+        assert process.stderr is not None
+        while "Serving Geno runtime" not in process.stderr.readline():
+            assert process.poll() is None
+        process.send_signal(signal.SIGINT)
+        _, stderr = process.communicate(timeout=GENERATED_PROGRAM_TIMEOUT)
+    finally:
+        process.kill()
+        process.wait()
+    _assert_ended_by_ctrl_c(process.returncode, stderr)

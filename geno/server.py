@@ -3084,7 +3084,11 @@ def serve_forever(
     trusted_proxy: str | None = _TRUSTED_PROXY,
     allow_insecure: bool = False,
 ) -> None:
-    """Run the hosted Geno HTTP server until interrupted."""
+    """Run the hosted Geno HTTP server until SIGTERM, or Ctrl+C.
+
+    Both drain the active requests first. The ``KeyboardInterrupt`` of Ctrl+C
+    then goes on to the caller.
+    """
 
     _enforce_secure_bind(
         host,
@@ -3166,8 +3170,6 @@ def serve_forever(
 
     try:
         server.serve_forever()
-    except KeyboardInterrupt:
-        pass
     finally:
         if installed_sigterm:
             signal.signal(signal.SIGTERM, previous_sigterm)

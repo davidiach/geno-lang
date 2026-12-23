@@ -4638,9 +4638,19 @@ def _compiled_main_guard_opening(*, is_async: bool, main_name: str = "main") -> 
 # Proposal 0018: an uncaught failure prints the Geno report, mapped through
 # the program's trace table, instead of a host traceback, and exits 1 as an
 # uncaught exception did. `GENO_TRACEBACK=host` also prints the host
-# traceback, for debugging Geno itself. SystemExit and KeyboardInterrupt are
-# not Exceptions, so they pass through unchanged.
+# traceback, for debugging Geno itself. SystemExit passes through unchanged,
+# and Ctrl+C ends the process by the signal, as geno/exit_status.py's
+# end_by_interrupt does for `geno run`.
 _STANDALONE_FAILURE_HANDLER = """\
+    except KeyboardInterrupt:
+        import os
+        import signal
+        import sys
+        sys.stdout.flush()
+        if os.name == "posix":
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            os.kill(os.getpid(), signal.SIGINT)
+        raise SystemExit(130)
     except Exception as _geno_uncaught:
         import os
         import sys
@@ -4661,10 +4671,18 @@ _STANDALONE_FAILURE_HANDLER = """\
 # 3.12 each frame can also spend C stack, so `main` then runs on a thread
 # whose stack holds that many (execution_limits.call_with_recursion_room;
 # a standalone artifact must not import geno).
+#
+# asyncio.run replaces the default SIGINT handler, and only that one, with a
+# handler that cancels its task, which Geno code never notices: the first
+# Ctrl+C would do nothing. The runner puts an equal handler in its place.
 _STANDALONE_RECURSION_FRAMES = DEFAULT_MAX_RECURSION_DEPTH * 6 + 100
 _STANDALONE_DEEP_RUNNER = f"""\
     def _geno_run_deep(body):
+        import signal
         import sys
+        interrupt = signal.default_int_handler
+        if signal.getsignal(signal.SIGINT) is interrupt:
+            signal.signal(signal.SIGINT, lambda *args: interrupt(*args))
         sys.setrecursionlimit({_STANDALONE_RECURSION_FRAMES})
         if sys.version_info >= (3, 12):
             return body()

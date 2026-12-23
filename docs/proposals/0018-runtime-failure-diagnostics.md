@@ -924,8 +924,9 @@ this case on every lane, and the spec documents the precision.
 4. raises `SystemExit(1)`.
 
 The guard imports `os`, `sys` and, when needed, `traceback` locally, as it
-already imports `sys`; the prelude gains no imports. `SystemExit` and
-`KeyboardInterrupt` are not caught. The message rule is the worker's existing
+already imports `sys`; the prelude gains no imports. `SystemExit` is not
+caught. A `KeyboardInterrupt` prints nothing: the guard flushes stdout and ends
+the process by SIGINT. The message rule is the worker's existing
 one: `str(e)` for the `RuntimeError` family, otherwise `TypeName: str(e)`. The
 label is always `Runtime Error`. `_GENO_TRACE`, `_geno_trace_anchor` and the
 guard's handler binding `_geno_uncaught` join `_PYTHON_FIXED_GLOBAL_NAMES`;

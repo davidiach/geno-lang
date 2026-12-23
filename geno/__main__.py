@@ -53,6 +53,7 @@ from .execution_limits import (
     DEFAULT_TEST_TIMEOUT,
     MAX_PROPERTY_TRIALS,
 )
+from .exit_status import end_by_interrupt
 
 # Subcommand implementations are imported lazily: eagerly importing every
 # subcommand made each CLI invocation pay for all of them. dispatch_args
@@ -936,6 +937,9 @@ def main(argv: list[str] | None = None) -> int | None:
         # can reach it, so end without a traceback, as other Unix tools do.
         _discard_stdout()
         return 1
+    except KeyboardInterrupt:
+        # The commands have stopped their workers and servers on the way here.
+        return end_by_interrupt()
     return status
 
 
