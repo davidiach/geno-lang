@@ -2818,6 +2818,54 @@ class TestGenoBundle:
             assert "Main.geno" not in result.stderr
 
 
+MAIN_SOURCE = "func main() -> Int\n    return 0\nend func\n"
+
+
+def _exit_status(argv):
+    """The status ``geno argv`` exits with, run in this process."""
+    from geno.__main__ import main
+
+    try:
+        return main(argv)
+    except SystemExit as error:
+        return error.code
+
+
+class TestRewriteDiffs:
+    """``fmt --diff`` and ``migrate --diff`` print patches that apply."""
+
+    @pytest.mark.parametrize("command", ["fmt", "migrate"])
+    @pytest.mark.parametrize("newline", ["\n", "\r\n"])
+    @pytest.mark.parametrize("ending", ["", "\n"])
+    def test_patch_applies(
+        self, tmp_path, monkeypatch, capsys, command, newline, ending
+    ):
+        monkeypatch.chdir(tmp_path)
+        path = Path("a.geno")
+        lines = [
+            "// page\x0cbreak and line\u2028separator",
+            "func risky( ) -> Int with throw",
+            '    throw "bad"',
+            "end func",
+        ]
+        path.write_bytes((newline.join(lines) + ending).encode())
+
+        assert not _exit_status([command, "--diff", "a.geno"])
+        patch = capsys.readouterr().out
+        assert not _exit_status([command, "a.geno"])
+        rewritten = path.read_text(encoding="utf-8").replace("\n", newline)
+
+        path.write_bytes((newline.join(lines) + ending).encode())
+        applied = subprocess.run(
+            ["git", "apply", "-p0", "--whitespace=nowarn", "-"],
+            input=patch.encode(),
+            capture_output=True,
+            timeout=30,
+        )
+        assert applied.returncode == 0, applied.stderr
+        assert path.read_bytes().decode() == rewritten
+
+
 class TestGenoServe:
     """Test the hosted runtime CLI surface."""
 

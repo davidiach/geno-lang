@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import difflib
 import sys
 from pathlib import Path
 
+from .._cli_format import print_rewrite_diff
 from ..migrate import MigrationError, migrate_source
 
 
@@ -44,17 +44,7 @@ def migrate_files(path: str, check: bool = False, diff: bool = False) -> None:
             continue
         changed_files += 1
         if diff:
-            print(
-                "".join(
-                    difflib.unified_diff(
-                        source.splitlines(keepends=True),
-                        result.source.splitlines(keepends=True),
-                        fromfile=str(filepath),
-                        tofile=str(filepath),
-                    )
-                ),
-                end="",
-            )
+            print_rewrite_diff(filepath, result.source)
         elif check:
             print(f"Would migrate: {filepath} ({len(result.changes)} changes)")
         else:
