@@ -1118,7 +1118,12 @@ def sum_(lst: list) -> int:
 
 
 def float_sum(lst: list) -> float:
-    return float(sum(lst, 0.0))
+    # Not sum(): from Python 3.12 it compensates float rounding, so the result
+    # would depend on the host and differ from fold and JavaScript.
+    total = 0.0
+    for item in lst:
+        total += item
+    return total
 
 
 def list_min(lst: list) -> Any:
@@ -2854,12 +2859,15 @@ def _typed_hole(name: str):
 # =============================================================================
 
 
+# The first second of the year 10000.
+_CLOCK_FORMAT_END = 253_402_300_800
+
+
 def _ts_to_utc_parts(ts):
-    """Convert Unix timestamp to (Y, M, D, h, m, s) in UTC — no imports."""
-    if ts < 0:
-        raise RuntimeError(
-            "clock_format: negative timestamps (pre-1970) are not supported"
-        )
+    """Convert Unix timestamp to (Y, M, D, h, m, s) in UTC — no imports.
+
+    The caller has checked that 0 <= ts < _CLOCK_FORMAT_END.
+    """
     ts = int(ts)
     s = ts % 60
     ts //= 60
@@ -2931,6 +2939,18 @@ def _validate_clock_fmt(func_name: str, fmt: str) -> None:
             i += 1
 
 
+def _reject_repeated_clock_directive(fmt: str) -> None:
+    """Each directive names one field of the parsed time, so it may occur once."""
+    seen: set[str] = set()
+    for directive in _re.findall("%(.)", fmt, _re.DOTALL):
+        if directive != "%" and directive in seen:
+            raise RuntimeError(
+                f"clock_parse: directive '%{directive}' appears more than once "
+                "in format string"
+            )
+        seen.add(directive)
+
+
 def _is_valid_utc_parts(y: int, mo: int, d: int, h: int, mi: int, s: int) -> bool:
     if not 1 <= y <= 9999:
         return False
@@ -2952,8 +2972,16 @@ def clock_format(timestamp: float, fmt: str) -> str:
     _require_cap("clock", "clock_format")
     if not isinstance(timestamp, (int, float)):
         raise RuntimeError("clock_format: timestamp must be a number")
+    if timestamp < 0:
+        raise RuntimeError(
+            "clock_format: negative timestamps (pre-1970) are not supported"
+        )
+    if not timestamp < _CLOCK_FORMAT_END:  # nan too
+        raise RuntimeError(
+            "clock_format: timestamp must be finite and before the year 10000"
+        )
     _validate_clock_fmt("clock_format", fmt)
-    y, mo, d, h, mi, s = _ts_to_utc_parts(float(timestamp))
+    y, mo, d, h, mi, s = _ts_to_utc_parts(timestamp)
 
     def p(n, w=2):
         return str(n).zfill(w)
@@ -2980,14 +3008,17 @@ def clock_parse(text: str, fmt: str):
     if not isinstance(text, str):
         raise RuntimeError("clock_parse: text must be a string")
     _validate_clock_fmt("clock_parse", fmt)
-    # Replace directives with placeholders, escape the rest, restore placeholders
+    _reject_repeated_clock_directive(fmt)
+    # Replace directives with placeholders, escape the rest, restore placeholders.
+    # ASCII digits only: `\d` would match every Unicode decimal digit here,
+    # unlike in JavaScript.
     _directives = {
-        "%Y": "(?P<Y>\\d{4})",
-        "%m": "(?P<m>\\d{2})",
-        "%d": "(?P<d>\\d{2})",
-        "%H": "(?P<H>\\d{2})",
-        "%M": "(?P<M>\\d{2})",
-        "%S": "(?P<S>\\d{2})",
+        "%Y": "(?P<Y>[0-9]{4})",
+        "%m": "(?P<m>[0-9]{2})",
+        "%d": "(?P<d>[0-9]{2})",
+        "%H": "(?P<H>[0-9]{2})",
+        "%M": "(?P<M>[0-9]{2})",
+        "%S": "(?P<S>[0-9]{2})",
     }
     parts = []
     i = 0
@@ -3002,7 +3033,7 @@ def clock_parse(text: str, fmt: str):
             parts.append(_re.escape(fmt[i]))
             i += 1
     pattern = "".join(parts)
-    m = _re.match("^" + pattern + "$", text)
+    m = _re.fullmatch(pattern, text)
     if m is None:
         return None_
     g = m.groupdict()
@@ -5525,20 +5556,60 @@ def json_to_string(value) -> str:
 # =============================================================================
 
 
+_CSV_UNQUOTED_RE = _re.compile(r"[^,\r\n]*")
+
+
+def _csv_rows(text: str) -> Any:
+    """Yield the rows of *text* as Python's ``csv.reader`` splits them.
+
+    ``csv.reader`` itself limits a field to 131,072 characters, a setting
+    shared by the whole host process, and rejects NUL on Python 3.10.
+    """
+    pos, end = 0, len(text)
+    row: list[str] = []
+    while pos < end:
+        parts: list[str] = []
+        quoted = text[pos] == '"'
+        if quoted:
+            pos += 1
+            while True:
+                quote = text.find('"', pos)
+                if quote < 0:
+                    parts.append(text[pos:])
+                    pos = end
+                    break
+                parts.append(text[pos:quote])
+                pos = quote + 1
+                if text[pos : pos + 1] != '"':
+                    break
+                parts.append('"')
+                pos += 1
+        rest = _CSV_UNQUOTED_RE.match(text, pos)
+        assert rest is not None  # the pattern matches the empty string
+        parts.append(rest.group())
+        pos = rest.end()
+        separator = text[pos : pos + 1]
+        if row or quoted or parts != [""] or separator == ",":
+            row.append("".join(parts))
+        if separator == ",":
+            pos += 1
+            if pos < end and text[pos] not in "\r\n":
+                continue
+            row.append("")
+        pos += 2 if text.startswith("\r\n", pos) else 1
+        yield row
+        row = []
+
+
 def csv_parse(text: str) -> list:
     """Parse CSV text into a list of rows."""
-    import csv as _csv
-    import io as _io
-
-    reader = _csv.reader(_io.StringIO(text, newline=""))
     rows: list[list[str]] = []
-    for row in reader:
+    for row in _csv_rows(text):
         _check_collection_kind("List", len(rows) + 1)
-        checked_row = list(row)
-        _check_collection_kind("List", len(checked_row))
-        for field in checked_row:
+        _check_collection_kind("List", len(row))
+        for field in row:
             _check_string_result_size("csv_parse", len(field))
-        rows.append(checked_row)
+        rows.append(row)
     return rows
 
 
@@ -5556,20 +5627,32 @@ def _csv_header_row_to_map(headers: list[str], row: list[str]) -> dict[str, str]
 
 def csv_parse_with_headers(text: str) -> list:
     """Parse CSV with first row as headers, returning list of maps."""
-    import csv as _csv
-    import io as _io
-
-    reader = _csv.reader(_io.StringIO(text, newline=""))
-    try:
-        headers = list(next(reader))
-    except StopIteration:
+    reader = _csv_rows(text)
+    headers = next(reader, None)
+    if headers is None:
         return []
 
     rows: list[dict[str, str]] = []
     for row in reader:
         _check_collection_kind("List", len(rows) + 1)
-        rows.append(_csv_header_row_to_map(headers, list(row)))
+        rows.append(_csv_header_row_to_map(headers, row))
     return rows
+
+
+def _require_toml_json_value(value: Any) -> None:
+    """Reject the TOML values a ``JsonValue`` cannot hold."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, float):
+            if not math.isfinite(item):
+                raise ValueError("toml_parse: nan and inf are not supported")
+        elif not isinstance(item, (str, int)):
+            raise ValueError("toml_parse: dates and times are not supported")
 
 
 def toml_parse(text: str):
@@ -5585,9 +5668,13 @@ def toml_parse(text: str):
             )
     try:
         obj = _tomllib.loads(text)
+        _require_toml_json_value(obj)
+        converted = _python_to_json_value(obj)
     except ValueError as e:
         return _check_collection_size(Err(str(e)))
-    return _check_collection_size(Ok(_python_to_json_value(obj)))
+    except RecursionError:
+        return _check_collection_size(Err("toml_parse: input nested too deeply"))
+    return _check_collection_size(Ok(converted))
 
 
 # =============================================================================
@@ -6027,10 +6114,7 @@ def datetime_parse(text, fmt):
 
 def datetime_elapsed(start, end_time):
     _require_cap("clock", "datetime_elapsed")
-    return _require_safe_js_int(
-        int(end_time) - int(start),
-        "datetime_elapsed result",
-    )
+    return _check_int_bits(int(end_time) - int(start))
 
 
 # =============================================================================

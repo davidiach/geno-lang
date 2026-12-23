@@ -13,7 +13,7 @@ import random
 import re
 import time
 from functools import partial
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from .json_encoding import safe_repr
 from .runtime_report import truncate_display
@@ -509,7 +509,12 @@ def builtin_sum(lst: list[Any]) -> int:
 
 def builtin_float_sum(lst: list[Any]) -> float:
     _require_list("float_sum", lst)
-    return float(sum(lst, 0.0))
+    # Not sum(): from Python 3.12 it compensates float rounding, so the result
+    # would depend on the host and differ from fold and JavaScript.
+    total = 0.0
+    for item in lst:
+        total += item
+    return total
 
 
 def _extreme_option(name: str, lst: list[Any], pick: Any) -> ConstructorValue:
@@ -676,13 +681,30 @@ def _validate_clock_fmt(func_name: str, fmt: str) -> None:
             i += 1
 
 
+def _reject_repeated_clock_directive(fmt: str) -> None:
+    """Each directive names one field of the parsed time, so it may occur once."""
+    seen: set[str] = set()
+    for directive in re.findall("%(.)", fmt, re.DOTALL):
+        if directive != "%" and directive in seen:
+            raise RuntimeError(
+                f"clock_parse: directive '%{directive}' appears more than once "
+                "in format string"
+            )
+        seen.add(directive)
+
+
+# The first second of the year 10000.
+_CLOCK_FORMAT_END = 253_402_300_800
+
+# ASCII digits only: `\d` would match every Unicode decimal digit here, unlike
+# in JavaScript.
 _CLOCK_PARSE_DIRECTIVES: dict[str, str] = {
-    "%Y": r"(?P<Y>\d{4})",
-    "%m": r"(?P<m>\d{2})",
-    "%d": r"(?P<d>\d{2})",
-    "%H": r"(?P<H>\d{2})",
-    "%M": r"(?P<M>\d{2})",
-    "%S": r"(?P<S>\d{2})",
+    "%Y": r"(?P<Y>[0-9]{4})",
+    "%m": r"(?P<m>[0-9]{2})",
+    "%d": r"(?P<d>[0-9]{2})",
+    "%H": r"(?P<H>[0-9]{2})",
+    "%M": r"(?P<M>[0-9]{2})",
+    "%S": r"(?P<S>[0-9]{2})",
 }
 
 
@@ -699,7 +721,7 @@ def _clock_parse_pattern(fmt: str) -> str:
         else:
             parts.append(re.escape(fmt[i]))
             i += 1
-    return "^" + "".join(parts) + "$"
+    return "".join(parts)
 
 
 def builtin_clock_format(timestamp: int | float, fmt: str) -> str:
@@ -710,16 +732,29 @@ def builtin_clock_format(timestamp: int | float, fmt: str) -> str:
         raise RuntimeError("clock_format: timestamp must be a number")
     if not isinstance(fmt, str):
         raise RuntimeError("clock_format: fmt must be a string")
-    if float(timestamp) < 0:
+    if timestamp < 0:
         raise RuntimeError(
             "clock_format: negative timestamps (pre-1970) are not supported"
         )
+    if not timestamp < _CLOCK_FORMAT_END:  # nan too
+        raise RuntimeError(
+            "clock_format: timestamp must be finite and before the year 10000"
+        )
     _validate_clock_fmt("clock_format", fmt)
-    try:
-        dt = datetime.fromtimestamp(float(timestamp), tz=timezone.utc)
-        return dt.strftime(fmt)
-    except (OSError, ValueError, OverflowError) as e:
-        raise RuntimeError(f"clock_format: {e}")
+    # Whole seconds: fromtimestamp() would round a fraction up to the next one.
+    dt = datetime.fromtimestamp(math.floor(timestamp), tz=timezone.utc)
+    # Not strftime(): the host's C library decides what it does with NUL and
+    # surrogate characters in the format.
+    fields = {
+        "Y": f"{dt.year:04}",
+        "m": f"{dt.month:02}",
+        "d": f"{dt.day:02}",
+        "H": f"{dt.hour:02}",
+        "M": f"{dt.minute:02}",
+        "S": f"{dt.second:02}",
+        "%": "%",
+    }
+    return re.sub("%(.)", lambda match: fields[match[1]], fmt)
 
 
 def builtin_clock_parse(text: str, fmt: str) -> ConstructorValue:
@@ -731,7 +766,8 @@ def builtin_clock_parse(text: str, fmt: str) -> ConstructorValue:
     if not isinstance(fmt, str):
         raise RuntimeError("clock_parse: fmt must be a string")
     _validate_clock_fmt("clock_parse", fmt)
-    match = re.match(_clock_parse_pattern(fmt), text)
+    _reject_repeated_clock_directive(fmt)
+    match = re.fullmatch(_clock_parse_pattern(fmt), text)
     if match is None:
         return ConstructorValue("None", {})
     groups = match.groupdict()
@@ -2870,6 +2906,8 @@ def _convert_geno_value_for_json(
             _scalar_text(k): _geno_value_to_python(v, limit, memo)
             for k, v in value.items()
         }
+    if value == ():  # Unit
+        return None
     if isinstance(value, (list, tuple)):
         if limit is not None:
             kind = "Tuple" if isinstance(value, tuple) else "List"
@@ -2916,21 +2954,62 @@ def _check_csv_row(func_name: str, row: list[str], limit: int) -> list[str]:
     return [_check_csv_field(func_name, field, limit) for field in row]
 
 
+_CSV_UNQUOTED_RE = re.compile(r"[^,\r\n]*")
+
+
+def _csv_rows(text: str) -> Iterator[list[str]]:
+    """Yield the rows of *text* as Python's ``csv.reader`` splits them.
+
+    ``csv.reader`` itself limits a field to 131,072 characters, a setting
+    shared by the whole host process, and rejects NUL on Python 3.10.
+    """
+    pos, end = 0, len(text)
+    row: list[str] = []
+    while pos < end:
+        parts: list[str] = []
+        quoted = text[pos] == '"'
+        if quoted:
+            pos += 1
+            while True:
+                quote = text.find('"', pos)
+                if quote < 0:
+                    parts.append(text[pos:])
+                    pos = end
+                    break
+                parts.append(text[pos:quote])
+                pos = quote + 1
+                if text[pos : pos + 1] != '"':
+                    break
+                parts.append('"')
+                pos += 1
+        rest = _CSV_UNQUOTED_RE.match(text, pos)
+        assert rest is not None  # the pattern matches the empty string
+        parts.append(rest.group())
+        pos = rest.end()
+        separator = text[pos : pos + 1]
+        if row or quoted or parts != [""] or separator == ",":
+            row.append("".join(parts))
+        if separator == ",":
+            pos += 1
+            if pos < end and text[pos] not in "\r\n":
+                continue
+            row.append("")
+        pos += 2 if text.startswith("\r\n", pos) else 1
+        yield row
+        row = []
+
+
 def builtin_csv_parse(
     text: str, *, max_collection_size: int = DEFAULT_MAX_COLLECTION_SIZE
 ) -> list[list[str]]:
     """Parse CSV text into a list of rows (each row is a list of strings)."""
     if not isinstance(text, str):
         raise RuntimeError("csv_parse: text must be a string")
-    import csv
-    import io
-
-    reader = csv.reader(io.StringIO(text, newline=""))
     limit = _effective_max_collection_size(max_collection_size)
     rows: list[list[str]] = []
-    for row in reader:
+    for row in _csv_rows(text):
         _check_collection_size("List", len(rows) + 1, limit)
-        rows.append(_check_csv_row("csv_parse", list(row), limit))
+        rows.append(_check_csv_row("csv_parse", row, limit))
     return rows
 
 
@@ -2954,23 +3033,35 @@ def builtin_csv_parse_with_headers(
     """Parse CSV with first row as headers, returning list of maps."""
     if not isinstance(text, str):
         raise RuntimeError("csv_parse_with_headers: text must be a string")
-    import csv
-    import io
-
-    reader = csv.reader(io.StringIO(text, newline=""))
+    reader = _csv_rows(text)
     limit = _effective_max_collection_size(max_collection_size)
-    try:
-        headers = list(next(reader))
-    except StopIteration:
+    headers = next(reader, None)
+    if headers is None:
         return []
 
     rows: list[dict[str, str]] = []
     for row in reader:
         _check_collection_size("List", len(rows) + 1, limit)
         rows.append(
-            _csv_header_row_to_map(headers, list(row), "csv_parse_with_headers", limit)
+            _csv_header_row_to_map(headers, row, "csv_parse_with_headers", limit)
         )
     return rows
+
+
+def _require_toml_json_value(value: Any) -> None:
+    """Reject the TOML values a ``JsonValue`` cannot hold."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, float):
+            if not math.isfinite(item):
+                raise ValueError("toml_parse: nan and inf are not supported")
+        elif not isinstance(item, (str, int)):
+            raise ValueError("toml_parse: dates and times are not supported")
 
 
 def builtin_toml_parse(
@@ -2993,10 +3084,13 @@ def builtin_toml_parse(
             )
     try:
         obj = tomllib.loads(text)
+        _require_toml_json_value(obj)
         limit = _effective_max_collection_size(max_collection_size)
         return ConstructorValue("Ok", {"value": _python_to_json_value(obj, limit)})
     except ValueError as e:
         return ConstructorValue("Err", {"error": str(e)})
+    except RecursionError:
+        return ConstructorValue("Err", {"error": "toml_parse: input nested too deeply"})
 
 
 def builtin_env_get(
@@ -4027,7 +4121,11 @@ def builtin_datetime_parse(text: str, fmt: str) -> ConstructorValue:
 
 def builtin_datetime_elapsed(start: int | float, end_time: int | float) -> int:
     """Difference in seconds between two timestamps."""
-    return int(builtin_clock_elapsed(start, end_time))
+    if not isinstance(start, (int, float)):
+        raise RuntimeError("datetime_elapsed: start must be a number")
+    if not isinstance(end_time, (int, float)):
+        raise RuntimeError("datetime_elapsed: end_time must be a number")
+    return int(end_time) - int(start)
 
 
 def builtin_http_respond(

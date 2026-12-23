@@ -1,0 +1,104 @@
+"""Builtins give one result on the interpreter, compiled Python and JavaScript.
+
+Each case is an expression printed by a small program; the result must not
+depend on the backend, the Python version or CPython object identity.
+"""
+
+import sys
+from collections.abc import Iterator
+
+import pytest
+
+from geno.api import RunConfig, run
+from geno.compiler import compile_to_python
+from geno.js_compiler import compile_to_js
+from geno.tests._script_runner import run_node_code, run_python_code
+from geno.tests.test_backend_parity import HAS_NODE
+
+_CAPS = {"print", "clock"}
+
+
+def _runs(source: str) -> Iterator[tuple[str, str, str]]:
+    """``(backend, stdout, error text)`` of *source* on every backend."""
+    interpreted = run(source, config=RunConfig(timeout=10.0, capabilities=_CAPS))
+    errors = " ".join(d.message for d in interpreted.diagnostics)
+    yield "interpreter", str(interpreted.output), errors
+    args = ["--cap", ",".join(sorted(_CAPS))]
+    python = run_python_code(
+        compile_to_python(source), python_executable=sys.executable, args=args
+    )
+    yield "python", python.stdout, python.stderr
+    if HAS_NODE:
+        code = compile_to_js(source)
+        assert isinstance(code, str)
+        node = run_node_code(code, args=args)
+        yield "js", node.stdout, node.stderr
+
+
+def _program(cases: list[tuple[str, str]]) -> str:
+    lines = "".join(f"    print({expression})\n" for expression, _ in cases)
+    return (
+        "func main() -> Unit with io, clock\n"
+        "    let inf = 1.0e308 * 10.0\n"
+        "    let nan = inf - inf\n"
+        f"{lines}end func\n"
+    )
+
+
+_VALUE_CASES = [
+    # Left-to-right addition: sum() compensates rounding from Python 3.12.
+    ("float_sum([0.1, 0.2, 0.3])", "0.6000000000000001"),
+    ("[0.1, 0.2, 0.3].sum()", "0.6000000000000001"),
+    ("float_sum([1.0e16, 1.0, -1.0e16])", "0.0"),
+    ("float_sum([])", "0.0"),
+    ("json_to_string(())", "null"),
+    ("json_to_string([(), ()])", "[null,null]"),
+    ("json_to_string((1, ()))", "[1,null]"),
+    # Whole seconds, rounded down.
+    ('clock_format(1704067199.9999998, "%Y-%m-%d")', "2023-12-31"),
+    ('clock_format(253402300799.9, "%Y %H:%M:%S")', "9999 23:59:59"),
+    ('clock_format(951782400.0, "%d %%Y %d%%")', "29 %Y 29%"),
+    ('clock_parse("2024-01-01", "%Y-%m-%d")', "Some(value: 1704067200.0)"),
+    ('clock_parse("2024-01-01\\n", "%Y-%m-%d")', "None"),
+    ('clock_parse("\u0662\u0660\u0662\u0664-01-01", "%Y-%m-%d")', "None"),
+    ('clock_parse("%2024%", "%%%Y%%")', "Some(value: 1704067200.0)"),
+    ('datetime_parse("2024-01-01\\n", "%Y-%m-%d")', "None"),
+    ("datetime_elapsed(100, 7)", "-93"),
+]
+
+
+def test_builtin_values_agree() -> None:
+    expected = "".join(f"{value}\n" for _, value in _VALUE_CASES)
+    for backend, stdout, error in _runs(_program(_VALUE_CASES)):
+        assert (stdout, error) == (expected, ""), backend
+
+
+_CLOCK_RANGE = "clock_format: timestamp must be finite and before the year 10000"
+_CLOCK_REPEAT = "clock_parse: directive '%Y' appears more than once in format string"
+
+
+@pytest.mark.parametrize(
+    ("expression", "message"),
+    [
+        ('datetime_format(9007199254740991, "%Y")', _CLOCK_RANGE),
+        ('clock_format(253402300800.0, "%Y-%m-%d")', _CLOCK_RANGE),
+        ('clock_format(inf, "%Y")', _CLOCK_RANGE),
+        ('clock_format(nan, "%Y")', _CLOCK_RANGE),
+        ('clock_parse("2024 2024", "%Y %Y")', _CLOCK_REPEAT),
+        ('datetime_parse("2024 01 2024", "%Y %m %Y")', _CLOCK_REPEAT),
+    ],
+)
+def test_builtin_errors_agree(expression: str, message: str) -> None:
+    for backend, stdout, error in _runs(_program([(expression, "")])):
+        assert stdout == "", backend
+        assert message in error, backend
+
+
+def test_datetime_elapsed_is_exact_beyond_the_javascript_range() -> None:
+    """The Python backends hold larger integers; only JavaScript cannot."""
+    source = _program([("datetime_elapsed(-9007199254740991, 1114112)", "")])
+    for backend, stdout, error in _runs(source):
+        if backend == "js":
+            assert "exceeds JavaScript safe integer range" in error
+        else:
+            assert (stdout, error) == ("9007199255855103\n", ""), backend

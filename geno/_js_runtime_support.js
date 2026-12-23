@@ -3036,6 +3036,25 @@ function _validateClockFmt(funcName, fmt) {
     }
 }
 
+// Each directive names one field of the parsed time, so it may occur once.
+function _rejectRepeatedClockDirective(fmt) {
+    const seen = new _GENO_SET();
+    for (let i = 0; i < fmt.length; i++) {
+        if (fmt[i] !== '%') continue;
+        const directive = fmt[++i];
+        if (directive !== '%' && seen.has(directive)) {
+            throw new Error(
+                "clock_parse: directive '%" + directive +
+                "' appears more than once in format string"
+            );
+        }
+        seen.add(directive);
+    }
+}
+
+// The first second of the year 10000.
+const _CLOCK_FORMAT_END = 253402300800;
+
 function _isValidUtcParts(y, mo, d, h, mi, s) {
     if (y < 1 || y > 9999) return false;
     if (mo < 1 || mo > 12) return false;
@@ -3055,8 +3074,11 @@ function clock_format(timestamp, fmt) {
     if (timestamp < 0) {
         throw new Error("clock_format: negative timestamps (pre-1970) are not supported");
     }
+    if (!(timestamp < _CLOCK_FORMAT_END)) {  // nan too
+        throw new Error("clock_format: timestamp must be finite and before the year 10000");
+    }
     _validateClockFmt("clock_format", fmt);
-    const d = new _GENO_DATE(timestamp * 1000);
+    const d = new _GENO_DATE(_GENO_MATH.floor(timestamp) * 1000);
     const pad = (n, w) => _GENO_STRING(n).padStart(w || 2, '0');
     // Handle %% (literal percent) via sentinel to avoid double-replacement
     const sentinel = '\x00PCT\x00';
@@ -3079,6 +3101,7 @@ function clock_parse(text, fmt) {
         throw new Error("clock_parse: text must be a string");
     }
     _validateClockFmt("clock_parse", fmt);
+    _rejectRepeatedClockDirective(fmt);
     // Build regex: replace directives with capture groups, escape the rest
     const directives = {'%Y':'(?<Y>\\d{4})','%m':'(?<m>\\d{2})','%d':'(?<d>\\d{2})',
                         '%H':'(?<H>\\d{2})','%M':'(?<M>\\d{2})','%S':'(?<S>\\d{2})'};
