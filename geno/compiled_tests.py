@@ -199,7 +199,14 @@ def _main():
         }}
 
     def finish(value):
-        return asyncio.run(value) if inspect.iscoroutine(value) else value
+        # An async function's coroutine, or the Async a sync function returns.
+        if not inspect.isawaitable(value):
+            return value
+
+        async def settle():
+            return await value
+
+        return asyncio.run(settle())
 
     _GENO_FAILURES = (
         RuntimeError, ArithmeticError, LookupError, ValueError, MemoryError
@@ -222,7 +229,7 @@ def _main():
                     wanted = None
                     if expected is not None:
                         phase = "expected"
-                        wanted = expected()
+                        wanted = finish(expected())
                     phase = "call"
                     actual = finish(function(*values))
                     phase = "compare"
@@ -399,7 +406,7 @@ _JS_DRIVER = f"""
                 let wanted = null;
                 if (expected !== null) {{
                     phase = "expected";
-                    wanted = expected();
+                    wanted = await expected();
                 }}
                 phase = "call";
                 const actual = await fn(...values);

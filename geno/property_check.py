@@ -1682,14 +1682,9 @@ class PropertyRunner:
                 # The call began with less than a full allowance because the
                 # phase budget was nearly spent; running out says nothing.
                 return _Outcome("budget", steps=steps)
-            message = failure.message
-            if isinstance(exc, StepLimitExceeded):
-                # The interpreter's message ends with the location the
-                # allowance ran out at, whose filename is the module's
-                # resolved path; leave it out so a report never depends on
-                # the checkout's location. A full allowance is call_steps.
-                message = f"Step limit exceeded ({self.config.call_steps} steps)"
-            return _Outcome("limit", steps=steps, message=message, limit=failure.limit)
+            return _Outcome(
+                "limit", steps=steps, message=failure.message, limit=failure.limit
+            )
         if failure.kind == "refused":
             return _Outcome(
                 "refused",

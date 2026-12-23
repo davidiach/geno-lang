@@ -287,7 +287,7 @@ def _run_examples(
                     continue
                 with interp._execution_deadline(interp.sandbox_config.timeout):
                     input_val = interp.eval_expr(example.input_expr, interp.global_env)
-                    expected = interp.eval_expr(example.output_expr, interp.global_env)
+                    expected = interp.expected_value(example, interp.global_env)
 
                     call_args = example_call_args(
                         input_val,
@@ -299,7 +299,7 @@ def _run_examples(
                         ),
                     )
                     try:
-                        actual = interp._call_function(func, call_args)
+                        actual = interp.call_example(func, call_args)
                     except ContractViolationError as violation:
                         # This path runs examples itself rather than going
                         # through ``Interpreter._verify_examples``, so the
@@ -389,7 +389,7 @@ def _panics_example_reason(
 
     def call() -> object:
         with interp._execution_deadline(timeout):
-            return interp._call_function(func, call_args)
+            return interp.call_example(func, call_args)
 
     return evaluate_panics_call(
         call, example.panic_message, render=interp._format_value
