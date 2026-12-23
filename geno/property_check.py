@@ -40,9 +40,18 @@ import random
 import time
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, Mapping, Sequence
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Iterable,
+    Iterator,
+    Literal,
+    Mapping,
+    Sequence,
+)
 
-from .ast_nodes import FunctionDef, ImplDef, Program
+from .ast_nodes import ConstructorCall, Expression, FunctionDef, ImplDef, Program
 from .builtins import _format_string_literal
 from .execution_limits import (
     DEFAULT_PROPERTY_SEED,
@@ -61,6 +70,7 @@ from .formatter import _strip_strings_and_line_comments
 from .panic_outcome import CALL_FAILURES, classify_call_failure
 from .sandbox import SandboxConfig, StepLimitExceeded
 from .sandbox import TimeoutError as SandboxTimeout
+from .tail_calls import _walk
 from .types import (
     ArrayType,
     BoolType,
@@ -102,7 +112,9 @@ _ALLOWED_EFFECTS = frozenset({"mutation"})
 _INT_BOUNDS = close_bounds(("Num",))
 
 # The size schedule: trial i of T has size round(MAX_SIZE * i / (T - 1)).
+# One is added for every _DISCARDS_PER_SIZE inputs `requires` has discarded.
 MAX_SIZE = 64
+_DISCARDS_PER_SIZE = 10
 # Integers stay within the JavaScript-safe range, so a counterexample is a
 # valid input on every backend.
 MAX_SAFE_INT = 2**53 - 1
@@ -370,6 +382,25 @@ def render(sample: Sample) -> str:
     return f"{sample.name}(" + ", ".join(render(item) for item in sample.items) + ")"
 
 
+def _resolve_constructors(expression: Expression, sample: Sample) -> None:
+    """Point the constructor calls of *sample*'s parsed rendering at the types
+    they came from: the module may not import a type, or have its own type or
+    constructor of the same name."""
+    calls = sorted(
+        (node for node in _walk(expression) if isinstance(node, ConstructorCall)),
+        key=lambda call: call.location.column,
+    )
+    pending = [sample]
+    ordered = iter(calls)
+    while pending:
+        current = pending.pop()
+        if current.kind == "ctor" and current.items:
+            call = next(ordered)
+            if isinstance(current.type_, UserType):
+                call._constructor_scope = current.type_.definition_scope
+        pending.extend(reversed(current.items))
+
+
 def render_float(value: float) -> str:
     """A float as a positional decimal with a '.', never with an exponent."""
     text = repr(value)
@@ -424,15 +455,33 @@ def _entry_key(entry: Sample) -> object:
 
 
 class Generators:
-    """Generate, minimize and shrink samples of a module's types."""
+    """Generate, minimize and shrink samples of a module's types.
 
-    def __init__(self, type_defs: Mapping[str, TypeDefInfo]) -> None:
+    *type_defs* are the types the module names; *scoped_type_defs* also holds
+    the ones it reaches without importing them, by definition scope.
+    """
+
+    def __init__(
+        self,
+        type_defs: Mapping[str, TypeDefInfo],
+        scoped_type_defs: Mapping[str, TypeDefInfo] | None = None,
+    ) -> None:
         self._type_defs = type_defs
+        self._scoped_type_defs = scoped_type_defs or {}
         self._depths: dict[Type, float] = {}
         self._variant_cache: dict[UserType, list[tuple[str, list[Type]]]] = {}
         self._choice_cache: dict[
             tuple[UserType, bool], list[tuple[str, list[Type]]]
         ] = {}
+
+    @classmethod
+    def for_module(cls, checker: TypeChecker) -> Generators:
+        """The generators for the module *checker* checked."""
+        return cls(checker.type_defs, checker._scoped_type_defs)
+
+    def _type_info(self, type_: UserType) -> TypeDefInfo | None:
+        scoped = self._scoped_type_defs.get(type_.definition_scope)
+        return scoped or self._type_defs.get(type_.name)
 
     # -- which types have a generator -------------------------------------
 
@@ -485,7 +534,7 @@ class Generators:
                     return missing
             return None
         if isinstance(type_, UserType):
-            return None if type_.name in self._type_defs else type_
+            return type_ if self._type_info(type_) is None else None
         # Function types, Async, MutableMap, Any, Never, modules and type
         # variables have no generator.
         return type_
@@ -529,7 +578,8 @@ class Generators:
             return cached
         from .typechecker import TypeChecker
 
-        info = self._type_defs[type_.name]
+        info = self._type_info(type_)
+        assert info is not None  # callers ask about known types only
         substitutions: dict[str, Type] = dict(zip(info.type_params, type_.type_args))
         variants = [
             (
@@ -544,6 +594,29 @@ class Generators:
         self._variant_cache[type_] = variants
         return variants
 
+    def omitted_variants(self, types: Iterable[Type]) -> list[str]:
+        """The variants *types* reach that are never generated, as
+        ``Type.Variant (needs part)``: a field of theirs has no generator."""
+        omitted: list[str] = []
+        seen: set[Type] = set()
+        pending = list(reversed(list(types)))
+        while pending and len(seen) < _MAX_REACHABLE_USER_TYPES:
+            current = pending.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            if not isinstance(current, UserType):
+                pending.extend(reversed(_children(current)))
+                continue
+            if not self._buildable(current):
+                continue  # its owner's variant is the omitted one
+            for name, fields in self._variants(current):
+                reason = next(filter(None, map(self.unsupported_reason, fields)), None)
+                if reason is not None:
+                    omitted.append(f"{current.name}.{name} (needs {reason[0]})")
+                pending.extend(reversed(fields))
+        return omitted
+
     def _solve_depths(self, root: UserType) -> None:
         """Least fixpoint of min_depth over the user types *root* reaches."""
         reachable: list[UserType] = []
@@ -555,7 +628,7 @@ class Generators:
                 continue
             seen.add(current)
             if isinstance(current, UserType):
-                if current.name not in self._type_defs or current in self._depths:
+                if self._type_info(current) is None or current in self._depths:
                     continue
                 reachable.append(current)
                 for _name, fields in self._variants(current):
@@ -622,7 +695,7 @@ class Generators:
         if isinstance(type_, UserType):
             if type_ in depths:
                 return depths[type_]
-            if explore and type_.name in self._type_defs:
+            if explore and self._type_info(type_) is not None:
                 return self.min_depth(type_)
             return _INFINITY
         return _INFINITY
@@ -1121,7 +1194,7 @@ def property_targets(
     generator, or whose type parameters ``Int`` cannot instantiate, is
     returned with a ``note`` saying why it is skipped.
     """
-    generators = generators or Generators(checker.type_defs)
+    generators = generators or Generators.for_module(checker)
     targets: list[PropertyTarget] = []
     for definition in program.definitions:
         if isinstance(definition, FunctionDef):
@@ -1293,9 +1366,14 @@ def _stream_seed(seed: int, module: str, name: str) -> int:
     return int.from_bytes(digest[:8], "big")
 
 
-def trial_size(index: int, trials: int) -> int:
-    """The size of trial *index* of *trials*: growing from 0 to MAX_SIZE."""
-    return round(MAX_SIZE * index / max(1, trials - 1))
+def trial_size(index: int, trials: int, discarded: int = 0) -> int:
+    """The size of trial *index* of *trials*: growing from 0 to MAX_SIZE.
+
+    Every tenth input ``requires`` has *discarded* adds one, so that a
+    function whose domain excludes small inputs reaches it.
+    """
+    size = round(MAX_SIZE * index / max(1, trials - 1))
+    return min(MAX_SIZE, size + discarded // _DISCARDS_PER_SIZE)
 
 
 def ensures_clause_text(
@@ -1378,7 +1456,6 @@ class _FunctionCheck:
         trials_run = 0
         discarded = 0
         for index in range(config.trials):
-            size = trial_size(index, config.trials)
             while True:
                 if attempts >= max_attempts:
                     break
@@ -1396,6 +1473,7 @@ class _FunctionCheck:
                 if remaining <= 0:
                     return self._budget_spent(trials_run, discarded)
                 attempts += 1
+                size = trial_size(index, config.trials, discarded)
                 args = tuple(
                     gens.generate(self.rng, param_type, size)
                     for param_type in self.target.param_types
@@ -1438,14 +1516,20 @@ class _FunctionCheck:
                     "inputs satisfied the requires clauses"
                 ),
             )
-        note = None
+        notes = []
         if trials_run < config.trials:
-            note = (
+            notes.append(
                 f"{trials_run} of {config.trials} trials ran: the requires "
                 f"clauses discarded {discarded} generated inputs"
             )
+        omitted = gens.omitted_variants(self.target.param_types)
+        if omitted:
+            notes.append(f"never generated: {', '.join(omitted)}")
         return self.result(
-            "passed", trials_run=trials_run, discarded=discarded, note=note
+            "passed",
+            trials_run=trials_run,
+            discarded=discarded,
+            note="; ".join(notes) or None,
         )
 
     def _budget_spent(self, trials_run: int, discarded: int) -> PropertyResult:
@@ -1546,7 +1630,7 @@ class PropertyRunner:
         self.path = path
         self.config = config
         self.source = source
-        self.generators = Generators(checker.type_defs)
+        self.generators = Generators.for_module(checker)
 
     def check(self, program: Program) -> list[PropertyResult]:
         targets = property_targets(
@@ -1651,6 +1735,7 @@ class PropertyRunner:
         from .parser import parse_expression
 
         expression = parse_expression(render(sample), "<property input>")
+        _resolve_constructors(expression, sample)
         return self.interpreter.eval_expr(expression, self.interpreter.global_env)
 
     def _classify(
@@ -1774,7 +1859,7 @@ def check_module_properties(
         )
     except CALL_FAILURES as exc:
         message = getattr(exc, "message", None) or str(exc)
-        generators = Generators(checker.type_defs)
+        generators = Generators.for_module(checker)
         return [
             PropertyResult(
                 path=path,
