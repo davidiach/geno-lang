@@ -1,12 +1,29 @@
 # Proposal 0030: Charge Mutating Builtins `mutation`
 
-- Status: Draft
-- Authors: David Iach
+- Status: Accepted
+- Accepted: 2026-12-23 by David Iach (project lead)
+- Authors: Claude Code (drafted and implemented at the project lead's request)
 - Created: 2026-12-23
 - Discussion: https://github.com/davidiach/geno-lang/issues/244
 - Supersedes: None (closes Unresolved Question 1 of proposal 0019)
-- Review: None yet. The project lead asked for the implementation on
-  2026-12-23; acceptance is the lead's to record.
+- Review: No independent human technical review took place. The project lead
+  accepted under the sole-maintainer provision in `GOVERNANCE.md`. Review
+  received: the authoring tool's own automated review-and-fix rounds, local
+  validation, and GitHub CI, Release Gate and External Apps on the
+  implementation branch. These are not independent approval.
+- Target: the next minor release
+
+## Acceptance Decision
+
+On 2026-12-23 the project lead, David Iach, was asked in the Claude Code
+session that implemented the change: "Do you accept proposal 0030, the breaking
+change for #244, for a minor release?" The project lead answered "I accept".
+This records acceptance of the change as implemented on #326. Merging it and
+choosing the release remain the project lead's own steps.
+
+The proposal opened on 2026-12-23. The usual seven-day review period in
+`docs/proposals/README.md` would have ended on 2026-12-30; the acceptance is
+recorded here as an exception to it.
 
 ## Summary
 

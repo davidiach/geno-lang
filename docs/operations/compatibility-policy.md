@@ -432,9 +432,9 @@ was inferred pure. The checker now charges `vec_push`, `vec_set`, `vec_pop`,
 `mutable_map_delete` unless they write a collection the function owns. A program
 that relied on the gap is rejected with E310 or E300.
 
-1. [Proposal 0030](../proposals/0030-charge-mutating-builtins.md) (Draft; the
-   lead's acceptance is still to be recorded) describes the rule and the
-   alternatives. The change needs a minor release;
+1. [Proposal 0030](../proposals/0030-charge-mutating-builtins.md) (Accepted
+   2026-12-23) describes the rule and the alternatives. The change needs a minor
+   release;
 2. the impact is stated in `docs/spec/v0.7.md` section 3.5 and
    `docs/reference/runtime-semantics.md`;
 3. `CHANGELOG.md` carries the migration, which `geno check --fix` applies to a
