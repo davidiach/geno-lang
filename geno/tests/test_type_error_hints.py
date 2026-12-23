@@ -543,3 +543,60 @@ def test_an_unknown_pipeline_stage_is_renamed_to_what_the_value_has(
     result = geno.fix(source)
     assert result.source == (source if fixed is None else _source(line % fixed))
     assert geno.check(result.source).ok is (fixed is not None)
+
+
+_ITEM_MODULES = {
+    module: f"export type Item = {module}(n: Int)\n"
+    f"export func mk(n: Int) -> Item\n    example 1 -> {module}(1)\n"
+    f"    return {module}(n)\nend func\n"
+    f"export func use(x: Item) -> Int\n    example {module}(1) -> 1\n"
+    "    return x.n\nend func\n"
+    for module in ("Eu", "Us")
+}
+
+
+@pytest.mark.parametrize(
+    ("statement", "message"),
+    [
+        ("print(E.use(U.mk(1)))", "expected {}, got {}"),
+        ("print(U.mk(1) |> E.use)", "function expects {}, got {}"),
+        ("item = U.mk(1)", "Type mismatch in assignment: expected {}, got {}"),
+        ("let x: Item = U.mk(1)", "type {}, but the value has type {}"),
+        ("print([item, U.mk(1)])", "List element type mismatch: expected {}, got {}"),
+        ("print(item == U.mk(1))", "Cannot compare {} with {}"),
+        ("print(E.use(1))", "expected Item, got Int"),
+        (
+            "print(first(Box(item), Box(U.mk(1))))",
+            "expected Box[{}], got Box[{}]",
+        ),
+        (
+            'let x: (Item, Int) = (U.mk(1), "a")',
+            "declared type ({}, Int), but the value has type ({}, String)",
+        ),
+    ],
+)
+def test_types_of_two_modules_with_one_name_are_told_apart(
+    statement: str, message: str
+) -> None:
+    source = (
+        "import Eu as E\nimport Us as U\nimport Eu (Item)\n"
+        "type Box[T] = Box(item: T)\n"
+        "func first[T](a: T, b: T) -> T\n    example 1, 2 -> 1\n    return a\nend func\n"
+        f"func main() -> Unit\n    var item = E.mk(1)\n    {statement}\n"
+        "    print(E.use(item))\nend func\n"
+    )
+    (error,) = geno.check(source, modules=_ITEM_MODULES).diagnostics
+    names = "Item of module 'Eu'", "Item of module 'Us'"
+    assert error.message.endswith(message.format(*names))
+
+
+def test_a_type_of_this_file_is_told_apart_from_an_imported_one() -> None:
+    source = (
+        "import Us as U\ntype Item = Item(n: Int)\n"
+        "func make() -> Item\n    example () -> Item(1)\n    return U.mk(1)\n"
+        "end func\nfunc main() -> Unit\n    print(make())\nend func\n"
+    )
+    (error,) = geno.check(source, modules=_ITEM_MODULES).diagnostics
+    assert error.message == (
+        "Return type mismatch: expected Item of this file, got Item of module 'Us'"
+    )

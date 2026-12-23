@@ -126,6 +126,7 @@ from .mutation_ownership import (
     mutated_stage_argument,
 )
 from .parser_patterns import pattern_bound_names
+from .project_graph import describe_module
 from .stdlib_scope import binds_unqualified
 from .tokens import SourceLocation
 from .typechecker_calls import resolve_call_parameter_info
@@ -331,6 +332,45 @@ def _fill_fresh_placeholder_fields(
         else:
             return None
     return dataclasses.replace(left, **combined)
+
+
+def _ambiguous_type_names(*types: Type) -> set[str]:
+    """The names that stand for user types of two modules within *types*."""
+    scopes: dict[str, set[str]] = {}
+    pending = list(types)
+    while pending:
+        part = pending.pop()
+        if isinstance(part, UserType):
+            scopes.setdefault(part.name, set()).add(part.definition_scope)
+        parts = type_children(part)
+        if parts is not None:
+            pending.extend(parts[0])
+    return {name for name, modules in scopes.items() if len(modules) > 1}
+
+
+def _name_modules(type_: Type, names: set[str]) -> Type:
+    """``type_`` with its module written after each user type in *names*."""
+    named = map_type(type_, lambda part: _name_modules(part, names))
+    if not isinstance(type_, UserType) or type_.name not in names:
+        return named
+    module = type_.definition_scope.rpartition(".")[0]
+    return UserType(f"{named} of {describe_module(module) if module else 'this file'}")
+
+
+_DECLARED = "declared type {}, but the value has type {}"
+
+
+def _mismatch(
+    expected: Type | None, actual: Type, wording: str = "expected {}, got {}"
+) -> str:
+    """Name the two types of a mismatch so that they read as different types.
+
+    Two modules can each have a type `Item`: those are named with their module.
+    """
+    if expected is not None and (names := _ambiguous_type_names(expected, actual)):
+        expected = _name_modules(expected, names)
+        actual = _name_modules(actual, names)
+    return wording.format(expected, actual)
 
 
 def _annotation_example(keyword: str, name: str, inferred: Type) -> str:
@@ -3128,7 +3168,7 @@ class TypeChecker(ExhaustivenessMixin):
             self._error(
                 f"Constructor '{name}' is already defined by type '{owner.name}'"
                 + (
-                    f" of module '{module}'"
+                    f" of {describe_module(module)}"
                     if module and owner.name == binding.owner.name
                     else ""
                 ),
@@ -4071,7 +4111,7 @@ class TypeChecker(ExhaustivenessMixin):
             if not self._types_strictly_compatible(expected_ret, actual_ret):
                 self._error(
                     f"Method '{sig.name}' return type mismatch: "
-                    f"expected {expected_ret}, got {actual_ret}",
+                    f"{_mismatch(expected_ret, actual_ret)}",
                     impl_method.location,
                 )
 
@@ -4108,7 +4148,7 @@ class TypeChecker(ExhaustivenessMixin):
                 ):
                     self._error(
                         f"Method '{sig.name}' parameter {i + 1} type mismatch: "
-                        f"expected {expected_type}, got {impl_type}",
+                        f"{_mismatch(expected_type, impl_type)}",
                         impl_param.location,
                     )
 
@@ -4346,7 +4386,7 @@ class TypeChecker(ExhaustivenessMixin):
                 if not self._types_strictly_compatible(expected_type, default_type):
                     self._error(
                         f"Default value type mismatch for '{param.name}': "
-                        f"expected {expected_type}, got {default_type}"
+                        f"{_mismatch(expected_type, default_type)}"
                         + self._lambda_effect_cause(
                             expected_type,
                             default_type,
@@ -5800,7 +5840,7 @@ class TypeChecker(ExhaustivenessMixin):
                     pass
                 elif not example_compatible(param_types[0], input_type):
                     self._error(
-                        f"Example input type mismatch: expected {shown(param_types[0])}, got {input_type}"
+                        f"Example input type mismatch: {_mismatch(shown(param_types[0]), input_type)}"
                         + lambda_cause(param_types[0], input_type, ex.input_expr),
                         ex.input_expr.location,
                     )
@@ -5822,7 +5862,7 @@ class TypeChecker(ExhaustivenessMixin):
                         ):
                             if not example_compatible(expected, actual):
                                 self._error(
-                                    f"Example input {i + 1} type mismatch: expected {shown(expected)}, got {actual}"
+                                    f"Example input {i + 1} type mismatch: {_mismatch(shown(expected), actual)}"
                                     + lambda_cause(
                                         expected,
                                         actual,
@@ -5839,7 +5879,7 @@ class TypeChecker(ExhaustivenessMixin):
                     if required_count <= 1 <= total_count:
                         if not example_compatible(param_types[0], input_type):
                             self._error(
-                                f"Example input type mismatch: expected {shown(param_types[0])}, got {input_type}"
+                                f"Example input type mismatch: {_mismatch(shown(param_types[0]), input_type)}"
                                 + lambda_cause(
                                     param_types[0], input_type, ex.input_expr
                                 ),
@@ -5871,7 +5911,7 @@ class TypeChecker(ExhaustivenessMixin):
                 output_type = self._check_expression(ex.output_expr, self.global_env)
                 if not example_compatible(return_type, output_type):  # type: ignore[arg-type]
                     self._error(
-                        f"Example output type mismatch: expected {shown(return_type)}, got {output_type}"
+                        f"Example output type mismatch: {_mismatch(shown(return_type), output_type)}"
                         + lambda_cause(return_type, output_type, ex.output_expr),
                         ex.output_expr.location,
                     )
@@ -6137,8 +6177,7 @@ class TypeChecker(ExhaustivenessMixin):
             self._record_expected_runtime_type(stmt.value, declared_type)
             if not self._types_strictly_compatible(declared_type, actual_type):
                 self._error(
-                    f"Type mismatch in 'let {stmt.name}': declared type {declared_type}, "
-                    f"but the value has type {actual_type}"
+                    f"Type mismatch in 'let {stmt.name}': {_mismatch(declared_type, actual_type, _DECLARED)}"
                     + self._lambda_effect_cause(
                         declared_type, actual_type, stmt.value, env
                     )
@@ -6192,8 +6231,7 @@ class TypeChecker(ExhaustivenessMixin):
             self._record_expected_runtime_type(defn.value, declared_type)
             if not self._types_strictly_compatible(declared_type, actual_type):
                 self._error(
-                    f"Type mismatch in 'let {defn.name}': declared type "
-                    f"{declared_type}, but the value has type {actual_type}",
+                    f"Type mismatch in 'let {defn.name}': {_mismatch(declared_type, actual_type, _DECLARED)}",
                     defn.location,
                 )
             constant_type = declared_type
@@ -6232,8 +6270,7 @@ class TypeChecker(ExhaustivenessMixin):
             self._record_expected_runtime_type(stmt.value, declared_type)
             if not self._types_strictly_compatible(declared_type, actual_type):
                 self._error(
-                    f"Type mismatch in 'var {stmt.name}': declared type {declared_type}, "
-                    f"but the value has type {actual_type}"
+                    f"Type mismatch in 'var {stmt.name}': {_mismatch(declared_type, actual_type, _DECLARED)}"
                     + self._lambda_effect_cause(
                         declared_type, actual_type, stmt.value, env
                     )
@@ -6282,8 +6319,7 @@ class TypeChecker(ExhaustivenessMixin):
 
         if not self._types_strictly_compatible(declared_type, actual_type):
             self._error(
-                f"Type mismatch in tuple destructuring: declared type {declared_type}, "
-                f"but the value has type {actual_type}",
+                f"Type mismatch in tuple destructuring: {_mismatch(declared_type, actual_type, _DECLARED)}",
                 stmt.location,
             )
 
@@ -6342,8 +6378,7 @@ class TypeChecker(ExhaustivenessMixin):
 
         if not self._types_strictly_compatible(declared_type, actual_type):
             self._error(
-                f"Type mismatch in record destructuring: declared type "
-                f"{declared_type}, but the value has type {actual_type}",
+                f"Type mismatch in record destructuring: {_mismatch(declared_type, actual_type, _DECLARED)}",
                 stmt.location,
             )
 
@@ -6509,7 +6544,7 @@ class TypeChecker(ExhaustivenessMixin):
         self._record_expected_runtime_type(stmt.value, var_type)
         if not self._types_strictly_compatible(var_type, value_type):
             self._error(
-                f"Type mismatch in assignment: expected {var_type}, got {value_type}"
+                f"Type mismatch in assignment: {_mismatch(var_type, value_type)}"
                 + self._lambda_effect_cause(var_type, value_type, stmt.value, env),
                 stmt.location,
             )
@@ -6626,7 +6661,7 @@ class TypeChecker(ExhaustivenessMixin):
                 target_type.element_type, value_type
             ):
                 self._error(
-                    f"Type mismatch: expected {target_type.element_type}, got {value_type}"
+                    f"Type mismatch: {_mismatch(target_type.element_type, value_type)}"
                     + self._lambda_effect_cause(
                         target_type.element_type, value_type, stmt.value, env
                     ),
@@ -6640,7 +6675,7 @@ class TypeChecker(ExhaustivenessMixin):
                 target_type.element_type, value_type
             ):
                 self._error(
-                    f"Type mismatch: expected {target_type.element_type}, got {value_type}"
+                    f"Type mismatch: {_mismatch(target_type.element_type, value_type)}"
                     + self._lambda_effect_cause(
                         target_type.element_type, value_type, stmt.value, env
                     ),
@@ -6650,13 +6685,13 @@ class TypeChecker(ExhaustivenessMixin):
             self._record_expected_runtime_type(stmt.index, target_type.key_type)
             if not self._types_strictly_compatible(target_type.key_type, index_type):
                 self._error(
-                    f"Map key type mismatch: expected {target_type.key_type}, got {index_type}",
+                    f"Map key type mismatch: {_mismatch(target_type.key_type, index_type)}",
                     stmt.location,
                 )
             self._record_expected_runtime_type(stmt.value, target_type.value_type)
             if not self._types_strictly_compatible(target_type.value_type, value_type):
                 self._error(
-                    f"Map value type mismatch: expected {target_type.value_type}, got {value_type}"
+                    f"Map value type mismatch: {_mismatch(target_type.value_type, value_type)}"
                     + self._lambda_effect_cause(
                         target_type.value_type, value_type, stmt.value, env
                     ),
@@ -6758,8 +6793,7 @@ class TypeChecker(ExhaustivenessMixin):
         self._record_expected_runtime_type(stmt.value, expected_field_type)
         if not self._types_strictly_compatible(expected_field_type, value_type):
             self._error(
-                f"Type mismatch: field '{stmt.field_name}' expects "
-                f"{expected_field_type}, got {value_type}"
+                f"Type mismatch: field '{stmt.field_name}' {_mismatch(expected_field_type, value_type, 'expects {}, got {}')}"
                 + self._lambda_effect_cause(
                     expected_field_type, value_type, stmt.value, env
                 ),
@@ -6830,7 +6864,11 @@ class TypeChecker(ExhaustivenessMixin):
         declared_type = self._resolve_type(stmt.var_type)
         if not self._types_strictly_compatible(declared_type, elem_type):
             self._error(
-                f"For variable type {declared_type} doesn't match list element type {elem_type}",
+                _mismatch(
+                    declared_type,
+                    elem_type,
+                    "For variable type {} doesn't match list element type {}",
+                ),
                 stmt.location,
             )
 
@@ -6972,7 +7010,7 @@ class TypeChecker(ExhaustivenessMixin):
                     f"or declare one, as in -> {value_type}"
                 )
             self._error(
-                f"Return type mismatch: expected {self.current_return_type}, got {value_type}"
+                f"Return type mismatch: {_mismatch(self.current_return_type, value_type)}"
                 + self._lambda_effect_cause(
                     self.current_return_type, value_type, stmt.value, env
                 )
@@ -7013,8 +7051,7 @@ class TypeChecker(ExhaustivenessMixin):
             )
             if wanted is not None and not self._types_compatible(wanted, argument_type):
                 self._error(
-                    f"Argument '{slot}' type mismatch: expected {wanted}, "
-                    f"got {argument_type}",
+                    f"Argument '{slot}' type mismatch: {_mismatch(wanted, argument_type)}",
                     argument.value.location,
                 )
         if len(ordered) != len(param_names):
@@ -8001,7 +8038,7 @@ class TypeChecker(ExhaustivenessMixin):
         for i, t in enumerate(elem_types):
             if not self._types_compatible(elem_type, t):
                 self._error(
-                    f"List element type mismatch: expected {elem_type}, got {t}"
+                    f"List element type mismatch: {_mismatch(elem_type, t)}"
                     + self._lambda_effect_cause(elem_type, t, expr.elements[i], env),
                     expr.elements[i].location,
                 )
@@ -8072,12 +8109,12 @@ class TypeChecker(ExhaustivenessMixin):
         for entry, k_type, v_type in zip(expr.entries, key_types, value_types):
             if not self._types_compatible(key_type, k_type):
                 self._error(
-                    f"Map key type mismatch: expected {key_type}, got {k_type}",
+                    f"Map key type mismatch: {_mismatch(key_type, k_type)}",
                     entry.key.location,
                 )
             if not self._types_compatible(value_type, v_type):
                 self._error(
-                    f"Map value type mismatch: expected {value_type}, got {v_type}"
+                    f"Map value type mismatch: {_mismatch(value_type, v_type)}"
                     + self._lambda_effect_cause(value_type, v_type, entry.value, env),
                     entry.value.location,
                 )
@@ -8158,8 +8195,11 @@ class TypeChecker(ExhaustivenessMixin):
             result = right
         else:
             self._error(
-                f"Cannot concatenate {left} and "
-                f"{right}: both lists need the same element type",
+                _mismatch(
+                    left,
+                    right,
+                    "Cannot concatenate {} and {}: both lists need the same element type",
+                ),
                 expr.location,
             )
             return left
@@ -8407,7 +8447,7 @@ class TypeChecker(ExhaustivenessMixin):
                 or self._types_compatible(right_type, left_type)
             ):
                 self._error(
-                    f"Cannot compare {left_type} with {right_type}"
+                    _mismatch(left_type, right_type, "Cannot compare {} with {}")
                     + self._comparison_hint(left_type, right_type),
                     expr.location,
                 )
@@ -8671,8 +8711,7 @@ class TypeChecker(ExhaustivenessMixin):
                 self._record_expected_runtime_type(call_arg.value, expected_type)
                 if not self._types_compatible(expected_type, arg_type):
                     self._error(
-                        f"Argument {i + 1} type mismatch: expected {expected_type}, "
-                        f"got {arg_type}"
+                        f"Argument {i + 1} type mismatch: {_mismatch(expected_type, arg_type)}"
                         + self._lambda_effect_cause(
                             expected_type, arg_type, call_arg.value, env
                         ),
@@ -8901,7 +8940,7 @@ class TypeChecker(ExhaustivenessMixin):
                         ):
                             resolved = self._apply_substitutions(expected_type, subs)
                             self._error(
-                                f"Argument '{param_names[i]}' type mismatch: expected {resolved}, got {arg_type}"
+                                f"Argument '{param_names[i]}' type mismatch: {_mismatch(resolved, arg_type)}"
                                 + self._lambda_effect_cause(
                                     resolved, arg_type, ca.value, env
                                 ),
@@ -8910,7 +8949,7 @@ class TypeChecker(ExhaustivenessMixin):
                     else:
                         if not self._types_compatible(expected_type, arg_type):
                             self._error(
-                                f"Argument '{param_names[i]}' type mismatch: expected {expected_type}, got {arg_type}"
+                                f"Argument '{param_names[i]}' type mismatch: {_mismatch(expected_type, arg_type)}"
                                 + self._lambda_effect_cause(
                                     expected_type, arg_type, ca.value, env
                                 ),
@@ -8968,7 +9007,7 @@ class TypeChecker(ExhaustivenessMixin):
                         else expected_type
                     )
                     self._error(
-                        f"{label} type mismatch: expected {resolved}, got {arg_type}"
+                        f"{label} type mismatch: {_mismatch(resolved, arg_type)}"
                         + self._lambda_effect_cause(resolved, arg_type, arg.value, env)
                         + self._mismatch_hint(resolved, arg_type),
                         arg.value.location,
@@ -9538,7 +9577,7 @@ class TypeChecker(ExhaustivenessMixin):
         elif isinstance(target_type, MapType):
             if not self._types_compatible(target_type.key_type, index_type):
                 self._error(
-                    f"Map key type mismatch: expected {target_type.key_type}, got {index_type}",
+                    f"Map key type mismatch: {_mismatch(target_type.key_type, index_type)}",
                     expr.location,
                 )
             elif self._has_type_vars(target_type.key_type):
@@ -9919,7 +9958,7 @@ class TypeChecker(ExhaustivenessMixin):
             self._record_expected_runtime_type(value_expr, expected_type)
             if not self._types_strictly_compatible(expected_type, value_type):
                 self._error(
-                    f"Field '{field_name}' expects {expected_type}, got {value_type}"
+                    f"Field '{field_name}' {_mismatch(expected_type, value_type, 'expects {}, got {}')}"
                     + self._lambda_effect_cause(
                         expected_type, value_type, value_expr, env
                     ),
@@ -9948,7 +9987,11 @@ class TypeChecker(ExhaustivenessMixin):
         var_type = self._resolve_type(expr.var_type)
         if not self._types_strictly_compatible(var_type, elem_type):
             self._error(
-                f"Loop variable type mismatch: declared {var_type}, iterable has {elem_type}",
+                _mismatch(
+                    var_type,
+                    elem_type,
+                    "Loop variable type mismatch: declared {}, iterable has {}",
+                ),
                 expr.iterable.location,
             )
         self._record_iterated_type(expr.iterable, iterable_type, var_type)
@@ -10133,7 +10176,7 @@ class TypeChecker(ExhaustivenessMixin):
                     return as_call
                 resolved = self._apply_substitutions(expected_piped_type, subs)
                 self._error(
-                    f"Pipeline type mismatch: function expects {resolved}, got {current_type}"
+                    f"Pipeline type mismatch: function {_mismatch(resolved, current_type, 'expects {}, got {}')}"
                     + self._lambda_effect_cause(
                         resolved, current_type, piped_value, env
                     ),
@@ -10173,7 +10216,7 @@ class TypeChecker(ExhaustivenessMixin):
             if not accepted:
                 resolved = self._apply_substitutions(expected_type, subs)
                 self._error(
-                    f"Pipeline argument type mismatch: expected {resolved}, got {arg_type}"
+                    f"Pipeline argument type mismatch: {_mismatch(resolved, arg_type)}"
                     + self._lambda_effect_cause(resolved, arg_type, arg_expr, env),
                     stage.location,
                 )
@@ -10408,8 +10451,11 @@ class TypeChecker(ExhaustivenessMixin):
                     merged_type = self._merge_match_expr_result_types(return_type, rt)
                     if merged_type is None:
                         self._error(
-                            f"Inconsistent return types in block lambda: "
-                            f"{return_type} vs {rt}",
+                            _mismatch(
+                                return_type,
+                                rt,
+                                "Inconsistent return types in block lambda: {} vs {}",
+                            ),
                             expr.location,
                         )
                     else:
@@ -10592,8 +10638,7 @@ class TypeChecker(ExhaustivenessMixin):
                         )
                         self._error(
                             f"Constructor argument {i + 1} type mismatch: "
-                            f"expected {expected_type}, "
-                            f"got {arg_type}"
+                            f"{_mismatch(expected_type, arg_type)}"
                             + self._lambda_effect_cause(
                                 expected_type, arg_type, field_arg, env
                             ),
@@ -10602,7 +10647,7 @@ class TypeChecker(ExhaustivenessMixin):
                 elif not self._types_strictly_compatible(field_type, arg_type):
                     self._error(
                         f"Constructor argument {i + 1} type mismatch: "
-                        f"expected {field_type}, got {arg_type}"
+                        f"{_mismatch(field_type, arg_type)}"
                         + self._lambda_effect_cause(
                             field_type, arg_type, field_arg, env
                         ),
@@ -10741,7 +10786,7 @@ class TypeChecker(ExhaustivenessMixin):
                         "If branch" if expr.from_if or expr.from_if_let else "Match arm"
                     )
                     self._error(
-                        f"{what} type mismatch: expected {result_type}, got {arm_type}",
+                        f"{what} type mismatch: {_mismatch(result_type, arm_type)}",
                         arm.location,
                     )
                 else:
@@ -10903,7 +10948,7 @@ class TypeChecker(ExhaustivenessMixin):
             literal_type = self._literal_type(pattern.value)
             if not self._types_strictly_compatible(expected_type, literal_type):
                 self._error(
-                    f"Pattern type mismatch: expected {expected_type}, got {literal_type}",
+                    f"Pattern type mismatch: {_mismatch(expected_type, literal_type)}",
                     pattern.location,
                     ErrorCode.TYPE_PATTERN_MISMATCH,
                 )

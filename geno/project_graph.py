@@ -14,6 +14,7 @@ Produces a flat list of resolved file paths — no graph analysis yet.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, List
@@ -96,6 +97,23 @@ def dependency_private_graph_name(package_name: str, module_name: str) -> str:
     safe_package = _encode_graph_name_part(package_name)
     safe_module = _encode_graph_name_part(module_name)
     return f"GenoDep{safe_package}__{safe_module}"
+
+
+_DEPENDENCY_PRIVATE_NAME = re.compile(
+    r"GenoDep([0-9A-F]+(?:_[0-9A-F]+)*)__([0-9A-F]+(?:_[0-9A-F]+)*)"
+)
+
+
+def describe_module(graph_key: str) -> str:
+    """Name a module for a diagnostic as its source does."""
+    match = _DEPENDENCY_PRIVATE_NAME.fullmatch(graph_key)
+    if match is None:
+        return f"module '{graph_key}'"
+    package, module = (
+        "".join(chr(int(code, 16)) for code in part.split("_"))
+        for part in match.groups()
+    )
+    return f"module '{module}' of package '{package}'"
 
 
 @dataclass
