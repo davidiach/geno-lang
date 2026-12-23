@@ -417,6 +417,17 @@ end func parse_call_arg
 
 // ---- Primary expressions ----
 
+// The value of an integer literal. ``parse_int`` stops at 64 bits.
+func int_literal(digits: String) -> Int
+    example "42" -> 42
+    example "100000000000000000000" -> 100000000000000000000
+    var value: Int = 0
+    for digit: String in to_chars(digits) do
+        value = value * 10 + char_code(digit) - 48
+    end for
+    return value
+end func int_literal
+
 func parse_primary(ps: ParserState) -> Expr
     example ParserState([Token(TkInteger, "42", 1, 1), Token(TkEof, "", 1, 3)], array_from_list([0]), vec_new(), "<input>") -> IntLit(42)
     let tt: TokenType = peek_type(ps)
@@ -424,7 +435,7 @@ func parse_primary(ps: ParserState) -> Expr
     // Integer literal
     if tt == TkInteger then
         let tok: Token = advance(ps)
-        return IntLit(unwrap(parse_int(tok.value)))
+        return IntLit(int_literal(tok.value))
     end if
 
     // Float literal
@@ -544,12 +555,6 @@ func parse_primary(ps: ParserState) -> Expr
         return TypedHoleE(name_tok.value, hole_type, constraint)
     end if
 
-    // Underscore (placeholder)
-    if tt == TkUnderscore then
-        let tok: Token = advance(ps)
-        return PlaceholderE
-    end if
-
     // Identifier
     if tt == TkIdentifier then
         let tok: Token = advance(ps)
@@ -642,7 +647,7 @@ func parse_pattern(ps: ParserState) -> Pattern
     // Literal patterns
     if tt == TkInteger then
         let tok: Token = advance(ps)
-        return LitPat(IntLit(unwrap(parse_int(tok.value))))
+        return LitPat(IntLit(int_literal(tok.value)))
     end if
     if tt == TkString then
         let tok: Token = advance(ps)
@@ -690,6 +695,9 @@ func parse_statement(ps: ParserState) -> Stmt
     // let binding
     if tt == TkLet then
         let l: Token = advance(ps)
+        if check_type(ps, TkLParen) then
+            return parse_tuple_stmt(ps, false)
+        end if
         let name_tok: Token = expect(ps, TkIdentifier)
         let colon: Token = expect(ps, TkColon)
         let type_ann: TypeAnnot = parse_type(ps)
@@ -701,6 +709,9 @@ func parse_statement(ps: ParserState) -> Stmt
     // var binding
     if tt == TkVar then
         let v: Token = advance(ps)
+        if check_type(ps, TkLParen) then
+            return parse_tuple_stmt(ps, true)
+        end if
         let name_tok: Token = expect(ps, TkIdentifier)
         let colon: Token = expect(ps, TkColon)
         let type_ann: TypeAnnot = parse_type(ps)
@@ -788,6 +799,22 @@ func parse_statement(ps: ParserState) -> Stmt
     return ExprStmt(expr)
 end func parse_statement
 
+// Parse the rest of ``let (x, y): (T1, T2) = value`` from its ``(``.
+func parse_tuple_stmt(ps: ParserState, is_var: Bool) -> Stmt
+    example (ParserState([Token(TkLParen, "(", 1, 5), Token(TkIdentifier, "x", 1, 6), Token(TkRParen, ")", 1, 7), Token(TkColon, ":", 1, 8), Token(TkTypeIdentifier, "Int", 1, 10), Token(TkAssign, "=", 1, 14), Token(TkInteger, "1", 1, 16), Token(TkEof, "", 1, 17)], array_from_list([0]), vec_new(), "<input>"), false) -> TupleStmt(["x"], SimpleTypeAnnot("Int", []), IntLit(1), false)
+    let lp: Token = expect(ps, TkLParen)
+    let names: Vec[String] = vec_new()
+    vec_push(names, expect(ps, TkIdentifier).value)
+    while match_type(ps, TkComma) do
+        vec_push(names, expect(ps, TkIdentifier).value)
+    end while
+    let rp: Token = expect(ps, TkRParen)
+    let colon: Token = expect(ps, TkColon)
+    let type_ann: TypeAnnot = parse_type(ps)
+    let eq: Token = expect(ps, TkAssign)
+    return TupleStmt(vec_to_list(names), type_ann, parse_expression(ps), is_var)
+end func parse_tuple_stmt
+
 func parse_if_stmt(ps: ParserState) -> Stmt
     example ParserState([Token(TkIf, "if", 1, 1), Token(TkTrue, "true", 1, 4), Token(TkThen, "then", 1, 9), Token(TkReturn, "return", 1, 14), Token(TkInteger, "1", 1, 21), Token(TkEnd, "end", 1, 23), Token(TkIf, "if", 1, 27), Token(TkEof, "", 1, 29)], array_from_list([0]), vec_new(), "<input>") -> IfStmt(BoolLit(true), [ReturnStmt(IntLit(1))], [])
     let i: Token = expect(ps, TkIf)
@@ -795,9 +822,13 @@ func parse_if_stmt(ps: ParserState) -> Stmt
     let t: Token = expect(ps, TkThen)
     let then_body: List[Stmt] = parse_statement_list(ps)
     let else_body: Vec[Stmt] = vec_new()
-    if match_type(ps, TkElse) then
-        // Check for else-if
-        if check_type(ps, TkIf) then
+    if check_type(ps, TkElse) then
+        let else_tok: Token = advance(ps)
+        let next_tok: Token = current(ps)
+        // An ``if`` on the line of the ``else``, or indented no further, is
+        // an else-if. A more-indented one is a nested statement with its own
+        // ``end if``.
+        if next_tok.tt == TkIf and (next_tok.line == else_tok.line or next_tok.col <= else_tok.col) then
             vec_push(else_body, parse_if_stmt(ps))
             return IfStmt(cond, then_body, vec_to_list(else_body))
         end if
@@ -825,6 +856,21 @@ end func parse_param
 
 // ---- Top-level definition parsing ----
 
+// Parse the inputs of an example. ``a, b`` means the same as ``(a, b)``.
+func parse_example_input(ps: ParserState) -> Expr
+    example ParserState([Token(TkInteger, "1", 1, 1), Token(TkComma, ",", 1, 2), Token(TkInteger, "2", 1, 4), Token(TkEof, "", 1, 5)], array_from_list([0]), vec_new(), "<input>") -> TupleE([IntLit(1), IntLit(2)])
+    let first: Expr = parse_expression(ps)
+    if not check_type(ps, TkComma) then
+        return first
+    end if
+    let inputs: Vec[Expr] = vec_new()
+    vec_push(inputs, first)
+    while match_type(ps, TkComma) do
+        vec_push(inputs, parse_expression(ps))
+    end while
+    return TupleE(vec_to_list(inputs))
+end func parse_example_input
+
 func parse_spec_block(ps: ParserState) -> SpecBlock
     example ParserState([Token(TkReturn, "return", 1, 1), Token(TkEof, "", 1, 7)], array_from_list([0]), vec_new(), "<input>") -> SpecBlock([], [], [])
     let reqs: Vec[RequiresClause] = vec_new()
@@ -839,7 +885,7 @@ func parse_spec_block(ps: ParserState) -> SpecBlock
                 vec_push(enss, EnsuresClause(parse_expression(ps)))
             else
                 if match_type(ps, TkExample) then
-                    let input_expr: Expr = parse_expression(ps)
+                    let input_expr: Expr = parse_example_input(ps)
                     let arrow: Token = expect(ps, TkArrow)
                     let output_expr: Expr = parse_expression(ps)
                     vec_push(examples, ExampleClause(input_expr, output_expr))
@@ -984,9 +1030,24 @@ end func parse_definition
 
 // ---- Program parsing ----
 
+// Report each token the lexer rejected.
+func report_lexer_errors(ps: ParserState) -> Unit
+    example ParserState([Token(TkEof, "", 1, 1)], array_from_list([0]), vec_new(), "<input>") -> ()
+    for tok: Token in ps.tokens do
+        if tok.tt == TkError then
+            push_parser_error(ps: ps, tok: Token(TkError, "", tok.line, tok.col), msg: tok.value)
+        end if
+    end for
+    return ()
+end func report_lexer_errors
+
 func parse_program(ps: ParserState) -> Program
     example ParserState([Token(TkEof, "", 1, 1)], array_from_list([0]), vec_new(), "<input>") -> Program([])
+    report_lexer_errors(ps)
     let defs: Vec[Def] = vec_new()
+    if vec_length(ps.diagnostics) > 0 then
+        return Program([])
+    end if
     while not check_type(ps, TkEof) do
         vec_push(defs, parse_definition(ps))
     end while
