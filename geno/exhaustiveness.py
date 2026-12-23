@@ -23,11 +23,13 @@ from .ast_nodes import (
 )
 from .tokens import SourceLocation
 from .types import (
+    AnyType,
     BoolType,
     BytesType,
     FloatType,
     IntType,
     ListType,
+    NeverType,
     OptionType,
     ResultType,
     StringType,
@@ -93,13 +95,11 @@ class ExhaustivenessMixin:
             return
 
         # Finite types (Bool, Option, Result, ADTs) get full case analysis below.
-        # Non-finite types (Int, Float, String, List) cannot be exhaustively
-        # enumerated, so require a catch-all arm. Unknown types are left unchecked.
+        # No other type (Int, Map, Unit, a function, a type parameter) has
+        # patterns that enumerate it, so require a catch-all arm. An expression
+        # that already failed to check, or that diverges, is left unchecked.
         if not self._supports_exhaustiveness(scrutinee_type):
-            if isinstance(
-                scrutinee_type,
-                (IntType, FloatType, StringType, BytesType),
-            ):
+            if not isinstance(scrutinee_type, (AnyType, NeverType)):
                 self._error(
                     f"Non-exhaustive patterns: match on {scrutinee_type} "
                     "requires a default arm: add '| _ -> ...' as the last arm",
@@ -357,6 +357,11 @@ class ExhaustivenessMixin:
         """Return example missing pattern vectors for the given pattern matrix."""
         if not types:
             return [] if rows else [[]]
+
+        # A row of catch-alls covers everything the other rows leave. Without this
+        # exit, splitting each later column would take exponential time.
+        if any(all(map(self._is_catchall_pattern, row)) for row in rows):
+            return []
 
         first_type = types[0]
         rest_types = types[1:]

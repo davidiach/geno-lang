@@ -156,7 +156,7 @@ class Analysis:
             if not isinstance(function_type, FuncType):
                 continue
             first = function_type.param_types[0]
-            if isinstance(first, TypeVar) and first.name == "Num" and not numeric:
+            if isinstance(first, TypeVar) and first.numeric and not numeric:
                 continue  # numeric builtins take only Int and Float
             entries.append((method, method_signature(method, function_type), target))
         return entries

@@ -514,6 +514,10 @@ class LambdaExpr(Expression):
     _expected_param_types: tuple[Any, ...] | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    # The return type it expects, for a block body that never completes.
+    _expected_return_type: Any = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_lambda(self)

@@ -35,6 +35,7 @@ from .types import (
     GenericInstance,
     Type,
     TypeParam,
+    UserType,
     map_type,
     type_children,
 )
@@ -43,6 +44,12 @@ from .types import (
 # (``f[T]`` calling ``f[List[T]]``) would otherwise plan copies forever.
 # Instantiations past this many per function use the erased definition.
 MAX_SPECIALIZATIONS_PER_FUNCTION = 32
+
+# So would a type that recurs at ever larger arguments (``N[A]`` holding an
+# ``N[List[A]]``) ask for display code forever. Values nested past this many
+# growing instances are formatted without their static types. The limit is
+# lower because arguments can double each time (``N[(A, A)]``).
+MAX_GROWING_TYPE_INSTANCES = 8
 
 _ERASED = "_"
 
@@ -66,6 +73,19 @@ def float_key(type_: Type) -> str:
         return _ERASED
     label = type(type_).__name__ + str(getattr(type_, "name", ""))
     return f"{label}[{','.join(children)}]"
+
+
+def _type_size(type_: Type) -> int:
+    parts = type_children(type_)
+    return 1 if parts is None else 1 + sum(map(_type_size, parts[0]))
+
+
+def outgrows_instances(type_: UserType, active: Iterable[UserType]) -> bool:
+    """Whether *type_* is the next step of an endless growth through *active*,
+    the instances whose fields are being described."""
+    size = _type_size(type_)
+    smaller = sum(t.name == type_.name and _type_size(t) < size for t in active)
+    return smaller >= MAX_GROWING_TYPE_INSTANCES
 
 
 def substitute_type_params(type_: Type, subst: Mapping[str, Type]) -> Type:

@@ -249,10 +249,6 @@ def step(
     elif token.type == TokenType.RBRACKET:
         state.bracket_depth = max(0, state.bracket_depth - 1)
 
-    if state.in_impl_header and token.type == TokenType.NEWLINE:
-        state.in_impl_header = False
-        return state
-
     # Handle import: after 'import', expect module name then done
     if state.expecting_module_name:
         if token.type == TokenType.TYPE_IDENTIFIER:
@@ -273,9 +269,10 @@ def step(
             state.expecting_func_name = True
             return state
 
-        if state.in_impl_header:
-            if token.type == TokenType.FOR:
-                return state
+        if state.in_impl_header and token.type == TokenType.FOR:
+            # The header has one `for`; the next one starts a loop.
+            state.in_impl_header = False
+            return state
 
         if token.type == TokenType.TYPE:
             return state

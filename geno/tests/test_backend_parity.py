@@ -5175,3 +5175,37 @@ func main() -> Unit with io
 end func
 """
     assert backend(source) == "true\n" * 10
+
+
+def test_unit_block_lambda_and_never_operand_parity() -> None:
+    """A Unit block lambda may return early; a skipped panic operand is inert."""
+    source = """
+@untested("test")
+func positive(n: Int) -> Bool
+    return n > 0 or panic("not positive")
+end func
+
+func main() -> Unit
+    let show = fn(n: Int) do
+        if n < 0 then
+            return
+        end if
+        print(n)
+    end fn
+    show(-1)
+    print(show(2))
+    let fail: (Int) -> Int = fn(n) do
+        panic("never called")
+    end fn
+    print(positive(1))
+end func
+"""
+    expected = "2\n()\ntrue\n"
+    _assert_expected_backend_outputs(
+        label="early return and Never operand",
+        context=source,
+        expected=expected,
+        interp_out=_interpreter_output(source),
+        py_out=_compiled_python_output(source),
+        js_out=_compiled_js_output(source) if HAS_NODE else expected,
+    )
