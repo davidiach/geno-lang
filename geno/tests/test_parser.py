@@ -979,6 +979,20 @@ class TestParserErrors:
         program = parse_source(source)
         assert len(program.definitions) == 1
 
+    @pytest.mark.parametrize(
+        "definition",
+        [
+            "func inc(x: Int) -> Int\n    return x\nend func area\n",
+            'extern func inc(x: Int) -> Int with ffi\n    python "m:f"\nend func area\n',
+        ],
+    )
+    def test_wrong_closing_name_is_located_at_the_name(self, definition):
+        source = definition + "\nfunc main() -> Unit\n    print(1)\nend func\n"
+        with pytest.raises(ParseError, match="Function closing name 'area'") as caught:
+            parse_source(source)
+        location = caught.value.location
+        assert (location.line, location.column) == (3, 10)
+
 
 class TestParserErrorRecovery:
     """Tests for parser error recovery."""

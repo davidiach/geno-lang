@@ -794,13 +794,7 @@ class Parser(
 
         # Closing: end func [name]
         self._expect_end(TokenType.FUNC)
-        closing_name = None
-        if self._check(TokenType.IDENTIFIER) and not self._at_extern_def():
-            closing_name = self._advance().value
-            if closing_name != name:
-                raise self._error(
-                    f"Function closing name '{closing_name}' doesn't match '{name}'"
-                )
+        closing_name = self._parse_function_closing_name(name)
 
         function = FunctionDef(
             location=location,
@@ -817,6 +811,19 @@ class Parser(
         )
         function._effects_end = effects_end
         return function
+
+    def _parse_function_closing_name(self, name: str) -> str | None:
+        """Parse the optional name after ``end func``, which must be ``name``."""
+        if not self._check(TokenType.IDENTIFIER) or self._at_extern_def():
+            return None
+        closing = self._advance()
+        if closing.value != name:
+            raise ParseError(
+                f"Function closing name '{closing.value}' doesn't match '{name}'",
+                closing.location,
+                ErrorCode.PARSE_INVALID_SYNTAX,
+            )
+        return str(closing.value)
 
     def _at_extern_def(self) -> bool:
         """Whether an extern declaration starts here (``extern func``).
@@ -925,13 +932,7 @@ class Parser(
                 f'python "module:function" or js "module#export"'
             )
         self._expect_end(TokenType.FUNC)
-        closing_name = None
-        if self._check(TokenType.IDENTIFIER) and not self._at_extern_def():
-            closing_name = self._advance().value
-            if closing_name != name:
-                raise self._error(
-                    f"Function closing name '{closing_name}' doesn't match '{name}'"
-                )
+        closing_name = self._parse_function_closing_name(name)
         return FunctionDef(
             location=location,
             name=name,
