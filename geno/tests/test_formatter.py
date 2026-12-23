@@ -994,6 +994,33 @@ func main() -> Unit
     print(y)
 end func
 """,
+    "if expressions inside brackets": """\
+func main() -> Unit
+    let xs = [1, 2]
+    if length(xs) > 1 then
+        print(if length(xs) > 5 then "big" else "small" end if)
+        draw(
+            size: if length(xs) > 2 then
+                1
+            else if length(xs) > 1 then
+                2
+            else
+                3
+            end if,
+            scale: 1 + if xs[0] > 1 then 1 else 2 end if
+        )
+        print("done")
+    end if
+    print([x for x in xs if x > 1])
+    print([x for x in if xs[0] > 1 then xs else [3] end if if x > 1])
+    print([
+        if x > 1 then x else 0 end if
+        for x in xs
+        if x > 0
+    ])
+    print("end")
+end func
+""",
 }
 
 

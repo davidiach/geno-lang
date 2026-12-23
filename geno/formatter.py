@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, fields, is_dataclass
 from itertools import pairwise
 
 from .lexer import Lexer, LexerError, string_literal_end
-from .tokens import SourceLocation, TokenType
+from .tokens import KEYWORDS, SourceLocation, TokenType
 
 
 class FormatError(ValueError):
@@ -656,8 +656,10 @@ def _apply_line_tokens(
         elif token == "if":  # noqa: S105
             # An ``if`` on the line after ``else`` is chained only at its column.
             chained = skip_first_if if index == 0 else previous == "else"
-            # A comprehension's ``if`` filter has no ``end if``.
-            if not chained and not in_bracket:
+            # A comprehension's ``if`` filter has no ``end if``. It follows an
+            # operand, where an ``if`` expression cannot stand.
+            is_filter = in_bracket and (previous == "end" or _ends_operand(previous))
+            if not chained and not is_filter:
                 stack.append(_Frame(token, inner))
         elif token == "for":  # noqa: S105
             # Neither a comprehension's ``for`` nor ``impl T for U`` opens a block.
@@ -667,6 +669,13 @@ def _apply_line_tokens(
             if after_lambda_params:
                 stack.append(_Frame("fn", inner))
         index += 1
+
+
+def _ends_operand(token: str) -> bool:
+    """Whether ``token`` can be the last one of an expression."""
+    if token in _CLOSE_BRACKETS or token in ('"', "?", "true", "false"):
+        return True
+    return (token[:1].isalnum() or token[:1] == "_") and token not in KEYWORDS
 
 
 def _pop_block(stack: list[_Frame], kind: str) -> None:
