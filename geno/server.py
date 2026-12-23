@@ -935,7 +935,8 @@ def _reject_bad_host(handler: BaseHTTPRequestHandler) -> None:
     handler.send_header("Content-Length", str(len(body)))
     _add_security_headers(handler)
     handler.end_headers()
-    handler.wfile.write(body)
+    if handler.command != "HEAD":
+        handler.wfile.write(body)
 
 
 def _header_values(handler: BaseHTTPRequestHandler, name: str) -> tuple[str, ...]:
@@ -1203,7 +1204,8 @@ def _json_response(
     if request_id:
         handler.send_header("X-Request-Id", request_id)
     handler.end_headers()
-    handler.wfile.write(body)
+    if handler.command != "HEAD":
+        handler.wfile.write(body)
     handler.wfile.flush()
 
 
@@ -1218,7 +1220,8 @@ def _text_response(
     handler.send_header("Content-Length", str(len(encoded)))
     _add_security_headers(handler)
     handler.end_headers()
-    handler.wfile.write(encoded)
+    if handler.command != "HEAD":
+        handler.wfile.write(encoded)
     handler.wfile.flush()
 
 
@@ -2272,6 +2275,7 @@ def create_handler(
             finally:
                 self.rfile = original_rfile
             if parsed:
+                self.path = self.path.split("?", 1)[0]  # no endpoint takes a query
                 self._extend_deadline_for_request_body()
             return parsed
 
@@ -2381,6 +2385,9 @@ def create_handler(
                 {"error": f"unknown endpoint: {self.path}"},
             )
 
+        def do_HEAD(self) -> None:
+            self.do_GET()  # the response helpers leave the body out
+
         def _serve_playground(self) -> None:
             """Serve the built-in playground HTML page."""
             html = _playground_html()
@@ -2406,7 +2413,8 @@ def create_handler(
             )
             self.send_header("X-Frame-Options", "DENY")
             self.end_headers()
-            self.wfile.write(body)
+            if self.command != "HEAD":
+                self.wfile.write(body)
 
         def do_POST(self) -> None:
             self._headers_complete(expect_body=True)

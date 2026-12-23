@@ -225,6 +225,52 @@ def client():
     server.server_close()
 
 
+class TestRequestTargets:
+    """``HEAD`` works wherever ``GET`` does, and a query names no endpoint."""
+
+    @pytest.mark.parametrize(
+        ("path", "host", "status"),
+        [
+            ("/", "127.0.0.1", 200),
+            ("/livez", "127.0.0.1", 200),
+            ("/readyz", "127.0.0.1", 200),
+            ("/healthz", "127.0.0.1", 200),
+            ("/metrics", "127.0.0.1", 200),
+            ("/run", "127.0.0.1", 404),
+            ("/livez", "evil.example", 421),
+        ],
+    )
+    def test_head_answers_as_get_without_the_body(self, path, host, status):
+        server = create_server("127.0.0.1", 0, bind_and_activate=True)
+        thread = _start_test_server(server)
+        try:
+            port = server.server_address[1]
+            heads = {}
+            for method in ("GET", "HEAD"):
+                request = f"{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n"
+                answer = _raw_http_exchange(server, request.encode())
+                head, _, body = answer[1].partition(b"\r\n\r\n")
+                assert answer[0] == status
+                assert bool(body) is (method == "GET")
+                heads[method] = [line.split(b":")[0] for line in head.split(b"\r\n")]
+            assert heads["HEAD"] == heads["GET"]
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+    def test_a_query_does_not_change_the_endpoint(self, client):
+        _skip_if_worker_processes_unavailable()
+        assert client.get("/readyz?probe=1")[0] == 200
+        assert client.get("/?theme=dark")[0] == 200
+        source = "func main() -> Int\n    return 1\nend func\n"
+        status, body = client.post("/run?trace=1", {"source": source})
+        assert status == 200, body
+        assert b"trace" not in client.get("/metrics?x=1")[1]
+        status, body = client.get("/nope?x=1")
+        assert (status, json.loads(body)) == (404, {"error": "unknown endpoint: /nope"})
+
+
 class TestHealthz:
     def test_healthz_returns_200(self, client):
         status, body = client.get("/healthz")
@@ -3819,6 +3865,8 @@ class TestResponseSerialization:
         from geno.server import _json_response
 
         class _Handler:
+            command = "GET"
+
             def __init__(self):
                 self.wfile = io.BytesIO()
                 self.headers = {}  # _add_cors_headers reads handler.headers
