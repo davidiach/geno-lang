@@ -12,6 +12,7 @@ import json
 import keyword
 import re
 from contextlib import contextmanager
+from copy import copy
 from dataclasses import dataclass, field, fields, is_dataclass
 from functools import lru_cache
 from io import StringIO
@@ -462,6 +463,11 @@ _RAW_INT_LITERAL_MAX_BITS = 63
 # above; * always keeps its guard because it doubles the bit length per
 # operation, a real growth vector).
 _GROWTH_FREE_ADDEND_MAX_BITS = 32
+
+# The operators of a left-associative chain compiled into one nested Python
+# expression. Each nests up to three parentheses, and CPython's tokenizer
+# rejects more than 200 in all.
+_MAX_NESTED_OPERATORS = 25
 
 
 # ---------------------------------------------------------------------------
@@ -3501,6 +3507,9 @@ class Compiler(BaseCompiler, ASTVisitor):
         """
         if self._is_transient_chain_node(operand):
             binary = cast(BinaryOp, operand)
+            split = self._split_operator_chain(binary)
+            if split is not None:
+                return split
             left = self._compile_addsub_operand(binary.left)
             right = self._compile_addsub_operand(binary.right)
             return f"(({left}) {binary.operator} ({right}))"
@@ -3514,8 +3523,43 @@ class Compiler(BaseCompiler, ASTVisitor):
             return raw_len
         return self._compile_expr(operand)
 
+    def _split_operator_chain(self, expr: BinaryOp) -> str | None:
+        """Compile a chain such as ``a + b + ...`` too long to nest in steps.
+
+        Each step starts from the value the one before it left in a list, so
+        operands and operators still run in order. A chain that awaits keeps
+        the nested form: Python 3.10 has no `await` in a comprehension nested
+        in another.
+        """
+        chain = [expr]
+        while isinstance(chain[-1].left, BinaryOp):
+            chain.append(chain[-1].left)
+        if len(chain) <= _MAX_NESTED_OPERATORS or _awaits_directly([expr]):
+            return None
+        chain.reverse()
+        values = self._fresh_temp()
+        steps = []
+        with self._with_name_overrides({values: f"{values}[-1]"}):
+            for start in range(0, len(chain), _MAX_NESTED_OPERATORS):
+                step = chain[start]
+                if start:
+                    done = step.left
+                    step = copy(step)
+                    step.left = Identifier(done.location, values)
+                    step.left._resolved_type = done._resolved_type
+                    step.left._expected_runtime_type = done._expected_runtime_type
+                    step.left._float_promotion = done._float_promotion
+                for operator in chain[start + 1 : start + _MAX_NESTED_OPERATORS]:
+                    left, step = step, copy(operator)
+                    step.left = left
+                steps.append(f"{values}.append({self._compile_expr(step)})")
+        return f"[({', '.join(steps)}, {values}[-1])[-1] for {values} in ([],)][0]"
+
     def _compile_binary_op(self, expr: BinaryOp) -> str:
         """Compile a binary operation."""
+        split = self._split_operator_chain(expr)
+        if split is not None:
+            return split
         if expr.operator == SLICE_OPERATOR:
             target = self._compile_expr(expr.left)
             start, stop = (
