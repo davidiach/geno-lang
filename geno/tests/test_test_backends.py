@@ -627,13 +627,22 @@ def _spinning_case(tmp_path, backend, guard=""):
 
 def _processes_naming(path):
     """The pid and command line of every process with *path* in its arguments."""
-    listing = subprocess.run(
-        ["ps", "-A", "-ww", "-o", "pid=,args="],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
-    return [line.split(None, 1) for line in listing.splitlines() if str(path) in line]
+    processes = []
+    if Path("/proc/self/cmdline").exists():  # `ps` need not be installed.
+        for cmdline in Path("/proc").glob("[0-9]*/cmdline"):
+            with contextlib.suppress(OSError):
+                args = cmdline.read_bytes().decode("utf-8", "replace")
+                processes.append((cmdline.parent.name, args.replace("\0", " ")))
+    else:
+        # One -o per column: POSIX reads all that follows a `=` as its header.
+        listing = subprocess.run(
+            ["ps", "-A", "-ww", "-o", "pid=", "-o", "args="],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        processes = [tuple(line.split(None, 1)) for line in listing.splitlines()]
+    return [process for process in processes if str(path) in process[-1]]
 
 
 def _survivors(scratch):
