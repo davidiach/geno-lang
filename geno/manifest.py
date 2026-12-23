@@ -59,6 +59,16 @@ def pascal_to_kebab(name: str) -> str:
     return "".join(result)
 
 
+def package_import_name(name: str, entry_module: str) -> str:
+    """The module name a project imports the package ``name`` by.
+
+    A name that does not convert to PascalCase (``my_lib``, ``utf8``) leaves
+    the package's entry module under the name of its file.
+    """
+    pascal = kebab_to_pascal(name)
+    return pascal if pascal != name else entry_module
+
+
 def can_map_to_pascal(name: str) -> bool:
     """Check whether a package name can be cleanly mapped to PascalCase."""
     pascal = kebab_to_pascal(name)
