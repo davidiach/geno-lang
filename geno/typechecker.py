@@ -438,6 +438,9 @@ class _ModuleImportSummary:
     ambiguous_functions: dict[str, tuple[tuple[str, str], ...]] = dataclasses.field(
         default_factory=dict
     )
+    # The (trait, type name, type scope) of each impl. A trait cannot be
+    # imported, so these are all the types that implement the module's traits.
+    impls: frozenset[tuple[str, str, str]] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -1492,6 +1495,9 @@ class TypeChecker(ExhaustivenessMixin):
         self._module_constants: dict[str, Type] = {}
         self._constructors: dict[str, _ConstructorBinding] = {}
         self._import_summaries: dict[str, _ModuleImportSummary] = {}
+        # The same for every module imported so far: the REPL checks each
+        # input with one checker, and later inputs use earlier imports.
+        self._module_summaries: dict[str, _ModuleImportSummary] = {}
         self._loop_depth: int = 0
         self._is_app_mode: bool = False
         self._resolving_aliases: set[str] = set()
@@ -2994,6 +3000,17 @@ class TypeChecker(ExhaustivenessMixin):
                         generic_functions[defn.name] = generic
         self._refresh_type_def_variance(type_defs)
 
+        type_scopes = {
+            name: info.json_constructor_scope for name, info in self.type_defs.items()
+        }
+        for type_def in module_type_defs:
+            type_scopes[type_def.name] = type_def._json_constructor_scope
+        impls = frozenset(
+            (defn.trait_name, defn.target_type, type_scopes[defn.target_type])
+            for defn in program.definitions
+            if isinstance(defn, ImplDef) and defn.target_type in type_scopes
+        )
+
         return _ModuleImportSummary(
             imports=tuple(imports),
             type_aliases=type_aliases,
@@ -3010,6 +3027,7 @@ class TypeChecker(ExhaustivenessMixin):
             private_names=frozenset(private_names),
             reexported_constructors=reexported_constructors,
             ambiguous_functions=ambiguous_functions,
+            impls=impls,
         )
 
     @staticmethod
@@ -3074,6 +3092,7 @@ class TypeChecker(ExhaustivenessMixin):
         An indirect import binds no names. It only makes its type definitions
         known, for the values that reach this program (see ``_resolve_import``).
         """
+        self._module_summaries[module_name] = summary
         for info in summary.type_defs.values():
             self._scoped_type_defs[info.json_constructor_scope] = info
         for _tname, _orig_ctor, info in summary.reexported_constructors.values():
@@ -7095,8 +7114,12 @@ class TypeChecker(ExhaustivenessMixin):
             ),
         )
 
-    def _satisfies_bound(self, type_: Type, bound: str) -> bool:
-        """Return whether *type_* meets a type parameter bound."""
+    def _satisfies_bound(self, type_: Type, bound: str, module: str | None) -> bool:
+        """Return whether *type_* meets a type parameter bound.
+
+        *module* defines the function that declares the bound, or is ``None``
+        for the module being checked.
+        """
         if isinstance(type_, (AnyType, NeverType, TypeVar)):
             return True
         if isinstance(type_, TypeParam):
@@ -7107,6 +7130,16 @@ class TypeChecker(ExhaustivenessMixin):
             return isinstance(type_, (IntType, FloatType, StringType, BytesType))
         if bound == "Hash":
             return self._is_hashable_type(type_)
+        # A trait bound of an imported function names the trait of its own
+        # module, which this one's trait of the same name does not hide. A
+        # call there falls back to this module's impl.
+        if (
+            module is not None
+            and isinstance(type_, UserType)
+            and (bound, type_.name, type_.definition_scope)
+            in self._module_summaries[module].impls
+        ):
+            return True
         return self._impl_for(bound, type_) is not None
 
     def _check_instance_bounds(
@@ -7120,7 +7153,7 @@ class TypeChecker(ExhaustivenessMixin):
             for bound in target.bounds_of(index):
                 if bound not in BUILTIN_BOUNDS and bound not in self.trait_defs:
                     continue  # reported as E322 where the function is defined
-                if self._satisfies_bound(arg, bound):
+                if self._satisfies_bound(arg, bound, target.module):
                     continue
                 self._error(
                     f"Type {_display_type(arg)} does not satisfy the bound "

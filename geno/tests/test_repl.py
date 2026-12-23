@@ -975,6 +975,26 @@ class TestReplImports:
             "=> 3.0",
         ]
 
+    def test_imported_trait_bounds_stay_known_at_the_prompt(
+        self, tmp_path, monkeypatch
+    ):
+        """The prompt's own trait of the same name is another trait."""
+        (tmp_path / "Lib.geno").write_text(
+            "type C = C(a: Int)\ntrait Tr\n    func go(self) -> Int\nend trait\n"
+            "impl Tr for C\n    func go(self) -> Int\n        example C(1) -> 1\n"
+            "        return self.a\n    end func\nend impl\n"
+            "func run_it[T: Tr](c: T) -> Int\n    example C(1) -> 1\n"
+            "    return c.go()\nend func\n",
+            encoding="utf-8",
+        )
+        monkeypatch.chdir(tmp_path)
+        trait = "trait Tr\n    func go(self) -> Int\nend trait"
+        assert repl_session(make_repl(), f"import Lib\n{trait}\nrun_it(C(7))") == [
+            "Imported.",
+            "Defined.",
+            "=> 7",
+        ]
+
     def test_load_resolves_imports_next_to_the_file(self, tmp_path):
         (tmp_path / "Shapes.geno").write_text(self.SHAPES, encoding="utf-8")
         path = tmp_path / "Main.geno"

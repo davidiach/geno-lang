@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import pytest
 
+from geno.parser import parse
 from geno.tests.test_backend_parity import (
     HAS_NODE,
     _compiled_js_output,
@@ -17,6 +18,7 @@ from geno.tests.test_backend_parity import (
     _interpreter_output,
     _interpreter_project_output,
 )
+from geno.typechecker import TypeChecker
 
 
 def _outputs(program: str | dict[str, str]) -> dict[str, str]:
@@ -39,6 +41,44 @@ def _outputs(program: str | dict[str, str]) -> dict[str, str]:
         outputs["javascript"] = _compiled_js_project_output(main, modules)
     return outputs
 
+
+# Main and Lib each have a trait `Tr`. C implements only Lib's.
+SAME_TRAIT_LIB = """export type C = C(a: Int)
+trait Tr
+    func go(self) -> Int
+end trait
+impl Tr for C
+    func go(self) -> Int
+        example C(1) -> 1
+        return self.a
+    end func
+end impl
+export @untested("t")
+func run_it[T: Tr](c: T) -> Int
+    return c.go()
+end func
+"""
+SAME_TRAIT_MAIN = """import Lib
+type D = D(a: Int)
+trait Tr
+    func go(self) -> Int
+end trait
+impl Tr for D
+    func go(self) -> Int
+        example D(1) -> 10
+        return self.a * 10
+    end func
+end impl
+func main() -> Unit
+    let c = C(1)
+    let f: (C) -> Int = Lib.run_it
+    print(Lib.run_it(c))
+    print(f(c))
+    print([c].map(Lib.run_it))
+    c |> Lib.run_it |> print
+    print(D(2).go())
+end func
+"""
 
 DISPATCH = [
     pytest.param(
@@ -407,6 +447,42 @@ end func
         id="imported_bound_met_by_the_importer",
     ),
     pytest.param(
+        {"Lib": SAME_TRAIT_LIB, "Main": SAME_TRAIT_MAIN},
+        "1\n1\n[1]\n1\n20\n",
+        id="imported_bound_met_by_its_own_module",
+    ),
+    pytest.param(
+        {
+            "Lib": SAME_TRAIT_LIB,
+            "Facade": "export import Lib\n",
+            "Main": SAME_TRAIT_MAIN.replace("Lib", "Facade"),
+        },
+        "1\n1\n[1]\n1\n20\n",
+        id="reexported_bound_met_by_its_own_module",
+    ),
+    pytest.param(
+        {
+            "Lib": SAME_TRAIT_LIB,
+            "Main": SAME_TRAIT_MAIN.replace(
+                "    print(D(2).go())\n",
+                "    print(mine(D(2)))\n    print(mine(c))\n    print(c.go())\n",
+            )
+            + """impl Tr for C
+    func go(self) -> Int
+        example C(1) -> 100
+        return self.a * 100
+    end func
+end impl
+@untested("t")
+func mine[T: Tr](c: T) -> Int
+    return c.go()
+end func
+""",
+        },
+        "1\n1\n[1]\n1\n20\n100\n100\n",
+        id="each_module_runs_its_own_impl",
+    ),
+    pytest.param(
         {
             "Lib": """export func go(x: Int) -> Int
     example 1 -> 100
@@ -591,3 +667,9 @@ def test_type_named_like_another_types_constructor(
 ) -> None:
     outputs = _outputs(program)
     assert outputs == dict.fromkeys(outputs, expected)
+
+
+def test_the_embedding_api_accepts_an_imported_bound_met_by_its_own_module() -> None:
+    TypeChecker().check_program(
+        parse(SAME_TRAIT_MAIN), modules={"Lib": parse(SAME_TRAIT_LIB)}
+    )
