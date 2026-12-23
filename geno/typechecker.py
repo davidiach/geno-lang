@@ -8785,7 +8785,9 @@ class TypeChecker(ExhaustivenessMixin):
 
         if self._already_reported(func_type):
             for argument in arguments:
-                self._check_expression(argument.value, env)
+                # The unknown function would say what a lambda is given.
+                if not self._needs_context(argument.value):
+                    self._check_expression(argument.value, env)
             return _ANY_TYPE
 
         if not isinstance(func_type, FuncType):
@@ -10109,7 +10111,10 @@ class TypeChecker(ExhaustivenessMixin):
             )
         if self._already_reported(func_type):
             for arg_expr in stage.arguments:
-                if not isinstance(arg_expr, PlaceholderExpr):
+                if not (
+                    isinstance(arg_expr, PlaceholderExpr)
+                    or self._needs_context(arg_expr)
+                ):
                     self._check_expression(arg_expr, env)
             return _ANY_TYPE
         if stage._call is not None:
