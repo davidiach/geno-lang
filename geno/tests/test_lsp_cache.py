@@ -300,6 +300,12 @@ class TestLspQuickFixHelpers:
             == "do_stuff"
         )
         assert (
+            lsp_server._extract_unknown_symbol_name(
+                "Undefined function: area. Did you forget to 'import Util'?"
+            )
+            == "area"
+        )
+        assert (
             lsp_server._extract_unknown_symbol_name("Unknown constructor: SomeElse")
             == "SomeElse"
         )

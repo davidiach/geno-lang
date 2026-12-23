@@ -560,6 +560,7 @@ def _extract_unknown_symbol_name(message: str) -> str | None:
     patterns = (
         r"Unknown (?:name|identifier)\s+'(\w+)'",
         r"Undefined variable:\s*(\w+)",
+        r"Undefined function:\s*(\w+)",
         r"Unknown constructor:\s*(\w+)",
         r"Unknown type:\s*'(\w+)'",
     )
@@ -1458,6 +1459,8 @@ class GenoLanguageServer:
         else:
             self._open_doc_paths.pop(uri, None)
             self._project_views.pop(uri, None)
+        if self._open_docs.get(uri) != source:
+            self._analyses.clear()  # other documents may import this one
         self._open_docs[uri] = source
         self._open_doc_versions[uri] = self._open_doc_versions.get(uri, 0) + 1
         if lsp_version is not None:
@@ -1973,6 +1976,7 @@ class GenoLanguageServer:
         self._open_doc_lsp_versions.pop(uri, None)
         self._doc_cache.pop(uri, None)
         self._project_views.pop(uri, None)
+        self._analyses.clear()  # imports of it now read the file on disk
         self._send_diagnostics(uri, [])
         self._refresh_open_documents(previous_project_paths=previous_project_paths)
 
@@ -1999,6 +2003,7 @@ class GenoLanguageServer:
         self._project_views.clear()
         self._project_view_cache.clear()
         self._symbol_table_cache.clear()
+        self._analyses.clear()
         self._refresh_open_documents(reuse_refreshed_views=True)
         current_paths = {
             path for view in self._project_views.values() for path in view.project_paths
@@ -2045,7 +2050,11 @@ class GenoLanguageServer:
         cached = self._analyses.get(uri)
         if cached is not None and cached[0] == source:
             return cast("Analysis | None", cached[1])
-        analysis = analyze(source, _uri_to_path_or_none(uri))
+        analysis = analyze(
+            source,
+            _uri_to_path_or_none(uri),
+            self._source_overrides_from_open_documents(),
+        )
         self._analyses[uri] = (source, analysis)
         if analysis is not None:
             self._parsed_analyses[uri] = analysis
@@ -2331,7 +2340,7 @@ class GenoLanguageServer:
         if not word:
             return []
 
-        filename = str(_uri_to_path(uri))
+        filename = str(_uri_to_path_or_none(uri))
         result = self._semantic_locations(uri, doc.source, line, char, word=word)
         if result:
             _defn, locs = result
@@ -2358,28 +2367,14 @@ class GenoLanguageServer:
                 )
             return semantic_highlights
 
-        highlights: list[types.DocumentHighlight] = []
-        pattern = re.compile(rf"\b{re.escape(word)}\b")
-        for line_no, line_text in enumerate(lines):
-            for match in pattern.finditer(line_text):
-                if _is_in_comment_or_string(line_text, match.start()):
-                    continue
-                highlights.append(
-                    types.DocumentHighlight(
-                        range=types.Range(
-                            start=types.Position(
-                                line=line_no,
-                                character=match.start(),
-                            ),
-                            end=types.Position(
-                                line=line_no,
-                                character=match.end(),
-                            ),
-                        ),
-                        kind=types.DocumentHighlightKind.Text,
-                    )
-                )
-        return highlights
+        locations: list[types.Location] = []
+        _collect_references(doc.source, word, uri, locations)
+        return [
+            types.DocumentHighlight(
+                range=location.range, kind=types.DocumentHighlightKind.Text
+            )
+            for location in locations
+        ]
 
     def document_symbol(
         self,
@@ -2524,7 +2519,11 @@ class GenoLanguageServer:
                     *lines[line + 1 :],
                 ]
             )
-            analysis = analyze(repaired, _uri_to_path_or_none(uri))
+            analysis = analyze(
+                repaired,
+                _uri_to_path_or_none(uri),
+                self._source_overrides_from_open_documents(),
+            )
         if analysis is None:
             analysis = self._parsed_analyses.get(uri)
         receiver = analysis.type_of(target_name, line) if analysis else None

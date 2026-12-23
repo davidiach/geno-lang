@@ -737,3 +737,94 @@ def test_a_file_that_does_not_parse_hides_no_other_problems(tmp_path) -> None:
     for name in files:
         [(line, message)] = problems[f"{name}.geno"]
         assert (line, f"missing_{name}" in message) == (2, True)
+
+
+def test_types_follow_an_imported_module(tmp_path) -> None:
+    paths = _project(tmp_path, _MANIFEST, Main=_USES_AREA, Util=_AREA)
+    util = paths["Util"].as_uri()
+    editor = _Editor(_USES_AREA, paths["Main"].as_uri())
+
+    def returning(type_: str, value: str) -> str:
+        return (
+            f"export func area(x: Int) -> {type_}\n    example 2 -> {value}\n"
+            f"    return {value}\nend func\n"
+        )
+
+    assert "b: Int" in editor.hover("b = ")
+    editor.write(paths["Util"], returning("String", '"4"'))
+    assert "b: String" in editor.hover("b = ")
+    # An unsaved buffer counts for more than the file on disk,
+    editor.open(util, returning("Float", "4.0"))
+    assert "b: Float" in editor.hover("b = ")
+    # unless it does not parse,
+    editor.close(util)
+    editor.open(util, "export func area(\n")
+    assert "b: String" in editor.hover("b = ")
+    # and closing it brings back the file.
+    editor.close(util)
+    assert "b: String" in editor.hover("b = ")
+
+
+_CHAINS = """type B = MkB(v: Int)
+
+type A = MkA(v: B)
+
+func fields(a: A) -> Int
+    example MkA(MkB(1)) -> 1
+    return a.v.v
+end func
+
+func methods(rows: List[List[Int]]) -> List[Int]
+    example [[1]] -> [1]
+    return rows.map(fn(row) -> row.map(fn(x) -> to_string(x))).map(fn(s) -> length(s))
+end func
+
+func split(xs: List[Int]) -> List[Int]
+    example [1] -> [3]
+    return xs
+        .map(fn(x) -> x + 1)
+        .map(fn(x) -> x + 1)
+end func
+"""
+
+
+@pytest.mark.parametrize(
+    ("needle", "offset", "expected"),
+    [
+        ("a.v.v\n", 2, "v: B"),
+        ("a.v.v\n", 4, "v: Int"),
+        ("rows.map", 5, "-> List[List[String]]"),
+        ("row.map", 4, "-> List[String]"),
+        (").map(fn(s)", 2, "-> List[Int]"),
+    ],
+)
+def test_hover_on_each_member_of_a_chain(needle, offset, expected) -> None:
+    editor = _Editor(_CHAINS)
+    assert editor.published[URI] == []
+    if needle.endswith("\n"):
+        needle, offset = "return " + needle.rstrip(), offset + len("return ")
+    assert expected in editor.hover(needle, offset)
+
+
+def test_highlights_in_an_untitled_document() -> None:
+    source = (
+        "/* a\n   a */\nfunc f(a: Int) -> Int\n    example 1 -> 1\n"
+        '    print("a") // a\n    return a\nend func\n'
+    )
+    editor = _Editor(source, "untitled:x")
+    highlights = editor._handler(types.TEXT_DOCUMENT_DOCUMENT_HIGHLIGHT)(
+        types.DocumentHighlightParams(
+            text_document=editor.document, position=editor.position("a: Int")
+        )
+    )
+    found = [(h.range.start.line, h.range.start.character) for h in highlights]
+    assert found == [(2, 7), (5, 11)]
+
+
+@pytest.mark.parametrize("use", ["area(1)", "MkPt(1)", "area"])
+def test_import_quick_fix_for_every_kind_of_name(tmp_path, use) -> None:
+    util = _AREA + "export type Pt = MkPt(a: Int)\n"
+    main = f"func main() -> Unit\n    let b = {use}\nend func\n"
+    paths = _project(tmp_path, _MANIFEST, Main=main, Util=util)
+    editor = _Editor(main, paths["Main"].as_uri())
+    assert "Import 'Util'" in editor.quick_fixes()
