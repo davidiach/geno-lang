@@ -830,6 +830,8 @@ class TestServeHeaderValidation:
         captured = {}
 
         class FakeServer:
+            server_port = 8080
+
             def __init__(self, _addr, handler_cls):
                 captured["handler_cls"] = handler_cls
 

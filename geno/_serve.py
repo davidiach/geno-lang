@@ -2015,12 +2015,15 @@ def install_serve_callbacks(interpreter):
             def log_message(self, format, *args):
                 pass  # Suppress default logging
 
+        if not 0 <= port <= 65535:
+            raise GenoRuntimeError("http_listen: port must be between 0 and 65535")
         try:
             server = HTTPServer(("127.0.0.1", port), Handler)
         except OSError as e:
-            raise RuntimeError(f"Cannot bind to port {port}: {e}")
+            raise RuntimeError(f"http_listen: failed to bind port {port}: {e}") from e
+        # Port 0 asks the system for a free one.
         try:
-            print(f"Listening on http://127.0.0.1:{port}", flush=True)
+            print(f"Listening on http://127.0.0.1:{server.server_port}", flush=True)
         except OSError as exc:
             sys.exit(end_without_stdout(exc))
         server.serve_forever()

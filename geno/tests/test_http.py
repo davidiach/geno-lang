@@ -1330,26 +1330,30 @@ class _Listening(NamedTuple):
         return int(head.split()[1]), rest
 
 
+def _serve_command(directory: Path, lane: str, source: str) -> list[str]:
+    """The command that runs the server *source* on *lane* in *directory*."""
+    (directory / "s.geno").write_text(source)
+    geno = [sys.executable, "-m", "geno"]
+    caps = ["--cap", "serve,http,print,fs"]
+    if lane == "unsafe":
+        return [*geno, "run", "--unsafe", *caps, "s.geno"]
+    subprocess.run(
+        [*geno, "compile", "--target", "python", "-o", "s.py", "s.geno"],
+        cwd=directory,
+        check=True,
+        capture_output=True,
+        timeout=60,
+    )
+    return [sys.executable, "s.py", *caps]
+
+
 @contextmanager
 def _listening(directory, lane: str, source: str, **env: str):
     """Serve the program *source*, which listens on ``PORT``, in its own process."""
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    (directory / "s.geno").write_text(source.replace("PORT", str(port)))
-    geno = [sys.executable, "-m", "geno"]
-    caps = ["--cap", "serve,http,print,fs"]
-    if lane == "unsafe":
-        command = [*geno, "run", "--unsafe", *caps, "s.geno"]
-    else:
-        subprocess.run(
-            [*geno, "compile", "--target", "python", "-o", "s.py", "s.geno"],
-            cwd=directory,
-            check=True,
-            capture_output=True,
-            timeout=60,
-        )
-        command = [sys.executable, "s.py", *caps]
+    command = _serve_command(directory, lane, source.replace("PORT", str(port)))
     environment = {**os.environ, **env}
     environment.pop("PYTHONUNBUFFERED", None)
     out, err = directory / "out", directory / "err"
@@ -1478,6 +1482,44 @@ end func
     with _listening(tmp_path, lane, source) as server:
         banner = f"starting\nListening on http://127.0.0.1:{server.port}\n".encode()
         assert _wait_for_output(server.stdout, banner) == banner
+
+
+@pytest.mark.parametrize("lane", ["unsafe", "python"])
+def test_port_zero_announces_the_port_it_got(tmp_path, lane):
+    source = "func main() -> Unit\n    http_listen(0)\nend func\n"
+    server = subprocess.Popen(
+        _serve_command(tmp_path, lane, source),
+        cwd=tmp_path,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert server.stdout is not None
+        banner = server.stdout.readline()
+        assert banner.startswith("Listening on http://127.0.0.1:")
+        port = int(banner.rpartition(":")[2])
+        socket.create_connection(("127.0.0.1", port), timeout=30).close()
+    finally:
+        server.kill()
+        server.communicate(timeout=30)
+
+
+@pytest.mark.parametrize("port", [-1, 65536])
+@pytest.mark.parametrize("lane", ["unsafe", "python"])
+def test_an_impossible_port_is_a_geno_error(tmp_path, lane, port):
+    source = f"func main() -> Unit\n    http_listen({port})\nend func\n"
+    result = subprocess.run(
+        _serve_command(tmp_path, lane, source),
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 1
+    assert result.stderr.endswith(
+        "\nRuntime Error: http_listen: port must be between 0 and 65535\n"
+    )
 
 
 @pytest.mark.parametrize(

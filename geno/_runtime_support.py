@@ -6751,11 +6751,16 @@ def http_listen(port):
         def log_message(self, format, *args):
             pass
 
+    if not 0 <= port <= 65535:
+        raise RuntimeError("http_listen: port must be between 0 and 65535")
     try:
         server = HTTPServer(("127.0.0.1", port), Handler)
     except OSError as exc:
         raise RuntimeError(f"http_listen: failed to bind port {port}: {exc}") from exc
-    _geno_write_output(f"Listening on http://127.0.0.1:{port}", flush=True)
+    # Port 0 asks the system for a free one.
+    _geno_write_output(
+        f"Listening on http://127.0.0.1:{server.server_port}", flush=True
+    )
     server.serve_forever()
 
 
