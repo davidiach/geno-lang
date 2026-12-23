@@ -20,10 +20,11 @@ import difflib
 import io
 import json
 import math
+import re
 import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Mapping
+from typing import Any, BinaryIO, Callable, Mapping, NoReturn
 
 from ._version import __version__
 from .api import check, check_path, constrain_prefix, fix
@@ -52,7 +53,7 @@ from .formatter import FormatError, format_source
 from .lexer import LexerError
 from .parser import ParseError, ParseErrors
 from .project_graph import ProjectGraphError
-from .project_resolution import ProjectResolutionError, resolve_project_context
+from .project_resolution import ProjectResolutionError
 from .property_check import PropertyConfig
 from .test_runner import (
     REAL_BACKENDS,
@@ -94,6 +95,10 @@ JSONRPC_PARSE_ERROR = -32700
 JSONRPC_INVALID_REQUEST = -32600
 JSONRPC_METHOD_NOT_FOUND = -32601
 JSONRPC_INVALID_PARAMS = -32602
+JSONRPC_INTERNAL_ERROR = -32603
+
+# The header names of LSP-style framing. Any other line is a whole message.
+_FRAME_HEADER_RE = re.compile(rb"content-(?:length|type)\s*:", re.IGNORECASE)
 
 _PACKAGE_DIR = Path(__file__).resolve().parent
 _STDLIB_DIR = _PACKAGE_DIR / "std"
@@ -495,7 +500,10 @@ def _optional_float(
     value = args[key]
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise _ToolInputError(f"Argument '{key}' must be a number")
-    result = float(value)
+    try:
+        result = float(value)
+    except OverflowError:  # an integer above the float range
+        result = math.inf
     if not math.isfinite(result) or result <= minimum_exclusive:
         raise _ToolInputError(f"Argument '{key}' must be a positive finite number")
     if maximum is not None and result > maximum:
@@ -763,6 +771,20 @@ def _jsonrpc_error(
     return {"jsonrpc": "2.0", "id": request_id, "error": error}
 
 
+def _request_id(message: Mapping[str, Any]) -> str | int | float | None:
+    """The message's id, or None when it has none that a reply can carry."""
+    request_id = message.get("id")
+    if isinstance(request_id, bool) or not isinstance(request_id, (str, int, float)):
+        return None
+    if isinstance(request_id, float) and not math.isfinite(request_id):
+        return None
+    return request_id
+
+
+def _reject_json_constant(name: str) -> NoReturn:
+    raise ValueError(f"{name} is not valid JSON")
+
+
 def _tool_result(payload: dict[str, Any], *, is_error: bool = False) -> dict[str, Any]:
     return {
         "content": [
@@ -781,7 +803,8 @@ def _read_framed_message(stdin: BinaryIO, max_bytes: int) -> tuple[bytes | None,
 
     Returns ``(payload_bytes, mode)`` where ``mode`` is ``"line"`` for
     newline-delimited JSON (standard MCP stdio) or ``"content-length"`` for
-    header-framed messages. Returns ``(None, "")`` on EOF.
+    header-framed messages. Returns ``(None, "")`` on EOF. Raises
+    ``ValueError`` when the start of the next message cannot be found.
     """
     while True:
         first_line = stdin.readline(max_bytes + 1)
@@ -792,7 +815,7 @@ def _read_framed_message(stdin: BinaryIO, max_bytes: int) -> tuple[bytes | None,
         stripped = first_line.strip()
         if not stripped:
             continue
-        if stripped.startswith((b"{", b"[")):
+        if not _FRAME_HEADER_RE.match(stripped):
             return stripped, "line"
 
         headers: dict[str, str] = {}
@@ -827,7 +850,9 @@ def _read_framed_message(stdin: BinaryIO, max_bytes: int) -> tuple[bytes | None,
         return body, "content-length"
 
 
-def _write_framed_message(stdout: BinaryIO, payload: dict[str, Any], mode: str) -> None:
+def _write_framed_message(
+    stdout: BinaryIO, payload: dict[str, Any] | list[dict[str, Any]], mode: str
+) -> None:
     encoded = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode(
         "utf-8"
     )
@@ -1069,29 +1094,15 @@ class GenoMcpServer:
         except (OSError, UnicodeDecodeError) as exc:
             raise _ToolInputError(f"Cannot read {raw_path}: {exc}") from exc
 
-        effective_modules = modules
-        if effective_modules is None:
-            try:
-                ctx = resolve_project_context(str(resolved))
-                effective_modules = ctx.merged_module_inputs(None).module_sources
-            except (
-                FileNotFoundError,
-                ProjectResolutionError,
-                ProjectGraphError,
-                DependencyGraphError,
-                LexerError,
-                ParseError,
-                ParseErrors,
-                ValueError,
-            ):
-                effective_modules = None
-
+        # Resolve the imports again after each round: a fix can change them, or
+        # remove the syntax error that hid them.
         result = fix(
             original,
             filename=str(resolved),
-            modules=effective_modules,
-            target=target,
             max_rounds=max_rounds,
+            _check=lambda text: check_path(
+                str(resolved), modules=modules, target=target, _source=text
+            ),
         )
         changed = result.source != original
         wrote = False
@@ -1469,20 +1480,23 @@ class GenoMcpServer:
     def handle_message(self, message: object) -> dict[str, Any] | None:
         """Process one decoded JSON-RPC message.
 
-        Returns a JSON-RPC response dict, or ``None`` for notifications.
+        Returns a JSON-RPC response dict, or ``None`` for notifications and
+        for responses.
         """
         if not isinstance(message, Mapping):
             return _jsonrpc_error(None, JSONRPC_INVALID_REQUEST, "Invalid Request")
         if message.get("jsonrpc") != "2.0":
             return _jsonrpc_error(
-                message.get("id"),
+                _request_id(message),
                 JSONRPC_INVALID_REQUEST,
                 "JSON-RPC version must be '2.0'",
             )
+        if "method" not in message and ("result" in message or "error" in message):
+            return None  # A response; this server sends no requests to answer.
         method = message.get("method")
         if not isinstance(method, str):
             return _jsonrpc_error(
-                message.get("id"),
+                _request_id(message),
                 JSONRPC_INVALID_REQUEST,
                 "Request 'method' must be a string",
             )
@@ -1491,7 +1505,13 @@ class GenoMcpServer:
         if "id" not in message:
             return None
 
-        request_id = message["id"]
+        request_id = _request_id(message)
+        if request_id is None and message["id"] is not None:
+            return _jsonrpc_error(
+                None,
+                JSONRPC_INVALID_REQUEST,
+                "Request 'id' must be a string or a finite number",
+            )
         raw_params = message.get("params", {})
         if raw_params is None:
             raw_params = {}
@@ -1517,6 +1537,35 @@ class GenoMcpServer:
             request_id, JSONRPC_METHOD_NOT_FOUND, f"Method not found: {method}"
         )
 
+    def _reply_to(self, message: object) -> dict[str, Any] | None:
+        """``handle_message``, answering an unexpected failure with an error."""
+        try:
+            return self.handle_message(message)
+        except Exception as exc:  # Boundary: one request must not end the server.
+            request_id = _request_id(message) if isinstance(message, Mapping) else None
+            return _jsonrpc_error(
+                request_id,
+                JSONRPC_INTERNAL_ERROR,
+                f"Internal error: {type(exc).__name__}: {exc}",
+            )
+
+    def _reply_to_payload(
+        self, raw_bytes: bytes
+    ) -> dict[str, Any] | list[dict[str, Any]] | None:
+        """Decode one framed payload, a message or a batch, and answer it."""
+        try:
+            decoded = json.loads(
+                raw_bytes.decode("utf-8"), parse_constant=_reject_json_constant
+            )
+        # ValueError covers bad UTF-8, bad JSON and an integer above Python's
+        # digit limit; RecursionError is nesting too deep for the decoder.
+        except (ValueError, RecursionError) as exc:
+            return _jsonrpc_error(None, JSONRPC_PARSE_ERROR, f"Parse error: {exc}")
+        if not isinstance(decoded, list) or not decoded:
+            return self._reply_to(decoded)
+        replies = [self._reply_to(message) for message in decoded]
+        return [reply for reply in replies if reply is not None] or None
+
     def serve_stdio(self, stdin: BinaryIO, stdout: BinaryIO) -> None:
         """Serve MCP JSON-RPC requests from *stdin* and write replies to *stdout*."""
         last_mode = "line"
@@ -1537,22 +1586,7 @@ class GenoMcpServer:
             if raw_bytes is None:
                 break
             last_mode = mode
-            try:
-                decoded = json.loads(raw_bytes.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                try:
-                    _write_framed_message(
-                        stdout,
-                        _jsonrpc_error(
-                            None, JSONRPC_PARSE_ERROR, f"Parse error: {exc}"
-                        ),
-                        mode,
-                    )
-                except BrokenPipeError:
-                    break
-                continue
-
-            response = self.handle_message(decoded)
+            response = self._reply_to_payload(raw_bytes)
             if response is not None:
                 try:
                     _write_framed_message(stdout, response, mode)

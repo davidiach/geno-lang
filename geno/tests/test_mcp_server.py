@@ -16,6 +16,7 @@ from geno import __version__
 from geno.__main__ import build_parser
 from geno.mcp_server import (
     DEFAULT_PROTOCOL_VERSION,
+    JSONRPC_INTERNAL_ERROR,
     JSONRPC_INVALID_PARAMS,
     JSONRPC_INVALID_REQUEST,
     JSONRPC_METHOD_NOT_FOUND,
@@ -86,6 +87,16 @@ def _call_tool(
     # Structured content and text payload stay identical.
     assert json.loads(result["content"][0]["text"]) == result["structuredContent"]
     return result
+
+
+PING = b'{"jsonrpc":"2.0","id":99,"method":"ping"}'
+
+
+def _serve_lines(server: GenoMcpServer, *lines: bytes) -> list[Any]:
+    """The decoded replies to newline-delimited *lines*."""
+    stdout = io.BytesIO()
+    server.serve_stdio(io.BytesIO(b"\n".join(lines) + b"\n"), stdout)
+    return [json.loads(line) for line in stdout.getvalue().splitlines()]
 
 
 class TestMcpLifecycleAndProtocol:
@@ -294,6 +305,81 @@ class TestCheckAndFixTools:
         assert written["isError"] is False
         assert written["structuredContent"]["wrote"] is True
         assert "var y = x + 1" in target_file.read_text(encoding="utf-8")
+
+    def test_fix_file_keeps_imports_across_a_syntax_error(self, tmp_path: Path) -> None:
+        # `splits` is one letter from the builtin `split`: without the import,
+        # the checker suggests the rename.
+        (tmp_path / "Util.geno").write_text(
+            'export func splits(s: String) -> String\n    example "a" -> "a!"\n'
+            '    return s + "!"\nend func\n',
+            encoding="utf-8",
+        )
+        main = tmp_path / "Main.geno"
+        broken = (
+            "import Util (splits)\n\nfunc main() -> Unit\n    let a = 1;\n"
+            '    print(splits("x"))\nend func\n'
+        )
+        main.write_text(broken, encoding="utf-8")
+        server = GenoMcpServer(McpServerConfig(root=tmp_path))
+
+        res = _call_tool(server, "geno_fix", {"path": "Main.geno", "write": True})
+        body = res["structuredContent"]
+        assert (body["ok"], body["applied"]) == (True, 1), body
+        assert main.read_text(encoding="utf-8") == broken.replace(";", "")
+
+        # An import that cannot resolve is reported, not worked around.
+        missing = broken.replace("import Util", "import Missing")
+        main.write_text(missing, encoding="utf-8")
+        body = _call_tool(server, "geno_fix", {"path": "Main.geno"})[
+            "structuredContent"
+        ]
+        assert body["source"] == missing.replace(";", "")
+        assert [d["code"] for d in body["diagnostics"]] == ["E204"]
+
+    @pytest.mark.parametrize("tool", ["geno_check", "geno_fix"])
+    def test_modules_are_added_to_the_files_around_path(
+        self, tmp_path: Path, tool: str
+    ) -> None:
+        exported = "export func {name}(x: Int) -> Int\n    example 1 -> 1\n    return {body}\nend func\n"
+        util = exported.format(name="u", body="x")
+        (tmp_path / "Util.geno").write_text(util, encoding="utf-8")
+        (tmp_path / "Deep.geno").write_text(
+            exported.format(name="d", body="x"), encoding="utf-8"
+        )
+        (tmp_path / "Main.geno").write_text(
+            "import Util\nimport Extra\n\nfunc main() -> Unit\n"
+            "    print(Util.u(Extra.e(1)))\nend func\n",
+            encoding="utf-8",
+        )
+        server = GenoMcpServer(McpServerConfig(root=tmp_path))
+
+        # Extra exists only in the request, and imports a file on disk.
+        extra = "import Deep\n\n" + exported.format(name="e", body="Deep.d(x)")
+        result = _call_tool(
+            server, tool, {"path": "Main.geno", "modules": {"Extra": extra}}
+        )["structuredContent"]
+        assert result["ok"] is True, result["diagnostics"]
+
+        result = _call_tool(
+            server,
+            tool,
+            {"path": "Main.geno", "modules": {"Extra": extra + "func"}},
+        )["structuredContent"]
+        assert result["ok"] is False
+        assert {d["location"]["filename"] for d in result["diagnostics"]} == {
+            "<module:Extra>"
+        }
+
+        # A supplied module replaces the file of the same name.
+        result = _call_tool(
+            server,
+            tool,
+            {
+                "path": "Main.geno",
+                "modules": {"Extra": extra, "Util": util.replace("func u", "func v")},
+            },
+        )["structuredContent"]
+        assert result["ok"] is False
 
 
 class TestTestFmtConstrainAndDocTools:
@@ -701,6 +787,95 @@ class TestStdioTransportAndCli:
         assert parse_err["error"]["code"] == JSONRPC_PARSE_ERROR
         assert test_resp["id"] == 2
         assert test_resp["result"]["structuredContent"]["success"] is True
+
+    @pytest.mark.parametrize(
+        "line, reply_id, code",
+        [
+            (
+                b'{"jsonrpc":"2.0","id":1,"method":"ping","params":%s}' % (b"9" * 5000),
+                None,
+                JSONRPC_PARSE_ERROR,
+            ),
+            (
+                b'{"jsonrpc":"2.0","id":1,"method":"ping","params":%s1%s}'
+                % (b"[" * 200_000, b"]" * 200_000),
+                None,
+                JSONRPC_PARSE_ERROR,
+            ),
+            (b'{"jsonrpc":"2.0","id":NaN,"method":"ping"}', None, JSONRPC_PARSE_ERROR),
+            (b"garbage", None, JSONRPC_PARSE_ERROR),
+            (b"garbage: with a colon", None, JSONRPC_PARSE_ERROR),
+            (b'"text"', None, JSONRPC_INVALID_REQUEST),
+            (b"[]", None, JSONRPC_INVALID_REQUEST),
+            (
+                b'{"jsonrpc":"2.0","id":1e999,"method":"ping"}',
+                None,
+                JSONRPC_INVALID_REQUEST,
+            ),
+            (
+                b'{"jsonrpc":"1.0","id":1e999,"method":"ping"}',
+                None,
+                JSONRPC_INVALID_REQUEST,
+            ),
+            (
+                b'{"jsonrpc":"2.0","id":[1],"method":"ping"}',
+                None,
+                JSONRPC_INVALID_REQUEST,
+            ),
+            (
+                b'{"jsonrpc":"2.0","id":1,"method":"resources/list"}',
+                1,
+                JSONRPC_INTERNAL_ERROR,
+            ),
+        ],
+        ids=lambda value: repr(value)[:48],
+    )
+    def test_a_bad_message_gets_an_error_and_the_next_one_a_reply(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        line: bytes,
+        reply_id: int | None,
+        code: int,
+    ) -> None:
+        server = GenoMcpServer(McpServerConfig(root=tmp_path))
+        # Stands for any failure no handler expects.
+        monkeypatch.setattr(server, "_list_resources", lambda: 1 / 0)
+
+        error, ping = _serve_lines(server, line, PING)
+
+        assert (error["id"], error["error"]["code"]) == (reply_id, code)
+        assert ping == {"jsonrpc": "2.0", "id": 99, "result": {}}
+
+    def test_a_number_above_the_float_range_is_a_tool_error(
+        self, tmp_path: Path
+    ) -> None:
+        server = GenoMcpServer(McpServerConfig(root=tmp_path))
+        res = _call_tool(
+            server, "geno_test", {"source": VALID_SOURCE, "timeout": 10**400}
+        )
+        assert res["isError"] is True
+        assert "finite number" in res["structuredContent"]["error"]
+
+    def test_batches_are_answered_and_responses_ignored(self, tmp_path: Path) -> None:
+        server = GenoMcpServer(McpServerConfig(root=tmp_path))
+        notification = b'{"jsonrpc":"2.0","method":"notifications/initialized"}'
+        response = b'{"jsonrpc":"2.0","id":5,"result":{}}'
+
+        replies = _serve_lines(
+            server,
+            b"[" + b",".join([PING, notification, response, b"1", PING]) + b"]",
+            b"[" + notification + b"]",
+            response,
+            b'{"jsonrpc":"2.0","id":5,"error":{"code":1,"message":"no"}}',
+            PING,
+        )
+
+        ping = {"jsonrpc": "2.0", "id": 99, "result": {}}
+        assert replies[1:] == [ping]
+        batch = replies[0]
+        assert [reply.get("result") for reply in batch] == [{}, None, {}]
+        assert batch[1]["error"]["code"] == JSONRPC_INVALID_REQUEST
 
     def test_content_length_framing_round_trip(self, tmp_path: Path) -> None:
         server = GenoMcpServer(McpServerConfig(root=tmp_path))

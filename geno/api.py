@@ -488,7 +488,24 @@ def _limit_diagnostic(exc: BaseException, code: ErrorCode, message: str) -> Diag
 _PROJECT_SYNTAX_ERRORS = (ParseErrors, ParseError, LexerError)
 
 
-def _project_parse_diagnostics(exc: Exception) -> list[Diagnostic]:
+def _in_memory_modules(
+    path: str, modules: Mapping[str, str] | None
+) -> dict[str | Path, str]:
+    """The supplied modules that no file next to *path* backs, by sibling path.
+
+    An import of one still has to resolve while the project is read from disk.
+    """
+    base_dir = Path(path).resolve().parent
+    return {
+        file_path: source
+        for name, source in (modules or {}).items()
+        if not (file_path := base_dir / f"{name}.geno").exists()
+    }
+
+
+def _project_parse_diagnostics(
+    exc: Exception, in_memory: Mapping[str | Path, str]
+) -> list[Diagnostic]:
     """Render a syntax error raised while resolving a project.
 
     Project resolution parses every module in the dependency graph, so a lexer
@@ -498,15 +515,24 @@ def _project_parse_diagnostics(exc: Exception) -> list[Diagnostic]:
     reach stderr, which is the one output shape an agent harness cannot read.
     """
     errors = exc.errors if isinstance(exc, ParseErrors) else [exc]
-    return [
-        _make_diagnostic(
+    # No file backs a module that was only supplied in memory.
+    in_memory_names = {str(path): f"<module:{Path(path).stem}>" for path in in_memory}
+    diagnostics = []
+    for err in errors:
+        diagnostic = _make_diagnostic(
             err,
             ErrorCode.LEX_UNEXPECTED_CHAR
             if isinstance(err, LexerError)
             else ErrorCode.PARSE_UNEXPECTED_TOKEN,
         )
-        for err in errors
-    ]
+        location = diagnostic.location
+        if location is not None and location.filename in in_memory_names:
+            location = SourceLocation(
+                location.line, location.column, in_memory_names[location.filename]
+            )
+            diagnostic = replace(diagnostic, location=location)
+        diagnostics.append(diagnostic)
+    return diagnostics
 
 
 def _make_config_diagnostic(message: str) -> Diagnostic:
@@ -1116,9 +1142,11 @@ def run_path(path: str, config: RunConfig | None = None) -> RunResult:
     cfg = config or RunConfig()
     timing = Timing()
     t0 = time.perf_counter()
+    in_memory: dict[str | Path, str] = {}
 
     try:
-        resolved = resolve_project_context(path)
+        in_memory = _in_memory_modules(path, cfg.modules)
+        resolved = resolve_project_context(path, source_overrides=in_memory)
         merged_inputs = resolved.merged_module_inputs(cfg.modules)
         effective_modules = merged_inputs.module_sources
         overlay_names = merged_inputs.overlay_graph_keys or None
@@ -1140,7 +1168,7 @@ def run_path(path: str, config: RunConfig | None = None) -> RunResult:
             cfg,
             RunResult(
                 ok=False,
-                diagnostics=_project_parse_diagnostics(exc),
+                diagnostics=_project_parse_diagnostics(exc, in_memory),
                 timing=timing,
             ),
         )
@@ -1423,6 +1451,7 @@ def fix(
     target: str | None = None,
     *,
     max_rounds: int = 10,
+    _check: Callable[[str], CheckResult] | None = None,
 ) -> FixResult:
     """
     Apply the fixes that ``check`` reports until none is left.
@@ -1432,12 +1461,18 @@ def fix(
     error can reveal a type error with a fix of its own. Errors in
     ``modules`` are reported in the result but not fixed: their edits are
     positions in another text. Stops after ``max_rounds`` rounds or when a
-    round changes nothing.
+    round changes nothing. ``_check`` replaces ``check`` for a source that
+    belongs to a project on disk.
     """
     from .diagnostics import apply_fixes
 
+    def check_source(text: str) -> CheckResult:
+        if _check is not None:
+            return _check(text)
+        return check(text, filename, modules, target)
+
     applied = 0
-    result = check(source, filename, modules, target)
+    result = check_source(source)
     for _round in range(max_rounds):
         fixes = [
             diagnostic.fixes[0]
@@ -1451,7 +1486,7 @@ def fix(
         if count == 0 or fixed == source:
             break
         source, applied = fixed, applied + count
-        result = check(source, filename, modules, target)
+        result = check_source(source)
     return FixResult(source=source, applied=applied, check=result)
 
 
@@ -1459,13 +1494,22 @@ def check_path(
     path: str,
     modules: dict[str, str] | None = None,
     target: str | None = None,
+    *,
+    _source: str | None = None,
 ) -> CheckResult:
-    """Resolve, type-check, and target-validate a Geno file or project."""
+    """Resolve, type-check, and target-validate a Geno file or project.
+
+    ``_source`` stands in for the text of the file at *path*.
+    """
     timing = Timing()
     t0 = time.perf_counter()
+    in_memory: dict[str | Path, str] = {}
 
     try:
-        resolved = resolve_project_context(path)
+        in_memory = _in_memory_modules(path, modules)
+        resolved = resolve_project_context(
+            path, source_override=_source, source_overrides=in_memory
+        )
         merged_inputs = resolved.merged_module_inputs(modules)
         effective_modules = merged_inputs.module_sources
         overlay_names = merged_inputs.overlay_graph_keys or None
@@ -1493,7 +1537,7 @@ def check_path(
         timing.total_ms = (time.perf_counter() - t0) * 1000
         return CheckResult(
             ok=False,
-            diagnostics=_project_parse_diagnostics(exc),
+            diagnostics=_project_parse_diagnostics(exc, in_memory),
             timing=timing,
         )
     except (
