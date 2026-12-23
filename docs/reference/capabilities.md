@@ -190,7 +190,8 @@ Uses the embedding API in the current process, with cooperative timeout checks.
 If you omit `--cap`, gated builtins are denied by default. Grant each required
 capability explicitly, for example `geno run myfile.geno --json --cap print`.
 JSON mode installs no host callbacks, so a granted `fs`, `http`, `stdin`,
-`process` or `serve` builtin fails with E413 ("Host callback not provided").
+`process` or `serve` builtin fails with E413 ("Host callback not provided"),
+and so does `sleep_ms` with `clock`.
 Use the hosted server or a caller-managed worker process when JSON results are
 needed for untrusted code; JSON mode itself does not provide process isolation.
 JSON mode refuses `--cap ffi`.
@@ -241,11 +242,14 @@ below, but those checks do not sandbox the artifact. See
   `GENO_FS_ROOTS` to an `os.pathsep`-separated root list to replace those automatic
   CLI grants, as you should for untrusted code
   ([Security Policy](../../SECURITY.md#granting-capabilities-on-the-command-line));
-  an explicitly empty list is rejected by the CLI. With configured
+  an explicitly empty list is rejected by the CLI, and by a compiled Python
+  program at its first filesystem call. With several roots, a relative path
+  belongs to the first root it stays inside, whether or not the file exists
+  there, so later roots are normally reached by absolute path. With configured
   roots, absolute paths are rejected by default. Set
   `GENO_FS_ALLOW_ABSOLUTE=1` only for trusted deployments that need absolute
-  paths inside those roots. The CLI also honors an explicitly false
-  `GENO_FS_ALLOW_ABSOLUTE` value when using automatic roots.
+  paths inside those roots. The CLI and compiled Python programs also honor an
+  explicitly false `GENO_FS_ALLOW_ABSOLUTE` value when using automatic roots.
   Set `GENO_FS_READ_ONLY=1` to allow filesystem reads
   while rejecting `fs_write_text`. Symlink escapes are rejected after realpath
   resolution. `fs_metadata` follows the final link, `fs_symlink_metadata`

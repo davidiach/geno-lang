@@ -680,6 +680,277 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   Geno rejects. Spec v0.7 gives the real parameter names of `substring`,
   `replace` and `regex_replace`.
 
+#### Command line, projects and packages
+
+- `geno compile`, `build`, `bundle` and `doc` no longer write their output over
+  a source file. An `-o` path that names an existing `.geno` file, `geno.toml`,
+  `geno.lock` or the input itself is refused with exit status 1.
+- `geno compile --target js` names the declaration file by the end of the
+  output path only. An output such as `node.js/app.js` failed, and `app.json`
+  got `app.d.tson`; `.mjs` and `.cjs` outputs now get `.d.mts` and `.d.cts`.
+- `geno run --json` and `geno.run_path` run a project whose dependency imports
+  its own modules with an unusual layout: after a comment on the same line,
+  with the module name on the next line, or below a form feed. They reported
+  `Unknown module`, while `geno check` and `geno run` accepted the program.
+- `geno watch` keeps running while `geno.toml` is invalid, an import is cyclic,
+  a module file name is not an identifier or a file is not UTF-8. Each of these
+  ended it with a traceback.
+- A folder whose name ends in `.geno` is no longer read as a module, and a
+  source file that cannot be read is a one-line error in `geno check`, `run`,
+  `compile`, `build` and `test` and a diagnostic in `geno run --json`,
+  `geno.check_path` and `geno.run_path`. Both used to print a traceback.
+- `geno fmt --diff` and `geno migrate --diff` print patches that apply when the
+  file has CRLF line endings, no final newline, or a form feed.
+- `geno add` keeps `geno.toml` readable when a string contains a control
+  character, and keeps keys that Geno does not read in `[exports]` and
+  `[dependencies.<name>]`. It still drops comments.
+- `geno init` escapes the folder name in `geno.toml`, so a name with a quote
+  gives a project that checks, and rejects an empty name, which wrote the
+  template into the current directory.
+- `geno test --json` prints a JSON report when it finds no `.geno` files, and
+  refuses `--watch`, which used to print the text report instead.
+- `geno test` reports an invalid module file name, a cyclic import, an invalid
+  manifest and a file that is not UTF-8 in one line, without an internal-error
+  traceback.
+- `geno dev`, `serve` and `lsp` report a port that is out of range or in use,
+  and `geno build` an output directory it cannot create, in one line instead of
+  a traceback. `geno dev` and `geno watch` exit with status 1 when the path
+  does not exist; they used to wait for it.
+- A dependency pinned with `tag` installs that tag. A branch of the same name
+  used to win. A `tag` that names no tag is an error; it could install a branch
+  before. If geno.lock already recorded the branch's commit, run `geno update`.
+- `geno install` no longer lets the caller's `GIT_DIR`, `GIT_INDEX_FILE` and
+  similar variables reach git. Run from a git hook, it could corrupt the index
+  being committed or lock the wrong commit. Configuration passed in
+  `GIT_CONFIG_COUNT` is kept, so URL rewrites supplied that way work.
+- `geno install` checks a dependency out with the same bytes whatever the
+  user's `core.autocrlf`, `core.eol` and `core.attributesFile` say. A lock
+  written on Linux failed with "content does not match geno.lock" on a machine
+  with `core.autocrlf=true`. A lock written on such a machine may need one
+  `geno update`.
+- A module passed to `geno.run()` or `geno.check()` in `modules` can re-export
+  a standard module (`export import Math`). It failed with `Unknown module:
+  'Math'`.
+- `geno install` and `geno update` remove a dependency that `geno.toml` no
+  longer declares from `geno.lock` and `geno_modules/`. It stayed installed and
+  importable. One whose files changed since it was installed is kept, with a
+  warning.
+- The README of `geno init --template lib my_lib` shows an import that works
+  (`import Lib`). It said `import my_lib`, which does not parse.
+- A dependency is checked under the laxer of the project's `[checks] examples`
+  policy and its own. A package that turned examples off passed its own check
+  but failed in every project that used it.
+- `geno install`, `update` and `add` keep working when a package that
+  `geno.toml` no longer declares cannot be hashed, for example because it holds
+  a dangling link or a hard-linked file. The package is kept, with a warning.
+- `geno install` also ignores a git template directory (`init.templateDir`),
+  whose `info/attributes` could change the bytes that `geno.lock` hashes.
+- A folder named like a module, such as `Math.geno/`, is skipped when a command
+  is given a file too. It hid the standard or installed module of that name.
+- `geno dev` follows `[checks] examples` in a project with a single module.
+
+#### Editors, REPL and MCP server
+
+- The language server shows each problem in the file it is in. Without a
+  manifest, an error in an imported module appeared on the open document, at
+  the other file's line and column.
+- A file that does not parse no longer hides or replaces other problems in the
+  editor. The syntax error is shown on that file, and each open document is
+  still checked with the modules it imports; before, the open document was
+  checked without its modules.
+- The language server clears a problem on a file that is not open once the
+  problem is fixed, or once no open document's check reports it any more.
+  Before, it stayed until the server restarted.
+- `[checks] examples` in `geno.toml` applies however the project is named.
+  `geno check`, `run`, `test` and `compile` ignored it when given a file
+  instead of the directory, and `geno.check_path`, `geno.run_path` and the MCP
+  `geno_check` tool ignored it always. `RunConfig.example_policy` now defaults
+  to `None`, which means the project's policy for `run_path` and `"all"`
+  otherwise.
+- Hover, completion and signature help follow changes to an imported module,
+  including unsaved edits in another open document. Before, the old types
+  stayed until the open document itself was edited.
+- Editor positions are right after a form feed, U+2028 or another character
+  that Python, but not Geno, treats as a line break. Before, rename, hover,
+  definition and symbols were off by a line below it, and a rename could change
+  the wrong text.
+- Signature help and function hover show the whole signature: function, map and
+  tuple types, defaults that contain brackets, type parameters, and effects.
+  Signature help also works in calls written over several lines and counts
+  arguments past nested brackets.
+- The "Add missing end" quick fix closes the block that is open and puts the
+  `end` on its own line. Before, it could name a block that was already closed
+  or join the `end` to the last line.
+- Hover on a chained field or method (`a.b.c`, `xs.map(f).map(g)`) shows that
+  member's own type.
+- `textDocument/documentHighlight` works in a document that has not been saved
+  yet; it raised an error.
+- An undefined function that another module exports gets the "Import" quick
+  fix, as types and constructors do.
+- Renaming in the editor changes every use of the symbol: also in `requires`,
+  `ensures` and `example` clauses, after `end func`, in pipeline stages,
+  argument and field labels, `with` updates, method-style calls, trait bounds,
+  import lists and f-string fields. Before, those kept the old name and the
+  program no longer checked. Find-references and go-to-definition find the same
+  uses.
+- Renaming a field changes that field only. It used to change every word with
+  the same spelling, in unrelated functions, in other modules and in the
+  installed standard library. A symbol the standard library or a dependency
+  defines can no longer be renamed.
+- An editor rename is refused, with the reason, when a name would then refer to
+  something else or the program would no longer check. Before, renaming a
+  variable to the name of a later `let` or of a lambda's parameter silently
+  changed the result.
+- The editor scopes the variable of a list comprehension to the comprehension.
+  Renaming it, or a parameter of the same name, used to change both.
+- Renaming a variable of `for (a, b) in pairs` works. The language server used
+  to answer with overlapping edits.
+- Renaming a type also renames its constructor of the same name, as in `type P
+  = P(x: Int)`, and the other way round. Before, one of the two kept the old
+  name.
+- An editor rename to a name that Geno does not accept for the symbol, such as
+  one with non-ASCII letters or an uppercase variable, is refused, and so is a
+  rename of a builtin type, constructor, method or effect, or of a contract's
+  `result`. Before, the rename was applied and the program no longer parsed or
+  checked.
+- `geno_fix` with `path` in the MCP server resolves the file's imports again
+  after each round. A syntax error used to hide them, and the tool then renamed
+  imported functions to similar builtins. It now also reports an import that
+  cannot be resolved.
+- `modules` given together with `path` in `geno_check` and `geno_fix`, and to
+  `check_path()` and `run_path()`, adds to the project's files. A module that
+  existed only in `modules` was reported as not found, and `geno_fix` dropped
+  the files on disk.
+- The MCP server answers a message it cannot decode, an invalid request id and
+  an unexpected tool failure with a JSON-RPC error and keeps running. A line
+  that was not JSON, a very long integer, deep nesting or a `NaN` id used to
+  end it.
+- The MCP server accepts JSON-RPC batches, which the 2025-03-26 protocol it
+  negotiates requires, and no longer replies to responses.
+- "Function closing name doesn't match" points at the wrong name instead of at
+  the next definition.
+- `geno doc` and `geno_doc` show contracts and examples as written. They
+  dropped parentheses, the space after `not` and string escapes, so `requires
+  not (x == 7)` read `requires notx == 7`, and printed `...` for method calls,
+  f-strings, `if` and other expressions.
+- `geno doc` signatures include type-parameter bounds and default values, and
+  the MCP server's JSON output gives both.
+- `geno doc` keeps a `///` comment written above an annotation or an ordinary
+  comment, and shows those on variants, trait methods and impl methods.
+- `geno doc` gives same-named functions, types and traits of different modules
+  separate HTML ids, so each navigation link opens its own entry.
+- `geno repl` reads a definition to its end when an `else` is followed by a
+  nested `if`, or when an `if` expression stands inside brackets. It stopped at
+  the inner `end if` and reported a syntax error.
+- `geno repl` accepts `@json` before a `type`; it waited for a function and
+  took in everything typed after it.
+- `import` works at the `geno repl` prompt, and `:load` resolves the imports of
+  the file it loads. Both failed with a syntax or type error.
+- A definition that `geno repl` rejects no longer replaces an earlier one of
+  the same name in the type checker, and a function redefined without default
+  values no longer keeps the old ones.
+- `:type` in `geno repl` reports the error of an ill-typed expression; it
+  showed `Any`.
+- `geno repl` accepts `extern func` definitions, and `json_encode` and
+  `json_decode` in an expression.
+- Syntax errors in `geno repl` point at what was typed, not at a hidden
+  wrapper.
+- The language server keeps a problem on a file that is not open as long as an
+  open document imports that file. It went away when another open document
+  stopped importing it.
+- Go to definition in a large project no longer checks the whole project after
+  each edit, unless the cursor is on a field or a method.
+- Highlighting a type shows the uses of its constructor of the same name.
+- An editor rename is refused, with the reason, when a file beside the project
+  imports it and has an unresolved import; that file used to keep the old name.
+
+#### Sandbox and servers
+
+- Ending `geno run` with SIGTERM, SIGHUP or SIGKILL left its sandbox worker
+  running, past `--timeout` and without limit for a program that loops. The
+  worker now ends with the command, and by its own timer two seconds after the
+  timeout where the system cannot tell it that its parent is gone.
+- Reaching `--max-cpu-time` printed only "Execution failed", and `POST /run`
+  answered 500 "internal server error". The run now reports `resource_limit:
+  CPU time limit exceeded`, and the server answers 400 with an E504 diagnostic.
+- The default `geno run` lane failed with "Import of '_pylong' is not allowed"
+  when it wrote or divided some Ints of more than 15,000 bits, on Python 3.12
+  and later. It now computes the result, as the other lanes do.
+- The default `geno run` lane printed `\r` and `\r\n` as `\n`. Output now keeps
+  its carriage returns.
+- Recursion through a callback of `map`, `sort_by`, `sort` and the like no
+  longer turns Python's own recursion limit into an ordinary panic, which made
+  `example 0 panics` pass on infinite recursion, and no longer crashes the
+  process. It counts against the recursion depth limit (E502) as direct
+  recursion does, and running out of memory reports the memory limit (E504).
+- A program nested too deeply for the toolchain, such as one with thousands of
+  `else if` branches, no longer ends `geno run --json`, `geno.run` and
+  `geno.check` with a Python traceback or makes `geno serve` answer 500. Each
+  returns a diagnostic that says so.
+- `steps_used` reports the steps a failed run took instead of 0.
+- `sleep_ms` works wherever `clock` is granted: `geno run --unsafe` without
+  `--cap`, `geno repl`, `geno test` and `geno serve` answered "Host callback
+  not provided".
+- `geno run --unsafe` prints output as the program produces it. It used to hold
+  all of it back until the program ended, so a server's output never appeared.
+- An error that a host callback reports, such as a negative `sleep_ms` duration
+  or a port in use, no longer prints an internal Python traceback. Size errors
+  from builtins such as `join` no longer contain a second "Runtime Error:", and
+  a time limit reached inside a lambda reports where.
+- `**` no longer refuses results that fit the integer limit: `1 ** 100000`, `(0
+  - 1) ** 100001` and `2 ** 20000` were rejected by an estimate up to twice too
+  high. JavaScript accepts a large exponent when the result is small too.
+- A malformed HTTP response, such as a bad status line, too many headers or a
+  broken chunk, ended the program on the Python lanes. `http_fetch`,
+  `http_fetch_bytes`, `http_post` and `http_request` now return `Err`.
+- A response body that ended before its `Content-Length` was returned as `Ok`
+  on the Python lanes. It is now `Err`, as on Node.
+- `http_request` on the Python lanes kept only the last of several request
+  headers with the same name and added a form `Content-Type`. It now sends
+  every pair in order and nothing the program did not ask for.
+- A redirect to `file:` or another scheme outside HTTP returned the redirect's
+  own body as `Ok` on the Python lanes. It is now `Err`.
+- HTTP requests behave the same on every backend for unusual input. URLs are
+  percent-encoded on Python as on Node; ports above 65535, URLs with
+  credentials, malformed methods and header names, and `CONNECT` return `Err`;
+  Node keeps a leading byte order mark in the body.
+- `geno serve` skipped unreadable `X-Forwarded-For` entries, so behind a proxy
+  that appends `ip:port` or `unknown` a client could choose its own rate-limit
+  bucket. `ip:port` entries are now read, and if the entry the proxy added is
+  not an address, the proxy's IP is used.
+- A `/run` request that named no timeout was refused when
+  `GENO_MAX_TIMEOUT_SECONDS` was below 5. The default is now never above the
+  cap, and setting only `GENO_MAX_STEPS` lowers the default step budget too.
+- The `/metrics` text now ends with the line feed that Prometheus requires.
+- `geno serve` prints one `Error:` line instead of a Python traceback when a
+  setting is invalid or it cannot listen, and it accepts IPv6 hosts such as
+  `::1`.
+- With `GENO_SKIP_STARTUP_CHECKS=1`, `/readyz` reported the overridden checks
+  as failed with HTTP 503. It now reports them as `skipped`, with status
+  `degraded` and HTTP 200, as documented.
+- `geno serve` accepts the `Bearer` scheme name in any letter case.
+- A client that sends a large body to `geno serve` now receives the JSON error
+  of a refused request instead of a broken connection.
+- A compiled Python program ignored an explicit `GENO_FS_ALLOW_ABSOLUTE=0` for
+  paths given as program arguments, and treated an empty `GENO_FS_ROOTS` as
+  unset. Both settings are now honored as in `geno run`.
+- `http_listen` answered 501 for routes registered with `HEAD` and uncommon
+  methods, and on `--unsafe` dropped the connection when a handler hit a limit.
+  It now serves every registered method and answers 500.
+- `random_int` and `math_random_int` report `lower bound must be <= upper
+  bound` on every backend instead of a Python error text.
+- `stdin_read_all` and `stdin_each_line` return `Err` when standard input is
+  closed, instead of ending the program.
+- `geno run --unsafe` ended at the first `print` when its standard output was
+  closed (`>&-`). It now runs and drops the output, as the default lane does.
+- The `geno-serve` command prints one `Error:` line for an invalid `GENO_*`
+  setting, as `geno serve` does.
+- `geno run --timeout` accepts a limit longer than a thread can wait for,
+  instead of printing a Python traceback.
+- `geno build` names a type error once and shows its source line, as `geno
+  compile` does.
+- A malformed `geno.toml` in a dependency is reported in one line.
+
 #### Benchmark reports
 
 - The LLM benchmark's Claude routes run on the current `anthropic` SDK. No

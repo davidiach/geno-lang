@@ -15,6 +15,8 @@ from pathlib import Path
 
 import pytest
 
+from geno.compiler import compile_to_python
+
 # The `geno run` flags that grant `fs` in each lane.
 LANE_FLAGS = {"unsafe": ("--unsafe", "--cap", "fs"), "isolated": ("--cap", "fs")}
 
@@ -171,3 +173,70 @@ def test_explicit_false_absolute_flag_applies_to_automatic_roots(fs_layout, lane
 
     assert result.returncode == 0, result.stderr
     assert "DENIED: fs_read_text: absolute paths are not allowed" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "path, policy, expected",
+    [
+        # The path is also a program argument, which adds its directory as a root.
+        ("external", {}, "ORIGINAL"),
+        ("external", {"GENO_FS_ALLOW_ABSOLUTE": "0"}, "absolute paths are not allowed"),
+        ("external", {"GENO_FS_ALLOW_ABSOLUTE": ""}, "absolute paths are not allowed"),
+        ("cwd", {"GENO_FS_ALLOW_ABSOLUTE": "1"}, "ORIGINAL"),
+        ("relative", {"GENO_FS_ROOTS": ""}, "must contain at least one"),
+        ("relative", {"GENO_FS_ROOTS": os.pathsep}, "must contain at least one"),
+        ("relative", {"GENO_FS_ROOTS": "../allowed"}, "ORIGINAL"),
+    ],
+)
+def test_compiled_python_honors_explicit_policy(fs_layout, path, policy, expected):
+    """The standalone artifact applies the CLI's rules to an explicit setting."""
+    target = "marker.txt" if path == "relative" else str(fs_layout[path] / "marker.txt")
+    argument = json.dumps(target.replace("\\", "/"))
+    source = fs_layout["source"] / "App.geno"
+    source.write_text(
+        "func main() -> Unit\n"
+        # The second call resolves its path without following a final link.
+        f"    print(fs_read_text({argument}))\n"
+        f"    print(fs_symlink_metadata({argument}))\n"
+        "end func\n",
+        encoding="utf-8",
+    )
+    artifact = fs_layout["source"] / "app.py"
+    artifact.write_text(
+        compile_to_python(source.read_text(encoding="utf-8")), encoding="utf-8"
+    )
+    env = {
+        name: value for name, value in os.environ.items() if name[:7] != "GENO_FS"
+    } | policy
+    result = subprocess.run(
+        [sys.executable, str(artifact), "--cap", "fs,print", "--", target],
+        cwd=fs_layout["cwd"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert result.returncode == 0, result.stderr
+    read, inspected = result.stdout.splitlines()
+    assert expected in read
+    assert ("Ok(" in read) == ("Ok(" in inspected) == (expected == "ORIGINAL")
+    if expected != "ORIGINAL":
+        assert expected in inspected
+
+
+def test_relative_paths_belong_to_the_first_root_they_stay_inside(fs_layout, lane):
+    """The rule in capabilities.md: existence does not select a root."""
+    (fs_layout["external"] / "only_here.txt").write_text("LATER", encoding="utf-8")
+    roots = os.pathsep.join(str(fs_layout[name]) for name in ("allowed", "external"))
+    later = str(fs_layout["external"] / "only_here.txt")
+    for path, policy, expected in (
+        ("only_here.txt", {}, "DENIED: "),
+        ("../external/only_here.txt", {}, "LATER"),
+        (later, {"GENO_FS_ALLOW_ABSOLUTE": "1"}, "LATER"),
+    ):
+        result = _run_fs_program(
+            fs_layout, "read", path, {"GENO_FS_ROOTS": roots, **policy}, lane=lane
+        )
+        assert result.returncode == 0, result.stderr
+        assert expected in result.stdout, (path, result.stdout)

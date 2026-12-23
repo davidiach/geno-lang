@@ -409,7 +409,8 @@ class MetricsSnapshot:
                 "Problems with issues from the last benchmark validation.",
                 f"{self.last_benchmark_validation.problems_with_issues}",
             )
-        return "\n".join(lines)
+        # The format requires a line feed after the last line too.
+        return "\n".join(lines) + "\n"
 
 
 @dataclass(frozen=True)
@@ -440,6 +441,7 @@ class RuntimeMetricsCollector:
         self._started_at = time.monotonic()
         self._lock = threading.Lock()
         self._startup_errors: list[str] = []
+        self._startup_checks_skipped = False
         self._worker_health: HealthCheck | None = None
         self._http_post_requests = 0
         self._http_post_requests_by_endpoint: dict[str, int] = {}
@@ -466,10 +468,17 @@ class RuntimeMetricsCollector:
         self._benchmark_validation_failures = 0
         self._last_benchmark_validation: BenchmarkValidationState | None = None
 
-    def record_startup_errors(self, errors: list[str]) -> None:
-        """Record startup check failures for health reporting."""
+    def record_startup_errors(
+        self, errors: list[str], *, skipped: bool = False
+    ) -> None:
+        """Record startup check failures for health reporting.
+
+        *skipped* failures were overridden by the operator: they make the
+        report degraded, not failed.
+        """
         with self._lock:
             self._startup_errors = list(errors)
+            self._startup_checks_skipped = skipped
 
     def record_worker_health(self, error: str | None = None) -> None:
         """Record an observed hosted worker outcome, independently of user errors."""
@@ -613,12 +622,13 @@ class RuntimeMetricsCollector:
         checks: list[HealthCheck] = []
         with self._lock:
             startup_errors = list(self._startup_errors)
+            skipped = self._startup_checks_skipped
             worker_health = self._worker_health
         if startup_errors:
             checks.append(
                 HealthCheck(
                     name="startup_checks",
-                    status="fail",
+                    status="skipped" if skipped else "fail",
                     detail="; ".join(startup_errors),
                 )
             )
@@ -662,7 +672,7 @@ class RuntimeMetricsCollector:
         overall = "ok"
         if any(check.status == "fail" for check in checks):
             overall = "failed"
-        elif any(check.status == "warn" for check in checks):
+        elif any(check.status in {"warn", "skipped"} for check in checks):
             overall = "degraded"
 
         return HealthReport(

@@ -25,7 +25,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Callable, Iterator, NoReturn, cast
+from typing import Any, Callable, Iterator, Mapping, NoReturn, cast
 from urllib.parse import urlsplit
 
 from .lockfile import (
@@ -1016,14 +1016,15 @@ def _prepare_dependency_checkout(
     staged_parent = transaction_root / "staged"
     staged_parent.mkdir(parents=True, exist_ok=True)
     staged = staged_parent / name
+    clone_ref = _TAG_REF_PREFIX + dep.tag if dep.tag else dep.branch
 
     if _lock_matches_manifest(dep, locked):
         assert locked is not None
         _validate_git_commit(locked.commit)
-        _git_clone(dep.git, staged, _locked_ref(locked), depth=None)
+        _git_clone(dep.git, staged, clone_ref, depth=None)
         _git_checkout_commit(staged, locked.commit)
     else:
-        _git_clone(dep.git, staged, ref)
+        _git_clone(dep.git, staged, clone_ref)
 
     commit = _git_head_commit(staged)
     _validate_git_commit(commit)
@@ -1043,7 +1044,13 @@ def _prepare_dependency_checkout(
         and locked.content_hash
         and expected_content_hash != locked.content_hash
     ):
-        raise RuntimeError(f"Dependency '{name}' content does not match geno.lock")
+        # The commit was checked above, so an old lock written under a setting
+        # that converts line endings is the likely innocent cause.
+        raise RuntimeError(
+            f"Dependency '{name}' content does not match geno.lock. If the lock "
+            "was written by an older Geno with core.autocrlf enabled, "
+            f"'geno update {name}' rewrites its entry."
+        )
 
     return _PreparedCheckout(
         name=name,
@@ -1130,8 +1137,60 @@ def _publish_transaction(
     _cleanup_transaction(transaction_root)
 
 
+def _remove_undeclared_dependencies(
+    manifest: Manifest, lockfile: Lockfile, modules_dir: Path
+) -> None:
+    """Drop the dependencies in ``lockfile`` that geno.toml no longer declares.
+
+    A package directory without a lock entry was not installed by Geno, and one
+    whose contents changed holds someone's work, so both are left alone. A
+    checkout goes before the caller saves the lockfile: if that is interrupted,
+    the entry is still there for the next install.
+    """
+
+    def is_as_installed(directory: Path, locked: LockedDependency) -> bool:
+        try:
+            return _locked_content_hash_matches(directory, locked)
+        except (OSError, RuntimeError):
+            return False  # A tree that cannot be hashed was changed too.
+
+    declared = [
+        modules_dir / name
+        for name in manifest.dependencies
+        if (modules_dir / name).exists()
+    ]
+    for name in list(lockfile.dependencies):
+        if name in manifest.dependencies:
+            continue
+        locked = lockfile.dependencies.pop(name)
+        dep_dir = modules_dir / name
+        # Names that differ only in case share a directory on some filesystems.
+        installed = (
+            dep_dir.is_dir()
+            and not dep_dir.is_symlink()
+            and not any(dep_dir.samefile(path) for path in declared)
+        )
+        if installed and not is_as_installed(dep_dir, locked):
+            _LOGGER.warning(
+                "Dependency '%s' is no longer declared in geno.toml, but %s has "
+                "changed since it was installed. Keeping the directory; delete it "
+                "if you do not need the changes.",
+                name,
+                dep_dir,
+            )
+            continue
+        _LOGGER.warning(
+            "Dependency '%s' is no longer declared in geno.toml. Removing it.", name
+        )
+        if installed:
+            _remove_checkout(dep_dir)
+
+
 def install(project_root: Path | None = None) -> list[str]:
     """Install all dependencies declared in geno.toml.
+
+    A dependency that geno.toml no longer declares is removed from geno.lock
+    and geno_modules.
 
     Returns list of installed dependency names.
     """
@@ -1222,6 +1281,7 @@ def _install_locked(
                 )
             )
             installed.append(name)
+        _remove_undeclared_dependencies(manifest, lockfile, modules_dir)
     except BaseException:
         if transaction_root is not None:
             _cleanup_transaction(transaction_root)
@@ -1340,6 +1400,7 @@ def _update_locked(name: str | None, root: Path) -> list[str]:
             )
             if old_commit is None or checkout.locked.commit != old_commit:
                 updated.append(dep_name)
+        _remove_undeclared_dependencies(manifest, lockfile, modules_dir)
     except BaseException:
         if transaction_root is not None:
             _cleanup_transaction(transaction_root)
@@ -1468,24 +1529,67 @@ def _validate_git_commit(commit: str) -> None:
         )
 
 
+# Variables that tie git to the caller's repository; git sets some of them for
+# its hooks. This is `git rev-parse --local-env-vars` without the two that carry
+# command-line configuration, which can hold URL rewrites, plus GIT_NAMESPACE.
+_GIT_REPOSITORY_ENV_VARS = (
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG",
+    "GIT_DIR",
+    "GIT_GRAFT_FILE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_INTERNAL_SUPER_PREFIX",
+    "GIT_NAMESPACE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    "GIT_WORK_TREE",
+)
+
+_GIT_CONFIG_OVERRIDES = (
+    # Hooks a repository would supply.
+    ("core.hooksPath", os.devnull),
+    # geno.lock hashes the files as checked out, so a commit must check out the
+    # same bytes whatever line endings the user's own configuration asks for.
+    ("core.autocrlf", "false"),
+    ("core.eol", "lf"),
+    ("core.attributesFile", os.devnull),
+)
+
+
+def _git_environment(caller_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The environment for git: the user's, detached from any repository."""
+    env = os.environ.copy()
+    for name in _GIT_REPOSITORY_ENV_VARS:
+        env.pop(name, None)
+    env.update(caller_env or {})
+    env["GIT_ATTR_NOSYSTEM"] = "1"
+    env["GIT_TEMPLATE_DIR"] = ""  # a template can hold info/attributes
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    # Command-scope configuration overrides every file, and its last entry wins.
+    inherited = env.get("GIT_CONFIG_COUNT", "")
+    count = int(inherited) if inherited.isdecimal() else 0
+    for index, (key, value) in enumerate(_GIT_CONFIG_OVERRIDES, start=count):
+        env[f"GIT_CONFIG_KEY_{index}"] = key
+        env[f"GIT_CONFIG_VALUE_{index}"] = value
+    env["GIT_CONFIG_COUNT"] = str(count + len(_GIT_CONFIG_OVERRIDES))
+    # What a caller's `git -c` exported is read after those entries.
+    parameters = env.get("GIT_CONFIG_PARAMETERS")
+    if parameters:
+        overrides = [f"'{key}={value}'" for key, value in _GIT_CONFIG_OVERRIDES]
+        env["GIT_CONFIG_PARAMETERS"] = " ".join([parameters, *overrides])
+    return env
+
+
 def _run_git(
     cmd: list[str], timeout: int = 60, **kwargs
 ) -> subprocess.CompletedProcess:
     """Run a git command with user-friendly error wrapping."""
-    caller_env = kwargs.pop("env", None)
-    git_env = os.environ.copy()
-    if caller_env is not None:
-        git_env.update(caller_env)
-    # Command-scope configuration overrides repository-local core.hooksPath,
-    # including hooks copied through a global init.templateDir.
-    git_env.update(
-        {
-            "GIT_CONFIG_COUNT": "1",
-            "GIT_CONFIG_KEY_0": "core.hooksPath",
-            "GIT_CONFIG_VALUE_0": os.devnull,
-            "GIT_TERMINAL_PROMPT": "0",
-        }
-    )
+    git_env = _git_environment(kwargs.pop("env", None))
     try:
         return subprocess.run(  # noqa: S603
             cmd,
@@ -1528,14 +1632,13 @@ def _locked_content_hash_matches(directory: Path, locked: LockedDependency) -> b
     return bool(compute_content_hash(directory) == locked.content_hash)
 
 
-def _locked_ref(locked: LockedDependency) -> str:
-    """Return the git ref stored in the lockfile entry."""
-    return str(locked.tag or locked.branch)
+_TAG_REF_PREFIX = "refs/tags/"
 
 
 def _git_clone(url: str, dest: Path, ref: str, depth: int | None = 1) -> None:
+    """Clone ``ref``, a branch name or a tag as ``refs/tags/<name>``."""
     _validate_git_url(url)
-    _validate_git_ref(ref, "git ref")
+    _validate_git_ref(ref.removeprefix(_TAG_REF_PREFIX), "git ref")
     dest_preexisted = dest.exists() or dest.is_symlink()
     cmd = [
         "git",
@@ -1544,7 +1647,7 @@ def _git_clone(url: str, dest: Path, ref: str, depth: int | None = 1) -> None:
         # private so cleanup never needs to chmod files shared with the source.
         "--no-hardlinks",
         "--branch",
-        ref,
+        ref.removeprefix(_TAG_REF_PREFIX),
         "--single-branch",
     ]
     if depth is not None:
@@ -1552,6 +1655,8 @@ def _git_clone(url: str, dest: Path, ref: str, depth: int | None = 1) -> None:
     cmd.extend([url, str(dest)])
     try:
         _run_git(cmd)
+        if ref.startswith(_TAG_REF_PREFIX):
+            _git_require_tag(dest, url, ref, depth)
     except BaseException:
         # A clone killed by a timeout (or interrupted) can leave a partial dest
         # directory that poisons subsequent installs; remove it so the next
@@ -1561,22 +1666,26 @@ def _git_clone(url: str, dest: Path, ref: str, depth: int | None = 1) -> None:
         raise
 
 
-def _git_fetch_checkout(
-    repo: Path, ref: str, is_tag: bool = False, unshallow: bool = False
-) -> None:
-    _validate_git_ref(ref, "git tag" if is_tag else "git branch")
-    fetch_cmd = ["git", "-C", str(repo), "fetch"]
-    if unshallow:
-        fetch_cmd.append("--unshallow")
-    fetch_cmd.append("origin")
-    checkout_target = f"origin/{ref}"
-    if is_tag:
-        fetch_cmd.extend(["tag", ref])
-        checkout_target = f"refs/tags/{ref}"
-    else:
-        fetch_cmd.append(ref)
-    _run_git(fetch_cmd)
-    _run_git(["git", "-C", str(repo), "checkout", checkout_target], timeout=30)
+def _git_require_tag(repo: Path, url: str, tag_ref: str, depth: int | None) -> None:
+    """Check out ``tag_ref`` in a clone that took a branch of the same name.
+
+    ``git clone --branch`` prefers a branch to a tag, and leaves HEAD on a
+    branch only when it took one.
+    """
+    head = _run_git(
+        ["git", "-C", str(repo), "rev-parse", "--symbolic-full-name", "HEAD"],
+        timeout=10,
+    )
+    if not str(head.stdout).startswith("refs/heads/"):
+        return
+    fetch_cmd = ["git", "-C", str(repo), "fetch", "--no-tags"]
+    if depth is not None:
+        fetch_cmd.extend(["--depth", str(depth)])
+    _run_git([*fetch_cmd, url, f"+{tag_ref}:{tag_ref}"])
+    _run_git(
+        ["git", "-C", str(repo), "checkout", "--force", "--detach", tag_ref],
+        timeout=30,
+    )
 
 
 def _git_checkout_commit(repo: Path, commit: str) -> None:
