@@ -1179,7 +1179,8 @@ def run_file(
                 print(run_output, end="")
             status, display, main_error = _read_process_run_envelope(result)
             if main_error is not None:
-                sys.stdout.flush()
+                if sys.stdout is not None:  # Python's value for a closed stdout.
+                    sys.stdout.flush()
                 print(f"Error: {main_error}", file=sys.stderr)
             if display is not None:
                 print(f"=> {display}")
