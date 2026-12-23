@@ -2772,6 +2772,25 @@ def _json_int(text: str, max_integer_bits: int) -> int:
     return value
 
 
+def _json_error_text(error: Exception) -> str:
+    """The text of a JSON parse error, the same on every Python version.
+
+    Python 3.13 names a trailing comma where 3.12 reports the missing value.
+    """
+    import json
+
+    if isinstance(error, json.JSONDecodeError):
+        close, kind = {
+            "Expecting value": ("]", "array"),
+            "Expecting property name enclosed in double quotes": ("}", "object"),
+        }.get(error.msg, ("", ""))
+        before = error.doc[: error.pos].rstrip(" \t\n\r")
+        if close and error.doc.startswith(close, error.pos) and before.endswith(","):
+            message = f"Illegal trailing comma before end of {kind}"
+            error = json.JSONDecodeError(message, error.doc, len(before) - 1)
+    return str(error)
+
+
 def builtin_json_parse(
     text: str,
     *,
@@ -2800,7 +2819,7 @@ def builtin_json_parse(
             )
         value = _python_to_json_value(obj, limit, max_integer_bits)
     except (ValueError, RecursionError) as e:
-        return ConstructorValue("Err", {"error": str(e)})
+        return ConstructorValue("Err", {"error": _json_error_text(e)})
     return ConstructorValue("Ok", {"value": value})
 
 

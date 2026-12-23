@@ -2936,7 +2936,14 @@ class GenoSet {
 function _setKey(item) {
     // Unit is `null`, but a function that ends without a `return` yields
     // `undefined`: normalize both to `null` so Set matches `_valuesEqual`.
-    return _GENO_JSON.stringify(item, (_key, value) => (value === undefined ? null : value));
+    // JSON writes inf, -inf and nan as null too: wrap their names.
+    return _GENO_JSON.stringify(item, (_key, value) => {
+        if (value === undefined) return null;
+        if (typeof value === "number" && !_GENO_NUMBER.isFinite(value)) {
+            return { float: _GENO_STRING(value) };
+        }
+        return value;
+    });
 }
 
 function set_new() {
@@ -5027,8 +5034,13 @@ function _jsonStringLiteral(value) {
     return _escapeJsonAscii(_GENO_JSON.stringify(value));
 }
 
-function _jsonParseError(parser, message) {
-    throw new Error(`json_parse: ${message} at position ${parser.index}`);
+// The errors, their order and their positions (in code points) are those of
+// Python's json module: the text is an `Err` value the program can observe.
+function _jsonParseError(parser, message, index = parser.index) {
+    const before = _stringCodePoints(parser.text.slice(0, index));
+    const line = before.filter((ch) => ch === "\n").length + 1;
+    const column = before.length - before.lastIndexOf("\n");
+    throw new Error(`${message}: line ${line} column ${column} (char ${before.length})`);
 }
 
 function _jsonSkipWhitespace(parser) {
@@ -5041,52 +5053,47 @@ function _jsonSkipWhitespace(parser) {
 
 function _jsonParseLiteral(parser, literal, value) {
     if (!parser.text.startsWith(literal, parser.index)) {
-        _jsonParseError(parser, `expected ${literal}`);
+        _jsonParseError(parser, "Expecting value");
     }
     parser.index += literal.length;
     return value;
 }
 
+function _jsonParseConstant(parser, name) {
+    if (!parser.text.startsWith(name, parser.index)) return;
+    throw new Error("Invalid JSON constant: " + name);
+}
+
 function _jsonParseStringToken(parser) {
+    const text = parser.text;
     const start = parser.index;
-    if (parser.text[start] !== "\"") {
-        _jsonParseError(parser, "expected string");
-    }
-    parser.index += 1;
-    let escaped = false;
-    while (parser.index < parser.text.length) {
-        const ch = parser.text[parser.index];
-        if (escaped) {
-            escaped = false;
-            parser.index += 1;
-            continue;
-        }
-        if (ch === "\\") {
-            escaped = true;
-            parser.index += 1;
-            continue;
-        }
-        if (ch === "\"") {
-            parser.index += 1;
-            const token = parser.text.slice(start, parser.index);
-            try {
-                return _GENO_JSON.parse(token);
-            } catch (error) {
-                throw new Error(
-                    `json_parse: invalid string literal at position ${start}: ${error.message}`,
-                );
+    let i = start + 1;
+    while (i < text.length && text[i] !== "\"") {
+        if (text[i] < " ") _jsonParseError(parser, "Invalid control character at", i);
+        if (text[i] !== "\\") {
+            i += 1;
+        } else if (text[i + 1] === "u") {
+            if (!/^[0-9a-fA-F]{4}$/.test(text.slice(i + 2, i + 6))) {
+                _jsonParseError(parser, "Invalid \\uXXXX escape", i + 1);
             }
+            i += 6;
+        } else if (i + 1 < text.length && !"\"\\/bfnrt".includes(text[i + 1])) {
+            _jsonParseError(parser, "Invalid \\escape", i);
+        } else {
+            i += 2;
         }
-        parser.index += 1;
     }
-    _jsonParseError(parser, "unterminated string");
+    if (i >= text.length) _jsonParseError(parser, "Unterminated string starting at", start);
+    parser.index = i + 1;
+    return _GENO_JSON.parse(text.slice(start, parser.index));
 }
 
 function _jsonParseNumber(parser) {
     const rest = parser.text.slice(parser.index);
     const match = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/.exec(rest);
     if (match === null) {
-        _jsonParseError(parser, "expected number");
+        _jsonParseConstant(parser, "-Infinity");
+        _jsonParseError(parser, "Expecting value");
     }
     const token = match[0];
     parser.index += token.length;
@@ -5118,10 +5125,21 @@ function _jsonParseNumber(parser) {
         };
     }
     const value = _GENO_NUMBER(token);
-    if (!_GENO_NUMBER.isFinite(value)) {
-        throw new Error("json_parse: non-finite JSON number");
-    }
+    if (!_GENO_NUMBER.isFinite(value)) parser.sawNonFinite = true;
     return { _tag: "JsonFloat", value };
+}
+
+// Step over the comma after an array item or object entry.
+function _jsonParseComma(parser, close, kind) {
+    if (parser.text[parser.index] !== ",") {
+        _jsonParseError(parser, "Expecting ',' delimiter");
+    }
+    const comma = parser.index;
+    parser.index += 1;
+    _jsonSkipWhitespace(parser);
+    if (parser.text[parser.index] === close) {
+        _jsonParseError(parser, "Illegal trailing comma before end of " + kind, comma);
+    }
 }
 
 function _jsonParseArray(parser) {
@@ -5142,10 +5160,7 @@ function _jsonParseArray(parser) {
             parser.index += 1;
             return { _tag: "JsonArray", items };
         }
-        if (ch !== ",") {
-            _jsonParseError(parser, "expected ',' or ']'");
-        }
-        parser.index += 1;
+        _jsonParseComma(parser, "]", "array");
     }
 }
 
@@ -5159,11 +5174,14 @@ function _jsonParseObject(parser) {
         return { _tag: "JsonObject", entries };
     }
     while (true) {
+        if (parser.text[parser.index] !== "\"") {
+            _jsonParseError(parser, "Expecting property name enclosed in double quotes");
+        }
         const key = _jsonParseStringToken(parser);
         _checkCollectionKind("String", _stringLength(key));
         _jsonSkipWhitespace(parser);
         if (parser.text[parser.index] !== ":") {
-            _jsonParseError(parser, "expected ':'");
+            _jsonParseError(parser, "Expecting ':' delimiter");
         }
         parser.index += 1;
         const value = _jsonParseValue(parser);
@@ -5180,11 +5198,7 @@ function _jsonParseObject(parser) {
             parser.index += 1;
             return { _tag: "JsonObject", entries };
         }
-        if (ch !== ",") {
-            _jsonParseError(parser, "expected ',' or '}'");
-        }
-        parser.index += 1;
-        _jsonSkipWhitespace(parser);
+        _jsonParseComma(parser, "}", "object");
     }
 }
 
@@ -5202,7 +5216,9 @@ function _jsonParseValue(parser) {
     if (ch === "f") return _jsonParseLiteral(parser, "false", { _tag: "JsonBool", value: false });
     if (ch === "n") return _jsonParseLiteral(parser, "null", { _tag: "JsonNull" });
     if (ch === "-" || (ch >= "0" && ch <= "9")) return _jsonParseNumber(parser);
-    _jsonParseError(parser, "unexpected token");
+    _jsonParseConstant(parser, "NaN");
+    _jsonParseConstant(parser, "Infinity");
+    _jsonParseError(parser, "Expecting value");
 }
 
 const _MAX_JSON_NESTING_DEPTH = 128;
@@ -5224,8 +5240,8 @@ function _ensureJsonNestingLimit(text) {
             depth += 1;
             if (depth > _MAX_JSON_NESTING_DEPTH) {
                 throw new Error(
-                    "json_parse: nested too deeply (max "
-                    + _MAX_JSON_NESTING_DEPTH + " levels)",
+                    "json_parse: input nested too deeply (max "
+                    + _MAX_JSON_NESTING_DEPTH + ")",
                 );
             }
         } else if ((ch === "]" || ch === "}") && depth > 0) {
@@ -5234,23 +5250,12 @@ function _ensureJsonNestingLimit(text) {
     }
 }
 
-function _jsonParseText(text, parser = { text, index: 0 }) {
-    const value = _jsonParseValue(parser);
-    _jsonSkipWhitespace(parser);
-    if (parser.index !== text.length) {
-        _jsonParseError(parser, "unexpected trailing input");
-    }
-    return value;
-}
-
-// An integer literal past the safe range, as json_parse reports one.
-const _GENO_JSON_WIDE_INT_ERROR = "json_parse integer literal exceeds JavaScript safe integer range";
-
-function _genoJsonRejectWideInts(node) {
+// Call visit() on every node of a parsed document.
+function _jsonForEachNode(node, visit) {
     const items = [node];
     while (items.length > 0) {
         const item = items.pop();
-        if (item._genoWideInt) throw new _GenoJsonMismatch(_GENO_JSON_WIDE_INT_ERROR);
+        visit(item);
         // One push per child: spreading a large array into one call would
         // pass more arguments than the engine allows.
         if (item._tag === "JsonArray") {
@@ -5259,6 +5264,34 @@ function _genoJsonRejectWideInts(node) {
             for (const [, child] of item.entries) items.push(child);
         }
     }
+}
+
+function _jsonParseText(text, parser = { text, index: 0 }) {
+    if (text[0] === "\uFEFF") {
+        _jsonParseError(parser, "Unexpected UTF-8 BOM (decode using utf-8-sig)");
+    }
+    const value = _jsonParseValue(parser);
+    _jsonSkipWhitespace(parser);
+    if (parser.index !== text.length) _jsonParseError(parser, "Extra data");
+    // Checked last: a syntax error further on, or a later duplicate key that
+    // drops the number, comes first on the Python backends.
+    if (parser.sawNonFinite) {
+        _jsonForEachNode(value, (node) => {
+            if (node._tag === "JsonFloat" && !_GENO_NUMBER.isFinite(node.value)) {
+                throw new Error("json_parse: non-finite JSON number");
+            }
+        });
+    }
+    return value;
+}
+
+// An integer literal past the safe range, as json_parse reports one.
+const _GENO_JSON_WIDE_INT_ERROR = "json_parse integer literal exceeds JavaScript safe integer range";
+
+function _genoJsonRejectWideInts(node) {
+    _jsonForEachNode(node, (item) => {
+        if (item._genoWideInt) throw new _GenoJsonMismatch(_GENO_JSON_WIDE_INT_ERROR);
+    });
 }
 
 function _jsonValueToString(value, context) {
@@ -5282,9 +5315,11 @@ function _jsonValueToString(value, context) {
         case "JsonArray":
             return "[" + value.items.map((item) => _jsonValueToString(item, context)).join(",") + "]";
         case "JsonObject":
-            return "{" + value.entries.map((entry) => (
-                _jsonStringLiteral(entry[0]) + ":" + _jsonValueToString(entry[1], context)
-            )).join(",") + "}";
+            // The last duplicate key wins, at its first position, as in the
+            // Python serializer.
+            return "{" + [...new _GENO_MAP(value.entries.map((entry) => (
+                [entry[0], _jsonValueToString(entry[1], context)]
+            )))].map(([key, text]) => _jsonStringLiteral(key) + ":" + text).join(",") + "}";
         default:
             throw new Error(`${context}: unknown JsonValue constructor: ${value._tag}`);
     }
@@ -5320,7 +5355,7 @@ function _escapeJsonAscii(text) {
     let result = "";
     for (const ch of _stringCodePoints(text)) {
         const cp = ch.codePointAt(0);
-        if (cp <= 0x7f) {
+        if (cp < 0x7f) {
             result += ch;
         } else if (cp <= 0xffff) {
             result += "\\u" + cp.toString(16).padStart(4, "0");

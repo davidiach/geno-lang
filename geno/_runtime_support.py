@@ -4096,6 +4096,25 @@ def _geno_int_from_digits(digits: str) -> int:
     )
 
 
+def _json_error_text(error: Exception) -> str:
+    """The text of a JSON parse error, the same on every Python version.
+
+    Python 3.13 names a trailing comma where 3.12 reports the missing value.
+    """
+    import json as _json
+
+    if isinstance(error, _json.JSONDecodeError):
+        close, kind = {
+            "Expecting value": ("]", "array"),
+            "Expecting property name enclosed in double quotes": ("}", "object"),
+        }.get(error.msg, ("", ""))
+        before = error.doc[: error.pos].rstrip(" \t\n\r")
+        if close and error.doc.startswith(close, error.pos) and before.endswith(","):
+            message = f"Illegal trailing comma before end of {kind}"
+            error = _json.JSONDecodeError(message, error.doc, len(before) - 1)
+    return str(error)
+
+
 def json_parse(text: str):
     """Parse a JSON string into a JsonValue."""
     import json as _json
@@ -4114,7 +4133,7 @@ def json_parse(text: str):
             )
         value = _python_to_json_value(obj)
     except (ValueError, RecursionError) as e:
-        return _check_collection_size(Err(str(e)))
+        return _check_collection_size(Err(_json_error_text(e)))
     return _check_collection_size(Ok(value))
 
 
