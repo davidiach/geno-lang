@@ -32,7 +32,8 @@ Ordered comparisons with a `nan` Float operand (`<`, `<=`, `>`, and `>=`)
 are always `false`, including comparisons between two NaN values. `nan` equals
 nothing, itself included, and neither does a collection, tuple or constructor
 value that contains one: `xs == xs` is `false` for `[nan]`, and `contains`,
-`in` and `list_index_of` do not find it.
+`list_index_of` and `in` on a list do not find it. Do not use `nan` as a map key
+or set element: whether a lookup finds it differs between the backends.
 
 ## Strings and UTF-8
 
