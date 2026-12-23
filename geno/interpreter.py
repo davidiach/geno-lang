@@ -616,6 +616,9 @@ class Interpreter:
 
         # Output capture for sandboxed execution
         self.output_buffer: list[str] = []
+        # Called with each piece of program output as it is printed. Example
+        # output never reaches it.
+        self.output_sink: Callable[[str], None] | None = None
         self._output_length = 0
         # Output the last example check printed before it was discarded. The
         # isolated `geno run` lane charges it to `main` (one budget per run).
@@ -1651,12 +1654,11 @@ class Interpreter:
         return [lst[i] for i in sorted(range(len(lst)), key=keys.__getitem__)]
 
     def _builtin_print(self, value: Any) -> None:
-        """Print a value, capturing to output buffer only.
+        """Print a value to the output buffer, and to ``output_sink`` if set.
 
-        Output is NOT written to host stdout — callers that want visible
-        output (e.g. the REPL) should read ``get_output()`` and print it
-        themselves.  This avoids duplicate output in ``--unsafe`` mode and
-        keeps ``--json`` output clean.
+        Output is NOT written to host stdout: a caller that wants visible
+        output reads ``get_output()`` afterwards (the REPL, ``--json``) or
+        sets ``output_sink`` to get it as it is printed (``--unsafe``).
         """
         output = self.format_display_value(value) + "\n"
 
@@ -1669,6 +1671,8 @@ class Interpreter:
             )
 
         self.output_buffer.append(output)
+        if self.output_sink is not None:
+            self.output_sink(output)
         return None
 
     def _format_value(self, value: Any) -> str:
@@ -1845,9 +1849,11 @@ class Interpreter:
             # adversarial example clauses could do up to max_steps work
             # in verification *and* another max_steps in `main`.
             if self.check_examples:
+                output_sink, self.output_sink = self.output_sink, None
                 try:
                     self._verify_examples()
                 finally:
+                    self.output_sink = output_sink
                     # Example output is never program output, even when
                     # verification fails and callers report what was
                     # printed so far (#130).

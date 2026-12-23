@@ -32,6 +32,7 @@ from typing import AbstractSet, Any, Callable, Iterator, cast
 from urllib.parse import urlsplit
 
 from ._darwin_resource import rlimit_as_ceiling
+from ._serve import sleep_callback
 from .api import RunConfig, RunResult, Timing, constrain_prefix, run
 from .builtin_registry import DEFAULT_ALLOWED_CAPABILITIES
 from .capabilities import (
@@ -1662,6 +1663,17 @@ def _run_request_worker(
         sys.dont_write_bytecode = True
         _apply_worker_resource_limits()
         result_conn.send((_WORKER_READY, None))
+        if "clock" in (config.capabilities or ()):
+            # The grant is the operator's; `sleep_ms` stays inside the run's
+            # own time limit, and the parent still kills at the wall-clock one.
+            deadline = time.perf_counter() + config.timeout if config.timeout else None
+            config = replace(
+                config,
+                host_callbacks={
+                    "sleep_ms": sleep_callback(lambda: deadline, config.timeout),
+                    **(config.host_callbacks or {}),
+                },
+            )
         result = runner(source, config=config, filename=filename)
         # Validate while the result still lives inside the resource-limited
         # worker. Checking only in the HTTP handler lets an oversized result

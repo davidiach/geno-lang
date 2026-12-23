@@ -2350,6 +2350,24 @@ class TestWallTimeoutExecution:
             ("E504", "CPU time limit exceeded (1s)")
         ]
 
+    @pytest.mark.parametrize(
+        ("ms", "capabilities", "code"),
+        [(1, {"clock"}, None), (60_000, {"clock"}, "E501"), (1, set(), "E412")],
+        ids=["granted", "past-the-time-limit", "not-granted"],
+    )
+    def test_sleep_ms_in_a_worker_follows_the_clock_grant(self, ms, capabilities, code):
+        started = time.monotonic()
+        status, payload = _execute_run_with_wall_timeout(
+            f"func main() -> Unit\n  sleep_ms({ms})\nend func\n",
+            RunConfig(timeout=5.0, capabilities=capabilities),
+            "<test>",
+            wall_timeout=60.0,
+        )
+
+        assert status == "result"
+        assert [d.code.value for d in payload.diagnostics] == ([code] if code else [])
+        assert time.monotonic() - started < 50
+
     def test_execute_run_with_wall_timeout_reports_worker_error(self):
         status, payload = _execute_run_with_wall_timeout(
             _VALID_SOURCE,

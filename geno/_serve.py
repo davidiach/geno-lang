@@ -1298,12 +1298,18 @@ def install_process_callbacks(
     )
 
 
-def install_clock_callbacks(interpreter) -> None:
-    """Install real clock builtins that need side-effectful operations (sleep)."""
+def sleep_callback(
+    deadline_of: Callable[[], float | None], timeout: float | None
+) -> Callable[[Any], None]:
+    """A real ``sleep_ms`` that refuses to sleep past ``deadline_of()``.
+
+    The deadline is a ``time.perf_counter()`` value, or None for no deadline;
+    *timeout* is the limit in seconds that the refusal names.
+    """
     import time
 
     from .sandbox import TimeoutError as SandboxTimeout
-    from .values import BuiltinFunction, int_text
+    from .values import int_text
 
     def _sleep_ms(ms):
         if not isinstance(ms, int) or isinstance(ms, bool):
@@ -1315,16 +1321,24 @@ def install_clock_callbacks(interpreter) -> None:
         if ms == 0:
             return None
         sleep_seconds = ms / 1000.0
-        deadline = interpreter._deadline
+        deadline = deadline_of()
         if deadline is not None and sleep_seconds > deadline - time.perf_counter():
-            raise SandboxTimeout(
-                f"Execution timed out after {interpreter.sandbox_config.timeout} seconds"
-            )
+            raise SandboxTimeout(f"Execution timed out after {timeout} seconds")
         time.sleep(sleep_seconds)
         return None
 
+    return _sleep_ms
+
+
+def install_clock_callbacks(interpreter) -> None:
+    """Install real clock builtins that need side-effectful operations (sleep)."""
+    from .values import BuiltinFunction
+
+    sleep_ms = sleep_callback(
+        lambda: interpreter._deadline, interpreter.sandbox_config.timeout
+    )
     interpreter.global_env.bind(
-        "sleep_ms", BuiltinFunction("sleep_ms", _sleep_ms, 1, ["ms"])
+        "sleep_ms", BuiltinFunction("sleep_ms", sleep_ms, 1, ["ms"])
     )
 
 

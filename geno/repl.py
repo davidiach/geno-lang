@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from . import __version__
+from ._serve import install_clock_callbacks
 from .ast_nodes import FunctionDef, ReturnStatement, TestBlock
 from .builtin_registry import DEFAULT_ALLOWED_CAPABILITIES, all_builtin_names
 from .interpreter import Interpreter
@@ -121,6 +122,7 @@ class REPL:
             sandbox_config=SandboxConfig(timeout=30.0),
             capabilities=DEFAULT_ALLOWED_CAPABILITIES,
         )
+        install_clock_callbacks(self.interpreter)
         self.type_checker = TypeChecker()
         self.running = True
         self.history: list[str] = []
@@ -409,6 +411,7 @@ class REPL:
                 sandbox_config=SandboxConfig(timeout=30.0),
                 capabilities=DEFAULT_ALLOWED_CAPABILITIES,
             )
+            install_clock_callbacks(self.interpreter)
             self.type_checker = TypeChecker()
             print("Environment cleared.")
 

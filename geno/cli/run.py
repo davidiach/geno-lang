@@ -78,6 +78,17 @@ class ResolvedRunProgram:
     project_root: Any
 
 
+def _write_program_output(text: str) -> None:
+    """Write what an `--unsafe` program prints, as it prints it."""
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except BrokenPipeError:
+        # The reader left (`geno run app | head`), which is not an error of the
+        # program's: end the command as `main` in __main__.py does.
+        sys.exit(1)
+
+
 def _select_run_mode(*, unsafe: bool, json_output: bool) -> RunMode:
     if json_output:
         return "json"
@@ -1275,32 +1286,23 @@ def run_file(
                 )
             if capabilities is not None and "serve" in capabilities:
                 _install_serve_callbacks(interpreter)
-            if capabilities is not None and "clock" in capabilities:
+            if capabilities is None or "clock" in capabilities:
+                # Without --cap the interpreter's default grant includes it.
                 _install_clock_callbacks(interpreter)
             if capabilities is not None and "stdin" in capabilities:
                 _install_stdin_callbacks(interpreter)
 
+            interpreter.output_sink = _write_program_output
             _set_cli_args_env()
             try:
                 result = interpreter.run(program, modules=parsed_modules)
-            except BaseException:
-                # Keep what the program printed before it failed (#130); the
-                # handlers below then report the error itself.
-                partial_output = interpreter.get_output()
-                if partial_output:
-                    print(partial_output, end="", flush=True)
-                raise
             finally:
                 _restore_cli_args_env()
             kind = classify_entrypoint_result(program, parsed_modules)
             status = _main_result_exit_status(result, kind)
-            run_output = interpreter.get_output()
-            if run_output:
-                print(run_output, end="")
             if kind.is_result:
                 main_error = _main_err_value(result)
                 if main_error is not _NO_MAIN_ERR:
-                    sys.stdout.flush()
                     error_text = interpreter.format_display_value(main_error)
                     print(f"Error: {error_text}", file=sys.stderr)
                     return status
