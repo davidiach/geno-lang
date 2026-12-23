@@ -2345,7 +2345,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             target = f"{trail}[-1][0]"
         else:
             target = self._compile_write_target(stmt.target)
-        value = self._snapshot_value(self._compile_expr(stmt.value), stmt.value)
+        value = self._snapshot_value(self._compile_stored_value(stmt.value), stmt.value)
         self._writeln(f"_object_setattr({target}, {stmt.field_name!r}, {value})")
 
     def _snapshot_value(self, value: str, expr: Expression | None = None) -> str:

@@ -6416,6 +6416,7 @@ class TypeChecker(ExhaustivenessMixin):
                     stmt.location,
                 )
         elif isinstance(target_type, MutableMapType):
+            self._record_expected_runtime_type(stmt.index, target_type.key_type)
             if not self._types_strictly_compatible(target_type.key_type, index_type):
                 self._error(
                     f"Map key type mismatch: expected {target_type.key_type}, got {index_type}",

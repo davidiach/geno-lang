@@ -4490,8 +4490,8 @@ class Interpreter:
     def _exec_index_assign(self, stmt: IndexAssignStatement, env: Environment) -> None:
         """Execute an index assignment: arr[i] = value."""
         target = self.eval_expr(stmt.target, env)
-        index = self.eval_expr(stmt.index, env)
-        value = self._deep_copy_value(self.eval_expr(stmt.value, env))
+        index = self._eval_stored(stmt.index, env)
+        value = self._deep_copy_value(self._eval_stored(stmt.value, env))
         self._check_collection_limits([index, value], stmt.location)
 
         if isinstance(target, ArrayValue):
@@ -4589,7 +4589,7 @@ class Interpreter:
     def _exec_field_assign(self, stmt: FieldAssignStatement, env: Environment) -> None:
         """Execute a field assignment: obj.field = value."""
         target = self._eval_write_target(stmt.target, env)
-        value = self._deep_copy_value(self.eval_expr(stmt.value, env))
+        value = self._deep_copy_value(self._eval_stored(stmt.value, env))
         # Like an index assignment, check what the write adds: the value it
         # lands in may be one a call's binding no longer walks. The value the
         # field holds, put back, or an argument the running call was bound

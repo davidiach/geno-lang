@@ -530,6 +530,42 @@ end func
         "1.0\n1.5\n2\n1.0\n3.0\n",
         id="clamp",
     ),
+    pytest.param(
+        """type Order = Order(total: Float, sizes: List[Float], best: Option[Float])
+type Shop = Shop(order: Order, count: Int)
+func main() -> Unit with io, mutation
+    let i = 7
+    let ints = [1, 2]
+    var a: Array[Float] = array_new(1, 0.5)
+    a[0] = i
+    print(a[0] / 2)
+    var rows: Array[List[Float]] = array_new(1, [0.5])
+    rows[0] = ints
+    print(rows)
+    var v: Vec[Float] = vec_new()
+    v.vec_push(0.5)
+    v[0] = i
+    print(v)
+    var m: MutableMap[Float, Float] = mutable_map_new()
+    m[i] = i
+    print(m)
+    var shop = Shop(order: Order(total: 0.5, sizes: [], best: None), count: 1)
+    shop.order.total = i
+    shop.order.sizes = ints
+    shop.order.best = Some(i)
+    shop.count = i
+    print(shop.order.total / 2)
+    print(shop)
+    var pair = (shop.order, 1)
+    pair.0.total = 9
+    print(pair.0.total / 2)
+end func
+""",
+        "3.5\nArray([[1.0, 2.0]])\nVec([7.0])\nMutableMap({7.0: 7.0})\n3.5\n"
+        "Shop(order: Order(total: 7.0, sizes: [1.0, 2.0], best: Some(value: 7.0)), "
+        "count: 7)\n4.5\n",
+        id="index_and_field_assignment",
+    ),
 ]
 
 
