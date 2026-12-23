@@ -9248,8 +9248,19 @@ class TypeChecker(ExhaustivenessMixin):
             return_types = self._lambda_return_types
             self._lambda_return_types = None
 
+            completes = not self._definitely_returns(expr.block_body)
+            return_type: Type
             if not return_types:
-                return_type: Type = UnitType()
+                return_type = UnitType()
+                expected_return = expr._expected_return_type
+                if (
+                    not completes
+                    and expected_return is not None
+                    and not self._has_type_vars(expected_return)
+                ):
+                    # A body that only panics fits any result. Without a known
+                    # one it stays Unit, which leaves nothing to infer.
+                    return_type = NeverType()
             else:
                 return_type = return_types[0]
                 for rt in return_types[1:]:
@@ -9267,7 +9278,9 @@ class TypeChecker(ExhaustivenessMixin):
                         )
                     else:
                         return_type = merged_type
-                if not self._definitely_returns(expr.block_body):
+                if completes and isinstance(return_type, (UnitType, NeverType)):
+                    return_type = UnitType()
+                elif completes:
                     self._error(
                         "Block lambda may not return a value on all paths",
                         expr.location,
@@ -9319,13 +9332,14 @@ class TypeChecker(ExhaustivenessMixin):
 
     @staticmethod
     def _prime_lambda(value: Expression, expected: Type) -> None:
-        """Tell an unannotated lambda what function type its context expects."""
+        """Tell a lambda what function type its context expects."""
         if (
             isinstance(value, LambdaExpr)
             and isinstance(expected, FuncType)
             and len(expected.param_types) == len(value.params)
         ):
             value._expected_param_types = expected.param_types
+            value._expected_return_type = expected.return_type
 
     @staticmethod
     def _needs_context(value: Expression) -> bool:

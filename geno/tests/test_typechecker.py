@@ -653,6 +653,38 @@ class TestTypecheckerLambdas:
         # The error can be about type compatibility
         assert "mismatch" in error.message.lower() or "type" in error.message.lower()
 
+    @pytest.mark.parametrize(
+        "binding",
+        [
+            # A Unit body may return early, as a function's may.
+            "let f = fn(x: Int) do\n if x > 0 then\n return\n end if\n"
+            " let y = x\n end fn\n let u: Unit = f(1)",
+            "let f: (Int) -> Unit = fn(x) do\n if x > 0 then\n"
+            ' return panic("no")\n end if\n end fn',
+            # A body that only panics fits any result the context names.
+            'let f: (Int) -> Int = fn(x) do\n panic("no")\n end fn',
+            "let f: (Int) -> Int = fn(x) do\n if x > 0 then\n"
+            ' panic("a")\n else\n panic("b")\n end if\n end fn',
+            'let h = Handler(fn(x) do\n panic("no")\n end fn)',
+            # Without one its result stays Unit, so there is nothing to infer.
+            'let xs = [1].map(fn(x) do\n panic("no")\n end fn)',
+            'var f = fn() do\n panic("unset")\n end fn\n'
+            " f = fn() do\n let y = 1\n end fn",
+        ],
+    )
+    def test_block_lambda_that_ends_early_or_never(self, binding):
+        check_program(
+            "type Handler = Handler(run: (Int) -> String)\n"
+            f"func main() -> Unit\n{binding}\nend func\n"
+        )
+
+    def test_block_lambda_with_a_value_must_return_on_all_paths(self):
+        error = expect_type_error(
+            "func main() -> Unit\n let f = fn(x: Int) do\n if x > 0 then\n"
+            " return 1\n end if\n end fn\nend func\n"
+        )
+        assert "may not return a value on all paths" in error.message
+
 
 class TestTypecheckerPatternMatching:
     """Pattern matching type checking tests."""
