@@ -4956,6 +4956,9 @@ class _TypeScriptDeclarations:
         self._foreign: dict[TypeSymbol, str] = {}
         self._pending: list[TypeSymbol] = []
         self._taken = declared | self._host.keys()
+        # What the program re-exports comes first, so that it keeps its name.
+        for name, symbol in self._modules[self._ENTRY].type_exports.items():
+            self._type_name(symbol, name)
 
     def generate(self) -> str:
         blocks: list[str] = []
@@ -4969,7 +4972,15 @@ class _TypeScriptDeclarations:
                     f"{self._value(defn.target_type, scope)};"
                 )
             elif isinstance(defn, FunctionDef):
-                blocks.append(self._function(defn))
+                blocks.append(self._function(defn, defn.name))
+        for name, member in self._modules[self._ENTRY].exports.items():
+            if member.module != self._ENTRY:
+                self._module = member.module
+                blocks.append(
+                    self._function(member.definition, name)
+                    if isinstance(member.definition, FunctionDef)
+                    else self._foreign_constructor(member.definition, name)
+                )
         for symbol in self._pending:  # which grows with the types they mention
             blocks.append(self._foreign_type(symbol))
         return "".join(f"{block}\n\n" for block in blocks)
@@ -4989,11 +5000,31 @@ class _TypeScriptDeclarations:
         name = self._generic(self._foreign[symbol], defn.type_params)
         return f"export type {name} = {target};"
 
-    def _type_name(self, symbol: TypeSymbol) -> str:
+    def _foreign_constructor(self, variant: TypeVariant, name: str) -> str:
+        """Declare a re-exported constructor, which returns its own variant."""
+        type_params = next(
+            defn.type_params
+            for defn in (
+                t.definition for t in self._modules[self._module].types.values()
+            )
+            if isinstance(defn, TypeDef) and any(v is variant for v in defn.variants)
+        )
+        fields = [
+            (field_name, self._value(annotation, frozenset(type_params)))
+            for field_name, annotation in variant.fields
+        ]
+        used = _type_names([annotation for _, annotation in variant.fields])
+        result = self._object_type(self._properties(variant, frozenset(type_params)))
+        return self._constructor(
+            name, [param for param in type_params if param in used], fields, result
+        )
+
+    def _type_name(self, symbol: TypeSymbol, name: str | None = None) -> str:
+        """The name a type is declared under; *name* is the one it would have."""
         if symbol.module == self._ENTRY:
             return symbol.name
         if symbol not in self._foreign:
-            name = symbol.name
+            name = name or symbol.name
             if name in self._taken:
                 name = f"{symbol.module}_{name}"
             while name in self._taken:
@@ -5036,22 +5067,28 @@ class _TypeScriptDeclarations:
                 member = self._generic(variant.name, type_params)
                 body = "".join(f"  {line}\n" for line in properties)
                 yield f"export interface {member} {{\n{body}}}"
-            constructor = JSCompiler._target_name(variant.name)
-            params = ", ".join(
-                f"{JSCompiler._target_name(name)}: {ts_type}"
-                for name, ts_type in fields
-            )
-            yield (
-                f"export declare function {self._generic(constructor, type_params)}"
-                f"({params}): {member};"
-            )
+            yield self._constructor(variant.name, type_params, fields, member)
             if not is_the_type:
                 members.append(member)
         if members:
             name = self._generic(defn.name, defn.type_params)
             yield f"export type {name} = {' | '.join(members)};"
 
-    def _function(self, defn: FunctionDef) -> str:
+    def _constructor(
+        self,
+        name: str,
+        type_params: list[str],
+        fields: list[tuple[str, str]],
+        result: str,
+    ) -> str:
+        params = ", ".join(
+            f"{JSCompiler._target_name(field_name)}: {ts_type}"
+            for field_name, ts_type in fields
+        )
+        constructor = self._generic(JSCompiler._target_name(name), type_params)
+        return f"export declare function {constructor}({params}): {result};"
+
+    def _function(self, defn: FunctionDef, name: str) -> str:
         scope = frozenset(defn.type_params)
         params = ", ".join(
             f"{JSCompiler._target_name(param.name)}"
@@ -5062,7 +5099,7 @@ class _TypeScriptDeclarations:
         result = self._result(defn.return_type, scope)
         if is_async_execution_form(defn):
             result = f"{self._host['Promise']}<{result}>"
-        name = _top_level_js_name(defn.name, self._shadows)
+        name = _top_level_js_name(name, self._shadows)
         return (
             f"export declare function {self._generic(name, defn.type_params)}"
             f"({params}): {result};"

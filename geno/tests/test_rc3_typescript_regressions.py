@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -464,3 +465,30 @@ sorted_tins([tin]).then((tree) => {
         "7 None RED true\nWarm\nred Leaf\n",
         "",
     )
+
+
+def test_declarations_include_what_the_entry_module_re_exports(tmp_path):
+    _compile_library(
+        tmp_path,
+        "export import Paints (paint as max, Paints)\n"
+        "export import Shades (Tree, Color as Shade)\n",
+        Paints=PAINTS,
+        Shades=SHADES,
+    )
+    declarations = (tmp_path / "library.d.ts").read_text(encoding="utf-8")
+    lines = declarations.splitlines()
+    for line in (
+        "export declare function max_(red: number): Paint;",
+        "export declare function Leaf(): { readonly _tag: 'Leaf'; };",
+        "export declare function Node<T>(value: T, kids: Array<Tree<T>>): "
+        "{ readonly _tag: 'Node'; readonly value: T; readonly kids: Array<Tree<T>>; };",
+        "export type Paints = Array<Paint>;",
+        "export type Shade = { readonly _tag: 'Rgb'; readonly red: number; "
+        "readonly next: { readonly _tag: 'Some'; readonly value: Shade } "
+        "| { readonly _tag: 'None' }; };",
+    ):
+        assert lines.count(line) == 1, line
+    # The names are those that the ES module exports.
+    exported = (tmp_path / "library.js").read_text(encoding="utf-8")
+    names = re.findall(r" as (\w+)", exported[exported.rindex("export {") :])
+    assert names == re.findall(r"export declare function (\w+)", declarations)
