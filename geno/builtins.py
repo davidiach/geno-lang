@@ -28,11 +28,15 @@ from .values import (
     RuntimeError,
     RuntimeLimitError,
     SetValue,
+    TraitMethod,
     VecValue,
     int_from_text,
     int_text,
     is_int_digit_limit_error,
 )
+
+# What a function is at run time; every one displays as `<function>`.
+_FUNCTION_VALUES = (Closure, BuiltinFunction, PromotedFunction, TraitMethod)
 
 _DECIMAL_INT_RE = re.compile(r"^-?[0-9]+$")
 # ASCII digits only, like _DECIMAL_INT_RE: `\d` would also match every other
@@ -1060,7 +1064,7 @@ def format_value(value: Any, _seen: set[int] | None = None) -> str:
             for key, field_value in value.fields.items()
         )
         return f"{value.constructor}({field_strs})"
-    if isinstance(value, (Closure, BuiltinFunction)) or callable(value):
+    if isinstance(value, _FUNCTION_VALUES) or callable(value):
         return "<function>"
     if isinstance(value, str):
         return _format_string_literal(value)
@@ -1164,9 +1168,7 @@ def _write_display_value(
             append(f"{', ' if index else ''}{key}: ")
             _write_display_value(field_value, writer, seen)
         append(")")
-    elif isinstance(value, (Closure, BuiltinFunction, PromotedFunction)) or callable(
-        value
-    ):
+    elif isinstance(value, _FUNCTION_VALUES) or callable(value):
         append("<function>")
     elif isinstance(value, str):
         # Escaping is per character, so the escaped head of the string is the
@@ -1386,7 +1388,7 @@ def _write_stringify_value(
             _write_stringify_value(field_value, writer, seen)
         writer.append(")")
         return
-    if isinstance(value, (Closure, BuiltinFunction)) or callable(value):
+    if isinstance(value, _FUNCTION_VALUES) or callable(value):
         writer.append("<function>")
         return
     writer.append(_scalar_text(value))

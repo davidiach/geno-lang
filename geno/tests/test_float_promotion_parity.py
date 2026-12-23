@@ -566,6 +566,24 @@ end func
         "count: 7)\n4.5\n",
         id="index_and_field_assignment",
     ),
+    pytest.param(
+        """type Rule = Rule(rate: (Int) -> Float)
+func half(x: Float) -> Float
+    example 1.0 -> 0.5
+    return x / 2
+end func
+func main() -> Unit
+    let double = fn(x: Int) -> x * 2
+    let halves: List[(Int) -> Float] = [half]
+    let rates: List[(Int) -> Float] = [double]
+    print((halves, rates))
+    print(f"{Rule(double)}")
+    print(to_string(rates[0]) + to_string(rates[0](1)))
+end func
+""",
+        "([<function>], [<function>])\nRule(rate: <function>)\n<function>2.0\n",
+        id="function_display",
+    ),
 ]
 
 

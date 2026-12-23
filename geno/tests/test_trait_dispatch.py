@@ -43,6 +43,25 @@ def _outputs(program: str | dict[str, str]) -> dict[str, str]:
 DISPATCH = [
     pytest.param(
         """trait A
+    func go(self: Self) -> Int
+end trait
+type X = X(a: Int)
+impl A for X
+    func go(self: X) -> Int
+        example X(1) -> 1
+        return self.a
+    end func
+end impl
+func main() -> Unit
+    print(go)
+    print(to_string([go]))
+end func
+""",
+        "<function>\n[<function>]\n",
+        id="method_displays_as_a_function",
+    ),
+    pytest.param(
+        """trait A
     func name(self) -> String
 end trait
 trait B

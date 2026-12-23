@@ -777,7 +777,9 @@ def _value_to_json(value: Any, seen: set[int]) -> Any:
             seen.remove(value_id)
     if isinstance(value, Closure):
         return {"_function": value.name or "anonymous"}
-    if isinstance(value, BuiltinFunction):
+    if isinstance(value, (BuiltinFunction, TraitMethod)):
         return {"_function": value.name}
+    if isinstance(value, PromotedFunction):
+        return _value_to_json(value.function, seen)
     # Fallback: string representation
     return str(value)
