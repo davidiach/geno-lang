@@ -2381,6 +2381,31 @@ end func
         ).diagnostics
         assert error.message.endswith("(method 'price_of' of Loud)")
 
+    def test_a_long_chain_reads_each_function_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from geno import typechecker
+
+        found: list[object] = []
+        bound_call = typechecker.BoundCall
+        monkeypatch.setattr(
+            typechecker,
+            "BoundCall",
+            lambda *args: found.append(args) or bound_call(*args),
+        )
+        chain = "".join(
+            f"""export @untested("generic")
+func step{i}[T: Priced](x: T) -> Int
+    return {f"step{i + 1}(x)" if i < 40 else "x.price_of()"}
+end func
+"""
+            for i in range(41)
+        )
+        checker = TypeChecker()
+        checker.check_program(parse(_TRAITS + chain))
+        assert len(found) == 1
+        assert checker._generic_functions["step0"].bound_calls
+
     def test_the_library_alone_stays_pure(self) -> None:
         checker = TypeChecker()
         checker.check_program(parse(_PRICES))

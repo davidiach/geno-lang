@@ -7492,29 +7492,35 @@ class TypeChecker(ExhaustivenessMixin):
             for defn in functions
             if defn.type_param_bounds
         }
+        callers: dict[str, dict[str, None]] = {name: {} for name in names}
+        for name, (_, nodes) in names.items():
+            for node in nodes:
+                target = node._generic_target
+                if target and target.module is None and target.name in callers:
+                    callers[target.name][name] = None
         calls: dict[str, tuple[BoundCall, ...]] = dict.fromkeys(names, ())
-        settled = False
-        while not settled:
-            settled = True
-            for name, (type_params, nodes) in names.items():
-                found: dict[BoundCall, None] = {}
-                for node in nodes:
-                    if isinstance(node, Identifier) and node._trait_parameter:
-                        index = type_params.index(node._trait_parameter)
-                        assert node._trait is not None
-                        found[BoundCall(index, None, node._trait, node.name)] = None
-                    target, instance = node._generic_target, node._generic_instance
-                    if target is None or instance is None:
-                        continue
-                    own = target.module is None and target.name in calls
-                    for call in calls[target.name] if own else target.bound_calls:
-                        arg = instance.type_args[call.parameter]
-                        if isinstance(arg, TypeParam):
-                            index = type_params.index(arg.name)
-                            found[dataclasses.replace(call, parameter=index)] = None
-                if len(found) != len(calls[name]):
-                    calls[name] = tuple(found)
-                    settled = False
+        pending = dict.fromkeys(names)
+        while pending:
+            name, _ = pending.popitem()
+            type_params, nodes = names[name]
+            found: dict[BoundCall, None] = {}
+            for node in nodes:
+                if isinstance(node, Identifier) and node._trait_parameter:
+                    index = type_params.index(node._trait_parameter)
+                    assert node._trait is not None
+                    found[BoundCall(index, None, node._trait, node.name)] = None
+                target, instance = node._generic_target, node._generic_instance
+                if target is None or instance is None:
+                    continue
+                own = target.module is None and target.name in calls
+                for call in calls[target.name] if own else target.bound_calls:
+                    arg = instance.type_args[call.parameter]
+                    if isinstance(arg, TypeParam):
+                        index = type_params.index(arg.name)
+                        found[dataclasses.replace(call, parameter=index)] = None
+            if len(found) != len(calls[name]):
+                calls[name] = tuple(found)
+                pending.update(callers[name])
         for name, bound_calls in calls.items():
             self._generic_functions[name] = dataclasses.replace(
                 self._generic_functions[name], bound_calls=bound_calls
