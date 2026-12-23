@@ -915,6 +915,49 @@ end func main
             finally:
                 os.unlink(f.name)
 
+    @pytest.mark.parametrize(
+        ("argv", "program_args"),
+        [
+            (["App.geno", "--", "a", "--", "b"], ["a", "--", "b"]),
+            (["App.geno", "--", "--"], ["--"]),
+            (["App.geno", "--"], []),
+            (["App.geno", "x", "--", "a"], ["a"]),
+            (["--", "App.geno", "a"], ["a"]),
+            (["App.geno", "a", "b"], ["a", "b"]),
+            (["App.geno", "--", "--cap", "fs"], ["--cap", "fs"]),
+        ],
+    )
+    def test_only_the_first_double_dash_ends_geno_options(
+        self, monkeypatch, argv, program_args
+    ):
+        import geno.__main__ as cli_main
+
+        calls = []
+        monkeypatch.setattr(
+            cli_main, "run_file", lambda *args, **kwargs: calls.append(kwargs)
+        )
+        cli_main.main(["run", *argv])
+        assert calls[0]["program_args"] == program_args
+        assert calls[0]["capabilities"] is None
+
+    def test_output_the_terminal_cannot_encode_is_not_a_manifest_error(self, tmp_path):
+        app = tmp_path / "App.geno"
+        app.write_text(
+            "func main() -> String\n    return from_char_code(233)\nend func\n"
+        )
+        for lane in ([], ["--unsafe"]):
+            result = subprocess.run(
+                [sys.executable, "-m", "geno", "run", *lane, str(app)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                env={**os.environ, "PYTHONIOENCODING": "ascii"},
+            )
+            assert result.returncode == 1
+            assert result.stderr.startswith(
+                "Error: cannot write the program's output: 'ascii' codec"
+            ), result.stderr
+
 
 class TestGenoRunResourceLimits:
     def test_run_resource_limit_flags_forwarded(self, tmp_path, monkeypatch):
