@@ -42,6 +42,12 @@ immutable collections.
 A `with` expression also creates an independent value, and its result may be
 bound with `var` and mutated.
 
+On every backend, two positions still share a record that a `var` holds
+instead of copying it. A pattern, loop or comprehension variable bound to the
+whole record shows later field writes through the `var`. So does an element of
+a literal, or an argument of a constructor, if evaluating a later one writes
+the field. Bind the record with `let` first to keep its current value.
+
 `Array`, `Vec`, `Set`, and `MutableMap` are explicit mutable reference types.
 Assignments of these collections share their underlying storage. Construct a
 new collection when independent mutable storage is required.
