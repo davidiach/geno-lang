@@ -1276,6 +1276,65 @@ class TestTypecheckerUserTypes:
         assert "Type 'Self' is only valid in trait method signatures" in str(error)
 
 
+class TestTypeAliasArguments:
+    """An alias's arguments belong to its use, not to its definition."""
+
+    ALIASES = """
+    type Two[A, B] = (A, B)
+    type Same[T] = (T, T)
+    type Index[K, V] = Map[K, V]
+    type Holder[A, B] = Holder(p: Two[B, A])
+
+    @untested("test")
+    func swap[A, B](p: Two[A, B]) -> Two[B, A]
+        return (p.1, p.0)
+    end func
+
+    @untested("test")
+    func held[A, B](h: Holder[A, B]) -> A
+        return h.p.1
+    end func
+    """
+
+    @pytest.mark.parametrize(
+        "binding",
+        [
+            'let q: (String, Int) = swap((1, "a"))',
+            'let q: Two[String, Int] = swap((1, "a"))',
+            'let h: Holder[Int, String] = Holder(("a", 1))\n let n: Int = held(h)',
+            "let p: Same[Same[Int]] = ((1, 2), (3, 4))",
+            'let m: Index[String, Index[String, Int]] = {"a": {"b": 1}}',
+        ],
+    )
+    def test_accepted(self, binding):
+        check_program(f"{self.ALIASES}\nfunc main() -> Unit\n{binding}\nend func\n")
+
+    @pytest.mark.parametrize(
+        "binding, declared",
+        [
+            ('let q: (Int, String) = swap((1, "a"))', "(Int, String)"),
+            ('let h: Holder[Int, String] = Holder((1, "a"))', "Holder[Int, String]"),
+            ("let p: Same[Same[Int]] = (1, 2)", "((Int, Int), (Int, Int))"),
+        ],
+    )
+    def test_rejected(self, binding, declared):
+        error = expect_type_error(
+            f"{self.ALIASES}\nfunc main() -> Unit\n{binding}\nend func\n"
+        )
+        assert f"declared type {declared}, but the value has" in error.message
+
+    @pytest.mark.parametrize(
+        "aliases",
+        [
+            "type A[T] = (T, A[T])",
+            "type A[T] = List[B[T]]\ntype B[T] = List[A[T]]",
+            "type A[T] = (T, T)\ntype B = A[B]",
+        ],
+    )
+    def test_a_recursive_definition_is_still_rejected(self, aliases):
+        assert "Recursive type alias" in expect_type_error(aliases).message
+
+
 class TestTraitSelfSubstitution:
     """Trait impl signatures should substitute `Self` structurally."""
 
@@ -1462,6 +1521,26 @@ class TestUserTypeVariance:
         end func
         """
         check_program(source)
+
+    def test_imported_type_keeps_its_own_variance_beside_a_local_namesake(self):
+        library = parse("""
+        export type Cell[T] = MkA(a: Array[T])
+        export @untested("test") func mk(a: Array[Int]) -> Cell[Int]
+            return MkA(a)
+        end func
+        """)
+        local = "type Cell[T] = LC(xs: List[T])\n"
+        main = """
+        type Wrap[T] = W(c: ACell[T])
+        func main() -> Unit
+            let ints: Wrap[Int] = W(mk(array_from_list([1])))
+            let floats: Wrap[Float] = ints
+        end func
+        """
+        for namesake in ("", local):
+            program = parse(f"import A (Cell as ACell, mk)\n{namesake}{main}")
+            with pytest.raises(GenoTypeError, match=r"Wrap\[Float\]"):
+                TypeChecker().check_program(program, modules={"A": library})
 
 
 class TestTypecheckerNamedArgs:

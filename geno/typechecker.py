@@ -186,7 +186,6 @@ _BOOL_TYPE = BoolType()
 _STRING_TYPE = StringType()
 _BYTES_TYPE = BytesType()
 _UNIT_TYPE = UnitType()
-_NUMERIC_TYPEVAR_NAMES = frozenset({"Num"})
 _BUILTIN_SIMPLE_TYPES = {
     "Int": _INT_TYPE,
     "Float": _FLOAT_TYPE,
@@ -264,6 +263,8 @@ _METHOD_PREFIXES: dict[type, str] = {
 
 _FRESH_TYPE_VAR_PREFIX = "__fresh_"
 _FRESH_TYPE_VAR_NAME = re.compile(r"__fresh_[A-Za-z]+_\d+")
+# What `_freshen_type_vars` puts before a renamed variable: `__arg0_T`.
+_FRESHENED_PREFIX = re.compile(r"\b(?:__(?!fresh_)[a-z]+(?:_arg)?\d*_)+(?=\w)")
 
 
 def _is_fresh_placeholder(type_: Type) -> bool:
@@ -334,8 +335,8 @@ def _fill_fresh_placeholder_fields(
 
 
 def _display_type(type_: Type) -> str:
-    """Render a type for a diagnostic, hiding inference placeholder names."""
-    return _FRESH_TYPE_VAR_NAME.sub("_", str(type_))
+    """Render a type for a diagnostic, hiding names the checker made up."""
+    return _FRESH_TYPE_VAR_NAME.sub("_", _FRESHENED_PREFIX.sub("", str(type_)))
 
 
 def _annotation_example(keyword: str, name: str, inferred: Type) -> str:
@@ -3299,8 +3300,14 @@ class TypeChecker(ExhaustivenessMixin):
         if not type_defs:
             return
 
-        lookup = dict(self.type_defs)
-        lookup.update(type_defs)
+        # An import and a local definition can share a bare name, so types are
+        # looked up by their defining scope. Only a type without one goes by name.
+        lookup = {**self.type_defs, **self._scoped_type_defs, **type_defs}
+        lookup.update(
+            (info.json_constructor_scope, info)
+            for info in type_defs.values()
+            if info.json_constructor_scope
+        )
 
         # Record the actual lookups, including nested arguments and aliases.
         # Following the computation's short circuits avoids a second walk of
@@ -3316,9 +3323,10 @@ class TypeChecker(ExhaustivenessMixin):
         queued: set[int] = set()
 
         def refresh(pass_no: int, index: int) -> None:
-            def read(name: str) -> TypeDefInfo | None:
-                readers.setdefault(name, set()).add(index)
-                return lookup.get(name)
+            def read(type_: UserType) -> TypeDefInfo | None:
+                key = type_.definition_scope or type_.name
+                readers.setdefault(key, set()).add(index)
+                return lookup.get(key)
 
             name = names[index]
             info = type_defs[name]
@@ -3328,7 +3336,7 @@ class TypeChecker(ExhaustivenessMixin):
             if invariant == info.invariant_params:
                 return
             info.invariant_params = invariant
-            for reader in readers.get(name, ()):
+            for reader in readers.get(info.json_constructor_scope or name, ()):
                 if reader not in queued:
                     queued.add(reader)
                     due = pass_no if reader > index else pass_no + 1
@@ -3347,7 +3355,7 @@ class TypeChecker(ExhaustivenessMixin):
     def _compute_invariant_params(
         type_params: list[str],
         variants: dict[str, list[tuple[str, Type]]],
-        lookup: Callable[[str], TypeDefInfo | None],
+        lookup: Callable[[UserType], TypeDefInfo | None],
     ) -> frozenset[int]:
         """Determine which type parameters require invariant checking.
 
@@ -3371,7 +3379,7 @@ class TypeChecker(ExhaustivenessMixin):
 
     @staticmethod
     def _in_noncovariant_position(
-        t: Type, param: str, lookup: Callable[[str], TypeDefInfo | None]
+        t: Type, param: str, lookup: Callable[[UserType], TypeDefInfo | None]
     ) -> bool:
         """Return True if TypeVar *param* appears in an invariant or contravariant position."""
         if isinstance(t, TypeVar):
@@ -3406,7 +3414,7 @@ class TypeChecker(ExhaustivenessMixin):
         if isinstance(t, AsyncType):
             return TypeChecker._in_noncovariant_position(t.result_type, param, lookup)
         if isinstance(t, UserType):
-            type_info = lookup(t.name)
+            type_info = lookup(t)
             if type_info is None:
                 return any(TypeChecker._occurs_in(param, a) for a in t.type_args)
             return any(
@@ -6663,7 +6671,7 @@ class TypeChecker(ExhaustivenessMixin):
                         continue
                     self._record_expected_runtime_type(
                         argument,
-                        self._apply_substitutions(field_type, substitutions),
+                        self._substitute_type_vars(field_type, substitutions),
                     )
             return
 
@@ -6673,7 +6681,7 @@ class TypeChecker(ExhaustivenessMixin):
                 return
             substitutions = dict(zip(type_info.type_params, expected.type_args))
             field_types = {
-                name: self._apply_substitutions(field_type, substitutions)
+                name: self._substitute_type_vars(field_type, substitutions)
                 for fields in type_info.variants.values()
                 for name, field_type in fields
             }
@@ -8026,7 +8034,7 @@ class TypeChecker(ExhaustivenessMixin):
                         ):
                             resolved = self._apply_substitutions(expected_type, subs)
                             self._error(
-                                f"Argument '{param_names[i]}' type mismatch: expected {resolved}, got {arg_type}"
+                                f"Argument '{param_names[i]}' type mismatch: expected {_display_type(resolved)}, got {_display_type(arg_type)}"
                                 + self._lambda_effect_cause(
                                     resolved, arg_type, ca.value, env
                                 ),
@@ -8035,7 +8043,7 @@ class TypeChecker(ExhaustivenessMixin):
                     else:
                         if not self._types_compatible(expected_type, arg_type):
                             self._error(
-                                f"Argument '{param_names[i]}' type mismatch: expected {expected_type}, got {arg_type}"
+                                f"Argument '{param_names[i]}' type mismatch: expected {_display_type(expected_type)}, got {_display_type(arg_type)}"
                                 + self._lambda_effect_cause(
                                     expected_type, arg_type, ca.value, env
                                 ),
@@ -8092,7 +8100,7 @@ class TypeChecker(ExhaustivenessMixin):
                         else expected_type
                     )
                     self._error(
-                        f"{label} type mismatch: expected {resolved}, got {arg_type}"
+                        f"{label} type mismatch: expected {_display_type(resolved)}, got {_display_type(arg_type)}"
                         + self._lambda_effect_cause(resolved, arg_type, arg.value, env)
                         + self._mismatch_hint(resolved, arg_type),
                         arg.value.location,
@@ -8688,7 +8696,7 @@ class TypeChecker(ExhaustivenessMixin):
                     field_types.append(
                         (
                             variant_name,
-                            self._apply_substitutions(candidate_type, substitutions),
+                            self._substitute_type_vars(candidate_type, substitutions),
                         )
                     )
                     break
@@ -8834,7 +8842,7 @@ class TypeChecker(ExhaustivenessMixin):
         all_fields: dict[str, Type] = {}
         for variant_fields in type_info.variants.values():
             for field_name, field_type in variant_fields:
-                all_fields[field_name] = self._apply_substitutions(
+                all_fields[field_name] = self._substitute_type_vars(
                     field_type, substitutions
                 )
 
@@ -8951,6 +8959,14 @@ class TypeChecker(ExhaustivenessMixin):
                 self._has_type_vars(pt) for pt in func_type.param_types
             ) or self._has_type_vars(func_type.return_type)
             subs: dict[str, Type] = {}
+            if self._has_type_vars(current_type):
+                # As for an argument: the piped value's variables are not the
+                # stage function's.
+                current_type = self._freshen_type_vars(
+                    current_type,
+                    "__pipe_",
+                    self._placeholder_identity_mapping(current_type),
+                )
 
             placeholder_positions = {
                 i
@@ -8986,7 +9002,7 @@ class TypeChecker(ExhaustivenessMixin):
                                 expected_piped_type, subs
                             )
                             self._error(
-                                f"Pipeline type mismatch: function expects {resolved}, got {current_type}"
+                                f"Pipeline type mismatch: function expects {_display_type(resolved)}, got {_display_type(current_type)}"
                                 + self._lambda_effect_cause(
                                     resolved, current_type, piped_value, env
                                 ),
@@ -8994,7 +9010,7 @@ class TypeChecker(ExhaustivenessMixin):
                             )
                     elif not self._types_compatible(expected_piped_type, current_type):
                         self._error(
-                            f"Pipeline type mismatch: function expects {expected_piped_type}, got {current_type}"
+                            f"Pipeline type mismatch: function expects {_display_type(expected_piped_type)}, got {_display_type(current_type)}"
                             + self._lambda_effect_cause(
                                 expected_piped_type, current_type, piped_value, env
                             ),
@@ -9008,7 +9024,7 @@ class TypeChecker(ExhaustivenessMixin):
                     ):
                         resolved = self._apply_substitutions(expected_piped_type, subs)
                         self._error(
-                            f"Pipeline type mismatch: function expects {resolved}, got {current_type}"
+                            f"Pipeline type mismatch: function expects {_display_type(resolved)}, got {_display_type(current_type)}"
                             + self._lambda_effect_cause(
                                 resolved, current_type, piped_value, env
                             ),
@@ -9016,7 +9032,7 @@ class TypeChecker(ExhaustivenessMixin):
                         )
                 elif not self._types_compatible(expected_piped_type, current_type):
                     self._error(
-                        f"Pipeline type mismatch: function expects {expected_piped_type}, got {current_type}"
+                        f"Pipeline type mismatch: function expects {_display_type(expected_piped_type)}, got {_display_type(current_type)}"
                         + self._lambda_effect_cause(
                             expected_piped_type, current_type, piped_value, env
                         ),
@@ -9051,7 +9067,7 @@ class TypeChecker(ExhaustivenessMixin):
                     ):
                         resolved = self._apply_substitutions(expected_type, subs)
                         self._error(
-                            f"Pipeline argument type mismatch: expected {resolved}, got {arg_type}"
+                            f"Pipeline argument type mismatch: expected {_display_type(resolved)}, got {_display_type(arg_type)}"
                             + self._lambda_effect_cause(
                                 resolved, arg_type, arg_expr, env
                             ),
@@ -9059,7 +9075,7 @@ class TypeChecker(ExhaustivenessMixin):
                         )
                 elif not self._types_compatible(expected_type, arg_type):
                     self._error(
-                        f"Pipeline argument type mismatch: expected {expected_type}, got {arg_type}"
+                        f"Pipeline argument type mismatch: expected {_display_type(expected_type)}, got {_display_type(arg_type)}"
                         + self._lambda_effect_cause(
                             expected_type, arg_type, arg_expr, env
                         ),
@@ -9395,7 +9411,8 @@ class TypeChecker(ExhaustivenessMixin):
                         )
                         self._error(
                             f"Constructor argument {i + 1} type mismatch: "
-                            f"expected {expected_type}, got {arg_type}"
+                            f"expected {_display_type(expected_type)}, "
+                            f"got {_display_type(arg_type)}"
                             + self._lambda_effect_cause(
                                 expected_type, arg_type, field_arg, env
                             ),
@@ -9404,7 +9421,7 @@ class TypeChecker(ExhaustivenessMixin):
                 elif not self._types_strictly_compatible(field_type, arg_type):
                     self._error(
                         f"Constructor argument {i + 1} type mismatch: "
-                        f"expected {field_type}, got {arg_type}"
+                        f"expected {field_type}, got {_display_type(arg_type)}"
                         + self._lambda_effect_cause(
                             field_type, arg_type, field_arg, env
                         ),
@@ -9985,53 +10002,41 @@ class TypeChecker(ExhaustivenessMixin):
                         f"Recursive type alias '{name}'",
                         type_annot.location,
                     )
-                self._resolving_aliases.add(name)
-                try:
-                    alias_params, alias_target = self.type_aliases[name]
-                    if alias_params:
-                        if not type_annot.type_params:
-                            raise TypeError(
-                                f"Type alias '{name}' expects "
-                                f"{len(alias_params)} type parameter(s) "
-                                f"but none were provided",
-                                type_annot.location,
-                                ErrorCode.TYPE_WRONG_ARITY,
-                            )
-                        if len(alias_params) != len(type_annot.type_params):
-                            raise TypeError(
-                                f"Type alias '{name}' expects "
-                                f"{len(alias_params)} type parameter(s) "
-                                f"but got {len(type_annot.type_params)}",
-                                type_annot.location,
-                                ErrorCode.TYPE_WRONG_ARITY,
-                            )
-                        sub_params = list(type_params or [])
-                        for ap, _arg in zip(alias_params, type_annot.type_params):
-                            sub_params.append(ap)
-                        resolved = (
-                            alias_target
-                            if isinstance(alias_target, Type)
-                            else self._resolve_type(alias_target, sub_params)
+                alias_params, alias_target = self.type_aliases[name]
+                if alias_params:
+                    if not type_annot.type_params:
+                        raise TypeError(
+                            f"Type alias '{name}' expects "
+                            f"{len(alias_params)} type parameter(s) "
+                            f"but none were provided",
+                            type_annot.location,
+                            ErrorCode.TYPE_WRONG_ARITY,
                         )
-                        subs: dict[str, Type] = {}
-                        for ap, arg in zip(alias_params, type_annot.type_params):
-                            subs[ap] = self._resolve_type(arg, type_params)
-                        resolved = self._apply_substitutions(resolved, subs)
-                        self._validate_keyed_collection_type(
-                            resolved, type_annot.location
+                    if len(alias_params) != len(type_annot.type_params):
+                        raise TypeError(
+                            f"Type alias '{name}' expects "
+                            f"{len(alias_params)} type parameter(s) "
+                            f"but got {len(type_annot.type_params)}",
+                            type_annot.location,
+                            ErrorCode.TYPE_WRONG_ARITY,
                         )
-                        self._resolved_type_cache[cache_key] = resolved
-                        return resolved
-                    resolved = (
-                        alias_target
-                        if isinstance(alias_target, Type)
-                        else self._resolve_type(alias_target, type_params)
+                    # The arguments belong to the use, not to the definition,
+                    # so they may name the alias again: `Pair[Pair[Int]]`.
+                    subs = {
+                        param: self._resolve_type(arg, type_params)
+                        for param, arg in zip(alias_params, type_annot.type_params)
+                    }
+                    resolved = self._substitute_type_vars(
+                        self._resolve_alias_target(name, alias_params, alias_target),
+                        subs,
                     )
-                    self._validate_keyed_collection_type(resolved, type_annot.location)
-                    self._resolved_type_cache[cache_key] = resolved
-                    return resolved
-                finally:
-                    self._resolving_aliases.discard(name)
+                else:
+                    resolved = self._resolve_alias_target(
+                        name, alias_params, alias_target
+                    )
+                self._validate_keyed_collection_type(resolved, type_annot.location)
+                self._resolved_type_cache[cache_key] = resolved
+                return resolved
 
             # User-defined types
             declared_type = self._declared_user_type(name)
@@ -10091,6 +10096,21 @@ class TypeChecker(ExhaustivenessMixin):
 
         self._resolved_type_cache[cache_key] = _ANY_TYPE
         return _ANY_TYPE
+
+    def _resolve_alias_target(
+        self, name: str, alias_params: list[str], target: TypeAnnotation | Type
+    ) -> Type:
+        """Resolve what alias *name* stands for, in the scope of its definition."""
+        if isinstance(target, Type):
+            return target
+        previous = self._rigid_type_params
+        self._rigid_type_params = {}
+        self._resolving_aliases.add(name)
+        try:
+            return self._resolve_type(target, alias_params)
+        finally:
+            self._resolving_aliases.discard(name)
+            self._rigid_type_params = previous
 
     def _substitute_type_vars(self, t: Type, subs: dict[str, Type]) -> Type:
         """Replace TypeVars in a type according to a substitution map."""
@@ -10390,15 +10410,9 @@ class TypeChecker(ExhaustivenessMixin):
             mapping = {}
         if isinstance(t, TypeVar):
             if t.name not in mapping:
-                mapping[t.name] = TypeVar(f"{prefix}{t.name}")
+                mapping[t.name] = TypeVar(f"{prefix}{t.name}", t.numeric)
             return mapping[t.name]
         return map_type(t, lambda c: TypeChecker._freshen_type_vars(c, prefix, mapping))
-
-    @staticmethod
-    def _typevar_accepts(type_var: TypeVar, actual: Type) -> bool:
-        if type_var.name in _NUMERIC_TYPEVAR_NAMES:
-            return _is_numeric(actual) or isinstance(actual, TypeVar)
-        return True
 
     def _types_compatible_with_subs(
         self,
@@ -10427,7 +10441,7 @@ class TypeChecker(ExhaustivenessMixin):
             # as Num=Float followed by Int already does.
             if (
                 isinstance(expected, TypeVar)
-                and expected.name in _NUMERIC_TYPEVAR_NAMES
+                and expected.numeric
                 and isinstance(subs.get(expected.name), (IntType, FloatType))
                 and isinstance(actual, (IntType, FloatType))
             ):
@@ -10446,12 +10460,13 @@ class TypeChecker(ExhaustivenessMixin):
         if isinstance(actual, NeverType):
             return True
 
-        if _is_fresh_placeholder(expected) and expected == actual:
-            # An unbound inference placeholder unifies with itself. The
-            # reverse half of an invariant check meets this once the forward
-            # half bound a parameter to the placeholder (``Tree[T]`` against
-            # ``Leaf``'s ``Tree[__fresh_T_1]``); binding it to itself would
-            # fail the occurs check below.
+        if isinstance(expected, TypeVar) and expected == actual:
+            # An unbound variable unifies with itself; binding it to itself
+            # would fail the occurs check below. The reverse half of an
+            # invariant check meets this once the forward half bound a
+            # parameter to a placeholder (``Tree[T]`` against ``Leaf``'s
+            # ``Tree[__fresh_T_1]``), and so does the result of a generic
+            # function whose parameter was just bound (``id`` for ``(T) -> T``).
             return True
 
         if isinstance(expected, TypeVar):
@@ -10463,10 +10478,15 @@ class TypeChecker(ExhaustivenessMixin):
             # Unbound — bind it, but refuse to create a cyclic binding
             # (occurs check). Without this, binding T = List[T] produces
             # an infinite type.
-            if not self._typevar_accepts(expected, actual):
-                return False
             if self._occurs_in(expected.name, actual):
                 return False
+            if expected.numeric and not _is_numeric(actual):
+                if not isinstance(actual, TypeVar):
+                    return False
+                # Keep the variable that can only be a number unbound, so a
+                # later argument is still held to it.
+                subs[actual.name] = expected
+                return True
             subs[expected.name] = actual
             return True
 
@@ -10491,6 +10511,8 @@ class TypeChecker(ExhaustivenessMixin):
         if isinstance(actual, TypeVar):
             if actual.name in subs:
                 return recurse(expected, subs[actual.name])
+            if actual.numeric and not _is_numeric(expected):
+                return False
             if self._occurs_in(actual.name, expected):
                 return False
             subs[actual.name] = expected

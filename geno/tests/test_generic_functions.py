@@ -496,6 +496,78 @@ def test_polymorphic_recursion_keeps_float_formatting() -> None:
     )
 
 
+APPLY = """func id[T](x: T) -> T
+    example 1 -> 1
+    return x
+end func
+@untested("test")
+func wrap[T](x: T) -> List[T]
+    return [x]
+end func
+@untested("test")
+func ap[T](f: (T) -> T, x: T) -> T
+    return f(x)
+end func
+@untested("test")
+func ap2[T](f: (T, T) -> T, x: T) -> T
+    return f(x, x)
+end func
+@untested("test")
+func pa2[T](x: T, f: (T, T) -> T) -> T
+    return f(x, x)
+end func
+@untested("test")
+func ap_list[T](f: (T) -> List[T], x: T) -> List[T]
+    return f(x)
+end func
+"""
+
+
+def test_generic_function_may_come_before_the_argument_that_fixes_its_type() -> None:
+    _assert_parity(
+        APPLY + "func main() -> Unit\n"
+        "    print(ap(id, 3))\n"
+        '    print(ap(id, "a"))\n'
+        "    print(ap2(max, 3.0))\n"
+        "    print(pa2(3, max))\n"
+        "    print(ap_list(wrap, 2.0))\n"
+        "    print(3 |> ap(id, _))\n"
+        "end func\n",
+        "3\na\n3.0\n3\n[2.0]\n3\n",
+    )
+
+
+@pytest.mark.parametrize(
+    "expression, message",
+    [
+        ('ap2(max, "a")', "Argument 2 type mismatch: expected Num, got String"),
+        (
+            'pa2("a", max)',
+            "expected (String, String) -> String, got (Num, Num) -> Num",
+        ),
+        ('max |> ap2("a")', "expected Num, got String"),
+    ],
+)
+def test_numeric_builtin_as_a_value_still_needs_numbers(
+    expression: str, message: str
+) -> None:
+    source = f"{APPLY}func main() -> Unit\n    let r = {expression}\nend func\n"
+    assert message in _messages(source)
+
+
+def test_parameter_named_num_is_an_ordinary_parameter() -> None:
+    _assert_parity(
+        "type Box[Num] = Box(v: Num)\n"
+        '@untested("test")\n'
+        "func same[Num](x: Num) -> Num\n    return x\nend func\n"
+        "func main() -> Unit\n"
+        '    print(same("a"))\n'
+        '    print(Box("a"))\n'
+        "end func\n",
+        'a\nBox(v: "a")\n',
+    )
+
+
 def test_generic_functions_cross_module_boundaries() -> None:
     lib = (
         "export func show[T](x: T) -> String\n"

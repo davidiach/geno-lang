@@ -196,9 +196,14 @@ class SetType(Type):
 
 @dataclass(frozen=True)
 class TypeVar(Type):
-    """Type variable for polymorphism."""
+    """Type variable for polymorphism.
+
+    ``numeric`` marks the one the arithmetic builtins use: it stands for
+    ``Int`` or ``Float`` only. A user's parameter named ``Num`` is not one.
+    """
 
     name: str
+    numeric: bool = False
 
     def __str__(self) -> str:
         return self.name
