@@ -3097,10 +3097,16 @@ class GenoLanguageServer:
         table = self._build_symbol_table(uri, source)
         if table is not None:
             text = _source_lines(source)[line]
-            defn = _symbol_named_at(table, str(path), text, line, char, word)
-            at = SourceLocation(line + 1, _word_start(text, char) + 1, str(path))
-            if defn is not None or at not in table.unresolved_members:
-                return defn
+            member = False
+            # A project opened through a symbolic link is read by its real path.
+            for filename in dict.fromkeys((str(path), str(path.resolve()))):
+                defn = _symbol_named_at(table, filename, text, line, char, word)
+                if defn is not None:
+                    return defn
+                at = SourceLocation(line + 1, _word_start(text, char) + 1, filename)
+                member = member or at in table.unresolved_members
+            if not member:
+                return None
         checked = self._checked_occurrences(uri, source, line, char, word)
         return checked[0] if checked is not None else None
 

@@ -888,6 +888,18 @@ def test_highlights_show_every_use_in_the_document(tmp_path, needle, uses) -> No
     assert sorted(found) == uses
 
 
+def test_definition_in_a_project_opened_through_a_link(tmp_path) -> None:
+    root = tmp_path / "real"
+    root.mkdir()
+    _project(root, _MANIFEST, Main=_USES_AREA, Util=_AREA)
+    link = tmp_path / "link"
+    link.symlink_to(root, target_is_directory=True)
+    editor = _Editor(_USES_AREA, (link / "Main.geno").as_uri())
+    found = editor.definition("b = ")
+    start = found.range.start
+    assert (found.uri, start.line, start.character) == (editor.uri, 3, 8)
+
+
 def test_definition_checks_types_only_for_a_member(tmp_path, monkeypatch) -> None:
     """Checking the whole project makes the request slow in a large one."""
     editor = _Editor(_MEMBERS, (tmp_path / "Main.geno").as_uri())
