@@ -1,16 +1,32 @@
 # Proposal 0031: A Run Checks Every Example Of The Project
 
-- Status: Draft
+- Status: Accepted
+- Accepted: 2026-12-24 by David Iach (project lead)
 - Authors: Claude Code (drafted and implemented at the project lead's request)
 - Created: 2026-12-23
-- Discussion: the pull request that adds this file
+- Discussion: https://github.com/davidiach/geno-lang/pull/329
 - Supersedes: None
-- Review: No independent human technical review took place
+- Review: No independent human technical review took place. The project lead
+  accepted under the sole-maintainer provision in `GOVERNANCE.md`. Review
+  received: the authoring tool's own automated review-and-fix rounds, local
+  validation, and GitHub CI, Release Gate and External Apps on the
+  implementation branch. These are not independent approval.
 - Target: the next minor release
 
-On 2026-12-23 the project lead chose this direction from a summary of the
-question. Accepting the text of this proposal is a separate step that has not
-happened yet.
+## Acceptance Decision
+
+On 2026-12-23 the project lead, David Iach, chose this direction from a summary
+of the question. On 2026-12-24 they were asked in the Claude Code session that
+implemented the change: "Do you accept proposals 0031 (a run checks the
+examples of all the project's own modules) and 0032 (a later release asks for
+`entrypoint` when it isn't clear which module to start)?" The project lead
+answered "Accept both proposals". This records acceptance of the change as
+implemented on #329. Merging it and choosing the release remain the project
+lead's own steps.
+
+The proposal opened on 2026-12-23. The usual seven-day review period in
+`docs/proposals/README.md` would have ended on 2026-12-30; the acceptance is
+recorded here as an exception to it.
 
 ## Summary
 

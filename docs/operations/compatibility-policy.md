@@ -476,8 +476,9 @@ A program with a false example in such a place now stops with E409 before
 with E412, and one whose examples use up the time or output limit stops with
 that limit's error.
 
-1. [Proposal 0031](../proposals/0031-examples-of-imported-modules.md) (Draft)
-   describes the rule and the alternatives. The change needs a minor release;
+1. [Proposal 0031](../proposals/0031-examples-of-imported-modules.md) (Accepted
+   2026-12-24) describes the rule and the alternatives. The change needs a minor
+   release;
 2. the impact is stated in `docs/spec/v0.7.md` section 5.3.1;
 3. `CHANGELOG.md` carries the migration: correct the example or the function.
    `geno test --verbose .` names each false example, in 0.7.0 as well.
@@ -490,10 +491,10 @@ that limit's error.
 A later release will start the only module of a project that can start, or
 `Main` if several can, and otherwise stop and ask for `entrypoint`. A module can
 start if it is a browser app or has a `main` without parameters.
-[Proposal 0032](../proposals/0032-choosing-the-entry-module.md) (Draft)
-describes the rule. Until then a command given a project without `entrypoint`
-warns when it picks another module than that rule would. To choose, set
-`entrypoint` in `geno.toml` or pass the file.
+[Proposal 0032](../proposals/0032-choosing-the-entry-module.md) (Accepted
+2026-12-24) describes the rule. Until then a command given a project without
+`entrypoint` warns when it picks another module than that rule would. To choose,
+set `entrypoint` in `geno.toml` or pass the file.
 
 ### After 0.7.0: programs the 0.7 specification already excluded
 
