@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Mapping, Set, Tuple
 from . import ast_nodes as _ast_nodes
 from . import tokens as _tokens
 from . import types as _types
-from .ast_nodes import ImportStatement, Program, TestBlock
+from .ast_nodes import FunctionDef, ImportStatement, Program, TestBlock
 from .entrypoint import find_start_function
 from .lexer import Lexer
 from .module_resolver import _STD_DIR
@@ -443,6 +443,25 @@ class DependencyGraph:
         module imports it: the project is a library."""
         if self.project.entrypoint:
             return self.project.entrypoint
+        own_modules = self._start_functions
+        candidates = [name for name, start in own_modules.items() if start]
+        library_parts = {
+            name
+            for importer, resolved_file in self.file_map.items()
+            if _is_application_file(resolved_file)
+            and not _is_test_module(self.parsed[importer])
+            for name in self.edges[importer]
+        }
+        if len(candidates) == 1 and candidates[0] not in library_parts:
+            return candidates[0]
+        return "Main" if "Main" in (candidates or own_modules) else None
+
+    @cached_property
+    def _start_functions(self) -> dict[str, FunctionDef | None]:
+        """What a host calls first in each module of the project it may start.
+
+        They are all its own modules but those whose ``main`` or ``init`` is an
+        ordinary function: it has parameters and another module imports it."""
         targets = self.project.targets
         browser = not targets or "browser" in targets
         starts = {
@@ -451,21 +470,16 @@ class DependencyGraph:
             if _is_application_file(resolved_file)
         }
         imported = {name for importer in starts for name in self.edges[importer]}
-        own_modules = {
+        return {
             name: start
             for name, start in starts.items()
             if not (start and start.params and name in imported)
         }
-        candidates = [name for name, start in own_modules.items() if start]
-        library_parts = {
-            name
-            for importer in starts
-            if not _is_test_module(self.parsed[importer])
-            for name in self.edges[importer]
-        }
-        if len(candidates) == 1 and candidates[0] not in library_parts:
-            return candidates[0]
-        return "Main" if "Main" in (candidates or own_modules) else None
+
+    @cached_property
+    def dependencies(self) -> frozenset[str]:
+        """The modules of installed packages and of the standard library."""
+        return dependency_modules(self.file_map)
 
     @cached_property
     def start_module(self) -> str:
@@ -481,6 +495,48 @@ class DependencyGraph:
             if name in self.file_map and _is_application_file(self.file_map[name])
         ]
         return (own_modules or self.sorted_modules)[-1]
+
+    def start_notice(self, picked: str, manifest: str = "geno.toml") -> str | None:
+        """The warning for a project that proposal 0032 will treat differently.
+
+        *picked* is the module that the command starts now, and *manifest* the
+        name of the file it reads. A later release starts the only module that
+        can, or stops when several can and none is ``Main``. A project in which
+        none can is a library, and stays as is."""
+        starts = [
+            name
+            for name, start in self._start_functions.items()
+            if start and not start.params
+        ]
+        if self.project.entrypoint or not starts:
+            return None
+        if "Main" in starts or starts == [picked]:
+            return None
+        notice = f"No `entrypoint` is set, so Geno picked {picked}"
+        # `entrypoint` takes a PascalCase name, as an import does.
+        named = [name for name in starts if name[0].isupper()]
+        if not named:
+            advice = (
+                "Pass the file to start, or give it a PascalCase name and set "
+                f"`entrypoint` in {manifest}."
+            )
+        elif len(starts) == 1:
+            advice = f"Set `entrypoint` in {manifest} to choose."
+        else:
+            example = picked if picked in named else named[0]
+            advice = (
+                f'Choose one in {manifest}, for example `entrypoint = "{example}"`.'
+            )
+        if len(starts) == 1:
+            return (
+                f"{notice}; a later release will pick {starts[0]}, the only module "
+                f"that can start. {advice}"
+            )
+        names = starts if len(starts) < 5 else [*starts[:3], f"{len(starts) - 3} more"]
+        return (
+            f"{notice}, but {', '.join(names[:-1])} and {names[-1]} can start; a later "
+            f"release will stop and ask. {advice}"
+        )
 
     @classmethod
     def resolve(
@@ -576,6 +632,15 @@ def _is_application_file(resolved_file: ResolvedFile) -> bool:
     return (
         not resolved_file.is_dependency
         and resolved_file.path.parent.resolve() != STDLIB_DIR
+    )
+
+
+def dependency_modules(file_map: Mapping[str, ResolvedFile]) -> frozenset[str]:
+    """The modules in *file_map* of packages and of the standard library."""
+    return frozenset(
+        name
+        for name, resolved_file in file_map.items()
+        if not _is_application_file(resolved_file)
     )
 
 

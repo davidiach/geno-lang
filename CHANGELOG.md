@@ -179,6 +179,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A callback parameter that should accept such a function says so:
   `f: (Vec[Int]) -> Unit with mutation`.
 
+- `geno run` and the embedding API verify the examples of every module of the
+  project that the program loads, however it imports them
+  ([proposal 0031](docs/proposals/0031-examples-of-imported-modules.md)).
+  0.7.0 skipped those of a module imported by an alias, of functions that a
+  selective import does not name and of functions that are not exported. A
+  program with a false example there now stops with E409 before `main` runs.
+  `geno test --verbose .` names them in 0.7.0 as well. Correct the example or the function, or
+  run with `--no-check-examples`:
+
+  ```geno
+  // before: in Lib.geno, reached only by `import Lib as L`
+  func half(n: Int) -> Int
+      example 4 -> 3
+      return n / 2
+  end func
+  // after
+  func half(n: Int) -> Int
+      example 4 -> 2
+      return n / 2
+  end func
+  ```
+
+  The examples of installed packages and of the standard library no longer run
+  with your program. They stay part of `geno test` on a project.
+
 The other entries correct the checker and the runtime
 where they accepted programs that the specification excludes. The
 [compatibility policy](docs/operations/compatibility-policy.md#after-070-programs-the-07-specification-already-excluded)
@@ -255,8 +280,25 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   `impl` methods, as `geno test` already did. A program with a false one stops
   with E409 before `main` runs.
 
+### Deprecated
+
+- Starting a project whose `geno.toml` has no `entrypoint` when Geno has to
+  guess the module. A later release will start the only module that can start,
+  or `Main` if several can, and otherwise stop and ask
+  ([proposal 0032](docs/proposals/0032-choosing-the-entry-module.md)). A module
+  can start if it is a browser app or has a `main` without parameters. Until
+  then `geno run`, `compile`, `build`, `bundle` and `dev` warn when they pick
+  another module, such as the last one in dependency order, and
+  `geno.run_path()` issues a `DeprecationWarning`. Name the module in
+  `geno.toml`, as in `entrypoint = "App"`, or pass the file.
+
 ### Fixed
 
+- A trait method runs the `impl` of the value's own type when two modules of a
+  project have types or constructors of the same name. It could run the other
+  type's, on every backend, so a program printed the wrong text without an
+  error. In JavaScript, two types of one name could also stop the compiled
+  program from loading.
 - `geno check --fix` applies a lexer error's fix. It printed the fix for
   `&&`, `||`, `!`, `=>` and `#` but never applied it, so the file was left
   unchanged; only the embedding API's `geno.fix` applied them.

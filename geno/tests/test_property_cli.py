@@ -638,6 +638,49 @@ class TestSelection:
         assert Path(by_name["twice"]["path"]).name == "Util.geno"
         assert by_name["first"]["status"] == "passed"
 
+    def test_generated_values_use_their_own_types_impl(self, tmp_path):
+        """A bare constructor used the impl of the module loaded last."""
+        trait = "trait Show\n    func show(self) -> String\nend trait\n"
+        write(
+            tmp_path,
+            "Show.geno",
+            f"{trait}@no_example\nexport func describe[T: Show](x: T) -> String\n"
+            "    return show(x)\nend func\n",
+        )
+        for name, word in (("One", "one"), ("Two", "two")):
+            write(
+                tmp_path,
+                f"{name}.geno",
+                f"import Show\n{trait}"
+                "export type P = P(n: Int) | Zero | Pair(a: P, b: P)\n"
+                "impl Show for P\n    func show(self) -> String\n"
+                f'        example Zero -> "{word}"\n        return "{word}"\n'
+                "    end func\nend impl\n"
+                f"export func {word}(p: P) -> String\n"
+                f'    ensures result == "{word}{word}"\n'
+                f'    example Zero -> "{word}{word}"\n'
+                "    match p with\n"
+                "        | Pair(a, b) -> return describe(a) + describe(b)\n"
+                "        | other -> return describe(other) + describe(p)\n"
+                "    end match\nend func\n",
+            )
+        write(
+            tmp_path,
+            "Main.geno",
+            "import One (one, P as P1, Zero as Zero1)\n"
+            "import Two (two, P as P2, Zero as Zero2)\n"
+            'func first(p: P1) -> String\n    example Zero1 -> "oneone"\n'
+            "    return one(p)\nend func\n"
+            'func second(p: P2) -> String\n    example Zero2 -> "twotwo"\n'
+            "    return two(p)\nend func\n",
+        )
+
+        status, payload = geno_test_json("--properties", ".", cwd=tmp_path)
+
+        assert status == 0, payload
+        by_name = functions(payload)
+        assert {by_name[name]["status"] for name in ("first", "second")} == {"passed"}
+
     def test_a_file_with_no_examples_is_still_checked(self, tmp_path):
         write(tmp_path, "app.geno", APP_WITHOUT_EXAMPLES)
 

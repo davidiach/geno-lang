@@ -34,7 +34,7 @@ def copy_value(value: Any, memo: dict[int, Any] | None = None) -> Any:
         value_id = id(value)
         if value_id in memo:
             return memo[value_id]
-        copied_ctor = ConstructorValue(value.constructor, {})
+        copied_ctor = ConstructorValue(value.constructor, {}, value.scope)
         memo[value_id] = copied_ctor
         new_fields = {k: copy_value(v, memo) for k, v in value.fields.items()}
         object.__setattr__(copied_ctor, "_fields", MappingProxyType(new_fields))

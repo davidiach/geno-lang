@@ -15,6 +15,7 @@ from .._cli_format import dim as _dim
 from .._cli_format import green as _green
 from .._cli_format import red as _red
 from ..exit_status import end_by_interrupt
+from ._util import print_start_notice
 
 _DEV_MAX_CONNECTIONS = 64
 _DEV_MAX_SSE_CLIENTS = 16
@@ -309,7 +310,7 @@ def _build_dev_server_html(
     sse_script: str = "",
 ) -> tuple[str, str | None]:
     """Build the current dev-server HTML snapshot."""
-    from ..js_compiler import compile_project_to_html, compile_to_html
+    from ..js_compiler import JSCompiler, _wrap_html, compile_project_to_html
     from ..project_resolution import resolve_project_context
     from ..target_profile import TargetProfile
     from ..typechecker import TypeChecker
@@ -319,22 +320,17 @@ def _build_dev_server_html(
         dg = resolved.dependency_graph
         checker = TypeChecker(target_profile=TargetProfile.load("browser"))
         checker.check_project_graph(dg)
+        print_start_notice(resolved.start_notice)
         if len(dg.sorted_modules) > 1:
             result = compile_project_to_html(
-                dg,
-                width=width,
-                height=height,
-                title=title,
+                dg, width=width, height=height, title=title
             )
         else:
-            result = compile_to_html(
-                resolved.source,
-                resolved.filename,
-                typecheck=False,  # checked above, under the project's settings
-                width=width,
-                height=height,
-                title=title,
+            # The program that was checked: the check resolves its calls.
+            js_code = JSCompiler().compile(
+                dg.parsed[dg.sorted_modules[0]], node_host=False
             )
+            result = _wrap_html(js_code, width=width, height=height, title=title)
         if sse_script:
             result = result.replace("</body>", sse_script + "\n</body>")
         return result, None

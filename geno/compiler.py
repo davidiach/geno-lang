@@ -1287,7 +1287,7 @@ class Compiler(BaseCompiler, ASTVisitor):
         )
         self._copy_elision_plan = CopyElisionPlan.analyze(dep_graph.parsed.values())
         main_defn = None
-        if self._shares_trait_names(dep_graph.parsed.values()):
+        if self._needs_impl_table(dep_graph.parsed.values()):
             self._shared_impl_table = self._fresh_temp()
             self._writeln(f"{self._shared_impl_table} = {{}}")
         self._module_names = resolve_module_names(
@@ -1435,6 +1435,12 @@ class Compiler(BaseCompiler, ASTVisitor):
                 self._writeln(
                     f"_GENO_JSON_CTORS[{(scope, variant.name)!r}] = "
                     f"{self._mangle_name(variant.name)}"
+                )
+        if self._shared_impl_table is not None:
+            for variant in defn.variants:
+                self._writeln(
+                    f"{self._shared_impl_table}[{self._mangle_name(variant.name)}] = "
+                    f"{scope!r}"
                 )
         for variant in defn.variants:
             if not variant.field_defaults:
@@ -1619,6 +1625,16 @@ class Compiler(BaseCompiler, ASTVisitor):
     # backends share the iterate-and-chain scaffolding.  This subclass
     # only provides the Python-specific emission hooks below (#622).
 
+    def _emit_receiver_name(self) -> str:
+        if self._shared_impl_table is None:
+            return "type(self_arg).__name__"
+        receiver = self._fresh_temp()
+        self._writeln(
+            f"{receiver} = {self._shared_impl_table}.get("
+            "type(self_arg), type(self_arg).__name__)"
+        )
+        return receiver
+
     def _emit_shared_impl(self, key: str, mangled: str) -> None:
         self._writeln(f"{self._shared_impl_table}[{key!r}] = {mangled}")
 
@@ -1627,19 +1643,20 @@ class Compiler(BaseCompiler, ASTVisitor):
 
     def _emit_dispatcher_arm(
         self,
+        receiver: str,
         *,
         is_first: bool,
-        constructor_names: tuple[str, ...],
+        receivers: tuple[str, ...],
         mangled: str,
     ) -> None:
         cond = "if" if is_first else "elif"
-        self._writeln(f"{cond} type(self_arg).__name__ in {constructor_names!r}:")
+        self._writeln(f"{cond} {receiver} in {receivers!r}:")
         self._indent()
         self._writeln(f"return {mangled}(self_arg, *_args)")
         self._dedent()
 
     def _emit_dispatcher_else(
-        self, first_trait: str, method_name: str, *, has_arms: bool
+        self, receiver: str, first_trait: str, method_name: str, *, has_arms: bool
     ) -> None:
         self._writeln("else:" if has_arms else "if True:")
         self._indent()
@@ -1647,7 +1664,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             impl = self._fresh_temp()
             self._writeln(
                 f"{impl} = {self._shared_impl_table}.get("
-                f"f'{first_trait}.{method_name}.{{type(self_arg).__name__}}')"
+                f"f'{first_trait}.{method_name}.{{{receiver}}}')"
             )
             self._writeln(f"if {impl} is not None:")
             self._indent()

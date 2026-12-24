@@ -8,6 +8,7 @@ import shlex
 import signal
 import sys
 import threading
+import warnings
 from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -59,6 +60,7 @@ from ._util import (
     end_without_stdout,
     format_unreadable_source,
     host_traceback_requested,
+    print_start_notice,
     report_deep_nesting_error,
     report_unreadable_source,
     runtime_report_lines,
@@ -79,6 +81,7 @@ class ResolvedRunProgram:
     parsed_modules: dict[str, Any] | None
     check_targets: list[str | None]
     project_root: Any
+    start_notice: str | None
 
 
 def _write_program_output(text: str) -> None:
@@ -104,9 +107,11 @@ def _select_run_mode(*, unsafe: bool, json_output: bool) -> RunMode:
 
 
 def _program_has_example_clauses(
-    program: Any, parsed_modules: dict[str, Any] | None
+    program: Any,
+    parsed_modules: dict[str, Any] | None,
+    dependencies: Collection[str],
 ) -> bool:
-    """True when any function example or test block exists to verify.
+    """True when the program or one of its own modules has examples to verify.
 
     Gates the interpreter example pre-pass: with nothing to verify, the
     pre-pass is pure re-registration of definitions the typechecker has
@@ -116,7 +121,12 @@ def _program_has_example_clauses(
     """
     from ..ast_nodes import FunctionDef, ImplDef, TestBlock
 
-    for prog in (program, *(parsed_modules or {}).values()):
+    own_modules = [
+        module
+        for name, module in (parsed_modules or {}).items()
+        if name not in dependencies
+    ]
+    for prog in (program, *own_modules):
         for defn in prog.definitions:
             if isinstance(defn, TestBlock):
                 return True
@@ -149,6 +159,7 @@ def _resolve_run_program(filename: str, target: str | None) -> ResolvedRunProgra
         parsed_modules=resolved.parsed_modules or None,
         check_targets=check_targets,
         project_root=resolved.project.root,
+        start_notice=resolved.start_notice,
     )
 
 
@@ -544,7 +555,10 @@ def _prepare_process_run(
         clock=clock,
     )
     example_output_length = 0
-    if check_examples and _program_has_example_clauses(program, parsed_modules):
+    dependencies = dependency_graph.dependencies
+    if check_examples and _program_has_example_clauses(
+        program, parsed_modules, dependencies
+    ):
         # The displayed timeout stays the run's --timeout; the time already
         # spent is charged through the outer deadline below, which the
         # interpreter's own deadline nests inside (it takes the minimum).
@@ -560,7 +574,12 @@ def _prepare_process_run(
         with interpreter._execution_deadline(
             None if remaining is None else max(remaining, 0.001)
         ):
-            interpreter.run(program, modules=parsed_modules, execute_main=False)
+            interpreter.run(
+                program,
+                modules=parsed_modules,
+                execute_main=False,
+                dependencies=dependencies,
+            )
         # Example output is never shown, but it is counted: the run has one
         # output budget across examples and `main`.
         example_output_length = interpreter.example_output_length
@@ -592,6 +611,7 @@ def _prepare_process_run(
         python_code += _process_run_result_envelope(
             classify_entrypoint_result(program, parsed_modules)
         )
+        python_code += f"__result__['notice'] = {resolved_run.start_notice!r}\n"
     return {
         "python_code": python_code,
         "runtime_capabilities": sorted(policy.capabilities),
@@ -1018,9 +1038,13 @@ def run_file(
 
         _set_cli_args_env()
         try:
-            result = api_run_path(filename, cfg)
+            with warnings.catch_warnings(record=True) as notices:
+                warnings.simplefilter("always")
+                result = api_run_path(filename, cfg)
         finally:
             _restore_cli_args_env()
+        for notice in notices:
+            print_start_notice(str(notice.message))
         # The envelope keeps the raw result: 258 stays 258 in `value` while the
         # process exits 2, and a normal nonzero result leaves `ok` true with an
         # empty stderr and no diagnostics.
@@ -1173,6 +1197,8 @@ def run_file(
                 if hint:
                     print(hint, file=sys.stderr)
                 sys.exit(1)
+            if isinstance(result, dict) and isinstance(result.get("notice"), str):
+                print_start_notice(result["notice"])
             # Captured output is printed before the status is returned, so a
             # nonzero exit never costs the program its output.
             if run_output:
@@ -1254,6 +1280,7 @@ def run_file(
         _typecheck_run_graph(dg, resolved_run.check_targets)
 
         if run_mode == "unsafe":
+            print_start_notice(resolved_run.start_notice)
             # Direct interpreter (no process isolation)
             from ..api import _apply_capabilities
             from ..entrypoint import classify_entrypoint_result
@@ -1314,7 +1341,11 @@ def run_file(
             interpreter.output_sink = _write_program_output
             _set_cli_args_env()
             try:
-                result = interpreter.run(program, modules=parsed_modules)
+                result = interpreter.run(
+                    program,
+                    modules=parsed_modules,
+                    dependencies=resolved_run.dependency_graph.dependencies,
+                )
             finally:
                 _restore_cli_args_env()
             kind = classify_entrypoint_result(program, parsed_modules)

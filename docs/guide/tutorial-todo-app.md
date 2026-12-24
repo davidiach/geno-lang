@@ -261,9 +261,9 @@ geno run Main.geno --unsafe
 
 ### Verify examples only
 
-Every `example` clause is checked when you run the file. If any example does not
-match, Geno prints a clear error message showing the expected versus actual
-value.
+Every `example` clause of the file, and of the modules of your project that it
+imports, is checked when you run the file. If any example does not match, Geno
+prints a clear error message showing the expected versus actual value.
 
 ## Building an Interactive App
 

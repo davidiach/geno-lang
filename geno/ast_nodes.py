@@ -294,6 +294,8 @@ class TypeIdentifier(Expression):
     """Type or constructor reference: Int, Some, None"""
 
     name: str
+    # Set by the type checker, as for a ``ConstructorCall``.
+    _constructor_scope: str = field(default="", init=False, compare=False, repr=False)
     _resolved_constructor: str | None = field(
         default=None, init=False, compare=False, repr=False
     )
@@ -1400,6 +1402,7 @@ class ImplDef(Definition):
     _target_constructors: tuple[str, ...] | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    _target_scope: str = field(default="", init=False, repr=False, compare=False)
     # ``_name_location`` is the trait's.
     _target_location: SourceLocation | None = field(
         default=None, init=False, repr=False, compare=False

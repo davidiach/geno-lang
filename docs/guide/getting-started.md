@@ -64,6 +64,11 @@ rule. A `main` with parameters is an ordinary function in a module that
 another one of the project imports. If a module other than a test module, which
 has `test` blocks and no `export`, imports the only module with a `main`, the
 project is a library and that `main` does not run, unless its module is `Main`.
+When a command has to guess, for example because several modules have a `main`
+and none is `Main`, it warns. A later release will stop and ask instead, or
+start the only module that can start, even if another one imports it
+([proposal 0032](../proposals/0032-choosing-the-entry-module.md)). Set
+`entrypoint` in `geno.toml` to decide.
 Selecting another function such as `cli_main` is tracked in
 [#80](https://github.com/davidiach/geno-lang/issues/80).
 A returned `String` is displayed and exits 0. A returned `Int` sets the exit
