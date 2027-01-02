@@ -178,18 +178,24 @@ from .types import (
 )
 
 # ---------------------------------------------------------------------------
-# Prelude section-based tree-shaking
+# Prelude tree-shaking
 # ---------------------------------------------------------------------------
 
-# Each section is delimited by "// ===" headers in the JS prelude.
-# A section is included if any of its defined names are referenced.
+# The prelude splits into one section per top-level declaration, with the
+# comment above it. A section is emitted if the program, or an emitted section,
+# mentions a name it defines. Two kinds of section get a made-up name, on which
+# the sections that need them depend: the heading of a part of the prelude, and
+# a top-level statement, needed by the variables of its part that it mentions.
 
 _PRELUDE_SECTIONS: list | None = None  # list of (names, source)
 _PRELUDE_ALL_NAMES: set | None = None
 _PRELUDE_SECTION_DEPS: list | None = None  # list of set of dependency names
-_PRELUDE_NAME_TO_SECTIONS: dict[str, tuple[int, ...]] | None = None
-_PRELUDE_SECTION_CLOSURES: list[frozenset[int]] | None = None
-_PRELUDE_IDENTIFIER_RE = _re.compile(r"\b[A-Za-z_]\w*\b")
+_PRELUDE_NAME_TO_SECTION: dict[str, int] | None = None
+_PRELUDE_HEADING_RE = _re.compile(r"^(// =+\n(?:// .*\n)+// =+\n)", _re.MULTILINE)
+# An identifier that is not a property: `xs.length` does not use `length`, but
+# `...length` does.
+_PRELUDE_IDENTIFIER_RE = _re.compile(r"(?:(?<!\.)|(?<=\.\.\.))\b[A-Za-z_]\w*\b")
+_PRELUDE_COMMENT_LINE_RE = _re.compile(r"^\s*//.*\n", _re.MULTILINE)
 _PRELUDE_NAME_DEF_RE = _re.compile(
     r"^(?:(?:async\s+)?function\s+(\w+)|class\s+(\w+)|(?:const|let|var)\s+(\w+)\s*=)"
 )
@@ -220,59 +226,6 @@ _JS_TRACE_LEADING_HELPER = _re.compile(r"([A-Za-z_$][A-Za-z0-9_$]*)\(")
 # Every literal goes through this guard, so it names no call site worth a
 # candidate (a failure in it maps to its statement).
 _JS_TRACE_UNRECORDED_HELPERS = frozenset({"_checkCollectionSize"})
-
-# Sections whose names should always be included
-_CORE_NAMES = (
-    frozenset(
-        {
-            "_checkCollectionSize",
-            "_MAX_COLLECTION_SIZE",
-            "_MAX_INTEGER_BITS",
-            "_checkIntegerBits",
-            "_integerBitLength",
-            "isConstructor",
-            "Some",
-            "None_",
-            "Ok",
-            "Err",
-            "_valuesEqual",
-            "_formatValue",
-            "_formatFloat",
-            "_roundNearest",
-            "_reprString",
-            "_withGenoFormatter",
-            "_GENO_FORMATTER",
-            "_deepCopy",
-            "get_field",
-            "_divZero",
-            "_safe_div",
-            "_float_div",
-            "_float_add",
-            "_float_sub",
-            "_float_mul",
-            "_float_power",
-            "_safe_add",
-            "_safe_sub",
-            "_safe_mul",
-            "_safe_mod",
-            "_safe_power",
-            "_safe_lshift",
-            "_safe_rshift",
-            "_safe_bitor",
-            "_safe_bitand",
-            "_safe_bitxor",
-            "_safe_neg",
-            "_safe_bitnot",
-            "_safe_index",
-            "_PropagateReturn",
-            "_propagate",
-            "_genoPanic",
-            "_genoPanicError",
-            "_GenoContractViolation",
-        }
-    )
-    | js_backend_builtin_helper_names()
-)
 
 
 def _browser_capability_bootstrap() -> str:
@@ -320,99 +273,97 @@ def _coerce_canvas_dimension(value: object, name: str) -> int:
         raise ValueError(f"{name} must be an integer canvas dimension") from exc
 
 
+def _split_prelude_declarations(source: str) -> list[str]:
+    """Split one part of the prelude at its top-level declarations."""
+    pieces: list[list[str]] = []
+    # Comments and blank lines belong to the declaration below them.
+    waiting: list[str] = []
+    for line in source.splitlines(keepends=True):
+        if line.startswith("//") or not line.strip():
+            waiting.append(line)
+            continue
+        if line[0].isalpha() or not pieces:
+            pieces.append([])
+        pieces[-1] += [*waiting, line]
+        waiting = []
+    if not pieces:
+        return ["".join(waiting)]
+    pieces[-1] += waiting
+    return ["".join(piece) for piece in pieces]
+
+
+def _prelude_identifiers(source: str) -> set[str]:
+    return set(_PRELUDE_IDENTIFIER_RE.findall(_PRELUDE_COMMENT_LINE_RE.sub("", source)))
+
+
 def _init_prelude_sections() -> None:
     """Parse prelude into sections for tree-shaking."""
     global _PRELUDE_SECTIONS, _PRELUDE_ALL_NAMES, _PRELUDE_SECTION_DEPS
-    global _PRELUDE_NAME_TO_SECTIONS, _PRELUDE_SECTION_CLOSURES
+    global _PRELUDE_NAME_TO_SECTION
 
-    # Split on "// ===" section headers
-    sections: list[tuple[set, str]] = []
-    all_names: set[str] = set()
-    current_lines: list[str] = []
-    current_names: set[str] = set()
-
-    for line in JS_RUNTIME_PRELUDE.splitlines(keepends=True):
-        stripped = line.strip()
-        if stripped.startswith("// ===") and current_lines:
-            # Close previous section
-            sections.append((current_names, "".join(current_lines)))
-            all_names.update(current_names)
-            current_lines = [line]
-            current_names = set()
-        else:
-            current_lines.append(line)
-            m = _PRELUDE_NAME_DEF_RE.match(stripped)
-            if m:
-                name = m.group(1) or m.group(2) or m.group(3)
-                if name:
-                    current_names.add(name)
-
-    if current_lines:
-        sections.append((current_names, "".join(current_lines)))
-        all_names.update(current_names)
-
-    # Build per-section dependency sets and section lookup tables.
-    section_deps: list[set] = []
-    name_to_sections: dict[str, list[int]] = {}
-    for index, (names, _source) in enumerate(sections):
-        for name in names:
-            name_to_sections.setdefault(name, []).append(index)
-
-    for _names, source in sections:
-        deps = (set(_PRELUDE_IDENTIFIER_RE.findall(source)) & all_names) - _names
-        section_deps.append(deps)
-
-    section_closures: list[frozenset[int]] = []
-    for index, deps in enumerate(section_deps):
-        closure = {index}
-        stack = [
-            dep_index
-            for dep_name in deps
-            for dep_index in name_to_sections.get(dep_name, ())
-        ]
-        while stack:
-            dep_index = stack.pop()
-            if dep_index in closure:
-                continue
-            closure.add(dep_index)
-            stack.extend(
-                next_index
-                for dep_name in section_deps[dep_index]
-                for next_index in name_to_sections.get(dep_name, ())
+    sections: list[tuple[set[str], str]] = []
+    section_deps: list[set[str]] = []
+    preamble, *parts = _PRELUDE_HEADING_RE.split(JS_RUNTIME_PRELUDE)
+    for heading, body in [("", preamble), *zip(parts[::2], parts[1::2])]:
+        heading_name = f"<heading {len(sections)}>"
+        sections.append(({heading_name}, heading))
+        section_deps.append(set())
+        declared: dict[str, int] = {}
+        statements: list[int] = []
+        for source in _split_prelude_declarations(body):
+            match = next(
+                filter(None, map(_PRELUDE_NAME_DEF_RE.match, source.splitlines())),
+                None,
             )
-        section_closures.append(frozenset(closure))
+            if match is None:
+                statements.append(len(sections))
+                sections.append((set(), source))
+            else:
+                name = next(filter(None, match.groups()))
+                declared[name] = len(sections)
+                sections.append(({name}, source))
+            section_deps.append(_prelude_identifiers(source) | {heading_name})
+        for index in statements:
+            # One that mentions none of them, such as "use strict", is part of
+            # every program.
+            for name in section_deps[index] & declared.keys():
+                sections[index][0].add(f"<statement {index}>")
+                section_deps[declared[name]] |= sections[index][0]
 
-    _PRELUDE_SECTIONS = sections
+    all_names = {name for names, _source in sections for name in names}
     _PRELUDE_ALL_NAMES = all_names
-    _PRELUDE_SECTION_DEPS = section_deps
-    _PRELUDE_NAME_TO_SECTIONS = {
-        name: tuple(indices) for name, indices in name_to_sections.items()
+    _PRELUDE_SECTION_DEPS = [
+        (deps & all_names) - names
+        for deps, (names, _source) in zip(section_deps, sections)
+    ]
+    _PRELUDE_NAME_TO_SECTION = {
+        name: index for index, (names, _source) in enumerate(sections) for name in names
     }
-    _PRELUDE_SECTION_CLOSURES = section_closures
+    # Last, as it tells another thread that the rest is there.
+    _PRELUDE_SECTIONS = sections
 
 
 def _tree_shake_prelude(user_code: str) -> str:
-    """Return only the prelude sections referenced by user_code."""
+    """Return only the prelude sections that user_code needs."""
     if _PRELUDE_SECTIONS is None:
         _init_prelude_sections()
 
     assert _PRELUDE_SECTIONS is not None
     assert _PRELUDE_ALL_NAMES is not None
-    assert _PRELUDE_NAME_TO_SECTIONS is not None
-    assert _PRELUDE_SECTION_CLOSURES is not None
+    assert _PRELUDE_SECTION_DEPS is not None
+    assert _PRELUDE_NAME_TO_SECTION is not None
 
-    referenced_names = set(_PRELUDE_IDENTIFIER_RE.findall(user_code))
-    needed_sections: set[int] = set()
-    for name in _CORE_NAMES | (referenced_names & _PRELUDE_ALL_NAMES):
-        for section_index in _PRELUDE_NAME_TO_SECTIONS.get(name, ()):
-            needed_sections.update(_PRELUDE_SECTION_CLOSURES[section_index])
-
-    # Include sections that define any needed name (or define no names — preamble)
-    parts: list[str] = []
-    for index, (names, source) in enumerate(_PRELUDE_SECTIONS):
-        if not names or index in needed_sections:
-            parts.append(source)
-    return "".join(parts)
+    needed = set(_PRELUDE_IDENTIFIER_RE.findall(user_code)) & _PRELUDE_ALL_NAMES
+    waiting = list(needed)
+    while waiting:
+        deps = _PRELUDE_SECTION_DEPS[_PRELUDE_NAME_TO_SECTION[waiting.pop()]]
+        waiting += deps - needed
+        needed |= deps
+    return "".join(
+        source
+        for names, source in _PRELUDE_SECTIONS
+        if not names or not names.isdisjoint(needed)
+    )
 
 
 _JS_RESERVED = frozenset(
