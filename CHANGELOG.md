@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The expected type reaches the type arguments of constructors and of generic
+  functions and builtins: `let a: Array[Float] = array_new(3, 0)`,
+  `vec_from_list([1, 2])` as a `Vec[Float]`, `set_from_list`, `Box(1)` as a
+  `Box[Float]` and `Link(1, Link(2.5, End))` as a `Chain[Float]` check, in a
+  pipeline's last stage too, and hold Floats on every backend. They were
+  refused as an `Array[Int]` and so on, and had to be written with `0.0`. A
+  variable that holds a `Box[Int]` is still no `Box[Float]`.
 - The elements of a list literal, and the keys and values of a map literal, are
   joined part by part, as the branches of an `if` are: `[(0, 0.5), (1.5, 2)]`
   is a `List[(Float, Float)]` and prints `[(0.0, 0.5), (1.5, 2.0)]`. It was a

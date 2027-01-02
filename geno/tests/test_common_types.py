@@ -137,6 +137,7 @@ def test_joined_values_are_floats_on_every_backend() -> None:
         (["Box(1)", "Box(2.5)", "Box(3)"], "List[Box[Float]]"),
         (["(Box(1), 2)", "(Box(2), 1.5)"], "List[(Box[Int], Float)]"),
         (["fn(x: Int) -> x", "fn(x: Float) -> x"], "List[(Int) -> Float]"),
+        (["(None, Box(1))", "(None, Box(2.5))"], "List[(Option[_], Box[Float])]"),
     ],
 )
 def test_the_common_type_does_not_depend_on_the_order(
@@ -146,7 +147,8 @@ def test_the_common_type_does_not_depend_on_the_order(
     for order in permutations(elements):
         [message] = _messages(f"let xs: Int = [{', '.join(order)}]")
         assert message.endswith(f"the value has type {type_}")
-        assert _messages(f"let xs: {type_} = [{', '.join(order)}]") == []
+        if "_" not in type_:
+            assert _messages(f"let xs: {type_} = [{', '.join(order)}]") == []
 
 
 @pytest.mark.parametrize(

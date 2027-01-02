@@ -475,6 +475,8 @@ class FunctionCall(Expression):
     # produces once its context names it, and a `json_encode` call's value.
     _json_target: Any = field(default=None, init=False, repr=False, compare=False)
     _json_value: Any = field(default=None, init=False, repr=False, compare=False)
+    # The checker's record of a call of a generic function (``GenericCall``).
+    _generic_call: Any = field(default=None, init=False, repr=False, compare=False)
     # Set by the interpreter when it loads the enclosing function: this is a
     # self tail call (geno/tail_calls.py), run without a new frame.
     _self_tail_call: bool = field(default=False, init=False, repr=False, compare=False)
@@ -555,6 +557,9 @@ class PipelineStage:
     # The types of the piped value it takes and of the value it returns.
     _piped_type: Any = field(default=None, init=False, repr=False, compare=False)
     _resolved_type: Any = field(default=None, init=False, repr=False, compare=False)
+    # The checker's record of a stage that calls a generic function, as
+    # ``FunctionCall._generic_call`` is of a call.
+    _generic_call: Any = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.argument_names is not None:
@@ -583,9 +588,13 @@ class PlaceholderExpr(Expression):
 
     # Set by the typechecker in a stage's ``_call``: the type of the piped
     # value, and the expression it is written as. Only the first stage has
-    # one; a later stage takes what the stage before it returns.
+    # one; a later stage takes what the stage before it, ``_piped_stage``,
+    # returns.
     _piped_type: Any = field(default=None, init=False, repr=False, compare=False)
     _piped_value: Expression | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _piped_stage: PipelineStage | None = field(
         default=None, init=False, repr=False, compare=False
     )
 
