@@ -148,3 +148,116 @@ def test_a_variable_of_one_block_is_declared_there() -> None:
     fixed = geno.fix(source)
     assert fixed.check.ok, fixed.source
     assert "        var twice = i * 2\n" in fixed.source
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        # With `import Math`, whose sin, cos and log are near.
+        *(
+            f"{name}(0.5)"
+            for name in (
+                "sign",
+                "log2",
+                "log10",
+                "asin",
+                "acos",
+                "atan",
+                "cosh",
+                "sinh",
+            )
+        ),
+        "double(21)",
+        "int_max()",
+        "min_int()",
+        "time()",
+        "exit(1)",
+        "rand()",
+        "expect(1)",
+        "sprintf(1)",
+        "short(1)",
+        "span(1)",
+        '"a,b,c".rsplit_once(",")',
+        '"a,b,c".rsplit(",")',
+        '"a,b,c".rsplitn(2, ",")',
+        '"a-b".partition("-")',
+        "Ok(1).unwrap_err()",
+        "Some(1).unwrap_or_else(fn() -> 2)",
+        "[1, 2].foldr(0, fn(x: Int, acc: Int) -> x - acc)",
+        "[1, 2].splice(0, 1)",
+        "[1, 2].mean()",
+        # An operation of that name keeps another result.
+        "[1, 1, 2, 1].dedup()",
+        '"AB1".isupper()',
+        '"hello".substr(1, 3)',
+        '"hello".substr(1)',
+        '"a1b2".replaceAll("[0-9]", "")',
+    ],
+)
+def test_another_operation_is_never_renamed(call: str) -> None:
+    source = "import Math\n" + _main(f"print({call})")
+    fixed = geno.fix(source)
+    assert fixed.source == source
+    assert not fixed.check.ok
+    # The nearest name is not what was meant, so it is not suggested either.
+    misleading = ("'sin'", "'cos'", "'log'", "'split'", "'exec'", "'sort'", "'head'")
+    for message in _messages(source):
+        assert not any(f"Did you mean {name}" in message for name in misleading)
+
+
+def test_a_call_is_renamed_by_what_it_is_called_on() -> None:
+    """`get` is `unwrap` for an Option, and a function of Map for a Map."""
+    option = geno.fix(_main("print(get(Some(1)))"))
+    assert "print(unwrap(Some(1)))" in option.source
+    ages = _main('let ages = {"ann": 3}', 'print(get(ages, "ann"))')
+    [message] = _messages(ages)
+    assert message == "Undefined function: get. Did you forget to 'import Map'?"
+
+
+def test_the_arguments_of_an_unknown_call_are_checked_too() -> None:
+    for call in ("frobnicate", "Frobnicate"):
+        messages = _messages(_main(f"print({call}(nope, [1].nah()))"))
+        assert len(messages) == 3, messages
+
+
+@pytest.mark.parametrize(
+    ("call", "renamed"),
+    [
+        ('"a-b-c".replaceAll("-", "")', '"a-b-c".replace("-", "")'),
+        ('"12".isdigit()', '"12".is_digit()'),
+        ("Double(1)", "int_to_float(1)"),
+    ],
+)
+def test_a_foreign_name_for_the_same_result_is_renamed(call: str, renamed: str) -> None:
+    fixed = geno.fix(_main(f"print({call})"))
+    assert fixed.check.ok, fixed.source
+    assert f"print({renamed})" in fixed.source
+
+
+def test_an_update_in_place_is_not_renamed_to_one_that_returns() -> None:
+    """JavaScript's `m.set(k, v)` changes the map; `m.insert(k, v)` does not."""
+    source = _main('var m = {"a": 1}', 'm.set("b", 2)', "print(m)")
+    [message] = _messages(source)
+    assert message.endswith(
+        "Did you mean 'insert'? It returns a new value and changes nothing: keep "
+        "the result, as in x = x.insert(...)"
+    )
+    assert geno.fix(source).source == source
+    kept = source.replace('    m.set("b"', '    m = m.set("b"')
+    assert geno.fix(kept).check.ok
+
+
+def test_the_number_type_is_not_guessed() -> None:
+    """`-> number` became `-> Float`, which printed 3.0 for a sum of Ints."""
+    source = (
+        "func total(xs: List[Int]) -> number\n    example [1, 2] -> 3\n"
+        "    return xs.sum()\nend func\n"
+    )
+    assert "Int for whole numbers or Float for decimals" in _messages(source)[0]
+    assert geno.fix(source).source == source
+
+
+@pytest.mark.parametrize("name", ["size", "upper", "index", "items", "chars"])
+def test_an_undefined_variable_does_not_become_a_function(name: str) -> None:
+    source = _main(f"print({name})")
+    assert geno.fix(source).source == source

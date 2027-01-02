@@ -301,6 +301,18 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   digit, an ending, a changed letter or a one- or two-letter word (`items` and
   `item`, `width2` and `width1`, `row_b` and `row_a`, `xx` and `x`) still says
   "Did you mean", without a fix.
+- `geno check --fix` no longer turns a call into a call of another operation.
+  `sign(-2)` became `sin(-2)`, `log2` became `log`, `rsplit_once` became
+  `split_once`, `double(21)` became `int_to_float(21)` and `-> number` became
+  `-> Float`, and each fixed program checked and printed a wrong result. A name
+  that another language has for an operation Geno lacks gets no suggestion, or
+  a hint where there is one. `dedup`, `isupper`, `islower`, `substr` and
+  `replaceAll` with a pattern say how Geno's nearest operation differs and lose
+  the fix; `m.set(k, v)` as a statement says to keep the result of
+  `m.insert(k, v)`. An undefined variable `size` or `lower` is not renamed to a
+  function.
+- The arguments of a call to an unknown function or constructor are checked, so
+  a second error in them is reported at once.
 - A variable that is assigned and never declared (`total = 0`, as in Python) is
   one error per function instead of one per use. It says to write
   `var total = 0`, with a fix where the declaration reaches every use, and the

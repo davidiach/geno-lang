@@ -115,6 +115,11 @@ from .entrypoint import find_entrypoint_main
 from .exhaustiveness import ExhaustivenessMixin
 from .extern import ExternCodec, ExternShapeBuilder, ExternTypeError
 from .float_promotion import Variants, float_shape, promotion_shape
+from .foreign_names import (
+    FOREIGN_OPERATION_HINTS,
+    KNOWN_OPERATIONS,
+    changed_result,
+)
 from .format_spec import FormatSpecError, parse_format_spec, value_kind
 from .json_shape import (
     JsonTypeError,
@@ -749,12 +754,12 @@ def _closest_name(
     """The candidate nearest ``name`` by edit distance, if one is close enough.
 
     Swapping two adjacent letters counts as one edit, so ``lenght`` is
-    nearest ``length`` rather than ``height``. A short name allows fewer
-    edits: two of the three letters of `sum` are not a near miss of `m`.
+    nearest ``length`` rather than ``height``. A name of up to five letters
+    allows one edit: `minus` is not a near miss of `min`, nor `rand` of `add`.
     Of two equally near names the first in the alphabet wins: the candidates
     are often a set, whose order differs between runs.
     """
-    max_dist = min(max_dist, max(1, len(name) // 2))
+    max_dist = min(max_dist, 1 if len(name) < 6 else 2)
     best, best_dist = None, max_dist + 1
     for c in candidates:
         d = _transposition_distance(name, c)
@@ -909,6 +914,7 @@ _NULL_NAMES = frozenset({"null", "nil", "undefined", "NULL", "Nil"})
 
 # Hints for a name with no one-for-one Geno replacement.
 _FOREIGN_HINTS = {
+    **FOREIGN_OPERATION_HINTS,
     "pow": "Geno writes powers with '**': a ** b",
     "math_pow": "Geno writes powers with '**': a ** b",
 }
@@ -962,8 +968,21 @@ _CONVERSION_NAMES = {
     "integer": "int",
     "float": "float",
     "to_float": "float",
-    "double": "float",
+    # A type's name converts (`Double(x)`); `double(x)` may as well multiply.
+    "Double": "float",
 }
+
+
+def _conversion_target(name: str) -> str | None:
+    """The Geno type that a call of ``int``, ``String`` or the like makes."""
+    return _CONVERSION_NAMES.get(name) or _CONVERSION_NAMES.get(name.lower())
+
+
+# Names in ``_FOREIGN_NAMES`` that name nothing but a function, also where
+# they are not called: `xs.map(str)`. `size` or `lower` may be a variable.
+_FUNCTION_ONLY_NAMES = frozenset(
+    {"chr", "float", "int", "len", "ord", "println", "str"}
+)
 
 
 def _count_noun(count: int, noun: str) -> str:
@@ -1073,15 +1092,21 @@ def _index_read_hint(target_type: Type, compound_operator: str | None) -> str:
 
 
 def _rename_fixes(
-    name: str, candidates: Iterable[str], location: SourceLocation | None
+    name: str,
+    candidates: Iterable[str],
+    location: SourceLocation | None,
+    *,
+    operation: bool = True,
 ) -> tuple[str, tuple[Fix, ...]]:
     """The ' Did you mean ...?' hint for ``name`` and the fix that applies it.
 
     The hint names the nearest candidate. The fix is only attached when the
     correction is unambiguous: another language's name for the candidate,
-    or a likely typo of a single candidate (see ``_likely_typo``).
+    or a likely typo of a single candidate (see ``_likely_typo``). With
+    ``operation``, ``name`` may be an operation that another language has and
+    Geno does not, which is no typo of the nearest name.
     """
-    if name in _FOREIGN_HINTS:
+    if operation and name in _FOREIGN_HINTS:
         return f" {_FOREIGN_HINTS[name]}.", ()
     names = set(candidates) - {name}
     foreign = next(
@@ -1090,6 +1115,8 @@ def _rename_fixes(
     if foreign is not None:
         best: str | None = foreign
         confident = True
+    elif operation and name in KNOWN_OPERATIONS:
+        return "", ()
     else:
         best = _closest_name(name, names)
         confident = (
@@ -1189,7 +1216,7 @@ def _slip_of(written: str, known: str) -> bool:
     extra one does too (`sin`, `sign`).
     """
     short, long = sorted((written, known), key=len)
-    if len(short) < 3 or not (short + long).isalpha():
+    if len(short) < 3 or len(long) - len(short) > 1 or not (short + long).isalpha():
         return False
     if long.startswith(short) or long.endswith(short):
         return set(long[len(short) :]) == {short[-1]} and long.startswith(short)
@@ -1704,6 +1731,8 @@ class TypeChecker(ExhaustivenessMixin):
         # The pipeline stage being checked: `xs.name` there is already called.
         self._stage_checked: Expression | None = None
         self._stage_receiver: Type = _ANY_TYPE  # its first argument, if piped
+        # The call whose result the statement being checked does not use.
+        self._discarded_call: Expression | None = None
 
         # The function or test block being checked, and each variable it assigns
         # without declaring it: the error that says so and the value's type.
@@ -6242,6 +6271,7 @@ class TypeChecker(ExhaustivenessMixin):
                 self._error("'continue' outside of loop", stmt.location)
         elif stmt_type is ExpressionStatement:
             expr_stmt = cast(ExpressionStatement, stmt)
+            self._discarded_call = expr_stmt.expression
             expression_type = self._check_expression(expr_stmt.expression, env)
             expr_stmt._diverges = isinstance(expression_type, NeverType)
             self._last_expression_type = expression_type
@@ -6813,22 +6843,14 @@ class TypeChecker(ExhaustivenessMixin):
         return text if len(text) <= 30 and "\n" not in text else "..."
 
     def _conversion_hint(
-        self,
-        name: str,
-        argument: Expression,
-        location: SourceLocation | None,
-        env: TypeEnv,
+        self, name: str, argument_type: Type, location: SourceLocation | None
     ) -> tuple[str, tuple[Fix, ...]]:
         """The Geno conversion for ``int(x)``, ``float(x)`` or ``str(x)``.
 
         Which one depends on what is converted: ``int("42")`` parses and
-        returns an Option, ``int(2.5)`` truncates. Checked quietly, so an
-        error in the argument is reported once, by the caller.
+        returns an Option, ``int(2.5)`` truncates.
         """
-        errors_before = len(self.errors)
-        argument_type = self._check_expression(argument, env)
-        del self.errors[errors_before:]
-        target = _CONVERSION_NAMES[name.lower()]
+        target = _conversion_target(name)
         if target == "string":
             replacement = "to_string"
             fixes = (
@@ -8153,6 +8175,14 @@ class TypeChecker(ExhaustivenessMixin):
                     if expr is self._stage_checked
                     else _rename_fixes(expr.name, self._env_names(env), expr.location)
                 )
+                if (
+                    expr.name in _FOREIGN_NAMES
+                    and expr is not self._stage_checked
+                    and expr.name.isalpha()
+                    and expr.name.islower()
+                    and expr.name not in _FUNCTION_ONLY_NAMES
+                ):
+                    fixes = ()
                 message = f"Undefined variable: {expr.name}{'.' if hint else ''}{hint}"
                 member = self._member_read_from(expr)
                 module = _capitalized_module(expr.name) if member else None
@@ -8207,25 +8237,127 @@ class TypeChecker(ExhaustivenessMixin):
         the first argument has it: `get` is `unwrap` for an Option, not a Map.
         """
         name, receiver = stage.name, self._stage_receiver
-        if not isinstance(receiver, AnyType):
-            method = self._method_target(name, receiver)
+        known = self._receiver_name_hint(name, receiver, stage.location, env)
+        if known is not None:
+            hint, fixes, method = known
             if method is not None:
-                hint = (
-                    f" It is a method of {receiver}: write value.{name}(...), "
-                    f"or name its function here: {method.name}"
-                )
-                return hint, ()
-            for target in _FOREIGN_NAMES.get(name, ()):
-                method = self._method_target(target, receiver)
-                if method is not None:
-                    function = method.name
-                    if env.binding_scope(target) is self.global_env:
-                        function = target
-                    fix = replace_fix(stage.location, name, function)
-                    return f" Did you mean '{function}'?", (fix,)
+                hint += f", or name its function here: {method}"
+            return hint, fixes
         if name in _FOREIGN_NAMES:
             return "", ()
         return _rename_fixes(name, self._env_names(env), stage.location)
+
+    def _receiver_name_hint(
+        self,
+        name: str,
+        receiver: Type,
+        location: SourceLocation | None,
+        env: TypeEnv,
+    ) -> tuple[str, tuple[Fix, ...], str | None] | None:
+        """The hint and fix for an undefined function called on ``receiver``.
+
+        The third part is the function behind a method of that name.
+        """
+        if isinstance(receiver, AnyType):
+            return None
+        method = self._method_target(name, receiver)
+        if method is not None:
+            hint = f" It is a method of {receiver}: write value.{name}(...)"
+            return hint, (), method.name
+        for target in _FOREIGN_NAMES.get(name, ()):
+            method = self._method_target(target, receiver)
+            if method is not None:
+                function = method.name
+                if env.binding_scope(target) is self.global_env:
+                    function = target
+                fixes = (
+                    () if location is None else (replace_fix(location, name, function),)
+                )
+                return f" Did you mean '{function}'?", fixes, None
+        return None
+
+    def _argument_types(self, arguments: Sequence[CallArg], env: TypeEnv) -> list[Type]:
+        """The types of an unknown function's arguments.
+
+        A lambda that needs the function's parameter type has none.
+        """
+        return [
+            _ANY_TYPE
+            if self._needs_context(argument.value)
+            else self._check_expression(argument.value, env)
+            for argument in arguments
+        ]
+
+    def _undefined_call_hint(
+        self,
+        expr: FunctionCall,
+        callee: Identifier,
+        argument_types: Sequence[Type],
+        env: TypeEnv,
+    ) -> tuple[str, tuple[Fix, ...]]:
+        """The hint for a call of an undefined function, and its fix.
+
+        What another language's name means can depend on the first argument:
+        `get` is `unwrap` for an Option and a function of Map for a Map.
+        """
+        name, location = callee.name, callee.location
+        receiver = argument_types[0] if argument_types else _ANY_TYPE
+        if name in _CONVERSION_NAMES and len(argument_types) == 1:
+            hint, fixes = self._conversion_hint(name, receiver, location)
+            if hint:
+                return hint, fixes
+        known = self._receiver_name_hint(name, receiver, location, env)
+        if name in _FOREIGN_NAMES and known is not None and known[1]:
+            hint, fixes, _method = known
+            return self._kept_meaning(expr, name, expr.arguments[1:], hint, fixes)
+        hint = (
+            _removed_builtin_hint(name)
+            or _suggest_import(name, self._imported_module_names)
+            or _suggest_project_import(
+                name,
+                location,
+                self._imported_module_names,
+                self._project_module_index,
+            )
+        )
+        renamed = _REMOVED_BUILTIN_RENAMES.get(name)
+        if renamed is not None:
+            return hint, (replace_fix(location, name, renamed),)
+        if hint:
+            return hint, ()
+        if known is not None:
+            return known[0], known[1]
+        hint, fixes = _rename_fixes(name, self._env_names(env), location)
+        # Without the first argument's type, what it means is not certain.
+        return hint, () if argument_types and name in _FOREIGN_NAMES else fixes
+
+    def _kept_meaning(
+        self,
+        call: FunctionCall,
+        name: str,
+        arguments: Sequence[CallArg],
+        hint: str,
+        fixes: tuple[Fix, ...],
+    ) -> tuple[str, tuple[Fix, ...]]:
+        """``hint`` and ``fixes`` for a call, without a fix that would change it.
+
+        ``arguments`` follow the value it is called on. Where the result is not
+        used, the other language's operation changes that value (`m.set(k, v)`)
+        and Geno's returns a new one.
+        """
+        if name not in _FOREIGN_NAMES or not fixes:
+            return hint, fixes
+        changed = changed_result(name, arguments)
+        if changed:
+            return f"{hint} Note that {changed}", ()
+        target = fixes[0].edits[0].text
+        if call is self._discarded_call and target != "print":
+            return (
+                f"{hint} It returns a new value and changes nothing: keep the "
+                f"result, as in x = x.{target}(...)",
+                (),
+            )
+        return hint, fixes
 
     def _record_captured_binding(
         self, name: str, env: TypeEnv, *, require_mutable: bool = False
@@ -9130,28 +9262,13 @@ class TypeChecker(ExhaustivenessMixin):
                 # Say what a stage without named arguments is told.
                 return self._check_expression(func_expr, env)
             name = identifier_func.name
-            fixes: tuple[Fix, ...] = ()
-            hint = (
-                _removed_builtin_hint(name)
-                or _suggest_import(name, self._imported_module_names)
-                or _suggest_project_import(
-                    name,
-                    expr.location,
-                    self._imported_module_names,
-                    self._project_module_index,
-                )
+            errors_before = len(self.errors)
+            argument_types = self._argument_types(arguments, env)
+            argument_errors = self.errors[errors_before:]
+            del self.errors[errors_before:]
+            hint, fixes = self._undefined_call_hint(
+                expr, identifier_func, argument_types, env
             )
-            renamed = _REMOVED_BUILTIN_RENAMES.get(name)
-            if renamed is not None and identifier_func.location is not None:
-                fixes = (replace_fix(identifier_func.location, name, renamed),)
-            elif not hint and name in _CONVERSION_NAMES and len(arguments) == 1:
-                hint, fixes = self._conversion_hint(
-                    name, arguments[0].value, identifier_func.location, env
-                )
-            if not hint and not fixes:
-                hint, fixes = _rename_fixes(
-                    name, self._env_names(env), identifier_func.location
-                )
             # Every hint form is a sentence of its own, so the name needs a
             # stop before it: without one the two run together as
             # "Undefined function: char_at Did you forget to 'import String'?".
@@ -9162,6 +9279,7 @@ class TypeChecker(ExhaustivenessMixin):
                 ErrorCode.TYPE_UNDEFINED_FUNC,
                 fixes,
             )
+            self.errors.extend(argument_errors)
             return _ANY_TYPE
 
         func_type = self._check_expression(func_expr, env)
@@ -9643,6 +9761,9 @@ class TypeChecker(ExhaustivenessMixin):
                 name_location = callee.name_location or callee.location
                 hint, fixes = _rename_fixes(
                     method_name, candidates, callee.name_location
+                )
+                hint, fixes = self._kept_meaning(
+                    expr, method_name, expr.arguments, hint, fixes
                 )
                 if method_name == "join" and isinstance(receiver_type, StringType):
                     # Python's `", ".join(parts)`.
@@ -10144,7 +10265,9 @@ class TypeChecker(ExhaustivenessMixin):
             if info is not None:
                 for variant_fields in info.variants.values():
                     known_fields.update(name for name, _type in variant_fields)
-        hint, fixes = _rename_fixes(expr.field_name, known_fields, expr.name_location)
+        hint, fixes = _rename_fixes(
+            expr.field_name, known_fields, expr.name_location, operation=False
+        )
         if isinstance(target_type, AnyType) or is_stage:
             # Nothing is known about the receiver, or the access is a pipeline
             # stage, which is called as it stands: `()` would call it twice.
@@ -11155,16 +11278,22 @@ class TypeChecker(ExhaustivenessMixin):
                 type_name, definition_scope=type_info.json_constructor_scope
             )
 
+        errors_before = len(self.errors)
+        argument_types = self._argument_types(
+            [CallArg(name=None, value=argument) for argument in expr.arguments], env
+        )
+        argument_errors = self.errors[errors_before:]
+        del self.errors[errors_before:]
         hint = ""
         fixes: tuple[Fix, ...] = ()
         if (
-            expr.constructor.lower() in _CONVERSION_NAMES
+            _conversion_target(expr.constructor) is not None
             and len(expr.arguments) == 1
             and not any(expr.argument_names or ())
         ):
             # `String(x)`, `Int(s)`, `Float(n)` (JavaScript, Kotlin, Swift).
             hint, fixes = self._conversion_hint(
-                expr.constructor, expr.arguments[0], expr.location, env
+                expr.constructor, argument_types[0], expr.location
             )
         hint = hint or self._missing_import_hint(expr.constructor, constructor=True)
         if not hint:
@@ -11177,6 +11306,7 @@ class TypeChecker(ExhaustivenessMixin):
             ErrorCode.TYPE_MISMATCH,
             fixes,
         )
+        self.errors.extend(argument_errors)
         return AnyType()
 
     def _check_tuple_expr(self, expr: TupleExpr, env: TypeEnv) -> Type:

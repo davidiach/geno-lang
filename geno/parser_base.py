@@ -286,7 +286,6 @@ _FOREIGN_TYPE_NAMES = {
     "double": "Float",
     "f32": "Float",
     "f64": "Float",
-    "number": "Float",
     "void": "Unit",
     "unit": "Unit",
     "list": "List",
@@ -1786,6 +1785,13 @@ class ParserBase:
         current = self._current()
         if current.type is not TokenType.IDENTIFIER:
             return
+        if current.value == "number":
+            raise ParseError(
+                "Geno has no 'number' type: write Int for whole numbers or Float "
+                "for decimals",
+                current.location,
+                ErrorCode.PARSE_INVALID_SYNTAX,
+            )
         geno_name = _FOREIGN_TYPE_NAMES.get(current.value)
         if geno_name is None:
             return
