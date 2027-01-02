@@ -99,8 +99,10 @@ def test_a_write_changes_one_variable_in_random_aliasing_programs(monkeypatch):
         with monkeypatch.context() as patch:
             patch.setattr(CopyElisionPlan, "analyze", classmethod(copy_everything))
             copied = run(source, config=RunConfig(capabilities={"print"}))
-        if not copied.ok:  # an index of an empty list, in a few programs
-            assert "out of bounds" in copied.diagnostics[0].message, source
+        if not copied.ok:
+            # A few programs index an empty list or print too much.
+            message = copied.diagnostics[0].message
+            assert "out of bounds" in message or "Output limit" in message, source
             continue
         compared += 1
         result = run_all_backends(
