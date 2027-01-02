@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A builtin that means several functions works as a function value where a
+  function type is expected, and the type says which one it is:
+  `words.map(length)`, `rows.map(sort)`, `[[1.5, 2.0]].map(sum)`,
+  `words.map(reverse)`, `let size: (Map[String, Int]) -> Int = length`. Only the
+  one of lists was known, so most of these were a type mismatch.
 - The parameters of a trait method can have default values: with
   `func show(self, by: Int = 2)` in the trait, `p.show()`, `show(p)` and
   `p |> show` work for every type that implements it, also through a bound. The

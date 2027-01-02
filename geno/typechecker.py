@@ -1409,6 +1409,31 @@ def _may_call(
 
 
 @functools.cache
+def _overloaded_builtins() -> Mapping[str, Collection[int]]:
+    """The builtins that a method call names on receivers of several types.
+
+    Each comes with how many parameters the functions of that name can have, its
+    own apart.
+    """
+    signatures = {
+        name: spec.signature
+        for name, spec in source_builtin_specs().items()
+        if spec.signature is not None
+    }
+    counts: dict[str, Collection[int]] = {"length": (1,), "sum": (1,)}
+    counts.update(_OPTIONAL_ARGUMENT_COUNTS)
+    for name in signatures:
+        others = {
+            len(signatures[other].param_types)
+            for prefix in _METHOD_PREFIXES.values()
+            if (other := f"{prefix}_{name}") in signatures
+        }
+        if others:
+            counts.setdefault(name, others)
+    return counts
+
+
+@functools.cache
 def _stdlib_module_names() -> frozenset[str]:
     """The names of the shipped standard modules (``Math``, ``List``, ...)."""
     try:
@@ -8798,6 +8823,9 @@ class TypeChecker(ExhaustivenessMixin):
 
     def _check_identifier(self, expr: Identifier, env: TypeEnv) -> Type:
         """Type check an identifier."""
+        if expr._written_name is not None:
+            expr.name, expr._written_name = expr._written_name, None
+            expr._global_callee = expr._builtin_callee = False
         if expr._context_type is not None:
             chosen = self._chosen_function(expr, env)
             if chosen is not None:
@@ -8916,22 +8944,65 @@ class TypeChecker(ExhaustivenessMixin):
     def _chosen_function(self, expr: Identifier, env: TypeEnv) -> Type | None:
         """The type of a function that *expr* names as its place expects it.
 
-        `area` stands for a function of each type that implements its trait. In
+        `area` stands for a function of each type that implements its trait, and
+        `length` for one of lists, one of strings and so on. In
         `shapes.map(area)` the expected type says which: it is the one that a
-        call with an argument of its first parameter's type means.
+        call with an argument of its first parameter's type means. ``None``
+        leaves the name its own meaning.
         """
         expected = expr._context_type
         if not isinstance(expected, FuncType) or not expected.param_types:
             return None
         receiver = expected.param_types[0]
         expr._trait = None
-        if not self._may_name_trait_method(expr, env):
+        if self._may_name_trait_method(expr, env):
+            for trait_name, _trait_def in self.trait_methods[expr.name]:
+                method_type = self._trait_method_type(trait_name, expr.name, receiver)
+                if method_type is not None:
+                    self._bind_trait_callee(
+                        expr, trait_name, method_type, receiver, env
+                    )
+                    return method_type
+        type_ = env.lookup(expr.name)
+        if (
+            not isinstance(type_, FuncType)
+            or env.binding_scope(expr.name) is not self.global_env
+            or expr.name in self._ambiguous_imported_names
+            or expr.name in self._ambiguous_reexports
+            or isinstance(receiver, (AnyType, NeverType, TypeVar))
+            or self._types_compatible_with_subs(
+                expected, self._freshen_type_vars(type_, "__value_"), {}
+            )
+        ):
             return None
-        for trait_name, _trait_def in self.trait_methods[expr.name]:
-            method_type = self._trait_method_type(trait_name, expr.name, receiver)
-            if method_type is not None:
-                self._bind_trait_callee(expr, trait_name, method_type, receiver, env)
-                return method_type
+        builtin = self._builtin_method(expr.name, receiver)
+        chosen = builtin and self._builtin_value_type(
+            builtin, receiver, len(expected.param_types)
+        )
+        if builtin is None or not chosen:
+            return None
+        expr._written_name = expr.name
+        expr.name = expr._resolved_builtin_name = builtin
+        expr._global_callee = True
+        expr._builtin_callee = builtin in self._user_defined_names
+        return chosen
+
+    def _builtin_value_type(
+        self, name: str, receiver: Type, count: int
+    ) -> FuncType | None:
+        """The type of builtin *name* as a function of *count* parameters.
+
+        *receiver* is the type of the first one.
+        """
+        if name == "length" and count == 1:
+            return FuncType((receiver,), _INT_TYPE)
+        if name == "sort" and count == 1:
+            return FuncType((receiver,), receiver)
+        if name == "range" and count in _OPTIONAL_ARGUMENT_COUNTS[name]:
+            return FuncType((_INT_TYPE,) * count, ListType(_INT_TYPE))
+        type_ = self._builtin_env.lookup(name)
+        if isinstance(type_, FuncType) and len(type_.param_types) == count:
+            return type_
         return None
 
     def _unit_assigned(self) -> set[str]:
@@ -12309,10 +12380,22 @@ class TypeChecker(ExhaustivenessMixin):
             env = None
         return any(self._needs_context(part, env) for part in _made_from(value))
 
-    def _is_chosen_by_type(self, value: Identifier, env: TypeEnv) -> bool:
-        """Whether *value* names several functions, by the type of an argument."""
+    def _is_chosen_by_type(
+        self, value: Identifier, env: TypeEnv, expected: Type | None = None
+    ) -> bool:
+        """Whether *value* names several functions, by the type of an argument.
+
+        With *expected*, the type of its place, only those that it allows count.
+        """
+        if value._written_name is not None:
+            return True  # an earlier check chose one
         if not self._may_name_trait_method(value, env):
-            return False
+            counts = _overloaded_builtins().get(value.name, ())
+            if isinstance(expected, FuncType):
+                counts = {len(expected.param_types)}.intersection(counts)
+            return bool(counts) and self._identifier_resolves_to_builtin(
+                value.name, env
+            )
         type_ = env.lookup(value.name)
         return not isinstance(type_, FuncType) or type_.param_types[:1] == (_SELF_TYPE,)
 
@@ -12360,7 +12443,11 @@ class TypeChecker(ExhaustivenessMixin):
         """
         waiting: dict[int, tuple[Expression, Type]] = {}
         for index, (value, expected) in enumerate(slots):
-            if value is not None and self._needs_context(value, env):
+            if value is not None and (
+                self._is_chosen_by_type(value, env, expected)
+                if isinstance(value, Identifier)
+                else self._needs_context(value, env)
+            ):
                 waiting[index] = value, expected
             else:
                 yield index
