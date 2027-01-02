@@ -1241,8 +1241,7 @@ p.x = n
 p
 """,
         ) == ["Defined.", "", "", "", "", "nine", "=> 9"] + [
-            "Type Error: Undefined variable: twice. Did you mean 'slice'?\n"
-            "  at <repl>:1:1",
+            "Type Error: Undefined variable: twice\n  at <repl>:1:1",
             "Defined.",
             "Defined.",
             "",

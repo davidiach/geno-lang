@@ -175,9 +175,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and warning with its code, severity, message, location and fixes, in the shape
   that `geno run --json` uses, and one entry for each path. `geno check` and
   `geno fmt` take several paths, and `geno check` without a path checks the
-  current directory. `-` is a program on standard input in `geno check -`,
-  `geno run -` and `geno fmt -` (which writes to standard output); its imports
-  are resolved from the current directory.
+  current directory. An error that several paths reach is shown once, and
+  `--fix` goes over the paths until none of them has a fix left. `-` is a
+  program on standard input in `geno check -`, `geno run -` and `geno fmt -`
+  (which writes to standard output); its imports are resolved from the current
+  directory.
 - `geno run --entry NAME` runs another function of the entry module instead of
   `main`, for example a `seed` beside the program it prepares data for. The
   function takes no parameters, and its result, exit status and failures are
