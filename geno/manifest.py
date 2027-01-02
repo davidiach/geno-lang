@@ -8,13 +8,14 @@ Reads and writes the ``[dependencies]`` section of a Geno project manifest.
 from __future__ import annotations
 
 import datetime as _dt
+import logging
 import os
 import re
 import stat
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Iterable
 
 try:
     import tomllib
@@ -230,6 +231,8 @@ class Dependency:
     git: str
     branch: str = "main"
     tag: str | None = None  # semver tag, e.g. "v0.3.0"
+    # What keeps a package's own manifest from saying what to install
+    problem: str | None = None
 
 
 @dataclass
@@ -256,15 +259,94 @@ def read_manifest_bytes(path: Path) -> bytes:
     return _read_bounded_regular_bytes(path, label="Geno manifest")
 
 
-def parse_manifest(path: Path, *, allow_symlink: bool = False) -> Manifest:
-    """Parse a geno.toml file into a Manifest."""
+_KNOWN_TOP_LEVEL_KEYS = frozenset(
+    {
+        "name",
+        "version",
+        "entrypoint",
+        "targets",
+        "files",
+        "target",
+        "dependencies",
+        "exports",
+        "checks",
+    }
+)
+_SECTION_KEYS = {"exports": ("modules",), "checks": ("examples",)}
+_DEPENDENCY_KEYS = ("git", "branch", "tag")
+
+_LOGGER = logging.getLogger(__name__)
+# A command reads the manifest several times, and says this once.
+_WARNED_MANIFESTS: set[tuple[Path, str]] = set()
+
+
+def _unknown_dependency_key(name: str, info: dict) -> str | None:
+    """Why the table of dependency *name* does not say what to install."""
+    unknown = next((key for key in info if key not in _DEPENDENCY_KEYS), None)
+    if unknown is None:
+        return None
+    message = (
+        f"Dependency '{name}' has an unknown key '{unknown}'. "
+        "The keys are 'git', 'branch' and 'tag'"
+    )
+    if unknown in {"rev", "revision", "commit", "sha", "ref"}:
+        message += (
+            ". Pinning a commit is not supported: name a tag with 'tag', and "
+            "commit geno.lock, which records the commit that was installed"
+        )
+    return message
+
+
+def _unknown_key_warnings(raw: dict) -> list[str]:
+    """What to say about the keys of a manifest that Geno does not read."""
+    from difflib import get_close_matches
+
+    def describe(key: str, label: str, known: Iterable[str], prefix: str = "") -> str:
+        close = get_close_matches(key, sorted(known), n=1, cutoff=0.6)
+        hint = f" Did you mean '{prefix}{close[0]}'?" if close else ""
+        return f"unknown {label} is ignored.{hint}"
+
+    warnings = []
+    for key, value in raw.items():
+        known_keys = _SECTION_KEYS.get(key)
+        if known_keys is not None and isinstance(value, dict):
+            warnings += [
+                describe(item, f"key '{key}.{item}'", known_keys, f"{key}.")
+                for item in value
+                if item not in known_keys
+            ]
+        elif key not in _KNOWN_TOP_LEVEL_KEYS:
+            label = f"section [{key}]" if isinstance(value, dict) else f"key '{key}'"
+            warnings.append(describe(key, label, _KNOWN_TOP_LEVEL_KEYS))
+    return warnings
+
+
+def parse_manifest(
+    path: Path, *, allow_symlink: bool = False, is_package: bool = False
+) -> Manifest:
+    """Parse a geno.toml file into a Manifest.
+
+    For an installed package (``is_package``) an unknown key of a dependency is
+    left in its ``problem`` for the installer to report, and other unknown keys
+    are not mentioned: whoever uses the package cannot correct them."""
+    text = _read_bounded_regular_text(
+        path, label="Geno manifest", allow_symlink=allow_symlink
+    )
+    manifest = parse_manifest_text(text, is_package=is_package)
+    if not is_package:
+        for warning in _unknown_key_warnings(manifest._raw):
+            if (path, warning) not in _WARNED_MANIFESTS:
+                _WARNED_MANIFESTS.add((path, warning))
+                _LOGGER.warning("Warning: %s: %s", path.name, warning)
+    return manifest
+
+
+def parse_manifest_text(text: str, *, is_package: bool = False) -> Manifest:
+    """Parse the text of a geno.toml file; see ``parse_manifest``."""
     if tomllib is None:
         raise RuntimeError(
             "TOML parsing not available. Install tomli for Python < 3.11."
         )
-    text = _read_bounded_regular_text(
-        path, label="Geno manifest", allow_symlink=allow_symlink
-    )
     raw = tomllib.loads(text)
 
     files = _string_list(raw, "files")
@@ -294,11 +376,15 @@ def parse_manifest(path: Path, *, allow_symlink: bool = False) -> Manifest:
         tag = info.get("tag")
         if tag is not None and not isinstance(tag, str):
             raise ValueError(f"Dependency '{dep_name}' field 'tag' must be a string")
+        problem = _unknown_dependency_key(dep_name, info)
+        if problem is not None and not is_package:
+            raise ValueError(problem)
         deps[dep_name] = Dependency(
             name=dep_name,
             git=git,
             branch=branch,
             tag=tag,
+            problem=problem,
         )
 
     # Parse exports section
@@ -362,21 +448,6 @@ def _serialize_toml_key(key: str) -> str:
     if _BARE_TOML_KEY_RE.fullmatch(key):
         return key
     return f'"{_toml_escape(key)}"'
-
-
-_KNOWN_TOP_LEVEL_KEYS = frozenset(
-    {
-        "name",
-        "version",
-        "entrypoint",
-        "targets",
-        "files",
-        "target",
-        "dependencies",
-        "exports",
-        "checks",
-    }
-)
 
 
 def _serialize_toml_value(value: object) -> str:

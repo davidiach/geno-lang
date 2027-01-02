@@ -917,3 +917,8 @@ the other installed packages. Your project's modules are never among them: a
 `main` branch. `geno install` records the commit in `geno.lock` and installs
 that commit from then on, until `geno update`. A package that `geno.toml` no
 longer declares is removed from `geno.lock` and `geno_modules/`.
+
+`git`, `branch` and `tag` are the only keys of a dependency; any other is an
+error. A commit cannot be pinned in `geno.toml`: name a tag, and commit
+`geno.lock`. A key or section that Geno does not know elsewhere in `geno.toml`
+is ignored with a warning.

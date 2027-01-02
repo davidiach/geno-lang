@@ -279,6 +279,11 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 - `geno run`, the embedding API and `geno serve` now verify the examples of
   `impl` methods, as `geno test` already did. A program with a false one stops
   with E409 before `main` runs.
+- An unknown key in a `[dependencies.NAME]` table of `geno.toml` is an error that
+  names it and the keys there are: `git`, `branch` and `tag`. Every other key was
+  ignored, so a commit pin such as `rev = "f19cda0"` installed the newest commit
+  of `main` without a message. Geno cannot pin a commit there: name a tag, and
+  commit `geno.lock`, which records the commit that was installed.
 
 ### Deprecated
 
@@ -1057,6 +1062,9 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   names the file to fix.
 - `geno fmt`, `geno migrate` and the MCP format tool leave installed packages
   in `geno_modules` alone when given a directory.
+- A key or section of `geno.toml` that Geno does not know, such as
+  `entry = "App"` or `[check]`, gives a warning that names the one you may have
+  meant. It was ignored in silence.
 - The error for an import that a project does not have says why when the file
   exists: `files` in `geno.toml` does not list it, or its name must be
   `Lib.geno` instead of `lib.geno`.

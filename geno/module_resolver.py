@@ -568,7 +568,7 @@ def _find_in_geno_modules(name: str, base_dir: Path) -> Path | None:
             try:
                 from .manifest import parse_manifest
 
-                m = parse_manifest(dep_manifest, allow_symlink=True)
+                m = parse_manifest(dep_manifest, allow_symlink=True, is_package=True)
                 if m.entrypoint:
                     entrypoint = cast(str, m.entrypoint)
                     candidate = dep_dir / f"{entrypoint}.geno"

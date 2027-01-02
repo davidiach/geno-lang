@@ -92,6 +92,30 @@ def print_start_notice(notice: str | None) -> None:
         print(f"Warning: {notice}", file=sys.stderr)
 
 
+def warn_about_manifest(path: str) -> None:
+    """Warn about the keys of the project's geno.toml that Geno does not read.
+
+    For a command whose worker process reads the manifest, where the warning of
+    `parse_manifest` is lost. What else is wrong with it is the worker's to say."""
+    from ..workspace_boundary import project_ancestors
+
+    try:
+        manifest = next(
+            (
+                root / "geno.toml"
+                for root in project_ancestors(Path(path).resolve())
+                if (root / "geno.toml").exists()
+            ),
+            None,
+        )
+        if manifest is not None:
+            from ..manifest import parse_manifest
+
+            parse_manifest(manifest)
+    except (OSError, RuntimeError, ValueError):
+        pass
+
+
 def report_deep_nesting_error(filename: str) -> None:
     """Report a RecursionError from an extremely deeply-nested program cleanly.
 

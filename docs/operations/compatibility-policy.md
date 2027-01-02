@@ -496,6 +496,17 @@ start if it is a browser app or has a `main` without parameters.
 `entrypoint` warns when it picks another module than that rule would. To choose,
 set `entrypoint` in `geno.toml` or pass the file.
 
+### After 0.7.0: an unknown key of a dependency is an error
+
+0.7.0 ignored every key of a `[dependencies.NAME]` table in `geno.toml` except
+`git`, `branch` and `tag`. A commit pin such as `rev = "f19cda0"` therefore
+installed the newest commit of `main`, without a message. Every command that
+reads the project now stops and names the key. This is a defect fix: the project
+did not get the code it asked for. Remove the key, or replace a commit pin with
+`tag = "..."`; `geno.lock` records the commit that was installed, so keep it in
+version control. Unknown keys and sections elsewhere in `geno.toml` are still
+ignored, now with a warning on standard error.
+
 ### After 0.7.0: programs the 0.7 specification already excluded
 
 0.7.0 accepted some programs that its own specification does not allow. The

@@ -64,6 +64,7 @@ from ._util import (
     report_deep_nesting_error,
     report_unreadable_source,
     runtime_report_lines,
+    warn_about_manifest,
 )
 
 if TYPE_CHECKING:
@@ -1148,6 +1149,7 @@ def run_file(
                 compiled_runtime_prelude=True,
                 trusted_prelude_line_count=0,
             )
+            warn_about_manifest(filename)
             _set_cli_args_env()
             try:
                 process_sandbox = ProcessSandbox(process_config)
