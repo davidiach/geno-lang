@@ -14,6 +14,7 @@ Produces a flat list of resolved file paths — no graph analysis yet.
 from __future__ import annotations
 
 import logging
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -188,6 +189,62 @@ def explain_unknown_module(
     return message
 
 
+@dataclass(frozen=True)
+class SkippedFiles:
+    """The ``.geno`` files in a project's folders that the project leaves out."""
+
+    paths: tuple[Path, ...] = ()
+    has_manifest: bool = False
+    has_files_list: bool = False
+
+    def notice(self, action: str) -> str:
+        """Why the files were not *action*, such as "checked", and how to add them.
+
+        The caller names the files below this line."""
+        count = len(self.paths)
+        files, were, them = (
+            (f"{count} .geno file", "was", "it")
+            if count == 1
+            else (f"{count} .geno files", "were", "them")
+        )
+        if self.has_files_list:
+            return (
+                f"{files} {were} not {action}, because `files` in geno.toml does "
+                f"not list {them}. Add {them} to `files`:"
+            )
+        folder = "a sub-folder" if count == 1 else "sub-folders"
+        reason = (
+            ", because geno.toml has no `files` list and so covers only the files "
+            "next to it. To add a sub-folder, list every module in `files`"
+            if self.has_manifest
+            else ""
+        )
+        return f"{files} in {folder} {were} not {action}{reason}:"
+
+
+# Folders whose files are not the project's own source: installed packages and
+# Python environments, which hold Geno's standard library.
+_FOREIGN_FOLDERS = frozenset({"geno_modules", "node_modules", "site-packages"})
+
+
+def _own_files_below(root: Path) -> List[Path]:
+    """The ``.geno`` files in and below *root*, without those of other projects.
+
+    Hidden folders, installed packages and folders with a geno.toml of their
+    own are left out."""
+    found: List[Path] = []
+    for folder, folders, names in os.walk(root):
+        folders[:] = sorted(
+            name
+            for name in folders
+            if not name.startswith(".")
+            and name not in _FOREIGN_FOLDERS
+            and not os.path.exists(os.path.join(folder, name, "geno.toml"))
+        )
+        found.extend(Path(folder, n) for n in sorted(names) if n.endswith(".geno"))
+    return found
+
+
 @dataclass
 class ProjectGraph:
     """Result of project file discovery."""
@@ -205,6 +262,8 @@ class ProjectGraph:
     import_aliases: Dict[str, str] = field(default_factory=dict)
     # The targets that geno.toml declares, as it writes them
     targets: List[str] = field(default_factory=list)
+    has_manifest: bool = False
+    has_files_list: bool = False
 
     @property
     def file_paths(self) -> List[Path]:
@@ -215,6 +274,21 @@ class ProjectGraph:
     def module_names(self) -> List[str]:
         """All resolved module names."""
         return [f.module_name for f in self.files]
+
+    def skipped_files(self) -> SkippedFiles:
+        """The ``.geno`` files below the root that are not part of the project."""
+        if self.root is None:
+            return SkippedFiles()
+        covered = {file.path for file in self.files}
+        return SkippedFiles(
+            tuple(
+                path
+                for path in _own_files_below(self.root)
+                if path.resolve() not in covered
+            ),
+            has_manifest=self.has_manifest,
+            has_files_list=self.has_files_list,
+        )
 
     @classmethod
     def discover(
@@ -486,7 +560,21 @@ class ProjectGraph:
                 if old_name not in seen_modules
             },
             targets=manifest.targets,
+            has_manifest=True,
+            has_files_list=bool(manifest.files),
         )
+
+
+def find_skipped_files(path: Path) -> SkippedFiles:
+    """The files that checking or testing the directory *path* skips.
+
+    There are none for a file, or for a project that cannot be discovered."""
+    if not path.is_dir():
+        return SkippedFiles()
+    try:
+        return ProjectGraph.discover(path).skipped_files()
+    except (ProjectGraphError, OSError, ValueError):
+        return SkippedFiles()
 
 
 def _find_project_root(start: Path) -> Path | None:

@@ -103,6 +103,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `xs.length` without `()`, the missing `import Math`, and JavaScript and
   Python names such as `substr`, `charAt`, `index`, `flatMap`, `every`,
   `some`, `foldLeft` and `unwrapOr` carry a fix.
+- `geno test`, `geno watch` and `geno repl` take `--cap` and `--allow-env`, with
+  the meaning they have in `geno run`: the grant is exactly the list, and
+  `env_get` reads only the named variables. In `geno test` it holds on every
+  `--backend`. Examples of a function that uses `regex`, `fs`, `env` or `http`
+  could only be marked `@untested`. Without `--cap` the grant stays `print`,
+  `clock` and `random`. `process`, `serve`, `stdin` and `ffi` are refused, as in
+  the default `geno run` ([capability
+  reference](docs/reference/capabilities.md#tests-and-the-repl-geno-test-geno-watch-geno-repl)).
+- `geno check --json` prints the result as JSON for scripts and CI: every error
+  and warning with its code, severity, message, location and fixes, in the shape
+  that `geno run --json` uses, and one entry for each path. `geno check` and
+  `geno fmt` take several paths, and `geno check` without a path checks the
+  current directory. `-` is a program on standard input in `geno check -`,
+  `geno run -` and `geno fmt -` (which writes to standard output); its imports
+  are resolved from the current directory.
+- `geno run --entry NAME` runs another function of the entry module instead of
+  `main`, for example a `seed` beside the program it prepares data for. The
+  function takes no parameters, and its result, exit status and failures are
+  handled as those of `main`, also with `--unsafe` and `--json`. A name that
+  cannot run lists the functions that can
+  ([#80](https://github.com/davidiach/geno-lang/issues/80)).
 
 ### Changed
 
@@ -279,6 +300,21 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 - `geno run`, the embedding API and `geno serve` now verify the examples of
   `impl` methods, as `geno test` already did. A program with a false one stops
   with E409 before `main` runs.
+- `geno test --filter` exits 1 when the pattern matches no example, test block
+  or property check, and says so, also in `--json` under `error`. It printed
+  `0 passed, 0 failed` and exited 0, so a misspelled filter in CI passed without
+  running anything. Correct the pattern; to match a part of a name, write
+  `'*part*'`.
+- `geno run` no longer ignores a mistyped option. One that Geno does not have is
+  a usage error before the file, or between the file and `--`. After the file,
+  without a `--`, it still goes to the program, and one that looks like an
+  option of Geno, such as `--timout 5`, also prints a warning that names it.
+  `geno run --timout 5 app.geno` ran `5`, and the other order ran with the
+  default time limit.
+- Options have to be written in full in every command. An abbreviation was
+  accepted, so the typo `geno run --unsaf` ran the program without the sandbox.
+- `geno compile` refuses `--esm` and `--source-map` without `--target js`. It
+  ignored them.
 
 ### Deprecated
 
@@ -1083,6 +1119,22 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   as `geno check` does.
 - `geno run app.geno >&-` prints the program's own error when `main` returns
   `Err`. It ended with a Python traceback.
+- `geno test` and `geno check` on a directory name the `.geno` files of the
+  project that they leave out, because `files` in `geno.toml` does not list them
+  or because they are in a sub-folder of a project without `files`. A test
+  module missing from `files` never ran and nothing said so. The warning goes to
+  standard error, `geno test --json` and the MCP tool `geno_test` list the files
+  under `skipped_files`, and the exit status does not change. `geno init` no
+  longer writes `files`, so a new module next to `geno.toml` is picked up.
+- A `.geno` file or a `geno.toml` that starts with a UTF-8 byte order mark, as
+  some Windows editors and PowerShell write it, is read as if the mark were not
+  there. It was "Unexpected character: '\ufeff'" and "Manifest Error: Invalid
+  statement". No location counts the mark, and `geno fmt`, `geno check --fix`
+  and `geno migrate` keep it.
+- `geno init` writes a `.gitignore` for `geno_modules/` and build output, and the
+  CI workflow of its templates runs `geno install` first, so a project with a
+  package passes. `geno init .` keeps a `README.md` and a `.gitignore` that the
+  folder has already, where it refused the folder.
 
 #### Editors, REPL and MCP server
 
@@ -1208,6 +1260,14 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 - The version line of the REPL banner fits its box.
 - Renaming a function that is named like a builtin leaves calls of the builtin
   alone. The rename was refused, and find-references listed those calls.
+- The prompt of `geno repl` takes statements as the body of `main` does: a `let`
+  or `var` with any value (only a literal `let` worked), assignments, `for`,
+  `while` and `if` statements, and `await`. Names stay bound for later inputs.
+- An input of `geno repl` goes on in the next line while a bracket is open or
+  the line ends in an operator, `=`, `|` or `,`, and a `type` goes on over the
+  lines that start with `|`; an empty line, or the next input, ends it. Such a
+  type was defined with its first variant only. An input that the end of the
+  input cuts short is reported instead of dropped.
 
 #### Sandbox and servers
 

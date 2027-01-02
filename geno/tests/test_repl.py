@@ -10,6 +10,7 @@ import io
 import os
 import sys
 import tempfile
+from contextlib import redirect_stdout
 from unittest.mock import patch
 
 import pytest
@@ -883,7 +884,7 @@ class TestReplReadsWholeInputs:
         assert defined == "Defined."
         assert "'sq' requires the 'ffi' capability" in denied
 
-    @pytest.mark.parametrize("source", ["1 +", "end", "import"])
+    @pytest.mark.parametrize("source", ["1 + )", "end", "import", "foo = = 3"])
     def test_syntax_errors_are_located_in_the_input(self, source):
         (output,) = repl_session(make_repl(), source)
         assert output.startswith("Syntax Error: ")
@@ -1168,3 +1169,269 @@ class TestReplExpressionTypes:
         )
         assert "Cannot infer the type argument T" in output[1]
         assert output[2] == "=> 1"
+
+
+class TestReplStatements:
+    """An input stands at the prompt as a statement stands in ``main``."""
+
+    def test_let_and_var_bind_any_expression(self):
+        assert repl_session(
+            make_repl(),
+            """
+let y = 1 + 2
+let xs = [y, y * 2].map(fn(n: Int) -> n + 1)
+xs
+var total: Float = 1
+total
+let (a, b) = (y, "b")
+b + to_string(a)
+""",
+        ) == ["Defined.", "Defined.", "=> [4, 7]", "Defined.", "=> 1.0", "Defined."] + [
+            "=> b3"
+        ]
+
+    def test_assignments_and_loops_run(self):
+        assert repl_session(
+            make_repl(),
+            """
+var n = 1
+n = n + 1
+n += 3
+for i in [1, 2, 3] do
+    let twice = i * 2
+    n = n + twice
+end for
+while n > 10 do
+    n = n - 4
+end while
+if n == 9 then
+    print("nine")
+end if
+n
+twice
+type P = P(x: Int)
+var p = P(1)
+p.x = n
+p
+""",
+        ) == ["Defined.", "", "", "", "", "nine", "=> 9"] + [
+            "Type Error: Undefined variable: twice. Did you mean 'slice'?\n"
+            "  at <repl>:1:1",
+            "Defined.",
+            "Defined.",
+            "",
+            "=> P(x: 9)",
+        ]
+
+    def test_an_if_or_match_with_a_value_still_shows_it(self):
+        assert repl_session(
+            make_repl(),
+            """
+let n = 2
+if n > 1 then "many" else "one" end if
+match n with
+    | 2 -> "two"
+    | _ -> "other"
+end match
+""",
+        ) == ["Defined.", "=> many", "=> two"]
+
+    def test_functions_and_lambdas_share_the_names(self):
+        assert repl_session(
+            make_repl(),
+            """
+var n = 1
+func bump(by: Int) -> Int
+    example 0 -> n
+    n = n + by
+    return n
+end func
+bump(4)
+n
+let add = fn(x: Int) -> x + n
+n = 10
+add(1)
+""",
+        ) == ["Defined.", "Defined.", "=> 5", "=> 5", "Defined.", "", "=> 11"]
+
+    def test_a_name_can_get_another_type_or_kind(self):
+        assert repl_session(
+            make_repl(),
+            """
+let y = 1
+let y = "a"
+let y = y + "!"
+y
+func y() -> Int
+    example () -> 1
+    return 1
+end func
+y()
+let length = 3
+length
+import Args (ArgSpec, parse_args)
+parse_args(ArgSpec(program: "a"), [to_string(length)]).is_ok()
+""",
+        ) == ["Defined."] * 3 + ["=> a!", "Defined.", "=> 1", "Defined.", "=> 3"] + [
+            "Imported.",
+            "=> true",
+        ]
+
+    def test_an_input_that_fails_binds_nothing(self):
+        repl = make_repl()
+        assert repl_execute(repl, "let z = 1 / 0").splitlines() == [
+            "Stack trace (most recent call last):",
+            "  <repl>:1:9 in <repl>",
+            "Runtime Error: Division by zero: cannot compute 1 / 0",
+        ]
+        assert "Undefined variable: z" in repl_execute(repl, "z")
+        repl_execute(repl, "let y = 1")
+        assert "Type mismatch in 'let y'" in repl_execute(repl, 'let y: Int = "a"')
+        assert "=> 1" in repl_execute(repl, "y")
+        assert "Cannot assign to immutable variable: y" in repl_execute(repl, "y = 2")
+
+    def test_a_value_cannot_hide_a_trait_method(self):
+        repl = make_repl()
+        repl_execute(
+            repl, "trait Named\n    func name(self: Self) -> String\nend trait"
+        )
+        assert "conflicts with a trait dispatcher" in repl_execute(repl, "let name = 1")
+
+    def test_await_runs_an_async_function(self):
+        assert repl_session(
+            make_repl(),
+            """
+async func later(n: Int) -> Int
+    return n + 1
+end func
+await later(4)
+let w = await later(5)
+w
+""",
+        ) == ["Defined.", "=> 5", "Defined.", "=> 6"]
+
+    def test_effects_reach_a_statement(self):
+        repl = make_repl()
+        assert "'fs_read_text' requires the 'fs'" in repl_execute(
+            repl, 'let text = fs_read_text("a")'
+        )
+        loud = 'func loud(s: String) -> Unit with io\n    example "" -> ()\n'
+        repl_execute(repl, loud + "    print(s)\nend func")
+        assert repl_execute(repl, 'for s in ["a", "b"] do loud(s) end for') == "a\nb\n"
+        refused = loud.replace("loud", "quiet").replace(" with io", " with random")
+        assert "undeclared effects: io" in repl_execute(
+            repl, refused + "    loud(s)\nend func"
+        )
+
+    def test_a_deep_call_works_in_a_binding_and_alone(self):
+        outputs = repl_session(
+            make_repl(),
+            """
+func down(n: Int) -> Int
+    example 0 -> 0
+    if n == 0 then
+        return 0
+    end if
+    return 1 + down(n - 1)
+end func
+down(5000)
+let deep = down(5000)
+""",
+        )
+        assert outputs == ["Defined.", "=> 5000", "Defined."]
+
+    @pytest.mark.parametrize(
+        ("source", "message"),
+        [("return 1", "Return outside of function"), ("break", "outside of loop")],
+    )
+    def test_what_needs_a_function_or_loop(self, source, message):
+        assert message in repl_execute(make_repl(), source)
+
+    def test_ast_shows_statements_without_a_wrapper(self):
+        out = repl_process(make_repl(), ":ast n = 1")
+        assert "AssignStatement:" in out and "__repl_eval__" not in out
+
+
+class TestReplReadsToTheEnd:
+    @pytest.mark.parametrize(
+        ("source", "result"),
+        [
+            ("[\n1,\n2\n]", "=> [1, 2]"),
+            ("max(\n  1,\n  2\n)", "=> 2"),
+            ("1 +\n2", "=> 3"),
+            ("true and\nnot\nfalse", "=> true"),
+            ("[1, 2] |>\nlength", "=> 2"),
+            ("(fn(x: Int) ->\nx + 1)(2)", "=> 3"),
+            ("let y =\n1 + 2", "Defined."),
+            ("[x for x in [1, 2, 3]\nif x > 1]", "=> [2, 3]"),
+        ],
+    )
+    def test_an_open_bracket_or_operator_goes_on(self, source, result):
+        assert repl_session(make_repl(), source) == [result]
+
+    @pytest.mark.parametrize(
+        "source", ["(1, 2]", "1)", "[1}", "f(if x then (1 end if)"]
+    )
+    def test_a_bracket_that_cannot_close_is_reported_at_once(self, source):
+        (output,) = repl_session(make_repl(), source)
+        assert output.startswith("Syntax Error: ")
+
+    def test_a_type_goes_on_over_its_variants(self):
+        outputs = repl_session(
+            make_repl(),
+            """
+type Color = Red
+    | Green
+    // the last one
+    | Blue
+
+[Red, Green, Blue]
+type Shape = Circle(r: Float) |
+    Dot
+Dot
+type Id = Int
+let id: Id = 1
+""",
+        )
+        assert outputs == ["Defined.", "=> [Red, Green, Blue]", "Defined."] + [
+            "=> Dot",
+            "Defined.",
+            "Defined.",
+        ]
+
+    @pytest.mark.parametrize(
+        ("lines", "shown"),
+        [
+            (["type Id = Int"], "Defined."),
+            (["1 +"], "Syntax Error: Unexpected end of input"),
+            (["func f() -> Int"], "Syntax Error: Expected"),
+        ],
+    )
+    def test_the_end_of_the_input_ends_it(self, lines, shown):
+        out = io.StringIO()
+        with (
+            patch("builtins.input", side_effect=[*lines, EOFError]) as read,
+            patch.object(REPL, "_save_history"),
+            redirect_stdout(out),
+        ):
+            make_repl().run()
+        assert shown in out.getvalue()
+        assert out.getvalue().endswith("Goodbye!\n")
+        assert read.call_count == len(lines) + 1
+
+    def test_an_interrupt_drops_a_held_type(self):
+        out = io.StringIO()
+        typed = ["type Id = Int", KeyboardInterrupt, "1 + 1", EOFError]
+        with (
+            patch("builtins.input", side_effect=typed),
+            patch.object(REPL, "_save_history"),
+            redirect_stdout(out),
+        ):
+            make_repl().run()
+        assert "Defined." not in out.getvalue()
+        assert "=> 2" in out.getvalue()
+
+    def test_a_command_is_one_line(self):
+        assert not REPL._has_unclosed_block(":load a (1")
+        assert not REPL._has_unclosed_block(":load a,")
+        assert REPL._has_unclosed_block(":type (1")

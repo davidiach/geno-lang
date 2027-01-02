@@ -9,6 +9,10 @@ from dataclasses import FrozenInstanceError
 from enum import Enum, auto
 from typing import Any
 
+# Some editors and PowerShell start a UTF-8 file with it. It is no part of the
+# program, so no location counts it.
+BYTE_ORDER_MARK = "\ufeff"
+
 
 class TokenType(Enum):
     """All token types in the Geno language."""
