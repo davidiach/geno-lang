@@ -88,7 +88,7 @@ def pkg_add(
         _exit_with_package_error("Error", e)
 
 
-def pkg_remove(name: str):
+def pkg_remove(name: str) -> None:
     """Remove a dependency from geno.toml, and what only it needed."""
     from ..package_manager import remove
 
