@@ -9,7 +9,7 @@ from typing import NamedTuple
 
 import pytest
 
-from geno.__main__ import main
+import geno.__main__ as cli_main
 
 needs_node = pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
 
@@ -28,7 +28,7 @@ def geno(capsys, monkeypatch, tmp_path):
     def run(*args: str) -> Outcome:
         capsys.readouterr()
         try:
-            status = main(list(args)) or 0
+            status = cli_main.main(list(args)) or 0
         except SystemExit as exc:
             status = exc.code if isinstance(exc.code, int) else 1
         captured = capsys.readouterr()
@@ -222,3 +222,100 @@ class TestFilterThatMatchesNothing:
         result = geno("test", ".", "--filter", "nope")
         assert result.status == 1
         assert "matches the filter" not in result.err
+
+
+class TestUnknownOptions:
+    """An option Geno does not have is never dropped or taken for another one."""
+
+    @pytest.fixture
+    def ran(self, monkeypatch):
+        """What ``geno run`` would run, as the arguments of ``run_file``."""
+        calls: list[dict] = []
+        monkeypatch.setattr(
+            cli_main,
+            "run_file",
+            lambda *args, **kwargs: calls.append({"file": args[0], **kwargs}),
+        )
+        return calls
+
+    @pytest.mark.parametrize(
+        ("argv", "named"),
+        [
+            (["--no-such", "a.geno"], "--no-such"),
+            (["--no-such", "5", "a.geno"], "--no-such"),
+            (["--unsaf", "a.geno"], "--unsaf. Did you mean --unsafe?"),
+            (["--time=5", "a.geno", "x"], "--time=5. Did you mean --timeout?"),
+            # With a `--`, what is before it does not reach the program.
+            (["a.geno", "--timout", "--", "x"], "--timout. Did you mean --timeout?"),
+        ],
+    )
+    def test_run_refuses_one_that_only_geno_would_read(self, geno, ran, argv, named):
+        result = geno("run", *argv)
+        assert result.status == 2
+        assert result.err.endswith(f"error: unrecognized arguments: {named}\n")
+        assert ran == []
+
+    def test_run_refuses_one_before_the_command(self, geno, ran):
+        assert geno("--no-such", "run", "a.geno").status == 2
+        assert ran == []
+
+    @pytest.mark.parametrize(
+        ("argument", "near"),
+        [
+            ("--timout", "--timeout"),
+            ("--unsaf", "--unsafe"),
+            ("--max_steps=5", "--max-steps"),
+            ("-json", "--json"),
+        ],
+    )
+    def test_run_warns_of_a_likely_typo_after_the_file(self, geno, ran, argument, near):
+        result = geno("run", "--cap", "env", "a.geno", argument, "5")
+        assert result.status == 0
+        assert result.err == (
+            f"Warning: {argument} goes to the program, because Geno has no such "
+            f"option. Did you mean {near}? Write `--` before the program's own "
+            "arguments to hide this warning.\n"
+        )
+        assert ran[0]["program_args"] == [argument, "5"]
+        assert (ran[0]["unsafe"], ran[0]["json_output"]) == (False, False)
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["a.geno", "--output", "f", "-v", "-5", "--x=--json"],
+            ["a.geno", "--", "--timout", "5"],
+            ["--", "a.geno", "--timout", "--", "5"],
+        ],
+    )
+    def test_run_passes_the_programs_own_arguments_silently(self, geno, ran, argv):
+        result = geno("run", *argv)
+        assert (result.status, result.err) == (0, "")
+        own = argv[2:] if "--" in argv else argv[1:]
+        assert (ran[0]["file"], ran[0]["program_args"]) == ("a.geno", own)
+
+    def test_a_file_named_like_an_option_value(self, geno, ran):
+        result = geno("run", "--allow-env", "HOME", "--nope", "HOME")
+        assert result.status == 2
+        geno("run", "--allow-env", "HOME", "HOME", "--nope")
+        assert ran[0]["program_args"] == ["--nope"]
+
+    @pytest.mark.parametrize(
+        ("argv", "near"),
+        [
+            (["test", ".", "--filt", "x"], "--filter"),
+            (["check", "a.geno", "--tar", "browser"], "--target"),
+            (["fmt", "--chek"], "--check"),
+        ],
+    )
+    def test_other_commands_refuse_abbreviations(self, geno, argv, near):
+        result = geno(*argv)
+        assert result.status == 2
+        assert result.err.endswith(f"Did you mean {near}?\n")
+
+    @pytest.mark.parametrize("flag", ["--esm", "--source-map"])
+    def test_python_output_refuses_javascript_options(self, geno, tmp_path, flag):
+        (tmp_path / "a.geno").write_text(MAIN)
+        result = geno("compile", "a.geno", flag, "-o", "a.py")
+        assert result.status == 2
+        assert result.err.endswith(f"argument {flag}: requires --target js\n")
+        assert not (tmp_path / "a.py").exists()

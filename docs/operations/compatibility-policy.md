@@ -497,6 +497,25 @@ instead, as before. This is a defect fix, so it has no proposal of its own.
 Correct the pattern, or remove the step; a job that runs one pattern over many
 projects has to skip the projects that do not use it.
 
+### After 0.7.0: command-line options are read as written
+
+A mistyped option could be dropped or taken for another one, so a command ran
+with other limits, or outside the sandbox, without a word. These command lines
+now end with a usage error (exit status 2):
+
+- an option written in part: `geno run --unsaf`, `geno test --filt x`. Write
+  the whole name;
+- an option of `geno run` that Geno does not have, before the file or between
+  the file and `--`. Put the program's own arguments after `--`; and
+- `geno compile --esm` or `--source-map` without `--target js`, which did
+  nothing. Remove the option or add the target.
+
+An option that Geno does not have after the file, in a command without `--`,
+still goes to the program. When it looks like one of Geno's own, `geno run` also
+prints a warning. With `geno run -- app.geno`, all that follows the file belongs
+to the program, a second `--` included. These are defect fixes, so they have no
+proposal of their own.
+
 ### After 0.7.0: an unclear entry module is deprecated
 
 A later release will start the only module of a project that can start, or

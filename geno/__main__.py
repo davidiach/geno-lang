@@ -20,7 +20,8 @@ import argparse
 import math
 import os
 import sys
-from typing import Any, cast
+from collections.abc import Sequence
+from typing import Any, NoReturn, cast
 
 from .capabilities import (
     CapabilityParseError,
@@ -176,8 +177,43 @@ def _positive_float_arg(value: str) -> float:
     return parsed
 
 
+class _PlacedArgument(str):
+    """A command-line argument that knows its place on the command line."""
+
+    position: int
+
+    @classmethod
+    def place(cls, argv: list[str]) -> list[str]:
+        placed: list[str] = []
+        for position, text in enumerate(argv):
+            argument = cls(text)
+            argument.position = position
+            placed.append(argument)
+        return placed
+
+
 class _ArgumentParser(argparse.ArgumentParser):
-    """A parser whose ``--help`` and ``--version`` can fail as commands do."""
+    """A parser whose ``--help`` and ``--version`` can fail as commands do.
+
+    An option has to be written in full: an abbreviation would turn a typo such
+    as ``--unsaf`` into another option."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        kwargs.setdefault("allow_abbrev", False)
+        super().__init__(*args, **kwargs)
+        self.commands: dict[str, _ArgumentParser] = {}
+
+    def nearest_option(self, argument: str) -> str | None:
+        """The option *argument* most likely means, if it looks like one of them."""
+        from difflib import get_close_matches  # only for an unknown option
+
+        name = argument.partition("=")[0].lstrip("-").replace("_", "-").lower()
+        if not argument.startswith("-") or len(name) < 3:
+            return None
+        options = [o for o in self._option_string_actions if o.startswith("--")]
+        prefixed = [o for o in options if o.startswith(f"--{name}")]
+        near = prefixed or get_close_matches(f"--{name}", options, n=1, cutoff=0.8)
+        return near[0] if near else None
 
     def _print_message(self, message: str, file: Any = None) -> None:
         # argparse ignores an error in writing it, as on unbuffered stdout.
@@ -187,7 +223,7 @@ class _ArgumentParser(argparse.ArgumentParser):
             super()._print_message(message, file)
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser() -> _ArgumentParser:
     """Build the Geno command-line parser without executing a command."""
     from . import __version__
 
@@ -199,6 +235,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     subparsers = parser.add_subparsers(dest="command", help="Commands")
+    parser.commands = subparsers.choices
 
     # Run command
     run_parser = subparsers.add_parser("run", help="Run a Geno file")
@@ -736,8 +773,21 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _refuse_unknown_arguments(
+    parser: _ArgumentParser, command: str | None, extra: Sequence[str]
+) -> NoReturn:
+    message = f"unrecognized arguments: {' '.join(extra)}"
+    options = parser.commands.get(command or "", parser)
+    for argument in extra:
+        near = options.nearest_option(argument)
+        if near is not None:
+            message += f". Did you mean {near}?"
+            break
+    parser.error(message)
+
+
 def dispatch_args(
-    parser: argparse.ArgumentParser,
+    parser: _ArgumentParser,
     args: argparse.Namespace,
     extra: list[str],
 ) -> int | None:
@@ -755,7 +805,7 @@ def dispatch_args(
 
     # Only the 'run' command takes extra args: they are the program's own.
     if extra and args.command != "run":
-        parser.error(f"unrecognized arguments: {' '.join(extra)}")
+        _refuse_unknown_arguments(parser, args.command, extra)
 
     if args.command == "run":
         # Support comma-separated capabilities: --cap fs,print,env
@@ -795,6 +845,10 @@ def dispatch_args(
         # `_command` resolves lazily, so the return type is not visible here.
         return cast("int | None", run_status)
     elif args.command == "compile":
+        if args.target != "js":
+            for flag, given in (("--esm", args.esm), ("--source-map", args.source_map)):
+                if given:
+                    parser.error(f"argument {flag}: requires --target js")
         compile_file = _command("compile_file")
         compile_file(
             args.file,
@@ -939,7 +993,7 @@ def main(argv: list[str] | None = None) -> int | None:
         try:
             args, extra = parser.parse_known_args(argv)
             if args.command == "run":
-                extra = _program_args(argv, args.file, extra)
+                extra = _program_args(parser, argv)
             status = dispatch_args(parser, args, extra)
         finally:
             # Flush inside the guard, on sys.exit() too: buffered output whose
@@ -959,17 +1013,43 @@ def main(argv: list[str] | None = None) -> int | None:
     return status
 
 
-def _program_args(argv: list[str], file: str, extra: list[str]) -> list[str]:
-    """The arguments ``cli_args()`` returns: all after the first ``--``.
+def _program_args(parser: _ArgumentParser, argv: list[str]) -> list[str]:
+    """The arguments ``cli_args()`` returns in ``geno run``: all after a ``--``.
 
-    argparse drops that ``--`` but keeps a later one, which belongs to the
-    program, so *argv* is what tells them apart. Without a ``--`` they are the
-    arguments Geno does not recognize, *extra*.
+    Without a ``--`` they are the arguments after the file that Geno does not
+    recognize, and one that looks like a mistyped option gets a warning. An
+    unknown option where only Geno reads options is an error.
+
+    argparse drops the first ``--`` but keeps a later one, which belongs to the
+    program, so *argv* is what tells them apart.
     """
-    after_file = argv[argv.index(file) + 1 :]
-    if "--" in after_file:
-        return after_file[after_file.index("--") + 1 :]
-    return extra
+    args, unknown = parser.parse_known_args(_PlacedArgument.place(argv))
+    file_at = args.file.position
+    separator = argv.index("--") if "--" in argv else None
+    if separator is not None and separator < file_at:
+        return argv[file_at + 1 :]
+    end = file_at if separator is None else separator
+    lost = [
+        argument
+        for argument in unknown
+        if isinstance(argument, _PlacedArgument)
+        and argument.startswith("-")
+        and argument.position < end
+    ]
+    if lost:
+        _refuse_unknown_arguments(parser, args.command, lost)
+    if separator is not None:
+        return argv[separator + 1 :]
+    for argument in unknown:
+        near = parser.commands["run"].nearest_option(argument)
+        if near is not None:
+            print(
+                f"Warning: {argument} goes to the program, because Geno has no "
+                f"such option. Did you mean {near}? Write `--` before the "
+                "program's own arguments to hide this warning.",
+                file=sys.stderr,
+            )
+    return [str(argument) for argument in unknown]
 
 
 def _flush_stdout() -> None:

@@ -75,6 +75,9 @@ A returned `String` is displayed and exits 0. A returned `Int` sets the exit
 status modulo 256.
 
 If you add `cli_args()`, use `geno run Main.geno --cap env -- input.csv`.
+Everything after `--` belongs to the program. Without it, `geno run` passes on
+the arguments after the file that it does not know, and warns about one that
+looks like a mistyped option of its own, such as `--timout`.
 This grants exactly `env` inside the process sandbox. Include `print` in
 the list if the program calls it. See [#68](https://github.com/davidiach/geno-lang/issues/68)
 and the [capability reference](../reference/capabilities.md) for supported grants.

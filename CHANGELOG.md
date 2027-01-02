@@ -284,6 +284,16 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   `0 passed, 0 failed` and exited 0, so a misspelled filter in CI passed without
   running anything. Correct the pattern; to match a part of a name, write
   `'*part*'`.
+- `geno run` no longer ignores a mistyped option. One that Geno does not have is
+  a usage error before the file, or between the file and `--`. After the file,
+  without a `--`, it still goes to the program, and one that looks like an
+  option of Geno, such as `--timout 5`, also prints a warning that names it.
+  `geno run --timout 5 app.geno` ran `5`, and the other order ran with the
+  default time limit.
+- Options have to be written in full in every command. An abbreviation was
+  accepted, so the typo `geno run --unsaf` ran the program without the sandbox.
+- `geno compile` refuses `--esm` and `--source-map` without `--target js`. It
+  ignored them.
 
 ### Deprecated
 
