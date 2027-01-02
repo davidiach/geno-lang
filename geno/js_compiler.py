@@ -73,6 +73,7 @@ from .ast_nodes import (
     ListPattern,
     LiteralPattern,
     MapLiteral,
+    MatchArm,
     MatchExpr,
     MatchStatement,
     ModuleConstant,
@@ -1752,6 +1753,13 @@ class JSCompiler(BaseCompiler):
 
     def _if_open(self, cond: str) -> str:
         return f"if ({cond}) {{"
+
+    def _open_else_if(self, stmt: IfStatement) -> bool:
+        with self._traced_statement(stmt.location):
+            self._record_mapping(stmt.location)
+            cond = self._compile_expr(stmt.condition)
+            self._writeln(f"}} else {self._if_open(cond)}")
+        return True
 
     def _else_open(self) -> str:
         return "} else {"
@@ -4770,52 +4778,61 @@ class JSCompiler(BaseCompiler):
         )
         return self._bind_match_value(temp, target, updated, awaits)
 
+    _branch_chain = ("null", "({0} = {1}, false)", "{0}", "&&", "||", "_genoPanic")
+
     def _compile_match_expr(self, expr: MatchExpr) -> str:
+        chain = self._compile_branch_chain(expr)
+        if chain is not None:
+            return chain
         scrutinee = self._compile_expr(expr.scrutinee)
         match_var = self._fresh_temp()
         awaits_arms = _awaits_directly(expr.arms)
-
-        result_parts = []
-        for arm in expr.arms:
-            cond, bindings = self._compile_pattern_condition(arm.pattern, match_var)
-            if len(arm.body) != 1 or not isinstance(arm.body[0], ReturnStatement):
-                raise JSCompileError(
-                    "MatchExpr arm body must be exactly one return statement"
-                )
-
-            return_stmt = arm.body[0]
-            bound_names = self._pattern_bound_names(arm.pattern)
-            with self._block_scope(bound_names):
-                body_expr = self._compile_expr(return_stmt.value)
-            awaits_body = awaits_arms and _awaits_directly(arm.body)
-            for var_name, var_expr in reversed(bindings):
-                body_expr = self._bind_match_value(
-                    var_name, var_expr, body_expr, awaits_body
-                )
-
-            if arm.guard is not None:
-                with self._block_scope(bound_names):
-                    guard_code = self._compile_expr(arm.guard)
-                if bindings:
-                    guard_with_bindings = guard_code
-                    awaits_guard = awaits_arms and _awaits_directly([arm.guard])
-                    for var_name, var_expr in reversed(bindings):
-                        guard_with_bindings = self._bind_match_value(
-                            var_name, var_expr, guard_with_bindings, awaits_guard
-                        )
-                    cond = f"{cond} && {guard_with_bindings}"
-                else:
-                    cond = f"{cond} && {guard_code}"
-
-            result_parts.append((cond, body_expr))
+        branches = [
+            self._compile_match_arm(arm, match_var, awaits_arms) for arm in expr.arms
+        ]
 
         # Fallback must raise at runtime rather than silently returning null.
         # Mirrors the Python backend via _geno_panic — see issue #657.
         result = '_genoPanic("Non-exhaustive match expression")'
-        for cond, body in reversed(result_parts):
+        for cond, body in reversed(branches):
             result = f"({cond} ? {body} : {result})"
 
         return self._bind_match_value(match_var, scrutinee, result, awaits_arms)
+
+    def _compile_match_arm(
+        self, arm: MatchArm, match_var: str, awaits_arms: bool
+    ) -> tuple[str, str]:
+        cond, bindings = self._compile_pattern_condition(arm.pattern, match_var)
+        if len(arm.body) != 1 or not isinstance(arm.body[0], ReturnStatement):
+            raise JSCompileError(
+                "MatchExpr arm body must be exactly one return statement"
+            )
+
+        return_stmt = arm.body[0]
+        bound_names = self._pattern_bound_names(arm.pattern)
+        with self._block_scope(bound_names):
+            body_expr = self._compile_expr(return_stmt.value)
+        awaits_body = awaits_arms and _awaits_directly(arm.body)
+        for var_name, var_expr in reversed(bindings):
+            body_expr = self._bind_match_value(
+                var_name, var_expr, body_expr, awaits_body
+            )
+
+        if arm.guard is not None:
+            with self._block_scope(bound_names):
+                guard_code = self._compile_expr(arm.guard)
+            if bindings:
+                guard_with_bindings = guard_code
+                awaits_guard = awaits_arms and _awaits_directly([arm.guard])
+                for var_name, var_expr in reversed(bindings):
+                    guard_with_bindings = self._bind_match_value(
+                        var_name, var_expr, guard_with_bindings, awaits_guard
+                    )
+                cond = f"{cond} && {guard_with_bindings}"
+            else:
+                cond = f"{cond} && {guard_code}"
+
+        return cond, body_expr
 
     @staticmethod
     def _bind_match_value(name: str, value: str, body: str, awaits: bool) -> str:

@@ -931,6 +931,14 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   reuse already awaited coroutine", and `print(rs)` showed a Python coroutine
   instead of `<async>`. The same holds for a function that is stored, returned,
   imported or re-exported, and for an `Async` passed on inside a pipeline.
+- Long `if` and `match` expressions run in `geno run` and compiled Python. Over
+  65 `else if` branches or about 195 `match` alternatives passed `geno check`
+  and then stopped with Python's "too many nested parentheses". Compiled
+  JavaScript no longer fails to load a `match` expression with thousands of
+  arms either.
+- The number of `else if` branches is no longer limited, in statements and
+  expressions: every pass walks the chain in a loop. A chain of 200 statements
+  or 125 expressions was "expression nesting is too deep to process".
 
 #### Examples, tests and documentation
 

@@ -41,6 +41,7 @@ from .ast_nodes import (
     ListComprehension,
     ListPattern,
     MatchArm,
+    MatchExpr,
     ModuleConstant,
     Parameter,
     Pattern,
@@ -68,6 +69,7 @@ from .ast_nodes import (
     WildcardPattern,
     WithExpr,
     _public_ast_field_names,
+    else_if_chain,
 )
 from .builtin_registry import all_builtin_names, builtin_param_name_lists
 from .copy_elision import CopyElisionPlan
@@ -1297,17 +1299,25 @@ class BaseCompiler(ABC):
         self._emit_block_close()
 
     def _compile_if_branches(self, stmt: IfStatement) -> None:
-        self._indent()
-        if stmt.then_body:
-            with self._block_scope(statements=stmt.then_body):
-                for s in stmt.then_body:
-                    self._compile_statement(s)
-        else:
-            self._emit_empty_block()
-        self._dedent()
+        for link in else_if_chain(stmt):
+            if link is not stmt and not self._open_else_if(link):
+                return
+            self._indent()
+            if link.then_body:
+                with self._block_scope(statements=link.then_body):
+                    for s in link.then_body:
+                        self._compile_statement(s)
+            else:
+                self._emit_empty_block()
+            self._dedent()
 
-        if stmt.else_body:
-            self._compile_else_body(stmt.else_body)
+        if link.else_body:
+            self._compile_else_body(link.else_body)
+
+    @abstractmethod
+    def _open_else_if(self, stmt: IfStatement) -> bool:
+        """Start the branch of an `else if`. ``False`` if the rest of its chain
+        had to be compiled inside an `else`, and is done."""
 
     def _compile_else_body(self, body: list[Statement]) -> None:
         self._writeln(self._else_open())
@@ -1316,6 +1326,57 @@ class BaseCompiler(ABC):
             for s in body:
                 self._compile_statement(s)
         self._dedent()
+
+    # A match or `if` expression with more branches than this compiles to one
+    # flat chain: hosts limit how deep an expression may nest.
+    _MAX_NESTED_BRANCHES = 24
+    # How that chain is written: what its variable starts as, how it takes a
+    # matched value (giving a false value) and is read, "and", "or" and a panic.
+    _branch_chain: tuple[str, str, str, str, str, str]
+
+    def _compile_branch_chain(self, expr: MatchExpr) -> str | None:
+        """Compile *expr* and the `else if` expressions after it, if they are
+        many, to ``(test and [value] or test and [value] or panic)[0]``.
+
+        ``[value]`` is true whatever the value is.
+        """
+        chain = [expr]
+        while chain[-1].from_if or chain[-1].from_if_let:
+            last = chain[-1].arms[-1].body[0]
+            value = last.value if isinstance(last, ReturnStatement) else None
+            if not isinstance(value, MatchExpr) or not (
+                value.from_if or value.from_if_let
+            ):
+                break
+            chain.append(value)
+        if sum(len(link.arms) for link in chain) <= self._MAX_NESTED_BRANCHES:
+            return None
+        start, hold, held, both, either, panic = self._branch_chain
+        awaits = _awaits_directly([expr.scrutinee, *expr.arms])
+        variable = self._fresh_temp()
+        branches = []
+        for link in chain:
+            branches.append(hold.format(variable, self._compile_expr(link.scrutinee)))
+            # The last arm of an `if` is its `else`: the next link, if any.
+            for arm in link.arms if link is chain[-1] else link.arms[:-1]:
+                test, value_code = self._compile_match_arm(
+                    arm, held.format(variable), awaits
+                )
+                branches.append(f"({test}) {both} [{value_code}]")
+        branches.append(f'{panic}("Non-exhaustive match expression")')
+        chosen = f"({f' {either} '.join(branches)})[0]"
+        return self._bind_match_value(variable, start, chosen, awaits)
+
+    @abstractmethod
+    def _compile_match_arm(
+        self, arm: MatchArm, match_var: str, awaits_arms: bool
+    ) -> tuple[str, str]:
+        """The test and the value of one arm of a match expression."""
+
+    @staticmethod
+    @abstractmethod
+    def _bind_match_value(name: str, value: str, body: str, awaits: bool) -> str:
+        """Evaluate *body* with *name* bound to *value*."""
 
     def _compile_while_statement(self, stmt: WhileStatement) -> None:
         """Compile a while loop — shared control-flow logic."""

@@ -7,7 +7,8 @@ Contains ExpressionParserMixin with all expression parsing methods.
 
 from __future__ import annotations
 
-from typing import NoReturn, Union
+from itertools import takewhile
+from typing import NamedTuple, NoReturn, Union
 
 from .ast_nodes import (
     FORMAT_OPERATOR,
@@ -93,6 +94,27 @@ _HEADER_ENDS = _BLOCK_OPENERS | {
     TokenType.RETURN,
     TokenType.END,
 }
+
+# An `if` expression with more `else if` conditions than this, in a row, is one
+# match that tests them in turn. A match in the else branch of each, as for
+# fewer, costs every later pass call depth.
+_MAX_NESTED_CONDITIONS = 24
+
+
+class _IfValueBranch(NamedTuple):
+    """One `if c then a else` of an `if` expression."""
+
+    location: SourceLocation
+    patterns: list[Pattern] | None  # of an `if let`
+    condition: Expression  # or the value an `if let` matches
+    value: Expression
+
+
+def _if_arm(
+    pattern: Pattern, value: Expression, guard: Expression | None = None
+) -> MatchArm:
+    body: list[Statement] = [ReturnStatement(location=value.location, value=value)]
+    return MatchArm(pattern=pattern, body=body, location=value.location, guard=guard)
 
 
 def _format_spec_start(expr_text: str) -> int | None:
@@ -1313,18 +1335,32 @@ class ExpressionParserMixin(ParserBase):
         It is the match `match c with | true -> a | false -> ... end match`,
         which every later pass and backend already handles.
         """
-        expr = self._parse_if_expression_chain()
+        branches = [self._parse_if_value_branch()]
+        while self._check(TokenType.IF):
+            branches.append(self._parse_if_value_branch())
+        value = self._parse_expression()
+        while branches:
+            conditions = list(
+                takewhile(lambda branch: branch.patterns is None, reversed(branches))
+            )
+            if len(conditions) > _MAX_NESTED_CONDITIONS:
+                del branches[-len(conditions) :]
+                value = self._if_expression_from_conditions(conditions[::-1], value)
+            else:
+                value = self._if_expression(branches.pop(), value)
         self._expect_end(TokenType.IF)
-        return expr
+        assert isinstance(value, MatchExpr)
+        return value
 
-    def _parse_if_expression_chain(self) -> MatchExpr:
+    def _parse_if_value_branch(self) -> _IfValueBranch:
+        """Parse `if c then a else`, or `if let PATTERN = v then a else`."""
         location = self._current().location
         self._expect(TokenType.IF)
-        if_let_patterns: list[Pattern] | None = None
+        patterns: list[Pattern] | None = None
         if self._match(TokenType.LET):
             # `if let PATTERN = value then a else b end if`: a match on the
             # pattern, with the else branch as the arm for everything else.
-            if_let_patterns = self._parse_arm_patterns()
+            patterns = self._parse_arm_patterns()
             if not self._check(TokenType.ASSIGN):
                 raise self._error(
                     "Expected '=' after the pattern: if let PATTERN = value then"
@@ -1332,7 +1368,7 @@ class ExpressionParserMixin(ParserBase):
             self._advance()
         condition = self._parse_expression()
         if (
-            if_let_patterns is not None
+            patterns is not None
             and self._check(TokenType.IDENTIFIER)
             and self._current().value == "when"
         ):
@@ -1341,48 +1377,61 @@ class ExpressionParserMixin(ParserBase):
                 "or write a match, whose arms take `when`"
             )
         self._expect(TokenType.THEN)
-        then_value = self._parse_expression()
+        value = self._parse_expression()
         if not self._match(TokenType.ELSE):
             raise self._error(
                 "An if expression needs an else branch, because it must produce "
                 "a value: if condition then a else b end if"
             )
-        if self._check(TokenType.IF):
-            else_value: Expression = self._parse_if_expression_chain()
+        return _IfValueBranch(location, patterns, condition, value)
+
+    def _if_expression(
+        self, branch: _IfValueBranch, else_value: Expression
+    ) -> MatchExpr:
+        then_value = branch.value
+        otherwise = else_value.location
+        if branch.patterns is not None:
+            arms = self._or_pattern_arms(
+                branch.patterns,
+                None,
+                [ReturnStatement(location=then_value.location, value=then_value)],
+                then_value.location,
+            )
+            arms.append(_if_arm(WildcardPattern(location=otherwise), else_value))
         else:
-            else_value = self._parse_expression()
-        if if_let_patterns is not None:
-            then_body: list[Statement] = [
-                ReturnStatement(location=then_value.location, value=then_value)
+            arms = [
+                _if_arm(
+                    LiteralPattern(location=then_value.location, value=True), then_value
+                ),
+                _if_arm(LiteralPattern(location=otherwise, value=False), else_value),
             ]
-            let_arms = self._or_pattern_arms(
-                if_let_patterns, None, then_body, then_value.location
-            )
-            let_arms.append(
-                MatchArm(
-                    pattern=WildcardPattern(location=else_value.location),
-                    body=[
-                        ReturnStatement(location=else_value.location, value=else_value)
-                    ],
-                    location=else_value.location,
-                )
-            )
-            let_expr = MatchExpr(location=location, scrutinee=condition, arms=let_arms)
-            let_expr.from_if_let = True
-            return let_expr
+        expr = MatchExpr(
+            location=branch.location, scrutinee=branch.condition, arms=arms
+        )
+        expr.from_if = branch.patterns is None
+        expr.from_if_let = branch.patterns is not None
+        return expr
+
+    @staticmethod
+    def _if_expression_from_conditions(
+        branches: list[_IfValueBranch], else_value: Expression
+    ) -> MatchExpr:
+        """`match true with | _ when c -> a | _ when d -> b | _ -> e end match`."""
         arms = [
-            MatchArm(
-                pattern=LiteralPattern(location=then_value.location, value=True),
-                body=[ReturnStatement(location=then_value.location, value=then_value)],
-                location=then_value.location,
-            ),
-            MatchArm(
-                pattern=LiteralPattern(location=else_value.location, value=False),
-                body=[ReturnStatement(location=else_value.location, value=else_value)],
-                location=else_value.location,
-            ),
+            _if_arm(
+                WildcardPattern(location=branch.value.location),
+                branch.value,
+                branch.condition,
+            )
+            for branch in branches
         ]
-        expr = MatchExpr(location=location, scrutinee=condition, arms=arms)
+        arms.append(_if_arm(WildcardPattern(location=else_value.location), else_value))
+        location = branches[0].location
+        expr = MatchExpr(
+            location=location,
+            scrutinee=BooleanLiteral(location=location, value=True),
+            arms=arms,
+        )
         expr.from_if = True
         return expr
 

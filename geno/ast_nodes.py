@@ -909,6 +909,20 @@ class IfStatement(Statement):
         return visitor.visit_if_statement(self)
 
 
+def else_if_chain(stmt: IfStatement) -> list[IfStatement]:
+    """*stmt* and the ``else if`` statements after it, in order.
+
+    The last one holds the final ``else`` body. Each pass walks a chain in a
+    loop, so that its length costs no call depth; an ``else`` that holds only
+    an ``if`` binds no name, so the whole chain can share one scope.
+    """
+    chain = [stmt]
+    while len(stmt.else_body) == 1 and isinstance(stmt.else_body[0], IfStatement):
+        stmt = stmt.else_body[0]
+        chain.append(stmt)
+    return chain
+
+
 @dataclass
 class WhileStatement(Statement):
     """While loop: while cond do ... end while"""

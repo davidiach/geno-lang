@@ -4714,19 +4714,20 @@ class Interpreter:
 
     def _exec_if(self, stmt: IfStatement, env: Environment) -> None:
         """Execute an if statement."""
-        condition = self.eval_expr(stmt.condition, env)
-        if condition:
-            block_env = env.child()
-            for s in stmt.then_body:
-                self.exec_stmt(s, block_env)
-                while block_env.rest is not None:
-                    block_env = block_env.rest
+        while not self.eval_expr(stmt.condition, env):
+            body = stmt.else_body
+            if len(body) != 1 or not isinstance(body[0], IfStatement):
+                break
+            # An `else if`, in this loop: a long chain needs no call depth.
+            stmt = body[0]
+            self._step(stmt.location)
         else:
-            block_env = env.child()
-            for s in stmt.else_body:
-                self.exec_stmt(s, block_env)
-                while block_env.rest is not None:
-                    block_env = block_env.rest
+            body = stmt.then_body
+        block_env = env.child()
+        for s in body:
+            self.exec_stmt(s, block_env)
+            while block_env.rest is not None:
+                block_env = block_env.rest
 
     def _exec_while(self, stmt: WhileStatement, env: Environment) -> None:
         """Execute a while loop."""

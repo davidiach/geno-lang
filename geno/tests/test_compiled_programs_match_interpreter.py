@@ -6,12 +6,17 @@ compiled Python and, when Node is installed, compiled JavaScript.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from geno.tests.test_runtime_diagnostics_parity import _lanes, _parse, _write
+from geno.api import check
+from geno.lexer import Lexer
+from geno.parser import Parser
+from geno.symbol_table import SymbolTableBuilder
+from geno.tests.test_runtime_diagnostics_parity import _geno, _lanes, _parse, _write
 
 
 def _run_everywhere(source: str, tmp_path: Path) -> dict[str, Any]:
@@ -171,3 +176,171 @@ end func
         report = _parse(result.stderr)
         assert report.message == "Runtime Error: boom", lane
         assert [name for _, name in report.frames] == ["main", "boom"], lane
+
+
+# ---------------------------------------------------------------------------
+# Long `if` and `match` chains
+# ---------------------------------------------------------------------------
+
+
+def _if_expression(count: int) -> str:
+    branches = " else ".join(f'if a == {i} then "v{i}"' for i in range(count))
+    return f'  return {branches} else "none" end if\n'
+
+
+def _if_let_expression(count: int) -> str:
+    branches = " else ".join(
+        f'if let Some(x) = same(a, {i}) then f"v{{x}}"' for i in range(count)
+    )
+    return f'  return {branches} else "none" end if\n'
+
+
+def _match_expression(count: int) -> str:
+    arms = "".join(f'    | {i} -> "v{i}"\n' for i in range(count))
+    return f'  return match a with\n{arms}    | _ -> "none"\n  end match\n'
+
+
+def _match_alternatives(count: int) -> str:
+    arms = "".join(
+        f'    | {i} | {1000 + i} | {2000 + i} -> "v{i}"\n' for i in range(count)
+    )
+    return f'  return match a with\n{arms}    | _ -> "none"\n  end match\n'
+
+
+def _if_statement(count: int) -> str:
+    branches = "  else ".join(
+        f'if a == {i} then\n    return "v{i}"\n' for i in range(count)
+    )
+    return f'  {branches}  else\n    return "none"\n  end if\n'
+
+
+@pytest.mark.parametrize(
+    ("body", "count"),
+    [
+        (_if_expression, 1500),
+        (_if_let_expression, 100),
+        (_match_expression, 1500),
+        (_match_alternatives, 500),
+        (_if_statement, 1500),
+    ],
+)
+def test_long_chains_run(
+    body: Callable[[int], str], count: int, tmp_path: Path
+) -> None:
+    source = f"""func same(a: Int, b: Int) -> Option[Int]
+  example 1, 1 -> Some(1)
+  return if a == b then Some(a) else None end if
+end func
+
+func name(a: Int) -> String
+  example 0 -> "v0"
+{body(count)}end func
+
+func main() -> Unit with io
+  print([name(0), name({count - 1}), name({count * 9})])
+end func
+"""
+    _assert_prints(source, f'["v0", "v{count - 1}", "none"]\n', tmp_path)
+
+
+def _chain(count: int, branch: Callable[[int], str], last: str) -> str:
+    return " else ".join(map(branch, range(count))) + f" else {last} end if"
+
+
+def test_a_long_if_expression_tests_in_order_and_keeps_its_types(
+    tmp_path: Path,
+) -> None:
+    count = 30
+    source = f"""@untested("prints")
+func tried(i: Int, a: Int) -> Bool with io
+  print(i)
+  return i == a
+end func
+
+func found(a: Int, b: Int) -> Option[Int]
+  example 1, 1 -> Some(10)
+  return if a == b then Some(a * 10) else None end if
+end func
+
+async func later(x: Int) -> Int
+  example 1 -> 1
+  return x
+end func
+
+async func main() -> Unit with io
+  print({_chain(count, lambda i: f"if tried({i}, 2) then {i}", "0")})
+  let widened: Float = {_chain(count, lambda i: f"if {i} == 3 then {i}", "0.5")}
+  print(widened)
+  for a in [0, 4, 29, 50] do
+    print({
+        _chain(
+            count,
+            lambda i: (
+                f"if a == {i} then {i}"
+                if i % 2
+                else f"if let Some(x) = found(a, {i}) then x + {i}"
+            ),
+            "0 - 1",
+        )
+    })
+    let add = {
+        _chain(
+            count,
+            lambda i: f"if let Some(x) = found(a, {i}) then fn(y: Int) -> x + y + {i}",
+            "fn(y: Int) -> y",
+        )
+    }
+    print(add(1))
+    print({
+        _chain(
+            count,
+            lambda i: f"if (await later({i})) == a then await later({i} * 2)",
+            "0 - 1",
+        )
+    })
+    print([x for x in {
+        _chain(count, lambda i: f"if a + 1 == {i} then [a, {i}]", "[0]")
+    } if x > 0])
+  end for
+end func
+"""
+    expected = (
+        "0\n1\n2\n2\n3.0\n0\n1\n0\n[1]\n44\n45\n8\n[4, 5]\n"
+        "29\n320\n58\n[]\n-1\n1\n-1\n[]\n"
+    )
+    _assert_prints(source, expected, tmp_path)
+
+
+def test_a_condition_of_a_long_if_expression_must_be_bool() -> None:
+    source = (
+        "func f(a: Int) -> Int\n"
+        "  example 0 -> 0\n"
+        f"  return {_chain(40, lambda i: f'if a == {i} then {i}', '0')}\n"
+        "end func\n"
+    ).replace("a == 33 then", "a then")
+    result = check(source)
+    assert [d.message for d in result.diagnostics] == [
+        "If condition must be Bool, got Int"
+    ]
+    assert result.diagnostics[0].location is not None
+    assert (
+        result.diagnostics[0].location.column
+        == source.split("\n")[2].index("if a then") + len("if ") + 1
+    )
+
+
+def test_a_long_else_if_chain_passes_every_tool(tmp_path: Path) -> None:
+    source = (
+        "func name(a: Int) -> String\n"
+        '  example 0 -> "v0"\n'
+        f"{_if_statement(1500)}"
+        "end func\n"
+    )
+    path = _write(tmp_path, "chain.geno", source)
+    for command in (["check"], ["test"], ["fmt"]):
+        result = _geno(*command, str(path), cwd=tmp_path)
+        assert result.returncode == 0, (command, result.stderr[-2000:])
+    program = Parser(Lexer(source, "chain.geno").tokenize(), source).parse_program()
+    table = SymbolTableBuilder().build(program)
+    parameter = next(defn for defn in table.definitions if defn.name == "a")
+    assert len(table.refs_for_def(parameter)) == 1500

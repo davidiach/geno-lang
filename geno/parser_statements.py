@@ -8,6 +8,7 @@ Contains StatementParserMixin with all statement parsing methods.
 from __future__ import annotations
 
 import copy
+from typing import NamedTuple
 
 from .ast_nodes import (
     SLICE_OPERATOR,
@@ -49,6 +50,17 @@ from .ast_nodes import (
 from .diagnostics import ErrorCode, Fix, TextEdit, replace_fix
 from .parser_base import _VALUE_STARTS, REMOVED_TRY, ParseError, ParserBase
 from .tokens import SourceLocation, Token, TokenType
+
+
+class _IfBranch(NamedTuple):
+    """One `if` or `else if` of a chain, before its `else` is known."""
+
+    location: SourceLocation
+    patterns: list[Pattern] | None  # of an `if let`
+    condition: Expression  # or the value an `if let` matches
+    body: list[Statement]
+    else_location: SourceLocation
+
 
 # A value written as one token: `print x` becomes `print(x)`.
 _ONE_WORD_VALUES = frozenset(
@@ -482,41 +494,16 @@ class StatementParserMixin(ParserBase):
         assignment._name_location = target.name_location
         return assignment
 
-    def _parse_if_statement(
-        self, consume_end: bool = True
-    ) -> IfStatement | MatchStatement:
+    def _parse_if_statement(self) -> IfStatement | MatchStatement:
         """Parse: if cond then ... [else ...] end if [label]
 
         ``if let PATTERN = value then ...`` is the two-arm match
         ``match value with | PATTERN -> ... | _ -> <else branch> end match``,
         which every later pass and backend already handles.
         """
-        location = self._current().location
-        self._expect(TokenType.IF)
-        if_let: tuple[list[Pattern], Expression] | None = None
-        condition: Expression | None = None
-        if self._match(TokenType.LET):
-            patterns = self._parse_arm_patterns()
-            if not self._check(TokenType.ASSIGN):
-                raise self._error(
-                    "Expected '=' after the pattern: if let PATTERN = value then"
-                )
-            self._advance()
-            if_let = (patterns, self._parse_expression())
-            if self._check(TokenType.IDENTIFIER) and self._current().value == "when":
-                raise self._error(
-                    "if let takes no guard. Test the condition inside the branch, "
-                    "or write a match, whose arms take `when`"
-                )
-        else:
-            condition = self._parse_expression()
-        self._expect(TokenType.THEN)
-        then_body = self._parse_statement_list()
-        self._reject_brace_around_else()
-
-        else_location = self._current().location
+        branches = [self._parse_if_branch()]
         else_body: list[Statement] = []
-        if self._check(TokenType.ELSE):
+        while self._check(TokenType.ELSE):
             else_token = self._advance()
             self._reject_trailing_colon("else")
             self._reject_brace_after_else(else_token)
@@ -527,50 +514,83 @@ class StatementParserMixin(ParserBase):
                 self._current().location.line == else_token.location.line
                 or self._current().location.column <= else_token.location.column
             )
-            if is_else_if:
-                else_body = [self._parse_if_statement(consume_end=False)]
-            else:
+            if not is_else_if:
                 else_body = self._parse_statement_list()
+                break
+            branches.append(self._parse_if_branch())
 
-        if consume_end:
-            self._expect_end(TokenType.IF, self._open_blocks[-1])
+        self._expect_end(TokenType.IF, self._open_blocks[-1])
 
-            label = None
-            if self._check(TokenType.STRING):
-                label = self._advance().value
-        else:
-            label = None
+        label = None
+        if self._check(TokenType.STRING):
+            label = self._advance().value
 
-        if if_let is not None:
-            patterns, scrutinee = if_let
-            # An arm needs a statement; with no else branch it does nothing.
-            nothing: list[Statement] = [
-                ExpressionStatement(
-                    location=else_location,
-                    expression=TupleExpr(location=else_location, elements=[]),
+        statement = self._if_statement(branches.pop(), else_body)
+        while branches:
+            statement = self._if_statement(branches.pop(), [statement])
+        statement.label = label
+        return statement
+
+    def _parse_if_branch(self) -> _IfBranch:
+        """Parse `if cond then ...` or `if let PATTERN = value then ...`."""
+        location = self._current().location
+        self._expect(TokenType.IF)
+        patterns: list[Pattern] | None = None
+        if self._match(TokenType.LET):
+            patterns = self._parse_arm_patterns()
+            if not self._check(TokenType.ASSIGN):
+                raise self._error(
+                    "Expected '=' after the pattern: if let PATTERN = value then"
                 )
-            ]
-            arms = self._or_pattern_arms(
-                patterns, None, then_body or copy.deepcopy(nothing), location
+            self._advance()
+        condition = self._parse_expression()
+        if (
+            patterns is not None
+            and self._check(TokenType.IDENTIFIER)
+            and self._current().value == "when"
+        ):
+            raise self._error(
+                "if let takes no guard. Test the condition inside the branch, "
+                "or write a match, whose arms take `when`"
             )
-            arms.append(
-                MatchArm(
-                    pattern=WildcardPattern(location=else_location),
-                    body=else_body or nothing,
-                    location=else_location,
-                )
-            )
-            return MatchStatement(
-                location=location, scrutinee=scrutinee, arms=arms, label=label
-            )
+        self._expect(TokenType.THEN)
+        body = self._parse_statement_list()
+        self._reject_brace_around_else()
+        return _IfBranch(location, patterns, condition, body, self._current().location)
 
-        assert condition is not None
-        return IfStatement(
-            location=location,
-            condition=condition,
-            then_body=then_body,
-            else_body=else_body,
-            label=label,
+    def _if_statement(
+        self, branch: _IfBranch, else_body: list[Statement]
+    ) -> IfStatement | MatchStatement:
+        if branch.patterns is None:
+            return IfStatement(
+                location=branch.location,
+                condition=branch.condition,
+                then_body=branch.body,
+                else_body=else_body,
+            )
+        # An arm needs a statement; with no else branch it does nothing.
+        else_location = branch.else_location
+        nothing: list[Statement] = [
+            ExpressionStatement(
+                location=else_location,
+                expression=TupleExpr(location=else_location, elements=[]),
+            )
+        ]
+        arms = self._or_pattern_arms(
+            branch.patterns,
+            None,
+            branch.body or copy.deepcopy(nothing),
+            branch.location,
+        )
+        arms.append(
+            MatchArm(
+                pattern=WildcardPattern(location=else_location),
+                body=else_body or nothing,
+                location=else_location,
+            )
+        )
+        return MatchStatement(
+            location=branch.location, scrutinee=branch.condition, arms=arms
         )
 
     def _parse_while_statement(self) -> WhileStatement:

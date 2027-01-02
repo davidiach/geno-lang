@@ -83,6 +83,7 @@ from .ast_nodes import (  # Types; Expressions; Patterns; Statements; Definition
     ListPattern,
     LiteralPattern,
     MapLiteral,
+    MatchArm,
     MatchExpr,
     MatchStatement,
     ModuleConstant,
@@ -114,6 +115,7 @@ from .ast_nodes import (  # Types; Expressions; Patterns; Statements; Definition
     WhileStatement,
     WildcardPattern,
     WithExpr,
+    else_if_chain,
     slice_bounds,
 )
 
@@ -988,14 +990,16 @@ class Compiler(BaseCompiler, ASTVisitor):
                 )
                 continue
             if isinstance(stmt, IfStatement):
-                self._collect_loop_var_refs_in_expr(
-                    stmt.condition, scope, referenced, active
-                )
+                chain = else_if_chain(stmt)
+                for link in chain:
+                    self._collect_loop_var_refs_in_expr(
+                        link.condition, scope, referenced, active
+                    )
+                    self._collect_loop_var_refs_in_statements(
+                        link.then_body, set(scope), referenced, active
+                    )
                 self._collect_loop_var_refs_in_statements(
-                    stmt.then_body, set(scope), referenced, active
-                )
-                self._collect_loop_var_refs_in_statements(
-                    stmt.else_body, set(scope), referenced, active
+                    chain[-1].else_body, set(scope), referenced, active
                 )
                 continue
             if isinstance(stmt, WhileStatement):
@@ -2445,13 +2449,12 @@ class Compiler(BaseCompiler, ASTVisitor):
             return f"_geno_own_index({parent}, {index})"
         return self._compile_expr(expr)
 
-    def _compile_else_body(self, body: list[Statement]) -> None:
+    def _open_else_if(self, stmt: IfStatement) -> bool:
         """Compile an `else if` to `elif`: Python limits levels of indentation."""
-        stmt = body[0]
-        if len(body) > 1 or not isinstance(stmt, IfStatement):
-            super()._compile_else_body(body)
-            return
-        with self._block_scope(statements=body), self._traced_statement(stmt.location):
+        with (
+            self._block_scope(statements=[stmt]),
+            self._traced_statement(stmt.location),
+        ):
             outer_output = self.output
             self.output = StringIO()
             self._indent()
@@ -2470,10 +2473,10 @@ class Compiler(BaseCompiler, ASTVisitor):
                 self._writeln(self._if_open(cond))
                 self._compile_if_branches(stmt)
                 self._dedent()
-            else:
-                self._emit_source_location(stmt.location)
-                self._writeln(f"el{self._if_open(cond)}")
-                self._compile_if_branches(stmt)
+                return False
+            self._emit_source_location(stmt.location)
+            self._writeln(f"el{self._if_open(cond)}")
+            return True
 
     def _compile_while_statement(self, stmt: WhileStatement) -> None:
         self._loop_capture_names.append(self._loop_lambda_names(stmt.body))
@@ -4351,68 +4354,78 @@ class Compiler(BaseCompiler, ASTVisitor):
         updates_str = ", ".join(f"{name}={value}" for name, value in updates)
         return f"_dataclasses_replace({target}, {updates_str})"
 
+    _branch_chain = ("[]", "{0}.append({1})", "{0}[-1]", "and", "or", "_geno_panic")
+
     def _compile_match_expr(self, expr: MatchExpr) -> str:
         """Compile a match expression (inline)."""
-        awaits_arms = _awaits_directly(expr.arms)
-        scrutinee = (
-            self._compile_comprehension_iterable(expr.scrutinee)
-            if awaits_arms
-            else self._compile_expr(expr.scrutinee)
-        )
-        match_var = self._fresh_temp()
+        match_result = self._compile_branch_chain(expr)
+        if match_result is None:
+            awaits_arms = _awaits_directly(expr.arms)
+            scrutinee = (
+                self._compile_comprehension_iterable(expr.scrutinee)
+                if awaits_arms
+                else self._compile_expr(expr.scrutinee)
+            )
+            match_var = self._fresh_temp()
+            branches = [
+                self._compile_match_arm(arm, match_var, awaits_arms)
+                for arm in expr.arms
+            ]
 
-        # Build a conditional expression chain
-        result_parts = []
-        for arm in expr.arms:
-            cond, bindings = self._compile_pattern_condition(arm.pattern, match_var)
-
-            if len(arm.body) != 1 or not isinstance(arm.body[0], ReturnStatement):
-                raise CompileError(
-                    "MatchExpr arm body must be exactly one return statement"
-                )
-
-            return_stmt = arm.body[0]
-            bound_names = {
-                name: self._mangle_name(name)
-                for name in sorted(self._pattern_bound_names(arm.pattern))
-            }
-            with self._expression_scope(bound_names):
-                body_expr = self._compile_expr(return_stmt.value)
-            awaits_body = awaits_arms and _awaits_directly(arm.body)
-            for var_name, var_expr in reversed(bindings):
-                body_expr = self._bind_match_value(
-                    var_name, var_expr, body_expr, awaits_body
-                )
-
-            if arm.guard is not None:
-                with self._expression_scope(bound_names):
-                    guard_code = self._compile_expr(arm.guard)
-                if bindings:
-                    # Need bindings available for guard evaluation too
-                    guard_with_bindings = guard_code
-                    awaits_guard = awaits_arms and _awaits_directly([arm.guard])
-                    for var_name, var_expr in reversed(bindings):
-                        guard_with_bindings = self._bind_match_value(
-                            var_name, var_expr, guard_with_bindings, awaits_guard
-                        )
-                    cond = f"{cond} and {guard_with_bindings}"
-                else:
-                    cond = f"{cond} and {guard_code}"
-
-            result_parts.append((cond, body_expr))
-
-        # Build nested ternary. The fallback must be a valid Python expression
-        # that raises at runtime — a trailing `# no match` comment turns the
-        # surrounding ternary into a truncated line and produces a SyntaxError
-        # (see issue #657).
-        result = '_geno_panic("Non-exhaustive match expression")'
-        for cond, body in reversed(result_parts):
-            result = f"({body} if {cond} else {result})"
-
-        match_result = self._bind_match_value(match_var, scrutinee, result, awaits_arms)
+            # Build nested ternary. The fallback must be a valid Python expression
+            # that raises at runtime — a trailing `# no match` comment turns the
+            # surrounding ternary into a truncated line and produces a SyntaxError
+            # (see issue #657).
+            result = '_geno_panic("Non-exhaustive match expression")'
+            for cond, body in reversed(branches):
+                result = f"({body} if {cond} else {result})"
+            match_result = self._bind_match_value(
+                match_var, scrutinee, result, awaits_arms
+            )
         return self._promote_expr_to_expected_float(
             match_result, getattr(expr, "_resolved_type", None)
         )
+
+    def _compile_match_arm(
+        self, arm: MatchArm, match_var: str, awaits_arms: bool
+    ) -> tuple[str, str]:
+        """The test and the value of one arm of a match expression."""
+        cond, bindings = self._compile_pattern_condition(arm.pattern, match_var)
+
+        if len(arm.body) != 1 or not isinstance(arm.body[0], ReturnStatement):
+            raise CompileError(
+                "MatchExpr arm body must be exactly one return statement"
+            )
+
+        return_stmt = arm.body[0]
+        bound_names = {
+            name: self._mangle_name(name)
+            for name in sorted(self._pattern_bound_names(arm.pattern))
+        }
+        with self._expression_scope(bound_names):
+            body_expr = self._compile_expr(return_stmt.value)
+        awaits_body = awaits_arms and _awaits_directly(arm.body)
+        for var_name, var_expr in reversed(bindings):
+            body_expr = self._bind_match_value(
+                var_name, var_expr, body_expr, awaits_body
+            )
+
+        if arm.guard is not None:
+            with self._expression_scope(bound_names):
+                guard_code = self._compile_expr(arm.guard)
+            if bindings:
+                # Need bindings available for guard evaluation too
+                guard_with_bindings = guard_code
+                awaits_guard = awaits_arms and _awaits_directly([arm.guard])
+                for var_name, var_expr in reversed(bindings):
+                    guard_with_bindings = self._bind_match_value(
+                        var_name, var_expr, guard_with_bindings, awaits_guard
+                    )
+                cond = f"{cond} and {guard_with_bindings}"
+            else:
+                cond = f"{cond} and {guard_code}"
+
+        return cond, body_expr
 
     @staticmethod
     def _bind_match_value(name: str, value: str, body: str, awaits: bool) -> str:
