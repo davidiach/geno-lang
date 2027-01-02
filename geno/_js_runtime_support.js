@@ -367,10 +367,27 @@ function _checkNestedSizes(result, kindOverride) {
     }
 }
 
+// Check a value itself, not what it holds: that was checked as it was made, and
+// a reference collection as it grew. What a host hands in was not.
+function _checkValueSize(value) {
+    if (Array.isArray(value)) _checkCollectionKind("List", value.length);
+    else if (value instanceof _GENO_MAP) _checkCollectionKind("Map", value.size);
+    else if (value === null || typeof value !== 'object' || value instanceof globalThis.Uint8Array) {
+        _checkCollectionSize(value);
+    }
+    return value;
+}
+
 function _checkCollectionKind(kind, size) {
     if (size > _MAX_COLLECTION_SIZE) {
         throw new Error(`${kind} size exceeds limit (${size} > ${_MAX_COLLECTION_SIZE})`);
     }
+}
+
+// The pairs themselves, unless the limit is below the two values of a pair.
+function _checkedPairs(pairs) {
+    if (pairs.length > 0) _checkCollectionKind("Tuple", 2);
+    return pairs;
 }
 
 // Collects the text of values, piece by piece. A shape describes a static type
@@ -2040,8 +2057,8 @@ function _genoSlice(target, start, stop) {
 }
 
 function _safe_index_set(target, index, value) {
-    _checkCollectionSize(index);
-    _checkCollectionSize(value);
+    _checkValueSize(index);
+    _checkValueSize(value);
     if (target instanceof GenoArray) {
         if (!_GENO_NUMBER.isInteger(index)) throw new Error("Array index must be integer");
         if (index < 0 || index >= target.length) throw new Error("Index " + index + " out of bounds for array of length " + target.length);
@@ -2115,16 +2132,14 @@ function filter_(lst, pred) {
 }
 
 function map_(lst, func) {
-    const result = lst.map((x) => func(x));
-    _checkCollectionSize(result);
-    return result;
+    return lst.map((x) => _checkValueSize(func(x)));
 }
 
 function fold(lst, init, func) {
     let acc = init;
     for (const x of lst) {
         acc = func(acc, x);
-        if (typeof acc === 'string' || Array.isArray(acc)) _checkCollectionSize(acc);
+        _checkValueSize(acc);
     }
     return acc;
 }
@@ -2260,6 +2275,7 @@ function split_once(s, sep) {
     if (sep === "") throw new Error("split_once: delimiter cannot be empty");
     const idx = s.indexOf(sep);
     if (idx === -1) return None_;
+    _checkCollectionKind("Tuple", 2);
     return Some([s.slice(0, idx), s.slice(idx + sep.length)]);
 }
 
@@ -5131,6 +5147,7 @@ function http_request(method, url, headers, body) {
     const responseHeaderEntries = _normalizeHttpHeaderEntries(r.headers);
     _checkStringResultSize("http_request", _stringLength(r.body));
     _checkCollectionKind("List", responseHeaderEntries.length);
+    _checkedPairs(responseHeaderEntries);
     for (const [key, value] of responseHeaderEntries) {
         _checkStringResultSize("http_request", _stringLength(key));
         _checkStringResultSize("http_request", _stringLength(String(value)));
@@ -7595,11 +7612,12 @@ function zip(list1, list2) {
     for (let i = 0; i < len; i++) {
         result.push([list1[i], list2[i]]);
     }
-    return result;
+    return _checkedPairs(result);
 }
 
 function enumerate(lst) {
-    return _checkCollectionSize(lst.map((v, i) => [i, v]));
+    if (lst.length > 0) _checkIntegerBits(lst.length - 1);
+    return _checkedPairs(lst.map((v, i) => [i, v]));
 }
 
 function flat_map(lst, fn) {
@@ -7707,6 +7725,7 @@ function string_split_once(text, delimiter) {
     if (delimiter === "") throw new Error("string_split_once: delimiter cannot be empty");
     const idx = text.indexOf(delimiter);
     if (idx === -1) return None_;
+    _checkCollectionKind("Tuple", 2);
     return Some([text.slice(0, idx), text.slice(idx + delimiter.length)]);
 }
 
@@ -7990,7 +8009,7 @@ function map_map_values(m, f) {
 }
 function map_entries(m) {
     _checkCollectionKind("List", m.size);
-    return Array.from(m.entries()).map(([k, v]) => [k, v]);
+    return _checkedPairs(Array.from(m.entries()).map(([k, v]) => [k, v]));
 }
 function map_from_entries(entries) {
     const m = new _GENO_MAP();
@@ -8007,10 +8026,10 @@ function list_zip(xs, ys) {
     const result = [];
     const len = _GENO_MATH.min(xs.length, ys.length);
     for (let i = 0; i < len; i++) result.push([xs[i], ys[i]]);
-    return result;
+    return _checkedPairs(result);
 }
 function list_enumerate(xs) {
-    return _checkCollectionSize(xs.map((x, i) => [i, x]));
+    return enumerate(xs);
 }
 function list_all(xs, pred) {
     for (const x of xs) if (!pred(x)) return false;
@@ -8078,6 +8097,7 @@ function list_group_by(xs, key_fn) {
             }
         }
         if (bucket === null) {
+            _checkCollectionKind("Tuple", 2);
             bucket = [k, []];
             groups.push(bucket);
         }
@@ -8088,9 +8108,7 @@ function list_group_by(xs, key_fn) {
 
 function list_length(xs) { return _requireSafeJsInt(xs.length, "list_length result"); }
 function list_map(xs, transform) {
-    const result = xs.map((x) => transform(x));
-    _checkCollectionSize(result);
-    return result;
+    return map_(xs, transform);
 }
 function list_filter(xs, predicate) { return xs.filter((x) => predicate(x)); }
 

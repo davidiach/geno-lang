@@ -375,6 +375,25 @@ def test_a_long_else_if_chain_passes_every_tool(tmp_path: Path) -> None:
     ]
 
 
+def test_a_long_else_if_chain_may_write_fields(tmp_path: Path) -> None:
+    writes = re.sub(r'return "v(\d+)"', r"point.x = \1", _if_statement(1500))
+    writes = writes.replace('return "none"', "point.x = before.x")
+    source = (
+        "type Point = Point(x: Int)\n"
+        "func write(a: Int) -> (Int, Int)\n"
+        "  example 0 -> (-1, 0)\n"
+        "  var point = Point(-1)\n"
+        "  let before = point\n"
+        f"{writes}"
+        "  return (before.x, point.x)\n"
+        "end func\n"
+        "func main() -> Unit with io\n"
+        "  print(write(1400))\n"
+        "end func\n"
+    )
+    _assert_prints(source, "(-1, 1400)\n", tmp_path)
+
+
 # ---------------------------------------------------------------------------
 # Deeply nested values
 # ---------------------------------------------------------------------------
@@ -448,9 +467,7 @@ end func
         assert lines[-1].removeprefix("=> ") == text, lane
 
 
-def test_a_chain_of_a_hundred_thousand_nodes_works_when_compiled(
-    tmp_path: Path,
-) -> None:
+def test_a_chain_of_a_hundred_thousand_nodes_works(tmp_path: Path) -> None:
     depth = 100_000
     source = (
         CHAIN
@@ -474,19 +491,7 @@ end func
         len(f'{{"_tag":"Link","value":{i},"next":}}') for i in range(depth)
     )
     expected = f"{len(text)}\ntrue\ntrue\nfalse\nSome(value: 1)\n2\n{encoded}\n"
-    path = _write(tmp_path, "program.geno", source)
-    caps = ("--cap", "print")
-    runs = {
-        "default": _geno("run", *caps, str(path), cwd=tmp_path),
-        "standalone": _standalone(path, tmp_path / "out", *caps),
-    }
-    if NODE is not None:
-        runs["node"] = _node(path, tmp_path / "js", *caps)
-    for lane, result in runs.items():
-        assert (result.returncode, result.stdout) == (0, expected), (
-            lane,
-            result.stderr[-2000:],
-        )
+    _assert_prints(source, expected, tmp_path)
 
 
 def test_the_interpreter_needs_no_host_stack_for_a_deep_value() -> None:

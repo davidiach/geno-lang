@@ -1010,9 +1010,8 @@ def map_(lst: list, func: Callable) -> list:
         y = func(x)
         # Per-element check keeps the int-bit ceiling enforced even if a
         # closure's _safe_* wrappers were ever optimized out.
-        _check_collection_size(y)
+        _check_value_size(y)
         result.append(y)
-    _check_collection_size(result)
     return result
 
 
@@ -1020,7 +1019,7 @@ def fold(lst: list[Any], init: Any, func: Callable[..., Any]) -> Any:
     acc = init
     for x in lst:
         acc = func(acc, x)
-        _check_collection_size(acc)
+        _check_value_size(acc)
     return acc
 
 
@@ -1274,6 +1273,7 @@ def split_once(s: str, sep: str) -> Any:
         raise RuntimeError("split_once: delimiter cannot be empty")
     if sep in s:
         parts = s.split(sep, 1)
+        _check_collection_kind("Tuple", 2)
         return Some((parts[0], parts[1]))
     return None_
 
@@ -1483,15 +1483,15 @@ def to_string(x: Any) -> str:
 
 
 def add(a: Any, b: Any) -> Any:
-    return a + b
+    return _check_value_size(a + b)
 
 
 def subtract(a: Any, b: Any) -> Any:
-    return a - b
+    return _check_value_size(a - b)
 
 
 def multiply(a: Any, b: Any) -> Any:
-    return a * b
+    return _check_value_size(a * b)
 
 
 def abs_(x: Any) -> Any:
@@ -2076,11 +2076,41 @@ def _check_collection_size(result):
     return result
 
 
+_SIZED_KINDS: dict[Any, str] = {
+    str: "String",
+    _GenoBytes: "Bytes",
+    list: "List",
+    tuple: "Tuple",
+    dict: "Map",
+}
+
+
+def _check_value_size(value: Any) -> Any:
+    """Check *value* itself against the size limits, not what it holds.
+
+    What it holds was checked as it was made, and a reference collection as it
+    grew. What a host hands in was not: see ``_check_collection_size``.
+    """
+    kind = _SIZED_KINDS.get(type(value))
+    if kind is not None:
+        _check_collection_kind(kind, len(value))
+    elif type(value) is int and value.bit_length() > _MAX_INTEGER_BITS:
+        _int_oob(value)
+    return value
+
+
 def _check_collection_kind(kind: str, size: int) -> None:
     if size > _MAX_COLLECTION_SIZE:
         raise RuntimeError(
             f"{kind} size exceeds limit ({_geno_scalar_text(size)} > {_MAX_COLLECTION_SIZE})"
         )
+
+
+def _checked_pairs(pairs: list) -> list:
+    """Return *pairs*, unless the limit is below the two values of a pair."""
+    if pairs:
+        _check_collection_kind("Tuple", 2)
+    return pairs
 
 
 class _GenoText:
@@ -3083,8 +3113,8 @@ def _safe_index(target, index):
 
 def _safe_index_set(target, index, value):
     """Assign to an index with bounds checking."""
-    _check_collection_size(index)
-    _check_collection_size(value)
+    _check_value_size(index)
+    _check_value_size(value)
 
     if isinstance(target, _GenoArray):
         if not isinstance(index, int):
@@ -6194,12 +6224,19 @@ def toml_parse(text: str):
 
 def zip(list1, list2):
     """Combine two lists pairwise into a list of tuples."""
-    return [(a, b) for a, b in _builtin_zip(list1, list2)]
+    return _checked_pairs([(a, b) for a, b in _builtin_zip(list1, list2)])
 
 
 def enumerate(lst):
     """Return a list of (index, element) tuples."""
-    return _check_collection_size([(i, v) for i, v in _builtin_enumerate(lst)])
+    return _enumerated(lst)
+
+
+def _enumerated(items: list) -> list:
+    pairs = [(i, v) for i, v in _builtin_enumerate(items)]
+    if pairs:
+        _check_value_size(pairs[-1][0])
+    return _checked_pairs(pairs)
 
 
 def flat_map(lst, fn):
@@ -6380,6 +6417,7 @@ def string_split_once(text, delimiter):
         raise RuntimeError("string_split_once: delimiter cannot be empty")
     if delimiter in text:
         parts = text.split(delimiter, 1)
+        _check_collection_kind("Tuple", 2)
         return Some((parts[0], parts[1]))
     return None_
 
@@ -7011,7 +7049,7 @@ def map_map_values(m, f):
 
 def map_entries(m):
     _check_collection_kind("List", len(m))
-    return [(k, v) for k, v in m.items()]
+    return _checked_pairs([(k, v) for k, v in m.items()])
 
 
 def map_from_entries(entries):
@@ -7028,11 +7066,11 @@ def map_from_entries(entries):
 
 
 def list_zip(xs, ys):
-    return [(a, b) for a, b in _builtin_zip(xs, ys)]
+    return _checked_pairs([(a, b) for a, b in _builtin_zip(xs, ys)])
 
 
 def list_enumerate(xs):
-    return _check_collection_size([(i, x) for i, x in _builtin_enumerate(xs)])
+    return _enumerated(xs)
 
 
 def list_all(xs, pred):
@@ -7120,6 +7158,7 @@ def list_group_by(xs, key_fn):
                 items.append(x)
                 break
         else:
+            _check_collection_kind("Tuple", 2)
             groups.append((k, [x]))
     return groups
 
@@ -7129,9 +7168,7 @@ def list_length(xs):
 
 
 def list_map(xs, transform):
-    result = [transform(x) for x in xs]
-    _check_collection_size(result)
-    return result
+    return map_(xs, transform)
 
 
 def list_filter(xs, predicate):

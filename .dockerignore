@@ -142,4 +142,5 @@
 !geno/values.py
 !geno/var_shadowing.py
 !geno/version_support.py
+!geno/written_variables.py
 !geno/workspace_boundary.py
