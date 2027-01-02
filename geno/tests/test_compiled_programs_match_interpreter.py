@@ -7,11 +7,15 @@ compiled Python and, when Node is installed, compiled JavaScript.
 from __future__ import annotations
 
 import json
+import math
+import random
 import re
 import runpy
 import subprocess
 import sys
 from collections.abc import Callable
+from decimal import Decimal, localcontext
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -21,11 +25,13 @@ from geno import _runtime_support
 from geno.api import RunConfig, check, run
 from geno.capabilities import KNOWN_CAPABILITIES
 from geno.compiler import compile_to_python
+from geno.js_compiler import compile_to_js
 from geno.js_runtime_prelude import JS_RUNTIME_PRELUDE
 from geno.lexer import Lexer
 from geno.parser import Parser
 from geno.server import _bounded_json_response_body
 from geno.symbol_table import SymbolTableBuilder
+from geno.tests.test_js_compiler import run_js_runtime_script
 from geno.tests.test_runtime_diagnostics_parity import (
     NODE,
     _geno,
@@ -848,3 +854,149 @@ def test_the_compiled_runtimes_know_every_capability() -> None:
     assert sorted(re.findall(r'"(\w+)"', declared.split("];")[0])) == sorted(
         KNOWN_CAPABILITIES
     )
+
+
+# ---------------------------------------------------------------------------
+# Powers of Floats
+# ---------------------------------------------------------------------------
+
+
+POWERS = {
+    # JavaScript's own ** is a digit off in these.
+    "10.0 ** -4": "0.0001",
+    "10.0 ** -5.0": "1e-05",
+    "0.01 ** -36.0": "9.999999999999992e+71",
+    # Whole, mixed, negative and subnormal ones.
+    "1.1 ** 10.0": "2.5937424601000023",
+    "2.5 ** 3.5": "24.705294220065465",
+    "2.0 ** 0.5": "1.4142135623730951",
+    "(-2.0) ** 3.0": "-8.0",
+    "(-2.0) ** -2.0": "0.25",
+    "0.0 ** 0.0": "1.0",
+    "(-0.0) ** 3.0": "-0.0",
+    "(-0.0) ** 0.5": "0.0",
+    "2.0 ** 1023.5": "1.2711610061536464e+308",
+    "2.0 ** -1074.0": "5e-324",
+    "2.0 ** -1075.0": "0.0",
+    "(-1.7) ** -1401.0": "-1.5e-323",
+    "1e-300 ** 1.07": "1e-321",
+    "1.0000000000000002 ** 4503599627370496.0": "2.718281828459045",
+    "2 ** 0.5": "1.4142135623730951",
+    "1.5 ** 2": "2.25",
+    # An Int with a negative exponent.
+    "10 ** -4": "0.0001",
+    "7 ** -23": "3.653802593060306e-20",
+    "(-3) ** -40": "8.225263339969959e-20",
+}
+
+
+def test_a_power_has_the_same_digits_everywhere(tmp_path: Path) -> None:
+    lines = "".join(f"  print({power})\n" for power in POWERS)
+    source = f"func main() -> Unit with io\n{lines}end func\n"
+    _assert_prints(source, "".join(f"{text}\n" for text in POWERS.values()), tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("power", "message"),
+    [
+        ("(-3.0) ** 1001.0", "Exponentiation result too large"),
+        ("(-8.0) ** 0.5", "Exponentiation result is not a real number"),
+        ("0.0 ** -0.5", "Division by zero"),
+    ],
+)
+def test_a_power_without_a_value_is_an_error_everywhere(
+    power: str, message: str, tmp_path: Path
+) -> None:
+    source = f"func main() -> Unit with io\n  print({power})\nend func\n"
+    for lane, result in _run_everywhere(source, tmp_path).items():
+        report = _parse(result.stderr)
+        assert result.returncode == 1, lane
+        assert report.message.startswith(f"Runtime Error: {message}"), lane
+
+
+def _nearest_power(base: float, exponent: float) -> float:
+    """base ** exponent, rounded once: the host's pow may be a digit off."""
+    if exponent.is_integer() and abs(exponent) <= 70:
+        try:
+            return float(Fraction(base) ** int(exponent))
+        except OverflowError:
+            return math.inf
+    with localcontext() as context:
+        context.prec, context.Emax, context.Emin = 60, 999_999, -999_999
+        size = float(Decimal(abs(base)) ** Decimal(exponent))
+    return -size if base < 0 and exponent % 2 else size
+
+
+def _powers() -> list[tuple[float, float]]:
+    rng = random.Random("powers")
+    powers = [
+        (3.0, 34.0),  # Exactly in the middle of two Floats.
+        (3.0 * 2.0**-215, 5.0),
+        (5.0 * 2.0**-215, 5.0),
+        (-3.0 * 2.0**-215, 5.0),
+        (0.9999999999999999, -1.0),
+        (0.9999999999999999, 0.5),
+        (5e-324, 0.5),
+        (5e-324, 0.3),
+        (1.7976931348623157e308, 0.999),
+    ]
+    for _ in range(600):
+        base = rng.uniform(1.001, 200.0)
+        bits = math.log2(base)
+        powers += [
+            (base, rng.uniform(-30.0, 30.0)),
+            (rng.choice((1, -1)) * base, float(rng.randint(-70, 70))),
+            (round(base, 2), float(rng.randint(-12, 12))),
+            (1.0 + rng.choice((1, -1)) * 2.0 ** -rng.randint(5, 52), 2.0**20 / base),
+            (base, rng.uniform(1020.0, 1025.0) / bits),
+            (base, -rng.uniform(1020.0, 1076.0) / bits),
+            (2.0 ** rng.uniform(-1074.0, 1023.0), rng.uniform(-1.0, 1.0)),
+        ]
+    return powers
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is not installed")
+def test_javascript_rounds_a_power_once() -> None:
+    powers = _powers()
+    script = f"""
+        const show = value => Object.is(value, -0) ? "-0" : String(value);
+        console.log(JSON.stringify({json.dumps(powers)}.map(([base, exponent]) => {{
+            try {{ return show(_float_power(base, exponent)); }}
+            catch (error) {{ return error.message; }}
+        }})));
+    """
+    for (base, exponent), text in zip(
+        powers, json.loads(run_js_runtime_script(script)), strict=True
+    ):
+        expected = _nearest_power(base, exponent)
+        if math.isinf(expected):
+            assert text == "Exponentiation result too large", (base, exponent)
+        else:
+            assert repr(float(text)) == repr(expected), (base, exponent)
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is not installed")
+def test_both_ways_to_compute_a_javascript_power_agree() -> None:
+    """The exact one is rarely needed, so it is called for every pair here."""
+    powers = [(abs(base), exponent) for base, exponent in _powers()][::7]
+    parts = [(*math.frexp(base), exponent) for base, exponent in powers]
+    script = f"""
+        console.log(JSON.stringify({json.dumps(parts)}.map(([fraction, twos, exponent]) =>
+            String(_exactPower(fraction, twos, exponent)))));
+    """
+    for (base, exponent), text in zip(
+        powers, json.loads(run_js_runtime_script(script)), strict=True
+    ):
+        if not math.isinf(expected := _nearest_power(base, exponent)):
+            assert float(text) == expected, (base, exponent)
+
+
+def test_only_a_program_with_a_float_power_carries_its_runtime() -> None:
+    def compiled(type_name: str) -> str:
+        return compile_to_js(
+            f"func main() -> Unit with io\n  let x: {type_name} = 3\n"
+            "  print(x ** 4)\nend func\n"
+        )
+
+    assert "_positivePower" in compiled("Float")
+    assert "_positivePower" not in compiled("Int")

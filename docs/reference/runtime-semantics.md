@@ -15,6 +15,13 @@ recursively inside tuples, lists, maps, and constructor values.
 Integer `/` truncates toward zero. Float `/` and `divide` with Float operands
 preserve the fractional result, so `divide(7.0, 2.0)` is `3.5`.
 
+`**` with a Float operand, or with a negative exponent, gives the same digits on
+every backend. JavaScript engines differ from Python in the last digit of about
+one power in sixteen, so compiled JavaScript computes powers itself and returns
+the Float nearest to the exact result. Python uses the C library's `pow`, which
+returns the same Float except in about one power in 1,500, where its last digit
+can be one off.
+
 JavaScript represents Geno integers with JavaScript `number`. Therefore the
 portable `Int` range for programs that target JavaScript is:
 

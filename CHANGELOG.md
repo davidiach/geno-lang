@@ -984,6 +984,12 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   or an argument given without the `--` that comes before the program's own, is
   still ignored, but a warning on stderr names it. `--cap -- --cap fs` no longer
   reads a grant from the program's arguments.
+- Compiled JavaScript computes `**` on Floats (and on an Int with a negative
+  exponent) itself and rounds once, so `10.0 ** -4` prints `0.0001`, as in
+  Python, and not `0.00009999999999999999`. The engine's own `**` gave another
+  last digit than Python for about one power in sixteen; about one in 1,500 is
+  left, where the C library that Python uses does not return the nearest Float.
+  Only a program that raises Floats to a power carries the code.
 
 #### Examples, tests and documentation
 

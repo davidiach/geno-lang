@@ -1451,7 +1451,242 @@ function _float_power(a, b) {
         return a === 1 || (a === -1 && !_GENO_NUMBER.isNaN(b)) ? 1 : a ** b;
     }
     if (b < 0 && a === 0) _divZero();
-    return _checkPowerNumberResult(a ** b);
+    if (b === 0 || a === 1) return 1;
+    if (a === 0) return b % 2 === 1 ? a : 0;
+    if (a > 0) return _checkPowerNumberResult(_positivePower(a, b));
+    if (!_GENO_NUMBER.isInteger(b)) return _checkPowerNumberResult(NaN);
+    const size = _positivePower(-a, b);
+    return _checkPowerNumberResult(b % 2 === 0 ? size : -size);
+}
+
+// Engines differ in the last digits of **, so powers are computed here: `a` to
+// the `b`, rounded correctly, as C's pow does in all but about one in 1,500.
+// The steps work on sums of two doubles, a high part and a low one, which hold
+// twice the digits. These return the high part and leave the low one in
+// _GENO_LOW[0].
+const _GENO_LOW = new globalThis.Float64Array(1);
+
+function _pairSum(a, b) {
+    const sum = a + b;
+    const part = sum - a;
+    _GENO_LOW[0] = (a - (sum - part)) + (b - part);
+    return sum;
+}
+
+function _pairProduct(a, b) {
+    const product = a * b;
+    // Each factor in two halves, whose products are exact.
+    const aSplit = 134217729 * a;
+    const aHigh = aSplit - (aSplit - a);
+    const aLow = a - aHigh;
+    const bSplit = 134217729 * b;
+    const bHigh = bSplit - (bSplit - b);
+    const bLow = b - bHigh;
+    _GENO_LOW[0] = ((aHigh * bHigh - product) + aHigh * bLow + aLow * bHigh) + aLow * bLow;
+    return product;
+}
+
+function _pairAdd(aHigh, aLow, bHigh, bLow) {
+    const high = _pairSum(aHigh, bHigh);
+    return _pairSum(high, _GENO_LOW[0] + (aLow + bLow));
+}
+
+function _pairMultiply(aHigh, aLow, bHigh, bLow) {
+    const high = _pairProduct(aHigh, bHigh);
+    return _pairSum(high, _GENO_LOW[0] + (aHigh * bLow + aLow * bHigh));
+}
+
+const _GENO_DOUBLE = new globalThis.DataView(new globalThis.ArrayBuffer(8));
+
+function _twoTo(exponent) {
+    _GENO_DOUBLE.setUint32(0, (exponent + 1023) * 0x100000);
+    _GENO_DOUBLE.setUint32(4, 0);
+    return _GENO_DOUBLE.getFloat64(0);
+}
+
+// value * 2^exponent, where the result is a double.
+function _scaleByTwo(value, exponent) {
+    return exponent < -968
+        ? value * _twoTo(exponent + 54) * _twoTo(-54)
+        : value * _twoTo(exponent - 1) * 2;
+}
+
+// ln 2, and 1/3, 1/5, 1/7 and 1/9, each as a sum of two doubles.
+const _GENO_LN2 = [0.6931471805599453, 2.3190468138462996e-17];
+const _GENO_ODD_PARTS = [
+    [0.3333333333333333, 1.850371707708594e-17],
+    [0.2, -1.1102230246251566e-17],
+    [0.14285714285714285, 7.93016446160826e-18],
+    [0.1111111111111111, 6.1679056923619804e-18],
+];
+const _GENO_MORE_ODD_PARTS = [1 / 31, 1 / 29, 1 / 27, 1 / 25, 1 / 23, 1 / 21, 1 / 19, 1 / 17, 1 / 15, 1 / 13, 1 / 11];
+
+function _positivePower(a, b) {
+    if (b === 2) return a * a;
+    if (b === 1) return a;
+    if (b === 0.5) return _GENO_MATH.sqrt(a);
+    if (b === -1) return 1 / a;
+    const estimate = b * _GENO_MATH.log(a);
+    if (estimate > 710) return Infinity;
+    if (estimate < -746) return 0;
+
+    // a = fraction * 2^exponent, with the fraction near 1.
+    let exponent = 0;
+    let fraction = a;
+    if (fraction < 2.2250738585072014e-308) {
+        fraction *= 18014398509481984;
+        exponent = -54;
+    }
+    _GENO_DOUBLE.setFloat64(0, fraction);
+    const head = _GENO_DOUBLE.getUint32(0);
+    exponent += (head >>> 20) - 1023;
+    _GENO_DOUBLE.setUint32(0, (head & 0xfffff) | 0x3ff00000);
+    fraction = _GENO_DOUBLE.getFloat64(0);
+    if (fraction > 1.4142135623730951) {
+        fraction /= 2;
+        exponent += 1;
+    }
+
+    let twos;
+    let high;
+    let low;
+    if (b >= -64 && b <= 64 && _GENO_NUMBER.isInteger(b)) {
+        high = _pairIntPower(fraction, _GENO_MATH.abs(b));
+        low = _GENO_LOW[0];
+        twos = exponent * b;
+        if (b < 0) {
+            const inverse = 1 / high;
+            const back = _pairProduct(inverse, high);
+            high = _pairSum(inverse, (((1 - back) - _GENO_LOW[0]) - inverse * low) / high);
+            low = _GENO_LOW[0];
+        }
+        _GENO_DOUBLE.setFloat64(0, high);
+        const shift = (_GENO_DOUBLE.getUint32(0) >>> 20) - 1023;
+        high *= _twoTo(-shift);
+        low *= _twoTo(-shift);
+        twos += shift;
+        if (twos > 1023) return Infinity;
+        if (twos < -1076) return 0;
+    } else {
+        // log(fraction) = 2 (s + s^3/3 + s^5/5 + ...) for s = (fraction - 1) / (fraction + 1)
+        const above = fraction - 1;
+        const below = _pairSum(fraction, 1);
+        const belowLow = _GENO_LOW[0];
+        const s = above / below;
+        const back = _pairProduct(s, below);
+        const sLow = (((above - back) - _GENO_LOW[0]) - s * belowLow) / below;
+        const square = _pairMultiply(s, sLow, s, sLow);
+        const squareLow = _GENO_LOW[0];
+        let log = 0;
+        for (let i = 0; i < 11; i++) log = log * square + _GENO_MORE_ODD_PARTS[i];
+        let logLow = 0;
+        for (let i = 3; i >= 0; i--) {
+            log = _pairMultiply(log, logLow, square, squareLow);
+            log = _pairAdd(_GENO_ODD_PARTS[i][0], _GENO_ODD_PARTS[i][1], log, _GENO_LOW[0]);
+            logLow = _GENO_LOW[0];
+        }
+        log = _pairMultiply(log, logLow, square, squareLow);
+        log = _pairMultiply(log, _GENO_LOW[0], s, sLow);
+        log = _pairAdd(s, sLow, log, _GENO_LOW[0]);
+        logLow = _GENO_LOW[0];
+        const scale = _pairProduct(exponent, _GENO_LN2[0]);
+        log = _pairAdd(scale, _GENO_LOW[0] + exponent * _GENO_LN2[1], 2 * log, 2 * logLow);
+
+        // e^(b * log) = 2^twos * (e^rest)^64, with rest below 1/180
+        const total = _pairMultiply(b, 0, log, _GENO_LOW[0]);
+        const totalLow = _GENO_LOW[0];
+        twos = _GENO_MATH.round(total / _GENO_LN2[0]);
+        const part = _pairProduct(twos, _GENO_LN2[0]);
+        const rest = _pairSum(total - part, totalLow - _GENO_LOW[0] - twos * _GENO_LN2[1]) / 64;
+        const restLow = _GENO_LOW[0] / 64;
+        // e^rest - 1 = rest + rest^2/2 + rest^3/6 + ...
+        const small = rest * rest * rest
+            * (1 / 6 + rest * (1 / 24 + rest * (1 / 120 + rest * (1 / 720 + rest * (1 / 5040 + rest / 40320)))));
+        let grown = _pairMultiply(rest, restLow, rest, restLow);
+        grown = _pairAdd(grown / 2, _GENO_LOW[0] / 2, small, 0);
+        grown = _pairAdd(rest, restLow, grown, _GENO_LOW[0]);
+        for (let i = 0; i < 6; i++) {
+            // (1 + grown)^2 - 1
+            const grownLow = _GENO_LOW[0];
+            const grownSquare = _pairMultiply(grown, grownLow, grown, grownLow);
+            grown = _pairAdd(2 * grown, 2 * grownLow, grownSquare, _GENO_LOW[0]);
+        }
+        high = _pairAdd(1, 0, grown, _GENO_LOW[0]);
+        low = _GENO_LOW[0];
+    }
+
+    // Round once, at the last bit of the result: a subnormal has fewer. The
+    // parts are off by less than 2^-66 (and the sum with the offset by less
+    // than 2^-104 of it), so where that cannot change the result it is right.
+    const offset = twos < -1022 || (twos === -1022 && high < 1) ? _twoTo(-1022 - twos) : 0;
+    const sum = _pairSum(offset, high);
+    const tail = _GENO_LOW[0];
+    const error = 1.3552527156068805e-20 + offset * 4.930380657631324e-32;
+    const rounded = sum + (tail + (low - error));
+    if (rounded === sum + (tail + (low + error))) return _scaleByTwo(rounded - offset, twos);
+    return _exactPower(fraction, exponent, b);
+}
+
+function _pairIntPower(base, exponent) {
+    let high = 1;
+    let low = 0;
+    let baseLow = 0;
+    for (let rest = exponent; rest > 0; rest >>= 1) {
+        if (rest % 2 === 1) {
+            high = _pairMultiply(high, low, base, baseLow);
+            low = _GENO_LOW[0];
+        }
+        if (rest > 1) {
+            base = _pairMultiply(base, baseLow, base, baseLow);
+            baseLow = _GENO_LOW[0];
+        }
+    }
+    _GENO_LOW[0] = low;
+    return high;
+}
+
+// (fraction * 2^exponent)^b in integers of 2^-256, for the few powers that lie
+// almost in the middle of two doubles.
+function _exactPower(fraction, exponent, b) {
+    const one = 1n << 256n;
+    const exact = BigInt(fraction * 9007199254740992) << 203n;
+    const ln2 = _bigLogarithm(one / 3n);
+    const log = _bigLogarithm(((exact - one) << 256n) / (exact + one)) + BigInt(exponent) * ln2;
+    let places = 0n;
+    for (; !_GENO_NUMBER.isInteger(b); places += 1n) b *= 2;
+    const total = (log * BigInt(b)) >> places;
+    const twos = total / ln2;
+    const rest = total - twos * ln2;
+    let sum = one;
+    let term = one;
+    for (let i = 1n; term !== 0n; i += 1n) {
+        term = term * rest / (i << 256n);
+        sum += term;
+    }
+    // What is left of a power that is exactly in the middle is an error below 2^-170.
+    return _nearestFloat((sum + (1n << 79n)) >> 80n, _GENO_NUMBER(twos) - 176);
+}
+
+// 2 (s + s^3/3 + s^5/5 + ...), the logarithm of (1 + s) / (1 - s).
+function _bigLogarithm(s) {
+    const square = s * s >> 256n;
+    let sum = 0n;
+    for (let power = s, i = 1n; power / i !== 0n; i += 2n) {
+        sum += power / i;
+        power = power * square / (1n << 256n);
+    }
+    return 2n * sum;
+}
+
+// The double nearest to value * 2^exponent, for an Int value of over 53 bits.
+function _nearestFloat(value, exponent) {
+    const last = _GENO_MATH.max(value.toString(2).length + exponent - 53, -1074);
+    const shift = BigInt(last - exponent);
+    let result = value >> shift;
+    const twice = (value - (result << shift)) * 2n;
+    const whole = 1n << shift;
+    if (twice > whole || (twice === whole && result % 2n === 1n)) result += 1n;
+    return _scaleByTwo(_GENO_NUMBER(result), last);
 }
 
 function _safe_add(a, b) {
@@ -1535,9 +1770,24 @@ function _safeIntPower(base, exponent) {
     return result + 0;
 }
 
+// 1 / base^exponent, rounded once.
+function _inverseIntPower(base, exponent) {
+    const power = _safeIntPower(base, exponent);
+    if (power !== null) return 1 / power;
+    const sign = base < 0 && exponent % 2 === 1 ? -1 : 1;
+    const size = _GENO_MATH.abs(base);
+    if (exponent * _GENO_MATH.log2(size) > 1080) return sign * 0;
+    const one = 1n << 1200n;
+    const divisor = BigInt(size) ** BigInt(exponent);
+    // The last bit says that something is left.
+    const quotient = one / divisor * 2n + (one % divisor === 0n ? 0n : 1n);
+    return sign * _nearestFloat(quotient, -1201);
+}
+
 function _safe_power(a, b) {
     if (typeof b === 'number' && b < 0) {
         if (a === 0) _divZero();
+        if (_isFittingInt(a) && _isFittingInt(b)) return _inverseIntPower(a, -b);
         return _checkPowerNumberResult(a ** b);
     }
     if (_GENO_NUMBER.isInteger(a) && _GENO_NUMBER.isInteger(b)) {

@@ -563,6 +563,10 @@ Scripts and hosts may notice these results:
   malformed header line, a control character in a header line or a head that is
   cut off is `Err` in the interpreter and in compiled Python;
 - an `Async` value is written `<async>` on every backend;
+- the last digit of a Float power (`**`) in compiled JavaScript can differ from
+  before: it is now the one Python prints, save in about one power in 1,500;
+- the message of a failed `assert` goes on after `Assertion failed` with the
+  condition and the two values of a comparison;
 - `m.length()` on a map calls the program's own function `length` when that
   accepts the map, as the specification says; the same holds for other methods;
 - in a project without `entrypoint`, `geno.check_path`, `geno.run_path` and the
