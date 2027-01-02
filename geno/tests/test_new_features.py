@@ -1526,8 +1526,10 @@ class TestFStrings:
         end func main
         """
         js = compile_js(source)
-        assert "to_string" in js
-        assert "`" in js  # template literal
+        main = js[js.index("function main()") :]
+        assert '.append("Hello, ")' in main
+        assert ".appendValue(name" in main
+        assert ".appendValue(age" in main
 
     def test_fstring_with_list_expr(self):
         source = """
