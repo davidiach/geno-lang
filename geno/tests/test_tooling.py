@@ -1230,16 +1230,16 @@ def identity(x):
     @pytest.mark.parametrize(
         "source",
         [
-            "import math\n\ndef identity(x):\n    return x\n",
-            "from math import sqrt\n\ndef identity(x):\n    return x\n",
+            "import time\n\ndef identity(x):\n    return x\n",
+            "from time import sleep\n\ndef identity(x):\n    return x\n",
         ],
     )
-    def test_python_sandbox_blocks_non_typing_imports_at_runtime(self, source):
+    def test_python_sandbox_blocks_unlisted_imports_at_runtime(self, source):
         problem = make_problem()
         result = make_python_runner().evaluate_python(problem, source)
 
         assert result.error_category == ErrorCategory.RUNTIME
-        assert "Blocked operation: __import__('math')" in result.error_message
+        assert "Blocked operation: __import__('time')" in result.error_message
 
     def test_single_list_argument_is_unwrapped_for_geno(self):
         problem = make_list_problem()

@@ -2933,6 +2933,9 @@ def main():
             sys.path.insert(0, _GENO_TRUSTED_ROOT)
     try:
         if _worker_mode == "python_benchmark":
+            from benchmark.python_sandbox import (
+                block_host_access as _block_host_access,
+            )
             from benchmark.runner import (
                 BenchmarkRunner as _BenchmarkRunner,
                 _evaluation_result_to_worker_payload,
@@ -3199,6 +3202,7 @@ def main():
                 timeout_seconds=float(_benchmark_timeout),
                 allow_unsafe_python_execution=True,
             )
+            _block_host_access()
             _benchmark_result = _benchmark_runner._evaluate_python_in_process(
                 _benchmark_problem,
                 _benchmark_request["solution_code"],

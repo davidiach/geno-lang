@@ -204,6 +204,11 @@ examples. Two repair conditions are reported beside pass@1:
 `scripts/seeded_mistakes.py` measures the autofix path without a model: see
 `docs/benchmark/seeded-mistakes.md`.
 
+The Python prompt carries the limits that a Python solution runs under, and the
+Geno prompt the language rules. The
+[methodology](../docs/benchmark/llm-correctness-methodology.md) describes how
+both are evaluated.
+
 ## How Model/Version/Date Are Captured
 
 The experiment automatically records:

@@ -75,6 +75,57 @@ Two repair conditions are reported beside pass@1, never instead of it:
   `geno check` reports them, with stable code, line and column, and the title
   of the fix each carries. Hidden tests are never revealed.
 
+## Evaluation
+
+A solution passes when every visible and hidden test passes. The rules below
+apply to the initial attempt and to both repair conditions.
+
+A Geno solution is checked as `geno.check` checks a source: an import of a
+standard module resolves to `geno/std`, and any other import is an error. It
+runs in the interpreter with its default limits and the execution timeout per
+call.
+
+A Python solution runs as ordinary Python, in a separate process that holds no
+provider key. The process has CPU, memory and time limits and refuses files,
+other processes and the network. Every limit that a solution can meet is stated
+in the Python prompt, in these words (`python_limits` in
+`benchmark/python_sandbox.py`; a test keeps the two identical):
+
+```text
+Your code runs in a separate process without files, network or other
+processes.
+- These standard modules can be imported: `__future__`, `abc`, `bisect`,
+  `collections`, `collections.abc`, `copy`, `csv`, `dataclasses`, `datetime`,
+  `decimal`, `enum`, `fractions`, `functools`, `graphlib`, `heapq`, `io`,
+  `itertools`, `json`, `math`, `numbers`, `operator`, `queue`, `random`, `re`,
+  `statistics`, `string`, `textwrap`, `typing`, `unicodedata`, `urllib.parse`.
+  `json` has only `dumps`, `loads` and `JSONDecodeError`. `sys` can be imported
+  and has only `float_info`, `getrecursionlimit`, `maxsize`, `maxunicode`,
+  `setrecursionlimit`, `version_info`. Any other import fails.
+- These builtins are missing: `breakpoint`, `compile`, `dir`, `eval`, `exec`,
+  `exit`, `globals`, `help`, `input`, `locals`, `open`, `quit`, `vars`.
+- Classes, decorators, dataclasses and the usual special methods work.
+  Metaclasses and `type` with three arguments do not, and a class cannot define
+  `__class_getitem__`, `__del__`, `__delattr__`, `__delete__`, `__get__`,
+  `__getattr__`, `__getattribute__`, `__index__`, `__init_subclass__`,
+  `__instancecheck__`, `__length_hint__`, `__mro_entries__`, `__new__`,
+  `__set__`, `__set_name__`, `__setattr__`, `__subclasscheck__` or
+  `__match_args__`.
+- `__class__`, `__name__` and `__doc__` can be read; other special attributes
+  such as `__dict__` and `__globals__` cannot, also not with `getattr` or a
+  format string.
+- `functools.singledispatch`, `string.Formatter`, `dataclasses.make_dataclass`,
+  `typing.get_type_hints` and `typing.ForwardRef` are missing, and
+  `functools.wraps` takes only the function.
+- What `print` writes is discarded. Only the returned value is checked, and it
+  must be plain data: numbers, `bool`, `str`, `None`, lists, tuples, dicts or
+  sets.
+- Each call may take 5 seconds, the process may use 512 MB of memory, and the
+  recursion limit is Python's default until `sys.setrecursionlimit` changes it.
+```
+
+The time limit is the configured execution timeout.
+
 ## Metrics
 
 Report:

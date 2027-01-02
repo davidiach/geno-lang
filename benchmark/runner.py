@@ -14,6 +14,11 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Iterator
 
+from benchmark.python_sandbox import (
+    plain_result,
+    prepare_solution,
+    solution_namespace,
+)
 from benchmark.schema import (
     Problem,
     TestCase,
@@ -26,15 +31,9 @@ from benchmark.schema import (
     _variant_payload_type,
 )
 from geno.sandbox import (
-    BLOCKED_BUILTINS,
-    SAFE_BUILTINS,
     ProcessSandbox,
     ProcessSandboxConfig,
     SandboxError,
-    _create_module_proxy,
-    safe_getattr,
-    safe_hasattr,
-    validate_code_safety,
 )
 from geno.sandbox import (
     TimeoutError as ProcessSandboxTimeoutError,
@@ -567,7 +566,8 @@ class BenchmarkRunner:
         )
 
     def evaluate_geno(self, problem: Problem, solution_code: str) -> EvaluationResult:
-        """Evaluate a Geno solution."""
+        """Evaluate a Geno solution, checked as ``geno.check`` checks a source."""
+        from geno.api import _check_modules, _parse_modules, _with_stdlib_modules
         from geno.ast_nodes import FunctionDef
         from geno.interpreter import Interpreter
         from geno.interpreter import RuntimeError as GenoRuntimeError
@@ -575,7 +575,7 @@ class BenchmarkRunner:
         from geno.parser import ParseError, ParseErrors, Parser
         from geno.sandbox import SandboxConfig
         from geno.sandbox import TimeoutError as GenoTimeoutError
-        from geno.typechecker import TypeChecker, TypeError
+        from geno.types import TypeError
 
         result = EvaluationResult(
             problem_id=problem.id,
@@ -608,8 +608,8 @@ class BenchmarkRunner:
         # Type check
         start_time = time.time()
         try:
-            checker = TypeChecker()
-            checker.check_program(program)
+            modules = _parse_modules(_with_stdlib_modules(program, None))
+            _check_modules({**modules, "": program}, None, "all", entrypoint="")
             result.type_checked = True
             result.typecheck_time_ms = (time.time() - start_time) * 1000
         except TypeError as e:
@@ -623,7 +623,7 @@ class BenchmarkRunner:
                 check_examples=False,
                 sandbox_config=SandboxConfig(timeout=self.timeout_seconds),
             )
-            interpreter.run(program, execute_main=False)
+            interpreter.run(program, modules=modules, execute_main=False)
             # The environment also holds the builtins, and several problems ask
             # for a function that shares a builtin's name.
             if not any(
@@ -671,7 +671,11 @@ class BenchmarkRunner:
             args = self._prepare_test_args(test, problem, target="geno")
 
             # Call function
-            actual = interpreter.call_function(func, args, timeout=self.timeout_seconds)
+            actual = interpreter.run_with_recursion_room(
+                lambda: interpreter.call_function(
+                    func, args, timeout=self.timeout_seconds
+                )
+            )
 
             # Compare result
             passed = self._values_equal(
@@ -831,7 +835,7 @@ class BenchmarkRunner:
         # Parse and compile
         start_time = time.time()
         try:
-            compiled = compile(solution_code, "<solution>", "exec")
+            compiled = compile(solution_code, "<solution>", "exec", dont_inherit=True)
             result.parsed = True
             result.parse_time_ms = (time.time() - start_time) * 1000
         except SyntaxError as e:
@@ -840,7 +844,8 @@ class BenchmarkRunner:
             return result
 
         if sandboxed:
-            warnings = validate_code_safety(solution_code)
+            tree, warnings = prepare_solution(solution_code)
+            compiled = compile(tree, "<solution>", "exec", dont_inherit=True)
             if warnings:
                 result.error_category = ErrorCategory.RUNTIME
                 result.error_message = (
@@ -850,11 +855,7 @@ class BenchmarkRunner:
 
         # Execute to define function
         try:
-            if sandboxed:
-                # Use sandboxed execution for Python code
-                namespace = self._create_sandboxed_namespace()
-            else:
-                namespace = {}
+            namespace = solution_namespace() if sandboxed else {}
 
             self._call_with_timeout(lambda: exec(compiled, namespace))
             result.type_checked = (
@@ -892,79 +893,6 @@ class BenchmarkRunner:
 
         return result
 
-    def _create_sandboxed_namespace(self) -> dict[str, Any]:
-        """Create a restricted namespace for benchmark Python execution.
-
-        Uses the shared constants from ``geno.sandbox`` so that the
-        benchmark sandbox stays in sync with the production sandbox.
-        Benchmark-specific additions (``property``, ``staticmethod``, etc.)
-        are layered on top.
-        """
-        import builtins
-        import typing
-
-        typing_proxy = _create_module_proxy(typing)
-
-        # Preserve canonical safe values such as the restricted type() wrapper.
-        safe_builtins = dict(SAFE_BUILTINS)
-        benchmark_builtin_names = {
-            "property",
-            "staticmethod",
-            "classmethod",
-            "super",
-            "AttributeError",
-            "ZeroDivisionError",
-            "NameError",
-            # The Python prompts suggest signatures like `dict[str, object]`
-            # (see format_python_type); annotations are evaluated at def time,
-            # so `object` must resolve inside the sandbox.
-            "object",
-        }
-
-        for name in benchmark_builtin_names:
-            if hasattr(builtins, name):
-                safe_builtins[name] = getattr(builtins, name)
-
-        # Block dangerous operations using the shared BLOCKED_BUILTINS set
-        def make_blocked(name: str) -> Callable[..., None]:
-            def blocked(*args: Any, **kwargs: Any) -> None:
-                raise RuntimeError(
-                    f"Blocked operation: {name}() is not allowed in sandboxed Python code"
-                )
-
-            blocked.__name__ = name
-            return blocked
-
-        for name in BLOCKED_BUILTINS:
-            safe_builtins[name] = make_blocked(name)
-
-        def safe_import(
-            name: str,
-            globals: dict[str, Any] | None = None,
-            locals: dict[str, Any] | None = None,
-            fromlist: tuple[str, ...] = (),
-            level: int = 0,
-        ) -> Any:
-            if level != 0:
-                raise RuntimeError(
-                    "Relative imports are not allowed in sandboxed Python code"
-                )
-            if name == "typing":
-                return typing_proxy
-            raise RuntimeError(
-                f"Blocked operation: __import__({name!r}) is not allowed in sandboxed Python code"
-            )
-
-        safe_builtins["__import__"] = safe_import
-
-        safe_builtins["getattr"] = safe_getattr
-        safe_builtins["hasattr"] = safe_hasattr
-
-        return {
-            "__builtins__": safe_builtins,
-            "__name__": "__benchmark_sandbox__",
-        }
-
     def _run_python_test(
         self, func: Callable, test: TestCase, problem: Problem
     ) -> TestResult:
@@ -974,7 +902,7 @@ class BenchmarkRunner:
             args = self._prepare_test_args(test, problem, target="python")
 
             # Call function
-            actual = self._call_with_timeout(lambda: func(*args))
+            actual = self._call_with_timeout(lambda: plain_result(func(*args)))
 
             # Compare result
             passed = self._values_equal(

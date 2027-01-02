@@ -252,6 +252,7 @@ class ExperimentRunner:
                 format_python_prompt(
                     problem,
                     few_shot_examples=PYTHON_FEW_SHOT_SAMPLES[:n_few_shot],
+                    timeout_seconds=self.config.timeout_seconds,
                 ),
             )
         else:
