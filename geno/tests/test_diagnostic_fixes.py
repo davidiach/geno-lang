@@ -1073,7 +1073,7 @@ def test_the_advice_names_a_windows_file_so_that_cmd_reads_it(monkeypatch):
 
     monkeypatch.setattr(_util, "Path", WindowsPath)
     error = SimpleNamespace(
-        fixes=[SimpleNamespace(title="Use 'var'")],
+        fixes=[Fix("Use 'var'", ())],
         location=SourceLocation(1, 1, "C:\\app\\sub\\Lib.geno"),
     )
     note = _util._fix_note(error, indent="  ")

@@ -63,6 +63,10 @@ FOREIGN_OPERATION_HINTS = {
     "unwrap_err": "Read the error of a Result with match: | Err(e) -> ...",
 }
 
+# Functions of a standard module whose names say nothing of that module: the
+# call may mean something else, so importing the module is only a hint.
+VAGUE_FUNCTION_NAMES = frozenset({"format", "parse"})
+
 # Names in ``_FOREIGN_NAMES`` whose Geno operation can give another result,
 # with what differs.
 _CHANGED_RESULTS = {

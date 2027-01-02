@@ -1415,6 +1415,9 @@ class ExpressionParserMixin(ParserBase):
                 "Match must have at least one arm (each arm starts with '|')"
             )
 
+        next_arm = self._next_arm(arms)
         self._expect_end(TokenType.MATCH)
 
-        return MatchExpr(location=location, scrutinee=scrutinee, arms=arms)
+        expression = MatchExpr(location=location, scrutinee=scrutinee, arms=arms)
+        expression._next_arm = next_arm
+        return expression

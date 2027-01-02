@@ -769,8 +769,8 @@ class TestDependencyPrivateModuleVisibility:
             )
             return {action.title for action in actions}
 
-        assert "Import 'Alt'" not in action_titles(app_file)
-        assert "Import 'Alt'" in action_titles(alpha_file)
+        assert "Add 'import Alt'" not in action_titles(app_file)
+        assert "Add 'import Alt'" in action_titles(alpha_file)
 
     @pytest.mark.parametrize("name", ["MyLib", "Mylib"])
     def test_a_package_is_found_by_either_import_name(
@@ -7941,7 +7941,7 @@ class TestCodeActions:
         )
 
         titles = [a.title for a in actions]
-        assert any("Import" in t and "Helpers" in t for t in titles)
+        assert "Add 'import Helpers'" in titles
 
     def test_code_action_add_missing_end(self, tmp_path, monkeypatch):
         """Real missing-end parser diagnostics offer an add-end quick fix."""

@@ -707,15 +707,18 @@ class StatementParserMixin(ParserBase):
                 "Match must have at least one arm (each arm starts with '|')"
             )
 
+        next_arm = self._next_arm(arms)
         self._expect_end(TokenType.MATCH, self._open_blocks[-1])
 
         label = None
         if self._check(TokenType.STRING):
             label = self._advance().value
 
-        return MatchStatement(
+        statement = MatchStatement(
             location=location, scrutinee=scrutinee, arms=arms, label=label
         )
+        statement._next_arm = next_arm
+        return statement
 
     def _parse_return_statement(self) -> ReturnStatement:
         """Parse: return [expr]  (expr is optional, defaults to ())"""

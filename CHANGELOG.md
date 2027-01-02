@@ -76,6 +76,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `return` alone or declare one. An `if` or `while` condition that is an
   Option, a number or a collection names the test to write (`is_some()`,
   `if let Some(v) = value`, `!= 0`, `is_empty()`).
+- Two more repairs are machine fixes. A call to a function of a module that is
+  not imported (`sin(0.5)`, or a function, type or constructor of the project)
+  gets `import Math` below the other imports, `cos` in `import Math (sin)`, or
+  `M.sin` after `import Math as M`, when one module has the name and the call
+  fits it. A `match` with missing cases offers the arms, each with the body
+  `panic("todo")`: editors and `geno.check` list that fix, whose `placeholder`
+  is true, and `geno check --fix` does not apply it.
 - The error for a function without an example shows one with the function's
   parameters, and names `@untested("reason")` for a function that can have
   none. `@untested` without a reason, `@untested` or `@no_example` inside the

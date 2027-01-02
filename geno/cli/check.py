@@ -206,6 +206,7 @@ def _project_files(directory: Path) -> set[Path]:
 def _available_fixes(path: Path, editable: set[Path]) -> dict[Path, list[Fix]]:
     """The first fix of each error in an ``editable`` file, by file."""
     from ..dependency_graph import DependencyGraphError
+    from ..diagnostics import applicable_fix
     from ..lexer import LexerError
     from ..parser import ParseError, ParseErrors
     from ..project_graph import ProjectGraphError
@@ -232,12 +233,13 @@ def _available_fixes(path: Path, editable: set[Path]) -> dict[Path, list[Fix]]:
     fixes: dict[Path, list[Fix]] = {}
     for err in errors:
         location = getattr(err, "location", None)
-        if location is None or not getattr(err, "fixes", ()):
+        fix = applicable_fix(getattr(err, "fixes", ()))
+        if location is None or fix is None:
             continue
         try:
             file_path = Path(location.filename).resolve()
         except (OSError, ValueError):
             continue
         if file_path in editable:
-            fixes.setdefault(file_path, []).append(err.fixes[0])
+            fixes.setdefault(file_path, []).append(fix)
     return fixes

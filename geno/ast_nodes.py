@@ -594,6 +594,15 @@ class LambdaExpr(Expression):
         return visitor.visit_lambda(self)
 
 
+@dataclass(frozen=True)
+class NextArm:
+    """Where a match takes another arm, and what goes around its text."""
+
+    location: SourceLocation
+    before: str
+    after: str
+
+
 @dataclass
 class MatchExpr(Expression):
     """
@@ -607,6 +616,9 @@ class MatchExpr(Expression):
     from_if: bool = field(default=False, compare=False)
     # Written as `if let PATTERN = x then a else b end if`.
     from_if_let: bool = field(default=False, compare=False)
+    _next_arm: NextArm | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_match_expr(self)
@@ -952,6 +964,9 @@ class MatchStatement(Statement):
     scrutinee: Expression
     arms: list[MatchArm]
     label: str | None = None
+    _next_arm: NextArm | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_match_statement(self)
@@ -1209,6 +1224,7 @@ class ImportStatement(Definition):
     _source_name: str | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    _end_line: int | None = field(default=None, init=False, repr=False, compare=False)
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_import_statement(self)

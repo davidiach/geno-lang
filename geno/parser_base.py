@@ -13,7 +13,7 @@ from bisect import bisect_left
 from collections.abc import Callable, Collection, Sequence
 from typing import TYPE_CHECKING, TypeVar
 
-from .ast_nodes import BinaryOp, StringLiteral
+from .ast_nodes import BinaryOp, NextArm, StringLiteral
 from .builtin_registry import VALID_EFFECTS
 from .diagnostics import ErrorCode, Fix, TextEdit, insert_fix, replace_fix
 from .lexer import _NUMBER_RE, Lexer, LexerError, string_literal_end
@@ -1060,6 +1060,23 @@ class ParserBase:
         if any(value is None for _name, value in fields):
             return None
         return ", ".join(f"{name}: {(value or '').strip()}" for name, value in fields)
+
+    def _next_arm(self, arms: Sequence[MatchArm]) -> NextArm | None:
+        """Where a match that ends at the current token takes another arm."""
+        end = self._current().location
+        lines = self._source_lines
+        if lines is None or not 0 < end.line <= len(lines):
+            return None
+        if lines[end.line - 1][: end.column - 1].strip():
+            return NextArm(end, "| ", " ")
+        indent = lines[end.line - 1][: end.column - 1]
+        for arm in arms:
+            line = lines[arm.location.line - 1]
+            if line.lstrip().startswith("|"):
+                indent = line[: line.index("|")]
+                break
+        start = SourceLocation(end.line, 1, end.filename)
+        return NextArm(start, f"{indent}| ", "\n")
 
     def _token_source_end(self, token: Token) -> SourceLocation | None:
         """Where ``token``'s text ends in the source, when it is known."""

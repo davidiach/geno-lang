@@ -245,6 +245,11 @@ class Diagnostic:
     contract: ContractDetails | None = None  # Contract failures (0.7 line)
 ```
 
+A `Fix` has a `title` and `edits`. One with `placeholder=True` writes text for
+the author to fill in, such as `panic("todo")` as the body of a missing match
+arm: `geno.fix()` and `geno check --fix` leave it alone, and `to_dict()` adds a
+`"placeholder"` key only to such a fix.
+
 In Geno 0.7 (accepted
 [proposal 0018](../proposals/0018-runtime-failure-diagnostics.md)), a
 runtime failure's diagnostic carries its failure `location` (the `panic` or

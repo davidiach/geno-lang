@@ -3351,7 +3351,8 @@ class GenoLanguageServer:
             msg = diag.message
 
             # Fixes the diagnostic carries (geno.diagnostics.Fix).
-            actions.extend(_fix_code_actions(uri, diag))
+            fixes = _fix_code_actions(uri, diag)
+            actions.extend(fixes)
 
             # Code action: add missing 'end' block
             closing = (
@@ -3388,7 +3389,9 @@ class GenoLanguageServer:
 
             # Code action: import module for unknown name
             unknown_name = _extract_unknown_symbol_name(msg)
-            if unknown_name is not None:
+            if unknown_name is not None and not any(
+                fix.title.startswith(("Add 'import ", "Import '")) for fix in fixes
+            ):
                 project_view = self._project_view_for_uri(uri)
                 for mod_name, (
                     _,
@@ -3399,7 +3402,7 @@ class GenoLanguageServer:
                         if sym.name == unknown_name:
                             actions.append(
                                 types.CodeAction(
-                                    title=f"Import '{mod_name}'",
+                                    title=f"Add 'import {mod_name}'",
                                     kind=types.CodeActionKind.QuickFix,
                                     diagnostics=[diag],
                                     edit=types.WorkspaceEdit(

@@ -600,6 +600,7 @@ class Parser(
             exported=exported,
         )
         statement._name_location = name.location
+        statement._end_line = self.tokens[self.pos - 1].location.line
         if alias is not None:
             statement._alias_location = alias_tok.location
         return statement

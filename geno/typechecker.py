@@ -119,6 +119,7 @@ from .float_promotion import Variants, float_shape, promotion_shape
 from .foreign_names import (
     FOREIGN_OPERATION_HINTS,
     KNOWN_OPERATIONS,
+    VAGUE_FUNCTION_NAMES,
     changed_result,
 )
 from .format_spec import FormatSpecError, parse_format_spec, value_kind
@@ -746,7 +747,7 @@ def _levenshtein(a: str, b: str) -> int:
     return prev[-1]
 
 
-_STDLIB_FUNCTION_MODULES: dict[str, tuple[str, ...]] | None = None
+_STDLIB_FUNCTION_MODULES: dict[str, dict[str, FunctionDef]] | None = None
 
 
 def _closest_name(
@@ -1320,7 +1321,12 @@ def _named_argument_example(func_name: str | None, param_names: Sequence[str]) -
 
 
 def _importable_function_names(source: str) -> list[str]:
-    """Return the function names *source* exposes to a module that imports it.
+    """Return the function names *source* exposes to a module that imports it."""
+    return [defn.name for defn in _importable_functions(source)]
+
+
+def _importable_functions(source: str) -> list[FunctionDef]:
+    """Return the functions *source* exposes to a module that imports it.
 
     ``_resolve_import`` binds every top-level function when a module exports
     nothing and only the exported ones when it exports anything. A hint has to
@@ -1341,10 +1347,43 @@ def _importable_function_names(source: str) -> list[str]:
 
     has_exports = TypeChecker._program_has_explicit_exports(program)
     return [
-        defn.name
+        defn
         for defn in program.definitions
         if isinstance(defn, FunctionDef) and (not has_exports or defn.exported)
     ]
+
+
+def _may_call(
+    function: FunctionDef, arguments: Sequence[CallArg], types: Sequence[Type]
+) -> bool:
+    """Whether a call with arguments of ``types`` can be meant for ``function``.
+
+    Only what a name for something else would show is compared: the number of
+    arguments and which built-in type each has. An Int may miss a conversion.
+    """
+    params = {param.name: param for param in function.params}
+    required = sum(param.default_value is None for param in function.params)
+    if not required <= len(arguments) <= len(params):
+        return False
+    for position, argument, type_ in zip(function.params, arguments, types):
+        param = params.get(argument.name or "", position)
+        wanted, given = param.param_type, str(type_).partition("[")[0]
+        if isinstance(type_, (AnyType, TypeVar, TypeParam, NeverType)):
+            continue
+        if isinstance(wanted, FunctionType) or isinstance(type_, FuncType):
+            if not (isinstance(wanted, FunctionType) and isinstance(type_, FuncType)):
+                return False
+        elif isinstance(wanted, SimpleType) and wanted.name not in function.type_params:
+            builtin = (
+                wanted.name in _BUILTIN_SIMPLE_TYPES
+                or wanted.name in _PARAMETERIZED_BUILTIN_ARITY
+                or wanted.name == "Tuple"
+            )
+            if {wanted.name, given} == {"Int", "Float"} or not builtin:
+                continue
+            if wanted.name != ("Tuple" if isinstance(type_, TupleType) else given):
+                return False
+    return True
 
 
 @functools.cache
@@ -1405,8 +1444,8 @@ def _capitalized_module(name: str) -> str | None:
     return None
 
 
-def _stdlib_function_modules() -> dict[str, tuple[str, ...]]:
-    """Map each standard-library function name to the modules defining it.
+def _stdlib_function_modules() -> dict[str, dict[str, FunctionDef]]:
+    """Map each standard-library function name to its definition by module.
 
     Derived from the shipped ``std/*.geno`` sources rather than a hand-kept
     table, so the hints cannot drift as the standard library changes.
@@ -1415,7 +1454,7 @@ def _stdlib_function_modules() -> dict[str, tuple[str, ...]]:
     if _STDLIB_FUNCTION_MODULES is not None:
         return _STDLIB_FUNCTION_MODULES
 
-    index: dict[str, list[str]] = {}
+    index: dict[str, dict[str, FunctionDef]] = {}
     try:
         sources = sorted((Path(__file__).parent / "std").glob("*.geno"))
     except OSError:  # pragma: no cover - unreadable install tree
@@ -1425,20 +1464,18 @@ def _stdlib_function_modules() -> dict[str, tuple[str, ...]]:
             text = path.read_text(encoding="utf-8")
         except OSError:  # pragma: no cover - unreadable module
             continue
-        for name in _importable_function_names(text):
-            modules = index.setdefault(name, [])
-            if path.stem not in modules:
-                modules.append(path.stem)
+        for defn in _importable_functions(text):
+            index.setdefault(defn.name, {}).setdefault(path.stem, defn)
 
-    _STDLIB_FUNCTION_MODULES = {name: tuple(modules) for name, modules in index.items()}
-    return _STDLIB_FUNCTION_MODULES
+    _STDLIB_FUNCTION_MODULES = index
+    return index
 
 
 def _project_function_modules(
     filename: str,
-    cache: dict[str, dict[str, tuple[str, ...]]],
-) -> dict[str, tuple[str, ...]]:
-    """Map function names to the sibling project modules that define them.
+    cache: dict[str, dict[str, dict[str, FunctionDef]]],
+) -> dict[str, dict[str, FunctionDef]]:
+    """Map function names to their definitions by sibling project module.
 
     A manifest's ``files`` list declares which modules make up the project but
     does not bring their declarations into scope, so calling a sibling's
@@ -1458,7 +1495,7 @@ def _project_function_modules(
     if cached is not None:
         return cached
 
-    index: dict[str, list[str]] = {}
+    index: dict[str, dict[str, FunctionDef]] = {}
     try:
         from .project_graph import ProjectGraph, ProjectGraphError
 
@@ -1476,16 +1513,15 @@ def _project_function_modules(
                     text = resolved.path.read_text(encoding="utf-8")
                 except OSError:  # pragma: no cover - unreadable sibling
                     continue
-                for name in _importable_function_names(text):
-                    modules = index.setdefault(name, [])
-                    if resolved.module_name not in modules:
-                        modules.append(resolved.module_name)
+                for defn in _importable_functions(text):
+                    index.setdefault(defn.name, {}).setdefault(
+                        resolved.module_name, defn
+                    )
     except (OSError, ValueError):  # pragma: no cover - unresolvable path
         index = {}
 
-    built = {name: tuple(modules) for name, modules in index.items()}
-    cache[filename] = built
-    return built
+    cache[filename] = index
+    return index
 
 
 def _import_hint(
@@ -1550,24 +1586,21 @@ def _suggest_import(name: str, imported: Mapping[str, str | None]) -> str:
     ``sqrt``, ``chunk``) is a common first failure, and 'Undefined function'
     alone does not point at the fix.
     """
-    return _import_hint(name, imported, _stdlib_function_modules().get(name, ()))
+    return _import_hint(name, imported, _stdlib_function_modules().get(name, {}))
 
 
-def _suggest_project_import(
+def _project_functions(
     name: str,
     location: SourceLocation | None,
-    imported: Mapping[str, str | None],
-    cache: dict[str, dict[str, tuple[str, ...]]],
-) -> str:
-    """Return an import hint when a sibling project module defines ``name``."""
+    cache: dict[str, dict[str, dict[str, FunctionDef]]],
+) -> Mapping[str, FunctionDef]:
+    """The definitions of ``name`` in the other modules of the project."""
     if location is None:
-        return ""
+        return {}
     filename = location.filename
     if not filename or filename.startswith("<"):
-        return ""
-    return _import_hint(
-        name, imported, _project_function_modules(filename, cache).get(name, ())
-    )
+        return {}
+    return _project_function_modules(filename, cache).get(name, {})
 
 
 # =============================================================================
@@ -1737,12 +1770,13 @@ class TypeChecker(ExhaustivenessMixin):
         self._target_profile = target_profile
         self._target_rejected: dict[str, str] = {}
         self._imported_module_names: dict[str, str | None] = {}
+        self._imports: list[ImportStatement] = []
         # Unqualified names that two directly imported modules both export.
         self._ambiguous_imported_names: dict[str, tuple[str, ...]] = {}
         # Unqualified names that one imported module re-exports with different
         # definitions -> what to report where they are used.
         self._ambiguous_reexports: dict[str, str] = {}
-        self._project_module_index: dict[str, dict[str, tuple[str, ...]]] = {}
+        self._project_module_index: dict[str, dict[str, dict[str, FunctionDef]]] = {}
         self._fresh_tv_counter: int = 0
 
         # Module namespace for qualified imports: alias/name → {symbol: Type}
@@ -2451,10 +2485,13 @@ class TypeChecker(ExhaustivenessMixin):
         self._unit_owned_names.clear()
         self._write_classifications.clear()
 
+        self._imports = [
+            defn for defn in program.definitions if isinstance(defn, ImportStatement)
+        ]
         self._imported_module_names = {
             module_display_name(defn.module_name): defn.alias
-            for defn in program.definitions
-            if isinstance(defn, ImportStatement) and defn.items is None
+            for defn in self._imports
+            if defn.items is None
         }
         self._import_summaries = {}
         self._lost_names.clear()
@@ -4338,9 +4375,10 @@ class TypeChecker(ExhaustivenessMixin):
                     ErrorCode.TYPE_UNDEFINED_TYPE,
                 )
                 return
-            missing = self._missing_import_hint(defn.target_type, constructor=False)
+            missing, fixes = self._missing_import_hint(
+                defn.target_type, constructor=False
+            )
             location = defn._target_location or defn.location
-            fixes: tuple[Fix, ...] = ()
             if not missing:
                 missing, fixes = _rename_fixes(
                     defn.target_type, self.type_defs, defn._target_location
@@ -7301,7 +7339,7 @@ class TypeChecker(ExhaustivenessMixin):
                 self._check_statement(s, arm_env)
 
         if not self._pattern_mismatch_since(errors_before):
-            self._check_pattern_exhaustiveness(scrutinee_type, stmt.arms, stmt.location)
+            self._check_pattern_exhaustiveness(scrutinee_type, stmt)
 
     def _pattern_mismatch_since(self, errors_before: int) -> bool:
         """Whether a pattern failed to type-check after ``errors_before`` errors.
@@ -8195,7 +8233,9 @@ class TypeChecker(ExhaustivenessMixin):
         names.update(self._module_exports.keys())
         return names
 
-    def _missing_import_hint(self, name: str, *, constructor: bool) -> str:
+    def _missing_import_hint(
+        self, name: str, *, constructor: bool
+    ) -> tuple[str, tuple[Fix, ...]]:
         """Suggest importing a module that exports the type or constructor *name*.
 
         Only the modules that this program's imports load are known here.
@@ -8213,7 +8253,10 @@ class TypeChecker(ExhaustivenessMixin):
                 else name in summary.type_defs or name in summary.type_aliases
             )
         ]
-        return _import_hint(name, {}, modules)
+        hint = _import_hint(name, {}, modules)
+        if len(modules) != 1:
+            return hint, ()
+        return self._import_of(modules[0], name, hint)
 
     def _member_read_from(self, expr: Expression) -> str | None:
         """The name read from ``expr`` when it is written before a ``.``."""
@@ -8281,7 +8324,7 @@ class TypeChecker(ExhaustivenessMixin):
                 message = f"Undefined variable: {expr.name}{'.' if hint else ''}{hint}"
                 member = self._member_read_from(expr)
                 module = _capitalized_module(expr.name) if member else None
-                exported = module in _stdlib_function_modules().get(member or "", ())
+                exported = module in _stdlib_function_modules().get(member or "", {})
                 if module is not None and (exported or not hint):
                     # `math.sqrt(x)`; `path` alone is a variable's name.
                     message = (
@@ -8402,29 +8445,96 @@ class TypeChecker(ExhaustivenessMixin):
             if hint:
                 return hint, fixes
         known = self._receiver_name_hint(name, receiver, location, env)
+        imported, import_fixes, fits = self._function_import(
+            expr, callee, argument_types
+        )
         if name in _FOREIGN_NAMES and known is not None and known[1]:
             hint, fixes, _method = known
             return self._kept_meaning(expr, name, expr.arguments[1:], hint, fixes)
-        hint = (
-            _removed_builtin_hint(name)
-            or _suggest_import(name, self._imported_module_names)
-            or _suggest_project_import(
-                name,
-                location,
-                self._imported_module_names,
-                self._project_module_index,
-            )
-        )
+        hint = _removed_builtin_hint(name)
         renamed = _REMOVED_BUILTIN_RENAMES.get(name)
         if renamed is not None:
             return hint, (replace_fix(location, name, renamed),)
         if hint:
             return hint, ()
+        if imported and (fits or known is None):
+            return imported, import_fixes
         if known is not None:
             return known[0], known[1]
         hint, fixes = _rename_fixes(name, self._env_names(env), location)
         # Without the first argument's type, what it means is not certain.
         return hint, () if argument_types and name in _FOREIGN_NAMES else fixes
+
+    def _function_import(
+        self,
+        call: FunctionCall,
+        callee: Identifier,
+        argument_types: Sequence[Type],
+    ) -> tuple[str, tuple[Fix, ...], bool]:
+        """The hint to import the function ``call`` names, its fix, and whether
+        some function of that name takes such arguments.
+
+        The fix needs one module that has the name, and a call that fits it.
+        """
+        name = callee.name
+        standard = _stdlib_function_modules().get(name, {})
+        project = _project_functions(name, callee.location, self._project_module_index)
+        imported = self._imported_module_names
+        hint = _import_hint(name, imported, standard) or _import_hint(
+            name, imported, project
+        )
+        found = {**standard, **project}
+        fits = any(
+            _may_call(defn, call.arguments, argument_types) for defn in found.values()
+        )
+        if not hint or not fits or len(found) != 1 or name in VAGUE_FUNCTION_NAMES:
+            return hint, (), fits
+        (module,) = found
+        alias = imported.get(module)
+        if alias is not None:
+            return hint, (replace_fix(callee.location, name, f"{alias}.{name}"),), True
+        return *self._import_of(module, name, hint), True
+
+    def _import_of(
+        self, module: str, name: str, hint: str
+    ) -> tuple[str, tuple[Fix, ...]]:
+        """``hint`` and the fix that adds the import of ``name`` from ``module``.
+
+        A selective import of that module takes the name in its list.
+        """
+        for statement in self._imports:
+            if (
+                statement.items
+                and not statement.exported
+                and module_display_name(statement.module_name) == module
+            ):
+                last = statement.items[-1]
+                start = last._alias_location or last.location
+                if start is None:
+                    continue
+                items = ", ".join(
+                    item.name if item.alias is None else f"{item.name} as {item.alias}"
+                    for item in statement.items
+                )
+                end = SourceLocation(
+                    start.line,
+                    start.column + len(last.alias or last.name),
+                    start.filename,
+                )
+                return (
+                    f" It is in {module}, which this file imports in part: "
+                    f"import {module} ({items}, {name})",
+                    (insert_fix(f"Import '{name}' too", [(end, f", {name}")]),),
+                )
+        return hint, (self._import_fix(module),)
+
+    def _import_fix(self, module: str) -> Fix:
+        """The fix that adds ``import module`` below the other imports."""
+        last = max((defn._end_line or 0 for defn in self._imports), default=0)
+        return insert_fix(
+            f"Add 'import {module}'",
+            [(SourceLocation(last + 1, 1, ""), f"import {module}\n")],
+        )
 
     def _kept_meaning(
         self,
@@ -8575,17 +8685,7 @@ class TypeChecker(ExhaustivenessMixin):
                 f"module: add 'import {expr.name}' at the top of the file",
                 expr.location,
                 ErrorCode.TYPE_MISMATCH,
-                (
-                    insert_fix(
-                        f"Add 'import {expr.name}'",
-                        [
-                            (
-                                SourceLocation(1, 1, expr.location.filename),
-                                f"import {expr.name}\n",
-                            )
-                        ],
-                    ),
-                ),
+                (self._import_fix(expr.name),),
             )
             return _ANY_TYPE
         if bound is not None:
@@ -8598,8 +8698,7 @@ class TypeChecker(ExhaustivenessMixin):
                 expr.location,
             )
             return _ANY_TYPE
-        hint = self._missing_import_hint(expr.name, constructor=True)
-        fixes: tuple[Fix, ...] = ()
+        hint, fixes = self._missing_import_hint(expr.name, constructor=True)
         member = self._member_read_from(expr)
         if (
             member is not None
@@ -8608,6 +8707,7 @@ class TypeChecker(ExhaustivenessMixin):
         ):
             # `A.g` with only `import A (f)`, which binds `f` and not `A`.
             hint = f" To write {expr.name}.{member}, add 'import {expr.name}'"
+            fixes = (self._import_fix(expr.name),)
         if not hint:
             hint, fixes = _rename_fixes(
                 expr.name, self._all_constructors(), expr.location
@@ -11396,7 +11496,8 @@ class TypeChecker(ExhaustivenessMixin):
             hint, fixes = self._conversion_hint(
                 expr.constructor, argument_types[0], expr.location
             )
-        hint = hint or self._missing_import_hint(expr.constructor, constructor=True)
+        if not hint:
+            hint, fixes = self._missing_import_hint(expr.constructor, constructor=True)
         if not hint:
             hint, fixes = _rename_fixes(
                 expr.constructor, self._all_constructors(), expr.location
@@ -11482,7 +11583,7 @@ class TypeChecker(ExhaustivenessMixin):
                     result_type = merged_type
 
         if not self._pattern_mismatch_since(errors_before):
-            self._check_pattern_exhaustiveness(scrutinee_type, expr.arms, expr.location)
+            self._check_pattern_exhaustiveness(scrutinee_type, expr)
 
         if result_type is not None:
             # An arm merged by widening (`Ok(1)` beside `Ok(2.5)`) must build
@@ -12073,7 +12174,7 @@ class TypeChecker(ExhaustivenessMixin):
                 )
                 hint = " " + hint
             else:
-                hint, fixes = self._missing_import_hint(name, constructor=False), ()
+                hint, fixes = self._missing_import_hint(name, constructor=False)
                 if not hint:
                     hint, fixes = _rename_fixes(name, known_types, type_annot.location)
             raise TypeError(

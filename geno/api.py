@@ -1571,7 +1571,7 @@ def fix(
     ``max_rounds`` rounds if given. ``_check`` replaces ``check`` for a source
     that belongs to a project on disk.
     """
-    from .diagnostics import apply_fixes, fix_round_limit
+    from .diagnostics import applicable_fix, apply_fixes, fix_round_limit
 
     def check_source(text: str) -> CheckResult:
         if _check is not None:
@@ -1583,12 +1583,12 @@ def fix(
     result = check_source(source)
     for _round in range(fix_round_limit(source) if max_rounds is None else max_rounds):
         fixes = [
-            diagnostic.fixes[0]
+            fix
             for diagnostic in result.diagnostics
-            if diagnostic.fixes
-            and diagnostic.severity is Severity.ERROR
+            if diagnostic.severity is Severity.ERROR
             and diagnostic.location is not None
             and diagnostic.location.filename == filename
+            and (fix := applicable_fix(diagnostic.fixes)) is not None
         ]
         fixed, count = apply_fixes(source, fixes)
         if count == 0 or hash(fixed) in seen:
