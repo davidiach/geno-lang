@@ -3,13 +3,25 @@ Tests for app mode features: with expression, graphics/input builtins,
 app lifecycle, array helpers, and the build command.
 """
 
+import json
+import re
+from pathlib import Path
+
 import pytest
 
 from geno.api import RunConfig, run
-from geno.js_compiler import compile_to_html, compile_to_js
+from geno.js_compiler import (
+    JSCompiler,
+    _browser_canvas_prologue,
+    compile_to_html,
+    compile_to_js,
+)
 from geno.lexer import Lexer
 from geno.parser import Parser
+from geno.project_resolution import resolve_project_context
 from geno.target_profile import TargetProfile
+from geno.tests._script_runner import run_node_code
+from geno.tests.test_backend_parity import HAS_NODE
 from geno.typechecker import TypeChecker, TypeError
 
 # =============================================================================
@@ -552,6 +564,82 @@ class TestFocusLossInputRecovery:
         shaken = _tree_shake_prelude("is_mouse_down(); mouse_x();")
         assert "_geno_mouse_down = false" in shaken
         assert "addEventListener('blur'" in shaken
+
+
+# A page that records what an app draws, and sends it keys and mouse events
+# between 30 frames.
+STUB_PAGE = """
+const drawn = [], handlers = {}, frames = [];
+const listen = target => (event, handler) => (handlers[target + event] ??= []).push(handler);
+const send = (event, data) => (handlers[event] || []).forEach(
+    handler => handler({ preventDefault() { drawn.push("kept " + event); }, ...data }));
+const context = new Proxy({}, {
+    get: (_target, name) => (...args) => { drawn.push([name, ...args]); },
+    set: (_target, name, value) => { drawn.push([name, value]); return true; },
+});
+const canvas = {
+    width: 800, height: 600, clientWidth: 400, clientHeight: 300,
+    getContext: () => context, addEventListener: listen("canvas "),
+    getBoundingClientRect: () => ({ left: 0, top: 0 }),
+};
+globalThis.document = {
+    hidden: false, getElementById: () => canvas, addEventListener: listen("page "),
+};
+globalThis.window = { addEventListener: listen("window ") };
+globalThis.requestAnimationFrame = frame => frames.push(frame);
+Math.random = () => 0.5;
+console.log = text => drawn.push(text);
+APP_CODE
+const keys = ["ArrowRight", " ", "a", "ArrowDown", "Backspace", "Enter"];
+for (let time = 1; time <= 30; time++) {
+    frames.splice(0).forEach(frame => frame(time * 16));
+    if (time % 3 === 1) send("page keydown", { key: keys[(time / 3 | 0) % 6] });
+    if (time % 3 === 0) send("page keyup", { key: keys[(time / 3 | 0) % 6] });
+    if (time % 5 === 2) send("canvas mousemove", { clientX: time * 9, clientY: time * 7 });
+    if (time % 5 === 3) send("canvas mousedown", {});
+    if (time % 5 === 4) send("canvas mouseup", {});
+    if (time === 20) send("window blur", {});
+}
+process.stdout.write(JSON.stringify([drawn, Object.keys(handlers)]));
+"""
+
+
+@pytest.mark.skipif(not HAS_NODE, reason="Node.js not available")
+class TestShakenBrowserBundle:
+    """A bundle carries only the runtime it uses, and draws the same."""
+
+    @staticmethod
+    def _play(code: str) -> list[list[object]]:
+        app = f"{_browser_canvas_prologue()}(() => {{{code}}})();"
+        result = run_node_code(STUB_PAGE.replace("APP_CODE", app))
+        assert result.returncode == 0, result.stderr
+        drawn, handlers = json.loads(result.stdout)
+        return [drawn, handlers]
+
+    @pytest.mark.parametrize(
+        "app", ["tetris.geno", "notetaker.geno", "geno-dash/Main.geno"]
+    )
+    def test_an_app_draws_what_it_draws_with_the_whole_runtime(self, app):
+        path = Path(__file__).resolve().parents[2] / "examples" / "apps" / app
+        graph = resolve_project_context(str(path)).dependency_graph
+        TypeChecker(target_profile=TargetProfile.load("browser")).check_project_graph(
+            graph
+        )
+        shaken, whole = (
+            JSCompiler().compile_project(graph, tree_shake=tree_shake, node_host=False)
+            for tree_shake in (True, False)
+        )
+        assert len(shaken) < len(whole) / 2
+        drawn, handlers = self._play(shaken)
+        assert len(drawn) > 100
+        assert [drawn, handlers] == self._play(whole)
+
+    def test_a_page_without_input_leaves_the_keys_alone(self):
+        program = "func main() -> Unit with io\n    print(TEXT)\nend func\n"
+        quiet = compile_to_html(program.replace("TEXT", '"hi"'))
+        assert "addEventListener" not in quiet
+        typing = compile_to_html(program.replace("TEXT", "get_text_input()"))
+        assert len(re.findall("addEventListener", typing)) == 1
 
 
 class TestResponsiveCanvasShell:
