@@ -457,6 +457,11 @@ class FunctionCall(Expression):
     _end: SourceLocation | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    # Set by the parser on Python's `", ".join(xs)`: the fix for the error that
+    # it is.
+    _rewrite_fix: tuple[Any, ...] = field(
+        default=(), init=False, repr=False, compare=False
+    )
     # Set by the typechecker on a call of `json_decode`, `json_encode` or
     # `json_encode_pretty`: the `JsonCodec` of the type it works on.
     _json_codec: Any = field(default=None, init=False, repr=False, compare=False)

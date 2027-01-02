@@ -13,6 +13,7 @@ from collections.abc import Sequence
 
 from .ast_nodes import (
     BooleanLiteral,
+    CallArg,
     ConstructorCall,
     Expression,
     ExpressionStatement,
@@ -23,6 +24,7 @@ from .ast_nodes import (
     Identifier,
     IndexAccess,
     IntegerLiteral,
+    ListComprehension,
     ListLiteral,
     MapLiteral,
     MatchExpr,
@@ -661,6 +663,52 @@ class ForeignSyntaxMixin(ParserBase):
                     _edit(close, after_close, "])"),
                 )
         raise self._form_error(message, loop, fixes)
+
+    def _reject_generator(self, element: CallArg) -> None:
+        """``sum(x * 2 for x in xs)`` (Python), at the ``for``."""
+        begin, loop = element._start, self._advance().location
+        self._parse_loop_binding()
+        self._expect(TokenType.IN)
+        self._parse_expression()
+        if self._match(TokenType.IF):
+            self._parse_expression()
+        end = self._last_end()
+        fixes: tuple[Fix, ...] = ()
+        if begin is not None and end is not None and self._check(TokenType.RPAREN):
+            fixes = (insert_fix("Write a list", [(begin, "["), (end, "]")]),)
+        raise self._form_error(
+            "A comprehension is a list, in brackets: [x * 2 for x in xs]", loop, fixes
+        )
+
+    def _joined_text_fix(
+        self, callee: FieldAccess, call: FunctionCall, start: int
+    ) -> tuple[Fix, ...]:
+        """``", ".join(xs)`` (Python) as ``xs.join(", ")``, for the error the
+        checker gives; the call starts at token ``start`` and has been read."""
+        begin, end = self._token_start(self.tokens[start]), call._end
+        name = callee.name_location
+        if (
+            len(call.arguments) != 1
+            or not _is_plain(callee.target)
+            or end is None
+            or name is None
+        ):
+            return ()
+        argument = call.arguments[0]
+        close = self.tokens[self.pos - 1].location
+        separator = self._source_between(begin, name)
+        if argument._start is None or separator is None:
+            return ()
+        text = self._source_between(argument._start, close)
+        if text is None:
+            return ()
+        text = text.strip().rstrip(",")
+        if not isinstance(
+            argument.value, (*_POSTFIX_VALUES, ListComprehension, ListLiteral)
+        ):
+            text = f"({text})"
+        text = f"{text}.join({separator.strip().rstrip('.').rstrip()})"
+        return self._rewritten(f"Write '{text}'", begin, end, _edit(begin, end, text))
 
     def _reject_is(self, left: Expression, start: int) -> None:
         """``x is None`` and ``x is not None`` (Python), at the ``is``.

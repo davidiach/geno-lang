@@ -118,9 +118,11 @@ from .extern import ExternCodec, ExternShapeBuilder, ExternTypeError
 from .float_promotion import Variants, float_shape, promotion_shape
 from .foreign_names import (
     FOREIGN_OPERATION_HINTS,
+    FUNCTION_HINTS,
     KNOWN_OPERATIONS,
     VAGUE_FUNCTION_NAMES,
     changed_result,
+    method_hint,
 )
 from .format_spec import FormatSpecError, parse_format_spec, value_kind
 from .json_shape import (
@@ -816,6 +818,8 @@ def _transposition_distance(a: str, b: str, substitution: int = 1) -> int:
 _FOREIGN_NAMES: dict[str, tuple[str, ...]] = {
     "padStart": ("pad_left",),
     "padEnd": ("pad_right",),
+    "pad_start": ("pad_left",),
+    "pad_end": ("pad_right",),
     "ljust": ("pad_right",),
     "rjust": ("pad_left",),
     "isPresent": ("is_some",),
@@ -849,30 +853,47 @@ _FOREIGN_NAMES: dict[str, tuple[str, ...]] = {
     "int_of_float": ("float_to_int",),
     "upper": ("to_upper",),
     "toUpperCase": ("to_upper",),
+    "toUpper": ("to_upper",),
+    "to_uppercase": ("to_upper",),
     "uppercase": ("to_upper",),
     "lower": ("to_lower",),
     "toLowerCase": ("to_lower",),
+    "toLower": ("to_lower",),
+    "to_lowercase": ("to_lower",),
     "lowercase": ("to_lower",),
     "strip": ("trim",),
     "lstrip": ("trim_start",),
     "rstrip": ("trim_end",),
     "trimStart": ("trim_start",),
     "trimEnd": ("trim_end",),
+    "ltrim": ("trim_start",),
+    "rtrim": ("trim_end",),
+    "trimLeft": ("trim_start",),
+    "trimRight": ("trim_end",),
+    "trim_left": ("trim_start",),
+    "trim_right": ("trim_end",),
     "startswith": ("starts_with",),
     "startsWith": ("starts_with",),
     "endswith": ("ends_with",),
     "endsWith": ("ends_with",),
     "isdigit": ("is_digit",),
     "isalpha": ("is_alpha",),
+    "is_alphabetic": ("is_alpha",),
     "isalnum": ("is_alphanumeric",),
+    "is_alnum": ("is_alphanumeric",),
     "isspace": ("is_whitespace",),
+    "is_space": ("is_whitespace",),
     "isupper": ("is_upper",),
     "islower": ("is_lower",),
     "splitlines": ("lines",),
+    "split_lines": ("lines",),
     "split_whitespace": ("words",),
     "chars": ("to_chars",),
+    "char_list": ("to_chars",),
+    "toCharArray": ("to_chars",),
     "ord": ("char_code",),
     "chr": ("from_char_code",),
+    "to_char": ("from_char_code",),
     "sorted": ("sort",),
     "reversed": ("reverse",),
     "rev": ("reverse",),
@@ -881,31 +902,54 @@ _FOREIGN_NAMES: dict[str, tuple[str, ...]] = {
     "findIndex": ("find_index",),
     "find": ("index_of",),
     "indexOf": ("index_of",),
+    "rfind": ("last_index_of",),
+    "lastIndexOf": ("last_index_of",),
     "includes": ("contains",),
     "isEmpty": ("is_empty",),
     "distinct": ("unique",),
     "dedup": ("unique",),
+    "dedupe": ("unique",),
+    "uniq": ("unique",),
+    "nub": ("unique",),
+    "maximum": ("max",),
+    "minimum": ("min",),
+    "chunks": ("chunk",),
+    "concat_map": ("flat_map",),
     "items": ("entries",),
     "has": ("contains_key", "contains"),
     "contains": ("contains_key",),
     "containsKey": ("contains_key",),
+    "has_key": ("contains_key",),
+    "hasKey": ("contains_key",),
+    "delete": ("remove",),
+    "erase": ("remove",),
     "set": ("insert",),
     "put": ("insert",),
     "flat_map": ("and_then",),
+    "bind": ("and_then",),
+    "value_or": ("unwrap_or",),
+    "is_defined": ("is_some",),
+    "ok_or": ("to_result",),
     "get_or": ("unwrap_or",),
     "get_or_default": ("get",),
     "getOrDefault": ("get",),
-    "to_float": ("int_to_float",),
+    "to_float": ("int_to_float", "parse_float"),
+    "to_i": ("to_int", "float_to_int", "parse_int"),
+    "to_integer": ("to_int", "float_to_int", "parse_int"),
     "float": ("int_to_float",),
     "to_int": ("float_to_int", "parse_int"),
     "int": ("float_to_int", "parse_int"),
     "println": ("print",),
+    "print_line": ("print",),
+    "puts": ("print",),
+    "ceiling": ("ceil",),
     "index": ("index_of",),
     "substr": ("substring",),
     "charAt": ("char_at",),
     "replaceAll": ("replace",),
     "replace_all": ("replace",),
     "isnumeric": ("is_digit",),
+    "is_numeric": ("is_digit",),
     "isdecimal": ("is_digit",),
     "sortBy": ("sort_by",),
     "sort_by_key": ("sort_by",),
@@ -920,11 +964,12 @@ _FOREIGN_NAMES: dict[str, tuple[str, ...]] = {
     "unwrapOr": ("unwrap_or",),
     "isSome": ("is_some",),
     "isNone": ("is_none",),
-    "toList": ("to_list",),
+    "toList": ("to_list", "entries", "to_chars"),
+    "to_list": ("entries", "to_chars"),
 }
 
 # Spellings of an absent value in other languages; Geno's is `None`.
-_NULL_NAMES = frozenset({"null", "nil", "undefined", "NULL", "Nil"})
+_NULL_NAMES = frozenset({"null", "nil", "none", "undefined", "NULL", "Nil"})
 
 # Hints for a name with no one-for-one Geno replacement.
 _FOREIGN_HINTS = {
@@ -995,7 +1040,7 @@ def _conversion_target(name: str) -> str | None:
 # Names in ``_FOREIGN_NAMES`` that name nothing but a function, also where
 # they are not called: `xs.map(str)`. `size` or `lower` may be a variable.
 _FUNCTION_ONLY_NAMES = frozenset(
-    {"chr", "float", "int", "len", "ord", "println", "str"}
+    {"chr", "float", "int", "len", "ord", "println", "puts", "str"}
 )
 
 
@@ -1024,44 +1069,6 @@ def _iteration_hint(iterable_type: Type) -> str:
     return ""
 
 
-# Methods other languages call on a list that Geno spells another way, or
-# not at all: the hint for each.
-_LIST_METHOD_HABITS = {
-    "push": (
-        "A List is immutable: xs.append(value) returns a new list. To grow a "
-        "collection in place, use a Vec (vec_new(), v.push(value))"
-    ),
-    "push_back": (
-        "A List is immutable: xs.append(value) returns a new list. To grow a "
-        "collection in place, use a Vec (vec_new(), v.push(value))"
-    ),
-    "add": (
-        "A List is immutable: xs.append(value) returns a new list. To grow a "
-        "collection in place, use a Vec (vec_new(), v.push(value))"
-    ),
-    "extend": "Join two lists with xs.concat(ys) or xs + ys, which return a new list",
-    "pop": (
-        "A List is immutable: xs.last() reads the last element and "
-        "xs.slice(start: 0, stop: xs.length() - 1) drops it. A Vec has pop"
-    ),
-    "reduce": (
-        "Geno folds with a starting value: "
-        "xs.fold(initial: ..., reducer: fn(acc, x) -> ...)"
-    ),
-    "inject": (
-        "Geno folds with a starting value: "
-        "xs.fold(initial: ..., reducer: fn(acc, x) -> ...)"
-    ),
-    "iter": "A List needs no iterator: call map, filter or fold on it directly",
-    "into_iter": "A List needs no iterator: call map, filter or fold on it directly",
-    "collect": "map and filter already return a List: remove .collect()",
-    "to_list": "It is already a List: remove .to_list()",
-    "forEach": "Loop with for x in xs do ... end for",
-    "for_each": "Loop with for x in xs do ... end for",
-    "each": "Loop with for x in xs do ... end for",
-}
-
-
 def _method_habit_hint(method_name: str, receiver_type: Type) -> str | None:
     """A hint for a method another language has and this receiver lacks."""
     if isinstance(receiver_type, ListType):
@@ -1072,16 +1079,8 @@ def _method_habit_hint(method_name: str, receiver_type: Type) -> str | None:
                 " join needs a List[String]: convert the elements first, as "
                 'in xs.map(to_string).join(", ")'
             )
-        habit = _LIST_METHOD_HABITS.get(method_name)
-        if habit is not None:
-            return f" {habit}"
-    if isinstance(receiver_type, StringType) and method_name in (
-        "append",
-        "push_str",
-        "concat",
-    ):
-        return ' Strings join with +, as in s + "more", or an f-string'
-    return None
+    habit = method_hint(type(receiver_type).__name__, method_name)
+    return f" {habit}" if habit else None
 
 
 def _index_read_hint(target_type: Type, compound_operator: str | None) -> str:
@@ -8349,6 +8348,12 @@ class TypeChecker(ExhaustivenessMixin):
                     f"Undefined variable: {expr.name}. Declare it with a first "
                     f"value before this, as in var {expr.name} = 0"
                 )
+            elif expr.name == "pass":
+                message = (
+                    "Geno has no 'pass': an empty block needs no statement, and a "
+                    "match arm that does nothing is written '| pattern -> ()'"
+                )
+                fixes = (replace_fix(expr.location, "pass", "()"),)
             elif expr.name == "this":
                 message = (
                     "Geno has no 'this': a method names its receiver as its first "
@@ -8500,7 +8505,9 @@ class TypeChecker(ExhaustivenessMixin):
         )
         if name in _FOREIGN_NAMES and known is not None and known[1]:
             hint, fixes, _method = known
-            return self._kept_meaning(expr, name, expr.arguments[1:], hint, fixes)
+            return self._kept_meaning(
+                expr, name, receiver, expr.arguments[1:], hint, fixes
+            )
         hint = _removed_builtin_hint(name)
         renamed = _REMOVED_BUILTIN_RENAMES.get(name)
         if renamed is not None:
@@ -8511,6 +8518,14 @@ class TypeChecker(ExhaustivenessMixin):
             return imported, import_fixes
         if known is not None:
             return known[0], known[1]
+        constructor = name[:1].upper() + name[1:]
+        if constructor != name and constructor in self._constructors:
+            return (
+                f" Constructors are capitalized: write {constructor}(...)",
+                (replace_fix(location, name, constructor),),
+            )
+        if name in FUNCTION_HINTS:
+            return f" {FUNCTION_HINTS[name]}", ()
         hint, fixes = _rename_fixes(name, self._env_names(env), location)
         # Without the first argument's type, what it means is not certain.
         return hint, () if argument_types and name in _FOREIGN_NAMES else fixes
@@ -8590,13 +8605,14 @@ class TypeChecker(ExhaustivenessMixin):
         self,
         call: FunctionCall,
         name: str,
+        receiver: Type,
         arguments: Sequence[CallArg],
         hint: str,
         fixes: tuple[Fix, ...],
     ) -> tuple[str, tuple[Fix, ...]]:
         """``hint`` and ``fixes`` for a call, without a fix that would change it.
 
-        ``arguments`` follow the value it is called on. Where the result is not
+        ``arguments`` follow the ``receiver`` it is called on. Where the result is not
         used, the other language's operation changes that value (`m.set(k, v)`)
         and Geno's returns a new one.
         """
@@ -8606,7 +8622,13 @@ class TypeChecker(ExhaustivenessMixin):
         if changed:
             return f"{hint} Note that {changed}", ()
         target = fixes[0].edits[0].text
-        if call is self._discarded_call and target != "print":
+        method = self._method_target(target, receiver)
+        scope = self._builtin_env if method and method.builtin else self.global_env
+        function = scope.lookup(method.name) if method is not None else None
+        in_place = isinstance(function, FuncType) and isinstance(
+            function.return_type, UnitType
+        )
+        if call is self._discarded_call and not in_place:
             return (
                 f"{hint} It returns a new value and changes nothing: keep the "
                 f"result, as in x = x.{target}(...)",
@@ -10035,7 +10057,7 @@ class TypeChecker(ExhaustivenessMixin):
                     method_name, candidates, callee.name_location
                 )
                 hint, fixes = self._kept_meaning(
-                    expr, method_name, expr.arguments, hint, fixes
+                    expr, method_name, receiver_type, expr.arguments, hint, fixes
                 )
                 if method_name == "join" and isinstance(receiver_type, StringType):
                     # Python's `", ".join(parts)`.
@@ -10043,8 +10065,9 @@ class TypeChecker(ExhaustivenessMixin):
                         " Geno joins from the list: write parts.join(separator), "
                         'as in words.join(", ")'
                     )
+                    fixes = expr._rewrite_fix
                 special = _method_habit_hint(method_name, receiver_type)
-                if special is not None:
+                if special is not None and not fixes:
                     hint, fixes = special, ()
                 self._error(
                     f"Type {receiver_type} has no method "

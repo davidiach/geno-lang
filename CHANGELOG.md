@@ -100,6 +100,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   becomes `fn(x) -> x + 1`, where the fix left `(x) -> x + 1`; `printf` and
   `sprintf` point to f-strings, and `Map<String, Int>` is answered with
   `Map[String, Int]` rather than `Map[Int]`.
+- Names that other languages have for an operation: `to_lowercase`,
+  `trim_left`, `ltrim`, `rfind`, `is_alnum`, `pad_start`, `split_lines`,
+  `ok_or`, `has_key`, `delete` on a Map and others are renamed by a fix.
+  `xs.nth(0)`, `xs.prepend(x)`, `xs.take_last(n)`, `s.slice(0, 2)`,
+  `m.update(...)`, `sleep`, `compare`, `mean`, `exit`, `time`, `args`, `rand`,
+  `input` and others say what to write; some suggested an unrelated function.
+  `", ".join(xs)` and `"-" * 30` carry the fixes `xs.join(", ")` and
+  `"-".repeat(30)`, and `sum(x for x in xs)`, `pass`, `none` and a constructor
+  in lowercase (`some(1)`) are fixed too.
 - A `func`, `type`, `export` or `@untested` below a function that has no
   `end func` asks for that `end`, with a fix, where it was an expression
   expected.

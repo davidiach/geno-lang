@@ -478,10 +478,13 @@ class ExpressionParserMixin(ForeignSyntaxMixin):
         while True:
             current_type = self._current_type
             if current_type is TokenType.LPAREN:
-                expr = self._parse_function_call(expr)
+                callee = expr
+                expr = self._parse_function_call(callee)
                 if start is not None:
                     expr._start = self.tokens[start].location
                     expr._end = self._token_end(self.tokens[self.pos - 1])
+                    if type(callee) is FieldAccess and callee.field_name == "join":
+                        expr._rewrite_fix = self._joined_text_fix(callee, expr, start)
             elif current_type is TokenType.LBRACKET:
                 bracket = self._advance()
                 if (
@@ -605,6 +608,8 @@ class ExpressionParserMixin(ForeignSyntaxMixin):
                 self._advance()
                 if self._current_type is TokenType.RPAREN:
                     break
+        if self._current_type is TokenType.FOR and len(args) == 1:
+            self._reject_generator(args[0])
         self._reject_assigned_name("f({}: 1)")
         self._expect(TokenType.RPAREN)
         return args
