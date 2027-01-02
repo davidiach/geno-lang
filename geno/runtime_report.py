@@ -44,6 +44,10 @@ ARGUMENT_DISPLAY_LIMIT = 64
 # same truncation rule.
 CLAUSE_TEXT_LIMIT = 200
 
+# The longest rendering of each side of a comparison that an `assert` states,
+# in code points, with the same rule.
+ASSERT_OPERAND_LIMIT = 200
+
 STACK_HEADER = "Stack trace (most recent call last):"
 
 # A source snippet is read from at most this many bytes of a file, and a line
@@ -106,6 +110,19 @@ def contract_message(
         notes.append(f"{rebound} when checked")
     if notes:
         message += f" ({'; '.join(notes)})"
+    return message
+
+
+def assertion_message(text: str | None, operands: Sequence[str]) -> str:
+    """The message of a failed ``assert``.
+
+    ``Assertion failed: f(2) == 5 (left was 4, right was 5)``. *operands* are
+    the sides of a comparison, rendered and bounded; empty for another
+    condition. *text* is the condition as written, if known.
+    """
+    message = f"Assertion failed: {text}" if text else "Assertion failed"
+    if operands:
+        message += f" (left was {operands[0]}, right was {operands[1]})"
     return message
 
 

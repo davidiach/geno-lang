@@ -150,7 +150,12 @@ from .manifest import validate_module_name
 from .parser_patterns import pattern_bound_names
 from .project_graph import module_display_name
 from .runtime_prelude import RUNTIME_PRELUDE
-from .runtime_report import TRACE_AWAIT_KEY, TRACE_CALL_KEY, TRACE_TABLE_PLACEHOLDER
+from .runtime_report import (
+    ASSERT_OPERAND_LIMIT,
+    TRACE_AWAIT_KEY,
+    TRACE_CALL_KEY,
+    TRACE_TABLE_PLACEHOLDER,
+)
 from .runtime_report import TraceRecorder as _TraceRecorder
 from .tail_calls import TailCallPlan, plan_tail_calls
 from .tokens import SourceLocation
@@ -351,6 +356,7 @@ _PYTHON_LOCAL_RESERVED_NAMES = (
             # contracts and panics
             "_GenoContractViolation",
             "_geno_contract_violation",
+            "_geno_assertion_error",
             "_GENO_MISSING",
             "_geno_panic",
             "_geno_named_constructor",
@@ -2434,14 +2440,28 @@ class Compiler(BaseCompiler, ASTVisitor):
         elif isinstance(stmt, ExpressionStatement):
             self._writeln(self._compile_expr(stmt.expression))
         elif isinstance(stmt, AssertStatement):
-            # Only a `test` block has one, and only a test-harness build
-            # compiles those (proposal 0024).
-            self._writeln(f"if not ({self._compile_expr(stmt.expression)}):")
-            self._indent()
-            self._writeln('raise RuntimeError("Assertion failed")')
-            self._dedent()
+            self._compile_assert_statement(stmt)
         else:
             raise CompileError(f"Unsupported statement node: {type(stmt).__name__}")
+
+    def _compile_assert_statement(self, stmt: AssertStatement) -> None:
+        """Compile an assert; only the test harness builds `test` blocks."""
+        comparison, negated = stmt.comparison()
+        arguments = [repr(stmt.source_text), str(ASSERT_OPERAND_LIMIT)]
+        if comparison is None:
+            holds = self._compile_expr(stmt.expression)
+        else:
+            check, sides = self._hold_operands(comparison)
+            for name, side in sides:
+                self._writeln(f"{name} = {self._compile_expr(side)}")
+            names = [name for name, _side in sides]
+            arguments += names
+            with self._with_name_overrides(dict(zip(names, names))):
+                holds = self._compile_expr(check)
+        self._writeln(f"if {holds}:" if negated else f"if not ({holds}):")
+        self._indent()
+        self._writeln(f"raise _geno_assertion_error({', '.join(arguments)})")
+        self._dedent()
 
     def _compile_field_assign_statement(self, stmt: FieldAssignStatement) -> None:
         """Compile field assignment against frozen Python constructor dataclasses."""

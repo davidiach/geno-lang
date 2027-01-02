@@ -14,6 +14,7 @@ import threading
 import time
 from collections.abc import Callable, Collection, Generator, Sequence
 from contextlib import contextmanager
+from copy import copy
 from dataclasses import dataclass, field, replace
 from functools import partial
 from types import MappingProxyType, MethodType
@@ -112,9 +113,11 @@ from .panic_outcome import evaluate_panics_call
 from .project_graph import module_display_name
 from .runtime_report import (
     ARGUMENT_DISPLAY_LIMIT,
+    ASSERT_OPERAND_LIMIT,
     EXAMPLE_ORIGIN,
     TEST_ORIGIN,
     CapturedStack,
+    assertion_message,
     contract_message,
 )
 from .sandbox import (
@@ -4449,9 +4452,24 @@ class Interpreter:
         raise ReturnException(value)
 
     def _exec_assert(self, stmt: AssertStatement, env: Environment) -> None:
-        result = self.eval_expr(stmt.expression, env)
-        if not result:
-            raise RuntimeError("Assertion failed", stmt.location)
+        comparison, negated = stmt.comparison()
+        operands: list[Any] = []
+        if comparison is None:
+            if self.eval_expr(stmt.expression, env):
+                return
+        else:
+            check = copy(comparison)
+            for side in ("left", "right"):
+                operand = getattr(comparison, side)
+                operands.append(self.eval_expr(operand, env))
+                setattr(check, side, _EvaluatedExpr(operand.location, operands[-1]))
+            if bool(self.eval_expr(check, env)) != negated:
+                return
+        shown = [
+            _builtins.format_value_bounded(operand, ASSERT_OPERAND_LIMIT)
+            for operand in operands
+        ]
+        raise RuntimeError(assertion_message(stmt.source_text, shown), stmt.location)
 
     @staticmethod
     def _deep_copy_value(value: Any) -> Any:
@@ -4941,6 +4959,16 @@ _BINOP_FUNCS: dict[str, Any] = {
 }
 
 
+@dataclass
+class _EvaluatedExpr(Expression):
+    """An expression that was evaluated already."""
+
+    value: Any
+
+    def accept(self, visitor: Any) -> Any:  # pragma: no cover - never visited
+        raise NotImplementedError
+
+
 # =============================================================================
 # Dispatch Tables
 # =============================================================================
@@ -4974,6 +5002,7 @@ _EXPR_DISPATCH: dict[type, Any] = {
     PropagateExpr: Interpreter._eval_propagate,
     ListComprehension: Interpreter._eval_list_comprehension,
     AwaitExpr: Interpreter._eval_await,
+    _EvaluatedExpr: lambda _interpreter, expr, _env: expr.value,
 }
 
 _STMT_DISPATCH: dict[type, Any] = {

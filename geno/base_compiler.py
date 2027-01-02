@@ -13,6 +13,7 @@ import math
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from copy import copy as shallow_copy
 from dataclasses import dataclass
 from io import StringIO
 from typing import Any, cast
@@ -21,6 +22,7 @@ from ._definition_index import DefinitionIndex, collect_definitions
 from ._module_names import ModuleNames, Symbol
 from .ast_nodes import (
     AssignStatement,
+    BinaryOp,
     CallArg,
     ConstructorCall,
     ConstructorPattern,
@@ -318,6 +320,20 @@ class BaseCompiler(ABC):
             if name not in self._reserved_temp_names:
                 self._reserved_temp_names.add(name)
                 return name
+
+    def _hold_operands(
+        self, comparison: BinaryOp
+    ) -> tuple[BinaryOp, list[tuple[str, Expression]]]:
+        """*comparison* over two fresh temporaries, and the side each stands for."""
+        check = shallow_copy(comparison)
+        sides = []
+        for side in ("left", "right"):
+            operand = getattr(comparison, side)
+            held = Identifier(operand.location, self._fresh_temp())
+            held._resolved_type = operand._resolved_type
+            setattr(check, side, held)
+            sides.append((held.name, operand))
+        return check, sides
 
     def _reset_definition_state(self) -> None:
         """Clear per-program definition state while preserving shared dict aliases."""

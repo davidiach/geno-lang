@@ -1017,6 +1017,12 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   can hold up the others for 30 seconds.
 - The `api` template of `geno init` says what it is: request handling that
   prints one response. Its README promised a server.
+- **A failed `assert` says what was compared.** It reported only `Assertion
+  failed`, in text and in `--json`. It now quotes the condition and, for a
+  comparison, the value of each side: `Assertion failed: f(2) == 5 (left was
+  4, right was 5)`, in the same words on the interpreter and with `--backend
+  python` and `--backend js`. A long condition or value is cut to 200
+  characters.
 
 #### Command line, projects and packages
 

@@ -143,6 +143,7 @@ from .js_runtime_prelude import JS_RUNTIME_PRELUDE
 from .manifest import validate_module_name
 from .project_graph import module_display_name
 from .runtime_report import (
+    ASSERT_OPERAND_LIMIT,
     TRACE_ANY_MARKER,
     TRACE_AWAIT_KEY,
     TRACE_CALL_KEY,
@@ -442,6 +443,7 @@ _JS_EMITTED_LOCAL_HELPER_NAMES = frozenset(
         "_GENO_STRING",
         "_GenoContractViolation",
         "_genoContractViolation",
+        "_genoAssertionError",
         "_compareGenoValues",
         "_compareOrderedValues",
         "_mapSet",
@@ -2794,12 +2796,29 @@ class JSCompiler(BaseCompiler):
         elif isinstance(stmt, ExpressionStatement):
             self._writeln(f"{self._compile_expr(stmt.expression)};")
         elif isinstance(stmt, AssertStatement):
-            # Only a `test` block has one, and only a test-harness build
-            # compiles those (proposal 0024).
-            condition = self._compile_expr(stmt.expression)
-            self._writeln(f'if (!({condition})) throw new Error("Assertion failed");')
+            self._compile_assert_statement(stmt)
         else:
             raise JSCompileError(f"Unsupported statement type: {type(stmt).__name__}")
+
+    def _compile_assert_statement(self, stmt: AssertStatement) -> None:
+        """Compile an assert; only the test harness builds `test` blocks."""
+        comparison, negated = stmt.comparison()
+        text = stmt.source_text
+        arguments = [
+            "null" if text is None else self._js_string_literal(text),
+            str(ASSERT_OPERAND_LIMIT),
+        ]
+        if comparison is None:
+            holds = self._compile_expr(stmt.expression)
+        else:
+            check, sides = self._hold_operands(comparison)
+            for name, side in sides:
+                self._writeln(f"const {name} = {self._compile_expr(side)};")
+                arguments.append(f"[{name}{self._shape_argument(side._resolved_type)}]")
+            holds = self._compile_expr(check)
+        failed = holds if negated else f"!({holds})"
+        error = f"_genoAssertionError({', '.join(arguments)})"
+        self._writeln(f"if ({failed}) throw {error};")
 
     def _js_string_literal(self, value: str) -> str:
         return f'"{self._escape_js_string(value)}"'

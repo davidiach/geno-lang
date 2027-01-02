@@ -290,9 +290,13 @@ class StatementParserMixin(ParserBase):
     def _parse_assert_statement(self) -> AssertStatement:
         """Parse: assert expression"""
         location = self._current().location
-        self._expect(TokenType.ASSERT)
+        keyword = self._expect(TokenType.ASSERT)
         expr = self._parse_expression()
-        return AssertStatement(location=location, expression=expr)
+        return AssertStatement(
+            location=location,
+            expression=expr,
+            source_text=self._contract_clause_source(keyword),
+        )
 
     def _parse_let_statement(self) -> Statement:
         """Parse: let x: Type = value, let (x, y) = value, or let Record(a, b) = value"""

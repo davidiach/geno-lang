@@ -2321,6 +2321,17 @@ function _genoContractMessage(clause, reason, fn, clauseText, clauseIndex, shown
 // are the call's arguments as [value, shape] pairs; `checked`, when given,
 // are the parameters' values at an ensures check in a function whose body
 // rebound a parameter, and those that render differently are reported too.
+// The error a failed `assert` throws, worded as geno/runtime_report.py
+// assertion_message (a test pins it). Each operand is a [value, shape].
+function _genoAssertionError(text, displayLimit, ...operands) {
+    let message = text ? "Assertion failed: " + text : "Assertion failed";
+    if (operands.length > 0) {
+        const [left, right] = operands.map(([value, shape]) => _formatValueBounded(value, displayLimit, shape));
+        message += " (left was " + left + ", right was " + right + ")";
+    }
+    return new Error(message);
+}
+
 function _genoContractViolation(clause, reason, clauseIndex, fn, clauseText, names, values, hasResult = false, result = undefined, resultShape = null, checked = null) {
     const _shownArgs = names.map((name, index) => [
         name, _formatValueBounded(values[index][0], _GENO_ARGUMENT_DISPLAY_LIMIT, values[index][1]),

@@ -655,3 +655,92 @@ def test_a_deep_hash_is_that_of_an_equal_value(tmp_path: Path) -> None:
     assert module["_geno_deep_hash"](shallow) == hash(shallow)
     assert module["_geno_deep_equal"](shallow, module["long_chain"](50))
     assert not module["_geno_deep_equal"](shallow, module["long_chain"](51))
+
+
+# ---------------------------------------------------------------------------
+# Failed asserts
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("backend", ["interpreter", "python", "js"])
+def test_a_failed_assert_shows_its_condition_and_operands(
+    backend: str, tmp_path: Path
+) -> None:
+    if backend == "js" and NODE is None:
+        pytest.skip("Node.js is not installed")
+    long_list = ", ".join(map(str, range(400)))
+    cases = [
+        (
+            "[1, 2].map(fn(x) -> x * 2) == [2, 5]",
+            "[1, 2].map(fn(x) -> x * 2) == [2, 5] (left was [2, 4], right was [2, 5])",
+        ),
+        (
+            "Point(1, 2.0) == // the same\n    Point(1, 3.0)",
+            "Point(1, 2.0) == Point(1, 3.0) "
+            "(left was Point(x: 1, y: 2.0), right was Point(x: 1, y: 3.0))",
+        ),
+        ("half(4) > 2.5", "half(4) > 2.5 (left was 2.0, right was 2.5)"),
+        (
+            "(1, 2.0) == (1, half(2))",
+            "(1, 2.0) == (1, half(2)) (left was (1, 2.0), right was (1, 1.0))",
+        ),
+        (r'"a\"b" in ["\\"]', r'"a\"b" in ["\\"] (left was "a\"b", right was ["\\"])'),
+        ("1 not in [1]", "1 not in [1] (left was 1, right was [1])"),
+        ("not (1 == 1)", "not (1 == 1) (left was 1, right was 1)"),
+        ("not not (1 == 2)", "not not (1 == 2) (left was 1, right was 2)"),
+        ("1 == 1 and 1 == 2", "1 == 1 and 1 == 2"),
+        ("is_empty([half(1)])", "is_empty([half(1)])"),
+        (
+            "range(0, 400) == []",
+            f"range(0, 400) == [] (left was [{long_list[:196]}..., right was [])",
+        ),
+    ]
+    assert len("[" + long_list[:196] + "...") == 200
+    source = """type Point = Point(x: Int, y: Float)
+
+func half(n: Int) -> Float
+  example 1 -> 0.5
+  return int_to_float(n) / 2.0
+end func
+"""
+    for index, (condition, _expected) in enumerate(cases):
+        source += f'\ntest "case {index}"\n  assert {condition}\nend test\n'
+    path = _write(tmp_path, "program.geno", source)
+    result = _geno("test", "--json", "--backend", backend, str(path), cwd=tmp_path)
+    violations = json.loads(result.stdout)["files"][0]["violations"]
+    assert [violation["message"] for violation in violations] == [
+        f"Runtime Error: Assertion failed: {expected}" for _condition, expected in cases
+    ]
+    for violation in violations:
+        line = violation["location"]["line"]
+        assert source.splitlines()[line - 1].startswith("  assert ")
+    shown = _geno("test", "--backend", backend, str(path), cwd=tmp_path)
+    assert f"Assertion failed: {cases[0][1]}" in shown.stdout + shown.stderr
+
+
+@pytest.mark.parametrize("backend", ["interpreter", "python", "js"])
+def test_an_assert_evaluates_each_operand_once_from_left_to_right(
+    backend: str, tmp_path: Path
+) -> None:
+    if backend == "js" and NODE is None:
+        pytest.skip("Node.js is not installed")
+    source = """@untested("records a call")
+func note(seen: Vec[Int], value: Int) -> Int with mutation
+  vec_push(seen, value)
+  return value
+end func
+
+test "order"
+  let seen: Vec[Int] = vec_new()
+  assert note(seen, 1) < note(seen, 2)
+  assert not (note(seen, 3) == note(seen, 4))
+  assert note(seen, 5) in [note(seen, 6), 5]
+  assert seen.vec_to_list() == [1, 2, 3, 4, 5, 6, 7]
+end test
+"""
+    path = _write(tmp_path, "program.geno", source)
+    result = _geno("test", "--json", "--backend", backend, str(path), cwd=tmp_path)
+    [violation] = json.loads(result.stdout)["files"][0]["violations"]
+    assert violation["message"].endswith(
+        "(left was [1, 2, 3, 4, 5, 6], right was [1, 2, 3, 4, 5, 6, 7])"
+    )

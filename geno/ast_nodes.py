@@ -361,6 +361,7 @@ SLICE_OPERATOR = "[:]"
 # The operator of an f-string interpolation with a format spec, `{x:.2f}`:
 # the value on the left, the spec's text as a string literal on the right.
 FORMAT_OPERATOR = "{:}"
+_COMPARISONS = frozenset({"==", "!=", "<", ">", "<=", ">=", "in"})
 
 
 def slice_bounds(expr: "BinaryOp") -> tuple["Expression | None", "Expression | None"]:
@@ -1012,9 +1013,22 @@ class ExpressionStatement(Statement):
 
 @dataclass
 class AssertStatement(Statement):
-    """Assert statement inside test blocks: assert expr, assert a == b"""
+    """Assert statement inside test blocks: assert expr, assert a == b
+
+    ``source_text`` is as for ``RequiresClause``.
+    """
 
     expression: Expression
+    source_text: str | None = field(default=None, repr=False, compare=False)
+
+    def comparison(self) -> tuple[BinaryOp | None, bool]:
+        """The comparison this asserts, if it is one, and whether it is negated."""
+        asserted, negated = self.expression, False
+        while isinstance(asserted, UnaryOp) and asserted.operator == "not":
+            asserted, negated = asserted.operand, not negated
+        if isinstance(asserted, BinaryOp) and asserted.operator in _COMPARISONS:
+            return asserted, negated
+        return None, False
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_assert_statement(self)

@@ -2310,6 +2310,18 @@ def _geno_contract_message(
     return message
 
 
+def _geno_assertion_error(text: Any, limit: int, *operands: Any) -> Any:
+    """The exception a failed ``assert`` raises (the caller raises it).
+
+    Words it as geno/runtime_report.py ``assertion_message`` (a test pins it).
+    """
+    message = "Assertion failed: " + text if text else "Assertion failed"
+    if operands:
+        left, right = (_geno_format_bounded(value, limit) for value in operands)
+        message += " (left was " + left + ", right was " + right + ")"
+    return RuntimeError(message)
+
+
 def _geno_contract_violation(
     clause: str,
     reason: str,
