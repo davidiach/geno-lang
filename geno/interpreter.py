@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Collection, Generator, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
 from types import MappingProxyType, MethodType
@@ -1740,21 +1740,41 @@ class Interpreter:
         output reads ``get_output()`` afterwards (the REPL, ``--json``) or
         sets ``output_sink`` to get it as it is printed (``--unsafe``).
         """
-        output = self.format_display_value(value) + "\n"
+        line_end = "\n"
+        used = self._output_length + len(line_end)
+        output = self._display_within_limit(value, used) + line_end
         _builtins.require_utf8_text("print", output)
-
-        # Check output limit
         self._output_length += len(output)
-        if self._output_length > self.sandbox_config.max_output_length:
-            raise RuntimeLimitError(
-                f"Output limit exceeded ({self.sandbox_config.max_output_length} characters)",
-                limit="output",
-            )
 
         self.output_buffer.append(output)
         if self.output_sink is not None:
             self.output_sink(output)
         return None
+
+    def _display_within_limit(self, value: Any, used: int) -> str:
+        """``format_display_value(value)``, if the output limit allows it.
+
+        *used* code points of the limit are taken already. Raises the limit's
+        error without rendering what is over it.
+        """
+        limit = self.sandbox_config.max_output_length - used
+        text: str | None
+        if isinstance(value, str):
+            text = value
+        elif isinstance(value, (int, float)):
+            text = self._format_value(value)
+        else:
+            text = _builtins.format_value_within(value, limit, self._check_timeout)
+        if text is None or len(text) > limit:
+            raise RuntimeLimitError(
+                f"Output limit exceeded ({self.sandbox_config.max_output_length} characters)",
+                limit="output",
+            )
+        return text
+
+    def format_result(self, value: Any) -> str:
+        """The display of *main*'s result, which may be as long as the output."""
+        return self._display_within_limit(value, 0)
 
     def _format_value(self, value: Any) -> str:
         """Format a value for a diagnostic, quoting strings at every depth."""
@@ -2211,6 +2231,10 @@ class Interpreter:
                 self._check_timeout()
             finally:
                 self._deadline = previous_deadline
+
+    def run_deadline(self) -> AbstractContextManager[None]:
+        """One time limit for ``run`` and for what the caller does with its result."""
+        return self._execution_deadline(self.sandbox_config.timeout)
 
     @contextmanager
     def _extern_event_loop(self) -> Generator["_ExternEventLoop", None, None]:

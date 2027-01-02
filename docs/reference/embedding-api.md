@@ -185,6 +185,11 @@ execute returns `ok=False` with `entrypoint_kind` and `value_raw` both `None`,
 so a host that reads the classification alone would report success for a program
 that never produced a result.
 
+Converting the result to `value` counts towards `timeout`. A part that the
+result holds in several places is repeated in each, so a small value can have a
+huge JSON form; a run whose result repeats its parts more than 1,000,000 times
+fails.
+
 `value` and `value_raw` stay the raw result whatever the classification says:
 `258` is `258` here even where a process would exit `2`. Acting on the derived
 status is the host's decision, and `geno.run()` never takes it.

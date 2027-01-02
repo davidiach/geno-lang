@@ -1114,11 +1114,52 @@ def format_value_bounded(value: Any, limit: int) -> str:
     return truncate_display("".join(writer.parts), limit)
 
 
+class _GuardedDisplayWriter(_BoundedDisplayWriter):
+    """A bounded writer that also calls *check*, which may raise, as it goes."""
+
+    __slots__ = ("check",)
+
+    def __init__(self, limit: int, check: Callable[[], None]) -> None:
+        super().__init__(limit)
+        self.check = check
+
+    def append(self, text: str) -> None:
+        # Spelled out: a call of the base method slows printing by a tenth.
+        parts = self.parts
+        parts.append(text)
+        self.size += len(text)
+        if self.size > self.display_limit:
+            raise _DisplayLimitReached
+        if len(parts) % 1024 == 0:
+            self.check()
+
+
+def format_value_within(
+    value: Any, limit: int, check: Callable[[], None]
+) -> str | None:
+    """``format_value(value)``, or None when it is longer than *limit* code points.
+
+    Stops at the limit, as format_value_bounded does: a value that holds the
+    same part many times can have a text far larger than itself. *check* runs
+    regularly and raises when the run is out of time.
+    """
+    writer = _GuardedDisplayWriter(limit, check)
+    try:
+        _write_display_value(value, writer, frozenset())
+    except _DisplayLimitReached:
+        return None
+    return "".join(writer.parts)
+
+
 def _write_display_value(
     value: Any, writer: _BoundedDisplayWriter, seen: frozenset[int]
 ) -> None:
     """Write ``format_value(value)`` piece by piece (see format_value_bounded)."""
     append = writer.append
+    if isinstance(value, (int, float)):
+        boolean = "true" if value else "false"
+        append(boolean if isinstance(value, bool) else _scalar_text(value))
+        return
     if isinstance(
         value, (list, dict, tuple, ArrayValue, MutableMapValue, SetValue, VecValue)
     ):

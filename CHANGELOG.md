@@ -1221,6 +1221,13 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   server that kept sending a few bytes held the run for as long as it liked
   (21 s with `--timeout 3`), and reading or writing a FIFO that has no other end
   never returned. A FIFO with another end works as before.
+- `print` under `geno run --unsafe` and in the embedding API stops at the output
+  limit and at the timeout. It built the whole text first, and a value that
+  holds the same part many times has a huge one: 23 steps of `t = N(t, t)` took
+  17 s with `--timeout 2`, now 0.3 s. The value that `main` returns is displayed
+  and converted to JSON within the same timeout. Under `--unsafe` its text may
+  have `--max-output-length` characters, as in the default lane; see the
+  [compatibility policy](docs/operations/compatibility-policy.md).
 - `geno serve` no longer spends an execution slot on a request that is still
   being sent. With `GENO_MAX_CONCURRENT_REQUESTS=3`, three clients that sent
   the first byte of a body and stopped had every other request answered with

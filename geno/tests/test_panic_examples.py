@@ -1334,7 +1334,7 @@ def test_the_scan_covers_the_known_limit_helpers() -> None:
         "_StringifyWriter.append",
         "Interpreter._check_collection_size",
         "Interpreter._check_integer_bits",
-        "Interpreter._builtin_print",
+        "Interpreter._display_within_limit",
         "_binop_pow",
         "_check_shift_amount",
     } <= labels
