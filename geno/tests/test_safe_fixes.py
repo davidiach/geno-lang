@@ -142,6 +142,37 @@ def test_no_fix_where_var_would_not_repair_the_assignment(
     assert geno.fix(source).source == source
 
 
+def test_a_variable_named_as_a_function_is_declared_too() -> None:
+    """`count` is a builtin: `count = 0` was told to copy the function."""
+    source = _main(
+        "count = 0",
+        "for i in range(3) do",
+        "    count = count + i",
+        "end for",
+        "print(count)",
+    )
+    assert _messages(source) == [
+        "'count' is a function, not a variable. Declare it with 'var': var count = 0"
+    ]
+    fixed = geno.fix(source)
+    assert fixed.source == source.replace("    count = 0", "    var count = 0")
+    config = geno.RunConfig(capabilities={"print"})
+    assert geno.run(fixed.source, config=config).output == "3\n"
+
+
+def test_a_call_of_the_function_whose_name_is_assigned_still_works() -> None:
+    source = _main("total = sum([1, 2])", "sum = 3", "print(sum)", "print(sum([1]))")
+    assert [message.split(".")[0] for message in _messages(source)] == [
+        "Undefined variable: total",
+        "'sum' is a function, not a variable",
+    ]
+    source = _main("sum = sum([1, 2])", "print(sum)")
+    assert _messages(source) == [
+        "'sum' is a function, not a variable. Use another name for a variable, as "
+        "in var new_sum = ..."
+    ]
+
+
 def test_a_variable_of_one_block_is_declared_there() -> None:
     source = _main("for i in range(3) do", "    twice = i * 2", "    print(twice)")
     source = source.replace("end func", "    end for\nend func")

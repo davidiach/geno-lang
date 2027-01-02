@@ -363,3 +363,29 @@ class TestSyntaxErrors:
                 "<module:A>",
                 "<module:B>",
             ]
+
+
+@pytest.mark.parametrize("keyword", ["let", "var"])
+def test_a_variable_without_an_element_type_is_reported_once(keyword: str) -> None:
+    source = (
+        "func main() -> Unit\n"
+        f"    {keyword} xs = []\n"
+        "    let ys: List[Int] = xs.append(1)\n"
+        "    let n: Int = xs\n"
+        "    print(ys.length() + n)\n"
+        "end func\n"
+    )
+    [diagnostic] = geno.check(source).diagnostics
+    assert "Cannot infer a concrete type" in diagnostic.message
+
+
+def test_an_assignment_to_a_variable_without_an_element_type_is_silent() -> None:
+    source = (
+        "func main() -> Unit\n"
+        "    var xs = []\n"
+        "    xs = xs.append(1)\n"
+        "    print(xs)\n"
+        "end func\n"
+    )
+    [diagnostic] = geno.check(source).diagnostics
+    assert "Cannot infer a concrete type" in diagnostic.message

@@ -24,8 +24,8 @@ mistake. See `benchmark/seeded_mistakes.py` for the definitions.
 - Mutants: 1124 (1 accepted as valid Geno)
 - Rejected: 1123
 - Located on the mistake's line: 1065 (94.8%)
-- Carry a fix: 1041 (92.7%)
-- Repaired by `geno check --fix`: 1022 (91.0%)
+- Carry a fix: 1045 (93.1%)
+- Repaired by `geno check --fix`: 1026 (91.4%)
 - Misrepaired: 0
 
 ## By Mistake
@@ -60,7 +60,7 @@ mistake. See `benchmark/seeded_mistakes.py` for the definitions.
 | misspelled pattern | a slip | `| Soem(x) -> x` | 7 | 7 | 100% | 100% | 100% | 0 |
 | misspelled return | a slip | `retrun total` | 78 | 78 | 100% | 100% | 100% | 0 |
 | misspelled while | a slip | `whlie i < n do` | 58 | 58 | 100% | 100% | 100% | 0 |
-| no var | Python | `total = 0` | 59 | 59 | 100% | 93.2% | 61.0% | 0 |
+| no var | Python | `total = 0` | 59 | 59 | 100% | 100% | 67.8% | 0 |
 | = argument | Python | `add(a=1, b=2)` | 15 | 15 | 100% | 100% | 100% | 0 |
 | no with | Rust, Python | `match x` | 8 | 8 | 100% | 100% | 100% | 0 |
 | let for a variable | JavaScript | `let total = 0` | 59 | 58 | 0.0% | 100% | 100% | 0 |
@@ -74,5 +74,5 @@ it was seeded in, and the first error of the first such mutant.
 
 | Mistake | Problems | First error |
 |---|---|---|
-| no var | PROB-011, PROB-012, PROB-020, PROB-022, PROB-024, PROB-030, PROB-031, PROB-033, PROB-035, PROB-040, PROB-044, PROB-045, PROB-049, PROB-055, PROB-061, PROB-063, PROB-068, PROB-071, PROB-073, PROB-074, PROB-075, PROB-076, PROB-077 | [E306] Cannot assign to immutable variable: count. Only a 'var' can be assigned; copy the value into one first, as in var current = count |
+| no var | PROB-012, PROB-020, PROB-024, PROB-030, PROB-031, PROB-035, PROB-040, PROB-044, PROB-045, PROB-049, PROB-055, PROB-061, PROB-068, PROB-071, PROB-073, PROB-074, PROB-075, PROB-076, PROB-077 | [E301] Undefined variable: result. Declare it with 'var': var result = [] |
 | no examples | all 78 | [E300] Function 'add' must have at least one example clause, as in 'example a, b -> result'. Where it can have none, such as for reading a file, write @untested("reason") before 'func' |

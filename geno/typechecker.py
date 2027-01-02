@@ -6577,6 +6577,7 @@ class TypeChecker(ExhaustivenessMixin):
                     + _annotation_example("let", stmt.name, actual_type),
                     stmt.location,
                 )
+                actual_type = _ANY_TYPE
             # Type inference: use the type of the RHS expression
             self._bind_local(stmt.name, actual_type, env, stmt.location)
             env.let_locations[stmt.name] = stmt.location
@@ -6669,6 +6670,7 @@ class TypeChecker(ExhaustivenessMixin):
                     + _annotation_example("var", stmt.name, actual_type),
                     stmt.location,
                 )
+                actual_type = _ANY_TYPE
             # Type inference: use the type of the RHS expression
             self._bind_local(stmt.name, actual_type, env, stmt.location, mutable=True)
 
@@ -6880,7 +6882,7 @@ class TypeChecker(ExhaustivenessMixin):
         # effect inference charges it (proposal 0019).
         self._set_write_classification(stmt, None)
         var_type = env.lookup(stmt.target)
-        if var_type is None:
+        if var_type is None or self._names_function(stmt.target, env):
             self._check_undeclared_assignment(stmt, env)
             return
 
@@ -6922,6 +6924,14 @@ class TypeChecker(ExhaustivenessMixin):
                 stmt.location,
             )
 
+    def _names_function(self, name: str, env: TypeEnv) -> bool:
+        """Whether ``name`` means a function here, not a variable that holds one."""
+        return (
+            env.binding_scope(name) is self.global_env
+            and isinstance(self.global_env.lookup(name), FuncType)
+            and name not in self._module_constants
+        )
+
     def _check_undeclared_assignment(self, stmt: AssignStatement, env: TypeEnv) -> None:
         """`total = 0` where nothing declares `total`, as Python declares it.
 
@@ -6945,7 +6955,10 @@ class TypeChecker(ExhaustivenessMixin):
         declaration = f"var {name} = {value_text}"
         block = _block_holding(self._unit_body, stmt)
         fixes: tuple[Fix, ...] = ()
-        if _mentions(stmt.value, name):
+        function = self._names_function(name, env)
+        if function and _mentions(stmt.value, name):
+            message = f"Use another name for a variable, as in var new_{name} = ..."
+        elif _mentions(stmt.value, name):
             message = f"Declare it with a first value before this, as in var {name} = 0"
         elif _mentions(block, name) == _mentions(self._unit_body, name):
             message = f"Declare it with 'var': {declaration}"
@@ -6965,7 +6978,11 @@ class TypeChecker(ExhaustivenessMixin):
             message = f"Did you mean '{near}'? If it is a new variable: {declaration}"
             fixes = ()
         error = self._error(
-            f"Undefined variable: {name}. {message}",
+            (
+                f"'{name}' is a function, not a variable. {message}"
+                if function
+                else f"Undefined variable: {name}. {message}"
+            ),
             stmt.location,
             ErrorCode.TYPE_UNDEFINED_VAR,
             fixes,
@@ -8325,6 +8342,8 @@ class TypeChecker(ExhaustivenessMixin):
         type_ = env.lookup(expr.name)
         if isinstance(type_, FuncType) and type_.unavailable is not None:
             self._error(type_.unavailable, expr.location)
+        if expr.name in self._undeclared and self._names_function(expr.name, env):
+            return self._undeclared_type(expr.name) or type_ or _ANY_TYPE
         if type_ is None:
             if expr.name in self._target_rejected:
                 self._error(self._target_rejected[expr.name], expr.location)
@@ -9627,6 +9646,13 @@ class TypeChecker(ExhaustivenessMixin):
             return _ANY_TYPE
 
         func_type = self._check_expression(func_expr, env)
+        if (
+            identifier_func is not None
+            and not isinstance(func_type, FuncType)
+            and self._undeclared_type(identifier_func.name) is not None
+        ):
+            # A call of the function whose name was assigned (`sum = 1`).
+            func_type = _ANY_TYPE
 
         if self._already_reported(func_type):
             for argument in arguments:

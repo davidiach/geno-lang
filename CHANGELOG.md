@@ -390,7 +390,10 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 - A variable that is assigned and never declared (`total = 0`, as in Python) is
   one error per function instead of one per use. It says to write
   `var total = 0`, with a fix where the declaration reaches every use, and the
-  name then has the value's type.
+  name then has the value's type. The same goes for a variable named as a
+  function (`count = 0`), which was told to copy the function into a variable.
+- A `var xs = []` whose element type nothing decides is one error, without a
+  second one at every `xs = xs.append(1)`.
 - A trait method runs the `impl` of the value's own type when two modules of a
   project have types or constructors of the same name. It could run the other
   type's, on every backend, so a program printed the wrong text without an
