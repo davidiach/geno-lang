@@ -1424,8 +1424,9 @@ class TestJSCompilerBuiltins:
         """
         js_code = compile_to_js(source)
         assert (
-            "return _checkIntegerBits((_checkCollectionSize([_checkCollectionSize(1), "
-            "_checkCollectionSize(2), _checkCollectionSize(3)])).length);" in js_code
+            "return _checkIntegerBits(((3 <= _MAX_COLLECTION_SIZE ? [_checkCollectionSize(1), "
+            "_checkCollectionSize(2), _checkCollectionSize(3)]"
+            ' : _checkCollectionKind("List", 3))).length);' in js_code
         )
 
     def test_typed_string_length_emits_unicode_helper(self):
@@ -1453,8 +1454,9 @@ class TestJSCompilerBuiltins:
         """
         js_code = compile_to_js(source)
         assert (
-            "return length_g(_checkCollectionSize([_checkCollectionSize(1), "
-            "_checkCollectionSize(2), _checkCollectionSize(3)]));" in js_code
+            "return length_g((3 <= _MAX_COLLECTION_SIZE ? [_checkCollectionSize(1), "
+            "_checkCollectionSize(2), _checkCollectionSize(3)]"
+            ' : _checkCollectionKind("List", 3)));' in js_code
         )
         assert compile_and_run_js(source) == "42"
 
@@ -1467,8 +1469,9 @@ class TestJSCompilerBuiltins:
         """
         js_code = compile_to_js(source)
         assert (
-            "return length(_checkCollectionSize([_checkCollectionSize(1), "
-            "_checkCollectionSize(2), _checkCollectionSize(3)]));" in js_code
+            "return length((3 <= _MAX_COLLECTION_SIZE ? [_checkCollectionSize(1), "
+            "_checkCollectionSize(2), _checkCollectionSize(3)]"
+            ' : _checkCollectionKind("List", 3)));' in js_code
         )
         assert compile_and_run_js(source) == "42"
 
@@ -1521,8 +1524,9 @@ class TestJSCompilerBuiltins:
         """
         js_code = compile_to_js(source)
         assert (
-            "return append_g(_checkCollectionSize([_checkCollectionSize(1), "
-            "_checkCollectionSize(2)]), _checkCollectionSize(3));" in js_code
+            "return append_g((2 <= _MAX_COLLECTION_SIZE ? [_checkCollectionSize(1), "
+            '_checkCollectionSize(2)] : _checkCollectionKind("List", 2)), '
+            "_checkCollectionSize(3));" in js_code
         )
         assert compile_and_run_js(source) == "[3]"
 
@@ -3582,7 +3586,7 @@ try {
         """
         js_code = compile_to_js(source)
         assert isinstance(js_code, str)
-        assert "const xs = _checkCollectionSize([" in js_code
+        assert "const xs = (3 <= _MAX_COLLECTION_SIZE ? [" in js_code
         assert "_deepCopy" not in js_code.split("function main")[1]
 
     def test_var_uses_let(self):
@@ -3604,7 +3608,7 @@ try {
         """
         js_code = compile_to_js(source)
         assert isinstance(js_code, str)
-        assert "let xs = _checkCollectionSize([" in js_code
+        assert "let xs = (3 <= _MAX_COLLECTION_SIZE ? [" in js_code
         assert "_deepCopy" not in js_code.split("function main")[1]
 
     def test_var_map_from_call_deep_copies(self):

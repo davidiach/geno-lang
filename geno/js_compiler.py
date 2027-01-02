@@ -225,6 +225,8 @@ _CORE_NAMES = (
     frozenset(
         {
             "_checkCollectionSize",
+            "_checkCollectionKind",
+            "_checkValueSize",
             "_MAX_COLLECTION_SIZE",
             "_MAX_INTEGER_BITS",
             "_checkIntegerBits",
@@ -588,6 +590,8 @@ _JS_LOCAL_RESERVED_NAMES = (
             "_safe_bitxor",
             "_GenoFString",
             "_checkCollectionSize",
+            "_checkCollectionKind",
+            "_checkValueSize",
             "_MAX_COLLECTION_SIZE",
             "_MAX_INTEGER_BITS",
             "_checkIntegerBits",
@@ -970,6 +974,20 @@ class JSCompiler(BaseCompiler):
         if self._needs_deep_copy(stmt.value, None, mutable_binding=True):
             value = f"_deepCopy({value})"
         self._writeln(f"{self._compiled_identifier_name(stmt.target)} = {value};")
+
+    def _compile_sequence_literal(
+        self, expr: ListLiteral | TupleExpr, kind: str
+    ) -> str:
+        """Check the size of the literal only: its parts are checked as they
+        are made, so walking them again would cost what they hold."""
+        elements = ", ".join(self._compile_expr(e) for e in expr.elements)
+        size = len(expr.elements)
+        if size == 0:
+            return "[]"
+        return (
+            f"({size} <= _MAX_COLLECTION_SIZE ? [{elements}]"
+            f' : _checkCollectionKind("{kind}", {size}))'
+        )
 
     @staticmethod
     def _list_growth_guard(name: str) -> str:
@@ -3882,8 +3900,7 @@ class JSCompiler(BaseCompiler):
             return name
 
         if isinstance(expr, ListLiteral):
-            elements = ", ".join(self._compile_expr(e) for e in expr.elements)
-            return f"_checkCollectionSize([{elements}])"
+            return self._compile_sequence_literal(expr, "List")
 
         if isinstance(expr, MapLiteral):
             pairs = ", ".join(
@@ -3940,8 +3957,7 @@ class JSCompiler(BaseCompiler):
         if isinstance(expr, TupleExpr):
             if not expr.elements:
                 return "null"
-            elements = ", ".join(self._compile_expr(e) for e in expr.elements)
-            return f'_checkCollectionSize([{elements}], "Tuple")'
+            return self._compile_sequence_literal(expr, "Tuple")
 
         if isinstance(expr, MatchExpr):
             return self._compile_match_expr(expr)
@@ -3978,12 +3994,12 @@ class JSCompiler(BaseCompiler):
                     f"{guard}{{ const {item_temp} = {elem}; "
                     f"{self._list_growth_guard(result_temp)} "
                     f"{result_temp}.push({item_temp}); }} }} "
-                    f"return _checkCollectionSize({result_temp}); }}"
+                    f"return {result_temp}; }}"
                 )
                 if awaits:
                     return f"(await (async ({iter_temp}) => {loop})({iterable}))"
                 return f"(({iter_temp}) => {loop})({iterable})"
-            return f"_checkCollectionSize(({iterable}).map(({var}) => {elem}))"
+            return f"_checkValueSize(({iterable}).map(({var}) => {elem}))"
 
         if isinstance(expr, AwaitExpr):
             inner = self._compile_expr(expr.expr)

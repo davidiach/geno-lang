@@ -668,6 +668,13 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   `xs.length()`, `k in seen` or `m.get(k)` in a loop no longer cost the
   collection's size. A value over a limit is reported where it is made, which can
   be earlier than the call it was passed to.
+- In compiled Python and JavaScript a list or tuple literal, a comprehension, an
+  index write and each step of `map` and `fold` check only the size of the new
+  value, not again everything it holds. `return (tokens, i + 1)` in a loop, or
+  building a list with `fold`, no longer costs the size of the whole value at
+  each step. `add`, `subtract` and `multiply` now enforce the integer limit in
+  compiled Python wherever they are called; a result was only checked once it
+  was put in a list or a tuple.
 - The interpreter compares every record of two lists, maps or tuples. It could
   report values as equal when they differed only in a later record, so `geno
   test` and example verification accepted wrong results.

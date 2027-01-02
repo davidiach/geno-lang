@@ -1,16 +1,23 @@
-"""The interpreter checks a value as it is made or grown, and only then.
+"""A value is checked against the size limits as it is made or grown, only then.
 
-It used to walk every collection a call was given or returned, so a loop over
-a collection cost its size at each call. These tests hold both halves: nothing
-over a limit can be made, and a call does not walk what it is passed.
+The interpreter used to walk every collection a call was given or returned, and
+compiled code everything a list or tuple literal or a fold's accumulator held,
+so a loop cost the size of what it passed along. These tests hold both halves:
+nothing over a limit can be made, and nothing made is walked again.
 """
 
 from __future__ import annotations
 
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 
 import geno
+from geno.compiler import compile_to_python
 from geno.interpreter import Interpreter, RuntimeLimitError
+from geno.js_compiler import compile_to_js
 from geno.parser import parse
 from geno.sandbox import SandboxConfig
 from geno.values import ArrayValue, BuiltinFunction, ConstructorValue, VecValue
@@ -30,7 +37,7 @@ OVER_THE_LIMIT = {
     "f-string": (
         'var s = "abcd"',
         's = f"{s}{s}"',
-        "String size exceeds limit (32 > 20)",
+        "String size exceeds limit (",
     ),
     "string builtin": (
         'var s = "ab"',
@@ -194,6 +201,50 @@ def test_nothing_over_a_limit_can_be_made(case: str) -> None:
     assert message in result.diagnostics[0].message
 
 
+PYTHON_RUNNER = """
+import runpy, sys
+limits = {"_GENO_MAX_COLLECTION_SIZE": %d, "_GENO_MAX_INTEGER_BITS": %d}
+runpy.run_path(sys.argv[1], limits, "__main__")
+"""
+
+
+@pytest.mark.parametrize("case", OVER_THE_LIMIT)
+def test_compiled_python_cannot_make_it_either(case: str, tmp_path: Path) -> None:
+    setup, step, message = OVER_THE_LIMIT[case]
+    code = compile_to_python(PROGRAM.replace("{SETUP}", setup).replace("{STEP}", step))
+    assert isinstance(code, str)
+    program = tmp_path / "program.py"
+    program.write_text(code, encoding="utf-8")
+    ran = subprocess.run(
+        [sys.executable, "-c", PYTHON_RUNNER % (SIZE_LIMIT, BITS_LIMIT), program],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert ran.returncode == 1
+    assert message in ran.stderr
+
+
+# JavaScript's Ints stop at 2**53 on their own.
+@pytest.mark.parametrize(
+    "case", [case for case, over in OVER_THE_LIMIT.items() if "size exceeds" in over[2]]
+)
+def test_compiled_javascript_cannot_make_it_either(case: str, tmp_path: Path) -> None:
+    setup, step, message = OVER_THE_LIMIT[case]
+    code = compile_to_js(PROGRAM.replace("{SETUP}", setup).replace("{STEP}", step))
+    assert isinstance(code, str)
+    program = tmp_path / "program.js"
+    program.write_text(
+        f"globalThis.__GENO_MAX_COLLECTION_SIZE = {SIZE_LIMIT};\n{code}",
+        encoding="utf-8",
+    )
+    ran = subprocess.run(["node", program], capture_output=True, text=True, timeout=30)
+
+    assert ran.returncode == 1
+    assert message in ran.stderr
+
+
 def _interpreter(source: str, size_limit: int = 5) -> Interpreter:
     interpreter = Interpreter(
         check_examples=False,
@@ -300,3 +351,71 @@ def test_a_call_does_not_walk_a_collection_the_program_made(
     assert result.value_raw == n * (n - 1) // 2 + n * (n + 1) // 2
     # `range`'s own results; a call per item would walk n * n items.
     assert walked <= 10 * n
+
+
+PASSED_ALONG = """
+func next(rows: List[(Int, Int)], total: Int) -> (List[(Int, Int)], Int)
+    example ([], 1) -> ([], 2)
+    return (rows, total + 1)
+end func
+
+func main() -> Unit
+    let rows = range(0, {N}).fold([], fn(acc: List[(Int, Int)], x: Int) -> acc.append((x, x)))
+    var state = (rows, 0)
+    while state.1 < {N} do
+        let (kept, total) = next(state.0, state.1)
+        let both = [kept, kept]
+        state = (both[0], total)
+    end while
+    print(state.1)
+end func
+"""
+
+
+def _count_python(code: str, program: Path) -> subprocess.CompletedProcess[str]:
+    header = "def _check_collection_kind(kind: str, size: int) -> None:\n"
+    assert code.count(header) == 1
+    code = code.replace(header, f"{header}    _sizes.append(size)\n")
+    program.write_text(code, encoding="utf-8")
+    runner = (
+        "import runpy, sys; sizes = []\n"
+        "runpy.run_path(sys.argv[1], {'_sizes': sizes}, '__main__')\n"
+        "print(len(sizes))"
+    )
+    return subprocess.run(
+        [sys.executable, "-c", runner, program, "--cap", "print"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+def _count_javascript(code: str, program: Path) -> subprocess.CompletedProcess[str]:
+    header = "function _checkCollectionKind(kind, size) {\n"
+    assert code.count(header) == 1
+    code = code.replace(header, f"{header}    globalThis.__sizes += 1;\n")
+    program.write_text(
+        "globalThis.__sizes = 0;\n"
+        "process.on('exit', () => console.log(globalThis.__sizes));\n" + code,
+        encoding="utf-8",
+    )
+    return subprocess.run(
+        ["node", program, "--cap", "print"], capture_output=True, text=True, timeout=60
+    )
+
+
+@pytest.mark.parametrize(
+    "compile_to, count",
+    [(compile_to_python, _count_python), (compile_to_js, _count_javascript)],
+)
+def test_a_literal_or_a_fold_step_does_not_walk_what_it_holds(
+    compile_to, count, tmp_path: Path
+) -> None:
+    n = 300
+    ran = count(compile_to(PASSED_ALONG.replace("{N}", str(n))), tmp_path / "program")
+
+    assert ran.returncode == 0, ran.stderr
+    printed, checks = ran.stdout.split()
+    assert printed == str(n)
+    # Walking the pairs at each step checked n * n / 2 of them or more.
+    assert int(checks) <= 20 * n

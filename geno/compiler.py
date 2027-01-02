@@ -312,6 +312,7 @@ _PYTHON_LOCAL_RESERVED_NAMES = (
             "_require_int_bit_limit",
             "_check_collection_size",
             "_check_collection_kind",
+            "_check_value_size",
             "_GenoFString",
             "_MAX_COLLECTION_SIZE",
             "_geno_run_async",
@@ -3064,9 +3065,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             return self._compile_map_literal(cast(MapLiteral, expr))
 
         if expr_type is ListLiteral:
-            list_expr = cast(ListLiteral, expr)
-            elements = ", ".join(map(self._compile_stored_value, list_expr.elements))
-            return f"_check_collection_size([{elements}])"
+            return self._compile_list_literal(cast(ListLiteral, expr))
 
         if expr_type is BinaryOp:
             binary_code = self._compile_binary_op(cast(BinaryOp, expr))
@@ -3113,13 +3112,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             return self._compile_constructor_call(cast(ConstructorCall, expr))
 
         if expr_type is TupleExpr:
-            tuple_expr = cast(TupleExpr, expr)
-            if not tuple_expr.elements:
-                return "None"
-            elements = ", ".join(map(self._compile_stored_value, tuple_expr.elements))
-            if len(tuple_expr.elements) == 1:
-                return f"_check_collection_size(({elements},))"
-            return f"_check_collection_size(({elements}))"
+            return self._compile_tuple_literal(cast(TupleExpr, expr))
 
         if expr_type is MatchExpr:
             return self._compile_match_expr(cast(MatchExpr, expr))
@@ -3193,14 +3186,31 @@ class Compiler(BaseCompiler, ASTVisitor):
         evaluated.
         """
         literal = self._emit_python_string_literal(value)
-        size = len(value)
+        return self._check_literal_size(literal, "String", len(value))
+
+    @staticmethod
+    def _check_literal_size(literal: str, kind: str, size: int) -> str:
+        """Check the size of a *literal* only: its parts are checked as they
+        are made, so walking them again would cost what they hold."""
         if size == 0:
-            # The empty string can never exceed a size limit.
+            # An empty value can never exceed a size limit.
             return literal
         return (
             f"({literal} if {size} <= _MAX_COLLECTION_SIZE"
-            f' else _check_collection_kind("String", {size}))'
+            f' else _check_collection_kind("{kind}", {size}))'
         )
+
+    def _compile_list_literal(self, expr: ListLiteral) -> str:
+        elements = ", ".join(map(self._compile_stored_value, expr.elements))
+        return self._check_literal_size(f"[{elements}]", "List", len(expr.elements))
+
+    def _compile_tuple_literal(self, expr: TupleExpr) -> str:
+        if not expr.elements:
+            return "None"
+        elements = ", ".join(map(self._compile_stored_value, expr.elements))
+        if len(expr.elements) == 1:
+            elements += ","
+        return self._check_literal_size(f"({elements})", "Tuple", len(expr.elements))
 
     def _compile_expr_slowpath(self, expr: Expression) -> str:
         """Compatibility fallback for expression subclasses."""
@@ -3239,8 +3249,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             return self._compile_map_literal(expr)
 
         if isinstance(expr, ListLiteral):
-            elements = ", ".join(map(self._compile_stored_value, expr.elements))
-            return f"_check_collection_size([{elements}])"
+            return self._compile_list_literal(expr)
 
         if isinstance(expr, BinaryOp):
             return self._compile_binary_op(expr)
@@ -3273,12 +3282,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             return self._compile_constructor_call(expr)
 
         if isinstance(expr, TupleExpr):
-            if not expr.elements:
-                return "None"
-            elements = ", ".join(map(self._compile_stored_value, expr.elements))
-            if len(expr.elements) == 1:
-                return f"_check_collection_size(({elements},))"
-            return f"_check_collection_size(({elements}))"
+            return self._compile_tuple_literal(expr)
 
         if isinstance(expr, MatchExpr):
             return self._compile_match_expr(expr)
@@ -3322,7 +3326,7 @@ class Compiler(BaseCompiler, ASTVisitor):
                 if expr.condition is not None
                 else ""
             )
-        result = f"_check_collection_size([{elem} for {var} in {iterable}{condition}])"
+        result = f"_check_value_size([{elem} for {var} in {iterable}{condition}])"
         if _awaits_directly([expr.element_expr, expr.condition]):
             return _expose_await(result)
         return result
