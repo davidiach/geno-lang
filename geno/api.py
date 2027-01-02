@@ -38,7 +38,11 @@ from .builtin_registry import allowed_gated_builtins
 from .capabilities import normalize_capability_values
 from .dependency_graph import DependencyGraphError
 from .diagnostics import ContractDetails, Diagnostic, ErrorCode, GenoStack, Severity
-from .entrypoint import EntrypointResultKind, classify_entrypoint_result
+from .entrypoint import (
+    EntrypointResultKind,
+    classify_entrypoint_result,
+    require_entrypoint,
+)
 from .execution_limits import (
     DEFAULT_INTERPRETER_MAX_STEPS,
     DEFAULT_MAX_RECURSION_DEPTH,
@@ -909,6 +913,7 @@ def run(
     _declared_entrypoint: bool = True,
     _module_policies: Mapping[str, str] | None = None,
     _dependencies: Collection[str] = (),
+    _entry: str | None = None,
 ) -> RunResult:
     """
     Parse, type-check, and execute a Geno program.
@@ -1034,6 +1039,8 @@ def run(
             entrypoint=_module_name or "",
             declared_entrypoint=_declared_entrypoint,
         )
+        if _entry is not None:
+            require_entrypoint(program, _entry)
     except (ValueError, RuntimeError) as e:
         _finalize_timing(timing, "typecheck_ms", t_tc, t0)
         diagnostics.append(
@@ -1090,9 +1097,10 @@ def run(
 
         _install_env_policy(interp, cfg)
 
+        entry = _entry or "main"
         with interp.run_deadline():
             result_raw = interp.run(
-                program, modules=parsed_modules, dependencies=_dependencies
+                program, modules=parsed_modules, dependencies=_dependencies, entry=entry
             )
             result_value = _result_to_json(result_raw, interp)
         output = interp.get_output()
@@ -1113,7 +1121,9 @@ def run(
                 steps_used=steps,
                 # Classified from the same resolved program that just ran, so a
                 # process boundary above this call does not resolve it again.
-                entrypoint_kind=classify_entrypoint_result(program, parsed_modules),
+                entrypoint_kind=classify_entrypoint_result(
+                    program, parsed_modules, entry
+                ),
             ),
         )
 
@@ -1253,8 +1263,8 @@ class _ConvertedParts(set[int]):
             self._repeats += 1
             if self._repeats > _MAX_REPEATED_RESULT_PARTS:
                 raise RuntimeLimitError(
-                    "The value that main returned is too large to convert: it "
-                    "repeats the same parts more than "
+                    "The returned value is too large to convert: it repeats the "
+                    "same parts more than "
                     f"{_MAX_REPEATED_RESULT_PARTS} times",
                     limit="output",
                 )
@@ -1275,12 +1285,20 @@ def _partial_output(interp: Interpreter | None) -> str:
     return interp.get_output() if interp is not None else ""
 
 
-def run_path(path: str, config: RunConfig | None = None) -> RunResult:
+def run_path(
+    path: str,
+    config: RunConfig | None = None,
+    *,
+    _source: str | None = None,
+    _entry: str | None = None,
+) -> RunResult:
     """
     Resolve a Geno file or project from disk, then execute its entrypoint.
 
     Explicit ``RunConfig.modules`` overlays take precedence over filesystem
-    project modules, but the resolved entrypoint source always comes from *path*.
+    project modules, but the resolved entrypoint source always comes from *path*,
+    or is ``_source``, which stands in for the text of that file. ``_entry``
+    names the function to run instead of ``main``.
     """
     cfg = config or RunConfig()
     timing = Timing()
@@ -1289,7 +1307,9 @@ def run_path(path: str, config: RunConfig | None = None) -> RunResult:
 
     try:
         in_memory = _in_memory_modules(path, cfg.modules)
-        resolved = resolve_project_context(path, source_overrides=in_memory)
+        resolved = resolve_project_context(
+            path, source_override=_source, source_overrides=in_memory
+        )
         merged_inputs = resolved.merged_module_inputs(cfg.modules)
         effective_modules = merged_inputs.module_sources
         overlay_names = merged_inputs.overlay_graph_keys or None
@@ -1391,6 +1411,7 @@ def run_path(path: str, config: RunConfig | None = None) -> RunResult:
         _declared_entrypoint=resolved.project.entrypoint is not None,
         _module_policies=resolved.dependency_example_policies,
         _dependencies=merged_inputs.dependencies,
+        _entry=_entry,
         filename=resolved.filename,
         config=replace(
             cfg,
@@ -1575,7 +1596,7 @@ def _redeclared_var_warnings(
     source: str | None = None,
     module_sources: Mapping[str, str] | None = None,
 ) -> list[Diagnostic]:
-    """W300-W302 warnings for the entrypoint and the caller's own modules.
+    """The W3xx warnings for the entrypoint and the caller's own modules.
 
     ``lint_modules`` names the modules to report on. When it is None, every
     supplied module is reported except an unmodified shipped standard-library

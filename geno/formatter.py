@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, fields, is_dataclass
 from itertools import pairwise
 
 from .lexer import Lexer, LexerError, string_literal_end
-from .tokens import KEYWORDS, SourceLocation, TokenType
+from .tokens import BYTE_ORDER_MARK, KEYWORDS, SourceLocation, TokenType
 
 
 class FormatError(ValueError):
@@ -28,6 +28,8 @@ def format_source(source: str) -> str:
             so this guard catches indentation-sensitive constructs the
             formatter misjudged instead of writing a broken file (#131).
     """
+    if source.startswith(BYTE_ORDER_MARK):
+        return BYTE_ORDER_MARK + format_source(source.removeprefix(BYTE_ORDER_MARK))
     formatted = _format_source_text(source)
     if formatted == source or _same_program(source, formatted):
         return formatted

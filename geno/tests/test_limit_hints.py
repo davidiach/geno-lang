@@ -50,6 +50,29 @@ def test_the_output_limit_names_its_flag(
 
 
 @pytest.mark.parametrize("lane", [[], ["--unsafe"]], ids=["default", "unsafe"])
+def test_an_entry_function_on_standard_input_has_the_same_limits(
+    lane: list[str], tmp_path: Path
+) -> None:
+    source = PRINTS.replace("func main", '@untested("prints")\nfunc flood') + (
+        "func long() -> String\n    example () -> long()\n"
+        '    return string_repeat("x", 9000)\nend func\n'
+    )
+    for entry in ("flood", "long"):
+        result = subprocess.run(
+            [sys.executable, "-m", "geno", "run", "-", "--entry", entry, *lane]
+            + ["--max-output-length", "100"],
+            input=source,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            cwd=tmp_path,
+            check=False,
+        )
+        assert result.returncode == 1
+        assert result.stderr.splitlines()[-1] == OUTPUT_HINT.format(100)
+
+
+@pytest.mark.parametrize("lane", [[], ["--unsafe"]], ids=["default", "unsafe"])
 def test_the_output_of_examples_and_results_has_the_same_hint(
     lane: list[str], tmp_path: Path
 ) -> None:

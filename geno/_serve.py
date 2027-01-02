@@ -11,6 +11,7 @@ argument parsing and dispatch.
 
 import io
 import logging
+import os
 import re
 import sys
 from collections.abc import Callable, Iterable
@@ -712,6 +713,57 @@ def _metadata_value_from_parts(
             "modified_ms": modified_ms,
         },
     )
+
+
+# `explicit_fs_roots` reads GENO_FS_ROOTS itself unless told otherwise.
+_ROOTS_FROM_ENVIRON: Any = object()
+
+
+def explicit_fs_roots(
+    filename: str,
+    project_root: Any,
+    program_args: list[str] | None,
+    *,
+    configured_roots: Any = _ROOTS_FROM_ENVIRON,
+) -> list[str]:
+    """Honor configured roots, otherwise grant the CLI's explicit input scope.
+
+    ``--unsafe`` reads the configured roots from ``GENO_FS_ROOTS`` here. The
+    isolated worker passes *configured_roots* instead: the parent's split of
+    that variable from the trusted run policy, or ``None`` when it was unset.
+    """
+    if configured_roots is _ROOTS_FROM_ENVIRON:
+        raw_roots = os.environ.get("GENO_FS_ROOTS")
+        configured_roots = (
+            None
+            if raw_roots is None
+            else [root for root in raw_roots.split(os.pathsep) if root]
+        )
+    if configured_roots is not None:
+        roots = list(configured_roots)
+        if not roots:
+            raise RuntimeError(
+                "GENO_FS_ROOTS must contain at least one filesystem root"
+            )
+        return roots
+
+    roots = [os.getcwd(), os.path.dirname(os.path.abspath(filename))]
+    if project_root is not None:
+        roots.append(os.fspath(project_root))
+
+    for arg in program_args or []:
+        if not isinstance(arg, str) or "\x00" in arg:
+            continue
+        if os.path.isabs(arg):
+            candidate = os.path.realpath(arg)
+        elif os.sep in arg or (os.altsep and os.altsep in arg):
+            candidate = os.path.realpath(os.path.abspath(arg))
+        else:
+            continue
+        roots.append(
+            candidate if os.path.isdir(candidate) else os.path.dirname(candidate)
+        )
+    return roots
 
 
 def install_fs_callbacks(

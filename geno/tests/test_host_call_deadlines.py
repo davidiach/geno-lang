@@ -1,4 +1,8 @@
-"""The run's deadline ends HTTP requests and file access of `geno run --unsafe`."""
+"""The deadline ends HTTP requests and file access where no worker process does.
+
+That is `geno run --unsafe`, and `geno test`, `geno watch --test` and `geno repl`
+with `--cap`.
+"""
 
 import contextlib
 import os
@@ -13,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from geno._serve import install_fs_callbacks, install_http_callbacks
+from geno.host_grant import HostGrant
 from geno.interpreter import Interpreter
 from geno.parser import parse
 from geno.sandbox import SandboxConfig
@@ -27,12 +32,15 @@ needs_fifo = pytest.mark.skipif(
 )
 
 
+Outcome = tuple[str, BaseException | None, float]
+
+
 def _run(
     source: str,
     *,
     fs_root: Path | None = None,
     timeout: float = LIMIT,
-) -> tuple[str, BaseException | None, float]:
+) -> Outcome:
     """The output of *source*, the error that ended it and its run time."""
     interpreter = Interpreter(
         sandbox_config=SandboxConfig(timeout=timeout),
@@ -43,6 +51,19 @@ def _run(
         install_fs_callbacks(
             interpreter, roots=[fs_root], allow_absolute_paths=True, allow_write=True
         )
+    return _run_in(interpreter, source)
+
+
+def _run_granted(source: str, *capabilities: str) -> Outcome:
+    """As `_run`, with the host access that `geno test --cap` grants."""
+    grant = HostGrant.from_options("geno test", {"print", *capabilities}, None)
+    interpreter = grant.interpreter(
+        SandboxConfig(timeout=LIMIT), grant.host_table("main.geno")
+    )
+    return _run_in(interpreter, source)
+
+
+def _run_in(interpreter: Interpreter, source: str) -> Outcome:
     error: BaseException | None = None
     started = time.monotonic()
     try:
@@ -125,6 +146,21 @@ def test_a_trickling_server_cannot_outlast_the_run(call: str, start: bytes) -> N
         url = f"http://127.0.0.1:{port}/"
         output, error, elapsed = _run(
             FETCH.replace("{call}", CALLS[call].replace("{url}", url))
+        )
+    assert output == ""
+    assert str(error) == f"Execution timed out after {LIMIT} seconds"
+    assert elapsed < ENDS_WITHIN
+
+
+@pytest.mark.parametrize("call", CALLS)
+def test_a_trickling_server_cannot_outlast_a_granted_test(
+    call: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GENO_HTTP_ALLOW_PRIVATE", "1")
+    with _server(_trickle(BODY)) as port:
+        url = f"http://127.0.0.1:{port}/"
+        output, error, elapsed = _run_granted(
+            FETCH.replace("{call}", CALLS[call].replace("{url}", url)), "http"
         )
     assert output == ""
     assert str(error) == f"Execution timed out after {LIMIT} seconds"
@@ -232,6 +268,22 @@ def test_a_fifo_without_another_end_cannot_outlast_the_run(
 
 
 @needs_fifo
+@pytest.mark.parametrize("call", FILE_CALLS)
+def test_a_fifo_cannot_outlast_a_granted_test(
+    call: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    os.mkfifo("fifo")
+    output, error, elapsed = _run_granted(
+        FETCH.replace("{call}", FILE_CALLS[call].replace("{path}", "fifo")), "fs"
+    )
+    os.close(os.open("fifo", os.O_RDWR | os.O_NONBLOCK))
+    assert output == ""
+    assert str(error) == f"Execution timed out after {LIMIT} seconds"
+    assert elapsed < ENDS_WITHIN
+
+
+@needs_fifo
 def test_a_fifo_whose_writer_stops_cannot_outlast_the_run(tmp_path: Path) -> None:
     fifo = tmp_path / "fifo"
     os.mkfifo(fifo)
@@ -311,3 +363,35 @@ def test_geno_run_unsafe_exits_at_its_timeout(tmp_path: Path) -> None:
     assert result.returncode == 1
     assert result.stdout == ""
     assert "Limit Error: Execution timed out after 1.0 seconds" in result.stderr
+
+
+@needs_fifo
+@pytest.mark.parametrize("backend", ["interpreter", "python"])
+def test_geno_test_goes_on_after_a_host_call_that_timed_out(
+    backend: str, tmp_path: Path
+) -> None:
+    os.mkfifo(tmp_path / "fifo")
+    (tmp_path / "main.geno").write_text(
+        """test "waits"
+    assert fs_read_text("fifo").is_err()
+end test
+
+test "next"
+    assert fs_write_text("out.txt", "text").is_ok()
+end test
+""",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "geno", "test", "--cap", "fs", "--timeout", "1"]
+        + ["--backend", backend, "main.geno"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        cwd=tmp_path,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "waits: " in result.stdout
+    assert "Execution timed out after 1.0 seconds" in result.stdout
+    assert "1 passed, 1 failed" in result.stdout

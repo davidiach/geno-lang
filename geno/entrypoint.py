@@ -43,8 +43,8 @@ _BUILTIN_TYPE_NAMES = frozenset(
 )
 
 
-def find_entrypoint_main(program: Program) -> FunctionDef | None:
-    """Return *program*'s own ``main``, or ``None``.
+def find_entrypoint_main(program: Program, entry: str = "main") -> FunctionDef | None:
+    """Return *program*'s own ``main``, or the function *entry* instead of it.
 
     Only a ``main`` declared in the selected entry program is executable
     entrypoint state.  A ``main`` reached through an import is an ordinary
@@ -54,9 +54,36 @@ def find_entrypoint_main(program: Program) -> FunctionDef | None:
         (
             defn
             for defn in program.definitions
-            if isinstance(defn, FunctionDef) and defn.name == "main"
+            if isinstance(defn, FunctionDef) and defn.name == entry
         ),
         None,
+    )
+
+
+class EntrypointError(ValueError):
+    """``geno run --entry`` names a function that cannot run in place of ``main``."""
+
+
+def require_entrypoint(program: Program, entry: str) -> None:
+    """Refuse an *entry* that *program* cannot run as it runs ``main``."""
+    defn = find_entrypoint_main(program, entry)
+    if defn is None:
+        filename = next((d.location.filename for d in program.definitions), None)
+        problem = f"{filename or 'the program'} has no function '{entry}'"
+    elif defn.params:
+        problem = f"'{entry}' takes parameters"
+    elif defn.type_params:
+        problem = f"'{entry}' has type parameters"
+    else:
+        return
+    names = [
+        d.name
+        for d in program.definitions
+        if isinstance(d, FunctionDef) and not d.params and not d.type_params
+    ]
+    raise EntrypointError(
+        f"{problem}. --entry runs a function of the entry module that takes no "
+        "parameters: " + (", ".join(names) if names else "there is none")
     )
 
 
@@ -407,6 +434,7 @@ def _scoped_annotation_type_name(
 def classify_entrypoint_result(
     program: Program,
     modules: Mapping[str, Program] | None = None,
+    entry: str = "main",
 ) -> EntrypointResultKind:
     """Classify the selected entrypoint's declared result for an executable host.
 
@@ -420,7 +448,7 @@ def classify_entrypoint_result(
     is authoritative when it is present.  Compilation with type checking turned
     off has no such record, so the declared annotation is resolved directly.
     """
-    main_def = find_entrypoint_main(program)
+    main_def = find_entrypoint_main(program, entry)
     if main_def is None:
         return EntrypointResultKind.MISSING
 

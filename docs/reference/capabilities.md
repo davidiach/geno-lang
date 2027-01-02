@@ -31,8 +31,8 @@ builtins your program needs. The normative per-surface list is
 code with the full authority of the process. It is granted only by `geno run --unsafe --cap ffi`, by a
 compiled program run with `--cap ffi`, and by
 `RunConfig(capabilities={..., "ffi"}, allow_ffi=True)`. The default `geno run`
-lane, `geno run --json` and `geno serve` refuse it, and `geno test`,
-`geno repl` and browser builds do not grant it. A call without it fails with
+lane, `geno run --json`, `geno test`, `geno repl` and `geno serve` refuse it, and
+browser builds do not grant it. A call without it fails with
 `Capability denied: 'name' requires the 'ffi' capability`, before the
 binding's module is imported.
 
@@ -144,6 +144,44 @@ proposal's stdin gate (handle setup, inheritance, timeout and interruption
 cleanup on Linux, macOS and Windows) passes. On Windows, programs that use
 `http` likewise need `--unsafe --cap http,...` until the HTTP gate has Windows
 evidence.
+
+### Tests and the REPL (`geno test`, `geno watch`, `geno repl`)
+
+`geno test` and `geno repl` grant `print`, `clock` and `random` by default, and
+take `--cap` and `--allow-env` with the meaning they have in the default
+`geno run` lane. The grant is exactly the list, for the examples and `test`
+blocks alike, and it is the same on every `--backend`:
+
+```bash
+# Examples of a function that matches a pattern
+geno test . --cap regex
+
+# A test block that writes and reads a file, and one variable it may read
+geno test . --cap fs,env,print --allow-env HOME
+
+geno repl --cap print,regex
+```
+
+Put the same `--cap` list into the CI step that runs the tests. A function that
+needs a capability you do not want to grant in tests stays `@untested("...")`.
+
+The capabilities are those the default `geno run` lane grants: `clock`, `env`,
+`fs`, `http`, `print`, `random` and `regex`, without `http` on Windows. Others
+end the command with exit status 1 before a test runs. The interpreter and
+compiled Python use the filesystem roots, the write limits and the variable
+allowlist of that lane. Compiled JavaScript (`--backend js`) uses the same
+allowlist, but Node's own filesystem access, as [described
+below](#host-resource-scope): a test that expects a path outside the roots to be
+refused passes on the other backends only.
+
+Tests are not isolated from your machine as a default `geno run` is: what you
+grant acts with your account's rights, within those limits. Property checks
+(`--properties`) never get a capability. The MCP tool `geno_test` always uses
+the default grant.
+
+`geno watch` passes both options to the `geno run` it repeats, or with `--test`
+to the tests. With `geno watch --unsafe`, `--cap` may also name the
+capabilities that need `--unsafe`.
 
 ### Standalone compiled output (`geno compile`)
 
@@ -287,8 +325,10 @@ below, but those checks do not sandbox the artifact. See
   arriving can succeed on the first and time out on the second.
   A request that is still running at the end of `--timeout` ends the run
   instead, also under `--unsafe`, where the same applies to waiting for a FIFO
-  or a device in the `fs` builtins. Under `--unsafe` a host name lookup and
-  a read of standard input are not interrupted.
+  or a device in the `fs` builtins. Both also hold for the time limit of a test
+  in `geno test --cap` and of an input in `geno repl --cap`. Under `--unsafe`
+  and there, a host name lookup is not interrupted; nor is a read of standard
+  input under `--unsafe`.
 - `process` callbacks require absolute executable paths by default and run
   with a minimal environment unless `env` is also granted. Set
   `GENO_PROCESS_EXECUTABLES` to an `os.pathsep`-separated executable allowlist
@@ -420,8 +460,9 @@ recognizes canonical Windows drive paths such as `C:/work/file`.
 
 `regex_match`, `regex_find_all` and `regex_replace` accept a small dialect that
 reads the same on every backend and cannot take excessively long to match. A
-pattern outside it fails at run time with an error that names the construct,
-for example:
+pattern outside it fails at run time with an error that names the construct.
+`geno check` warns with the same text (W309) when the pattern is a string in the
+source, for example:
 
 ```text
 Runtime Error: regex_find_all: '-' after '[0-9]+' is not supported, because

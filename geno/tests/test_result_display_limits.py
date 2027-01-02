@@ -1,5 +1,6 @@
 """Showing or converting a value stops at the run's output limit and deadline."""
 
+import json
 import subprocess
 import sys
 import time
@@ -13,6 +14,7 @@ from geno import run as geno_run
 from geno.api import _result_to_json
 from geno.builtins import format_value, format_value_within
 from geno.interpreter import Interpreter
+from geno.repl import REPL
 from geno.sandbox import SandboxConfig
 from geno.sandbox import TimeoutError as SandboxTimeout
 from geno.values import (
@@ -135,6 +137,39 @@ def test_geno_run_unsafe_displays_the_result_within_its_limits(
     assert result.returncode == 1
     assert result.stdout == ""
     assert "Execution timed out after 1.0 seconds" in result.stderr
+
+
+def test_the_result_of_an_entry_function_has_the_same_limits(tmp_path: Path) -> None:
+    source = _program("Tree", "return tree").replace(
+        "func main", '@untested("large result")\nfunc build'
+    )
+    result = _run_unsafe(tmp_path, source, "--entry", "build")
+    assert result.returncode == 1
+    assert "Output limit exceeded (100000 characters)" in result.stderr
+
+    result = _run_unsafe(
+        tmp_path, source, "--entry", "build", "--json", "--timeout", "1"
+    )
+    assert result.returncode == 1
+    (diagnostic,) = json.loads(result.stdout)["diagnostics"]
+    assert diagnostic["message"] == "Execution timed out after 1.0 seconds"
+
+
+def test_the_repl_shows_a_value_within_the_limits(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repl = REPL()
+    started = time.monotonic()
+    repl._execute("type Tree = Leaf | Node(a: Tree, b: Tree)")
+    repl._execute("let t0: Tree = Leaf")
+    for level in range(LEVELS):
+        repl._execute(f"let t{level + 1} = Node(t{level}, t{level})")
+    capsys.readouterr()
+    repl._execute(f"t{LEVELS}")
+    assert "Output limit exceeded (100000 characters)" in capsys.readouterr().out
+    repl._execute("1 + 1")
+    assert capsys.readouterr().out == "=> 2\n"
+    assert time.monotonic() - started < ENDS_WITHIN
 
 
 @pytest.mark.parametrize(
