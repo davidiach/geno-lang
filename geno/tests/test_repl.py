@@ -1190,6 +1190,32 @@ b + to_string(a)
             "=> b3"
         ]
 
+    def test_every_statement_after_an_expression_runs(self):
+        assert repl_session(
+            make_repl(),
+            r"""
+var n = 1
+print("before") \
+n = 7
+n
+print("a") \
+print("b")
+print("c") \
+let z = n + 1 \
+z
+1 + 2 \
+missing
+10 \
+- 2
+:type 1 \
+2
+""",
+        ) == [
+            *("Defined.", "before", "=> 7", "a\nb", "c\n=> 8"),
+            "Type Error: Undefined variable: missing\n  at <repl>:2:1",
+            *("=> 8", "Syntax Error: Expected one expression"),
+        ]
+
     def test_assignments_and_loops_run(self):
         assert repl_session(
             make_repl(),

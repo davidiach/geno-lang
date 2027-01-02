@@ -148,7 +148,9 @@ def _parse_expression(tokens: list[Token]) -> Expression:
             if error.location.filename != wrapper:
                 raise error from None
         raise ParseError("Unexpected end of input", tokens[-1].location) from None
-    statement = cast(FunctionDef, program.definitions[0]).body[-1]
+    statement, *more = cast(FunctionDef, program.definitions[0]).body
+    if more:
+        raise ParseError("Expected one expression", more[0].location)
     return cast(ReturnStatement, statement).value
 
 
