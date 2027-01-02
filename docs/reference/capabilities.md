@@ -284,6 +284,10 @@ below, but those checks do not sandbox the artifact. See
   allow 30 seconds for each connection attempt and each wait for more data,
   Node 30 seconds for the whole request, so a long download that keeps
   arriving can succeed on the first and time out on the second.
+  A request that is still running at the end of `--timeout` ends the run
+  instead, also under `--unsafe`, where the same applies to waiting for a FIFO
+  or a device in the `fs` builtins. Under `--unsafe` a host name lookup and
+  a read of standard input are not interrupted.
 - `process` callbacks require absolute executable paths by default and run
   with a minimal environment unless `env` is also granted. Set
   `GENO_PROCESS_EXECUTABLES` to an `os.pathsep`-separated executable allowlist

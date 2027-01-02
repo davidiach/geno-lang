@@ -1217,6 +1217,10 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   one. The policy also lists the 0.6 series, and says for each way to start a
   program where its files, network access and imports come from: "never from the
   filesystem" was true of `geno.run()` only.
+- `geno run --unsafe --timeout` also ends HTTP requests and file access. A
+  server that kept sending a few bytes held the run for as long as it liked
+  (21 s with `--timeout 3`), and reading or writing a FIFO that has no other end
+  never returned. A FIFO with another end works as before.
 - Ending `geno run` with SIGTERM, SIGHUP or SIGKILL left its sandbox worker
   running, past `--timeout` and without limit for a program that loops. The
   worker now ends with the command, and by its own timer two seconds after the
