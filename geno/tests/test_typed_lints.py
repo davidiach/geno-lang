@@ -350,6 +350,14 @@ def test_an_async_call_that_is_read_does_not_warn(body: str) -> None:
     assert _warnings(_LOAD + "async " + _main(body)) == []
 
 
+def test_an_async_call_is_lost_when_only_another_variable_of_its_name_is_read() -> None:
+    source = _LOAD + _main(
+        'if "a" == "b" then\n    let call = load(1)\nend if\nlet call = 3\nprint(call)'
+    )
+    warning = _one(source, ErrorCode.WARN_NOT_AWAITED)
+    assert warning.message.startswith("Nothing reads 'call'")
+
+
 @pytest.mark.parametrize("line", ["range(3).map(load)", "let calls = [1].map(load)"])
 def test_a_list_of_async_calls_that_is_dropped_warns(line: str) -> None:
     warning = _one(_LOAD + _main(line), ErrorCode.WARN_NOT_AWAITED)
@@ -499,6 +507,52 @@ def test_a_constructor_with_fields_in_lower_case_is_explained() -> None:
     warning = _one(source, ErrorCode.WARN_UNREACHABLE_ARM)
     assert warning.message.endswith("To match the constructor, write Circle(...)")
     assert warning.fixes == ()
+
+
+@pytest.mark.parametrize(
+    "arms",
+    [
+        "| red -> return rank(red)\n| green -> return 2\n| blue -> return 3",
+        "| red -> return 1\n| green -> return rank(green)\n| blue -> return 3",
+        "| red -> return 1\n| green when green == x -> return 2\n| blue -> return 3",
+    ],
+)
+def test_a_constructor_in_lower_case_that_an_arm_reads_has_no_fix(arms: str) -> None:
+    # `Red` binds nothing, so the arm's `red` would be undefined.
+    rank = (
+        "func rank(c: Color) -> Int\n    example Red -> 1\n    return 1\nend func\n\n"
+    )
+    warning = _one(rank + _match(arms, "Color", "Blue"), ErrorCode.WARN_UNREACHABLE_ARM)
+    assert "To match the constructor, write Red. Its arm uses" in warning.message
+    assert warning.fixes == ()
+
+
+def test_a_constructor_in_lower_case_that_another_block_names_has_a_fix() -> None:
+    source = _match(
+        "| red -> return 1\n| green -> return 2\n| blue -> return 3", "Color", "Blue"
+    )
+    source += (
+        "\nfunc g(red: Int) -> Int\n    example 1 -> 1\n    return red\nend func\n"
+    )
+    assert "| Red -> return 1" in _fixed(source, ErrorCode.WARN_UNREACHABLE_ARM)
+
+
+def test_a_variable_of_another_type_named_in_a_pattern_offers_no_comparison() -> None:
+    source = _main(
+        'let limit = "x"\nmatch 3 with\n    | limit -> print(limit)\n'
+        "    | _ -> print(0)\nend match\nprint(limit)"
+    )
+    warning = _one(source, ErrorCode.WARN_UNREACHABLE_ARM)
+    assert warning.message.startswith("This arm never runs")
+
+
+def test_a_comparison_takes_a_name_that_the_match_does_not_assign_to() -> None:
+    source = _main(
+        "let limit = 3\nvar value = 0\nmatch 3 with\n    | limit -> value = 1\n"
+        "    | _ -> value = 2\nend match\nprint(value + limit)"
+    )
+    fixed = _fixed(source, ErrorCode.WARN_UNREACHABLE_ARM)
+    assert "| other when other == limit -> value = 1" in fixed
 
 
 def test_a_constant_named_in_a_pattern_offers_a_comparison() -> None:
@@ -743,6 +797,22 @@ def test_a_refused_pattern_is_found_by_name(body: str) -> None:
 )
 def test_a_pattern_that_may_work_does_not_warn(body: str) -> None:
     assert _warnings(_main(body, "io, regex")) == []
+
+
+@pytest.mark.parametrize(
+    ("constant", "other", "warns"), [("a", "(", False), ("(", "a", True)]
+)
+def test_a_pattern_is_looked_up_where_it_is_used(
+    constant: str, other: str, warns: bool
+) -> None:
+    # The `let` of the other block is not what the call reads.
+    source = f'let pattern = "{constant}"\n\n' + _main(
+        f'if "a" == "b" then\n    let pattern = "{other}"\n    print(pattern)\n'
+        'end if\nprint(regex_match(pattern, "a"))',
+        "io, regex",
+    )
+    found = [(w.code, w.location.line) for w in _warnings(source) if w.location]
+    assert found == ([(ErrorCode.WARN_REFUSED_PATTERN, 1)] if warns else [])
 
 
 # --- W310: a typed hole --------------------------------------------------------

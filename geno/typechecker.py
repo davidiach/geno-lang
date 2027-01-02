@@ -7494,7 +7494,14 @@ class TypeChecker(ExhaustivenessMixin):
                     yield pattern, f"{constructor}(...)" if fields else constructor
                     return
             bound = None if pattern.name in ignored else env.lookup(pattern.name)
-            if bound is not None and not isinstance(bound, (FuncType, ModuleType)):
+            if (
+                bound is not None
+                and not isinstance(bound, (FuncType, ModuleType))
+                and (
+                    self._types_compatible(bound, type_)
+                    or self._types_compatible(type_, bound)
+                )
+            ):
                 yield pattern, None
             return
         parts: list[tuple[Pattern, Type]] = []

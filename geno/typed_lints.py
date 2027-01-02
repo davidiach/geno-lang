@@ -15,8 +15,8 @@ than it seems to, without an error at run time:
 - **W310**: a typed hole, ``?todo: Int``, which stops the program there.
 
 The type checker leaves the types on the tree, with what the lints need from a
-scope: ``ExpressionStatement._unused`` and ``_unreachable_arms`` of a match. So the lints read the tree once it is
-checked, next to those of ``source_lints``.
+scope: ``ExpressionStatement._unused`` and ``_unreachable_arms`` of a match. So
+the lints read the tree once it is checked, next to those of ``source_lints``.
 """
 
 from __future__ import annotations
@@ -24,10 +24,11 @@ from __future__ import annotations
 import re
 from bisect import bisect_right
 from collections.abc import Callable, Iterator
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .ast_nodes import (
     FORMAT_OPERATOR,
+    AssignStatement,
     AwaitExpr,
     BinaryOp,
     BooleanLiteral,
@@ -37,7 +38,6 @@ from .ast_nodes import (
     ExpressionStatement,
     FieldAccess,
     FloatLiteral,
-    ForStatement,
     FStringExpr,
     FunctionCall,
     FunctionDef,
@@ -54,7 +54,6 @@ from .ast_nodes import (
     MatchExpr,
     MatchStatement,
     ModuleConstant,
-    Parameter,
     Pipeline,
     PipelineStage,
     Program,
@@ -64,7 +63,6 @@ from .ast_nodes import (
     Statement,
     StringLiteral,
     TestBlock,
-    TupleDestructureStatement,
     TupleExpr,
     TypeAnnotation,
     TypeDef,
@@ -95,6 +93,9 @@ from .types import (
     Type,
     UnitType,
 )
+
+if TYPE_CHECKING:
+    from .symbol_table import SymbolTable
 
 _LEAF_TYPES: frozenset[type] = frozenset(
     {str, int, float, bool, bytes, type(None), SourceLocation}
@@ -478,6 +479,7 @@ class _Linter:
         self._bodies: list[_Body] = []
         # The last statement of each block, by id.
         self._block_ends: set[int] = set()
+        self._symbols: SymbolTable | None = None
         # The arguments of `floor`, by id.
         self._whole: set[int] = set()
         # Names bound to an async call, which is lost if nothing reads the name.
@@ -630,7 +632,7 @@ class _Linter:
             None,
         )
         if isinstance(pattern, Identifier):
-            pattern = self._named_text(pattern.name)
+            pattern = self._constant_value(pattern)
         if not isinstance(pattern, StringLiteral):
             return
         problem = _pattern_problem(pattern.value, str(call._resolved_builtin_name))
@@ -641,29 +643,31 @@ class _Linter:
                 pattern.location,
             )
 
-    def _named_text(self, name: str) -> Expression | None:
-        """The text that *name* always stands for: a ``let`` or a constant."""
-        bound: list[Any] = []
-        for node in _nodes([self._definition]):
-            if isinstance(
-                node, (LetStatement, VarStatement, VariablePattern, Parameter)
-            ):
-                if node.name == name:
-                    bound.append(node)
-            elif isinstance(node, (ForStatement, ListComprehension)):
-                if node.variable == name:
-                    bound.append(node)
-            elif isinstance(node, TupleDestructureStatement) and name in node.names:
-                bound.append(node)
-        if not bound:
-            bound = [
-                defn
-                for defn in self._program.definitions
-                if isinstance(defn, ModuleConstant) and defn.name == name
-            ]
-        if len(bound) != 1 or not isinstance(bound[0], (LetStatement, ModuleConstant)):
+    def _declared_at(self, name: Identifier) -> SourceLocation | None:
+        """The declaration that *name* reads where it stands, when known."""
+        if self._symbols is None:
+            from .symbol_table import build_symbol_table
+
+            self._symbols = build_symbol_table(self._program)
+        at = name.location
+        found = self._symbols.ref_at(at.filename, at.line, at.column)
+        if found is None or found.name != name.name:
             return None
-        return bound[0].value
+        return found.definition.location
+
+    def _constant_value(self, name: Identifier) -> Expression | None:
+        """What *name* always stands for: the value of a ``let`` or constant."""
+        declared = self._declared_at(name)
+        if declared is None:
+            return None
+        for node in _nodes([self._definition, *self._program.definitions]):
+            if (
+                isinstance(node, (LetStatement, ModuleConstant))
+                and node.name == name.name
+                and node.location == declared
+            ):
+                return node.value
+        return None
 
     def _hole(self, node: TypedHole, body: _Body) -> None:
         self._warn(
@@ -831,7 +835,12 @@ class _Linter:
             )
             if constructor is not None:
                 message += f"To match the constructor, write {constructor}"
-                fixes = _constructor_fix(note)
+                used = _misread_name_in_use(node, note)
+                if used is None:
+                    fixes = _constructor_fix(note)
+                else:
+                    message += f". Its arm uses '{used}', so that has to change too"
+                    fixes = ()
             else:
                 message += (
                     f"To compare with the '{variable.name}' defined before the "
@@ -887,9 +896,15 @@ class _Linter:
 
     def _unread_async_bindings(self, defn: Any) -> None:
         bindings, self._async_bindings = self._async_bindings, []
-        read = {node.name for node in _nodes([defn]) if type(node) is Identifier}
+        names = {stmt.name for stmt, _body in bindings}
+        # None stands for a read whose declaration is not known.
+        read = {
+            (node.name, self._declared_at(node))
+            for node in _nodes([defn])
+            if type(node) is Identifier and node.name in names
+        }
         for stmt, body in bindings:
-            if stmt.name in read:
+            if not read.isdisjoint([(stmt.name, stmt.location), (stmt.name, None)]):
                 continue
             message = (
                 f"Nothing reads '{stmt.name}', so nothing awaits its async call and "
@@ -1207,6 +1222,23 @@ def _constructor_fix(note: UnreachableArm) -> tuple[Fix, ...]:
     return (Fix(f"Match {names}", edits),)
 
 
+def _misread_name_in_use(
+    node: MatchStatement | MatchExpr, note: UnreachableArm
+) -> str | None:
+    """A variable of *note* that its own arm reads, so it cannot just go."""
+    misread = {id(variable) for variable, _constructor in note.misread}
+    for arm in node.arms:
+        names = {
+            part.name
+            for part in _nodes([arm.pattern])
+            if isinstance(part, VariablePattern) and id(part) in misread
+        }
+        for part in _nodes([arm.guard, arm.body]) if names else ():
+            if isinstance(part, Identifier) and part.name in names:
+                return part.name
+    return None
+
+
 def _comparison_fix(
     node: MatchStatement | MatchExpr, cover: MatchArm, variable: VariablePattern
 ) -> tuple[Fix, ...]:
@@ -1222,7 +1254,11 @@ def _comparison_fix(
         for arm in node.arms
     ):
         return ()
-    used = {other.name for other in _nodes([node]) if type(other) is Identifier}
+    used = {
+        other.target if isinstance(other, AssignStatement) else other.name
+        for other in _nodes([node])
+        if isinstance(other, (AssignStatement, Identifier))
+    }
     fresh = next((n for n in ("value", "other", "found") if n not in used), None)
     if fresh is None:
         return ()
