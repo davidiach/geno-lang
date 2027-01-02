@@ -694,7 +694,9 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 - A literal, a constructor call or a `with` update keeps the record that a `var`
   held when it was evaluated. `[p, f()]` showed the change if `f` wrote `p.x`,
   and so did a loop, a pattern variable or a function over `[p]` when `p.x` was
-  written while it ran.
+  written while it ran. So does an operand: `p == P(f())`, `xs[f()]` and
+  `xs[0:f()]` read what the variable held before the call, and on JavaScript
+  `xs + [f()]` does too, where it joined the changed list.
 - A field write no longer gets lost when evaluating its value or an index writes
   the same record: with a `take` that changes `s.items[0].stock`,
   `s.items[0].count = take()` left `count` as it was on every backend.

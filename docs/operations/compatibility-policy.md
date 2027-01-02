@@ -638,13 +638,15 @@ Geno version, first failing version, target, minimal source, and observed
 diagnostic or output. A confirmed regression should gain a frozen test before
 the issue is closed.
 
-### After 0.7.0: a literal keeps the record it read
+### After 0.7.0: an expression keeps the record it read
 
 Spec 3.2.1 says that binding, passing or storing a constructor value takes a
 snapshot. 0.7.0 made one exception that it documented: a part of a literal, of a
 constructor call or of a `with` update that was read from a `var` showed the
-field writes that happened before the whole was bound. Such a part is now a
-snapshot too, taken when it is evaluated:
+field writes that happened before the whole was bound. An operand of a
+comparison, `in`, an index, a slice or a comprehension did too if a later
+operand wrote the record. Each such part is now a snapshot, taken when it is
+evaluated:
 
 ```geno
 var p = P(1)
@@ -657,6 +659,7 @@ for q in [p] do
     p.x = 9
     print(q.x)            // 2; 0.7.0 printed 9
 end for
+let same = p == P(10 + bump())   // false; 0.7.0 gave true
 ```
 
 A field write also takes effect when its value or an index runs code that writes

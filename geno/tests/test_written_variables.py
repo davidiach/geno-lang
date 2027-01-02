@@ -330,6 +330,119 @@ def test_a_write_changes_one_variable(name, backend, sharing):
     assert backend(_program(body)) == expected
 
 
+# Expressions that read ``xs``, ``p``, ``r`` or ``m`` before ``w()`` or a like
+# lambda writes it, with what they give.
+OPERANDS = {
+    "xs + bump()": "[P(x: 1), P(x: 2), P(x: 11)]",
+    "xs + [P(w())]": "[P(x: 1), P(x: 2), P(x: 11)]",
+    "concat(xs, bump())": "[P(x: 1), P(x: 2), P(x: 11)]",
+    "xs.append(P(w()))": "[P(x: 1), P(x: 2), P(x: 11)]",
+    "xs |> concat(bump())": "[P(x: 1), P(x: 2), P(x: 11)]",
+    "xs |> both(bump())": "([P(x: 1), P(x: 2)], [P(x: 11)])",
+    "zip(xs, bump())": "[(P(x: 1), P(x: 11))]",
+    "xs == [P(w()), P(2)]": "false",
+    "xs != [P(w()), P(2)]": "true",
+    "p == P(wp())": "false",
+    "P(1) == p and wp() == 2 and p == P(2)": "true",
+    "p in [P(wp()), P(1)]": "true",
+    "P(w()) in xs": "true",
+    'f"{p} {wp()} {p} {xs} {w()}"': "P(x: 1) 2 P(x: 2) [P(x: 1), P(x: 2)] 11",
+    "xs[w() - 11]": "P(x: 1)",
+    "xs[w() - 11].x": "1",
+    "xs[w() - 11:]": "[P(x: 1), P(x: 2)]",
+    "xs[0:w() - 9]": "[P(x: 1), P(x: 2)]",
+    "[w(), w()][w() - 31:]": "[11, 21]",
+    "range(xs[0].x, w() - 7)": "[1, 2, 3]",
+    "xs.get(w() - 11)": "Some(value: P(x: 1))",
+    'm[if wm() == 7 then "a" else "b" end if]': "P(x: 1)",
+    'm.insert("b", P(wm()))': '{"a": P(x: 1), "b": P(x: 7)}',
+    "r with (k: wr())": "R(p: P(x: 1), k: 2, n: 1)",
+    "r with (k: 5, n: wr())": "R(p: P(x: 1), k: 5, n: 2)",
+    "[z.x for z in xs if w() > 0]": "[1, 2]",
+    "[z.x + w() * 0 for z in xs]": "[1, 2]",
+    "if p == P(wp()) then 1 else 0 end if": "0",
+    "match p with | P(x) when wp() < 0 -> 0 | P(x) -> x end match": "1",
+    "match xs with | [a, b] when w() < 0 -> 0 | [a, b] -> a.x | _ -> 9 end match": "1",
+    "(p, wp(), p)": "(P(x: 1), 2, P(x: 2))",
+    "R(p, wp(), 0)": "R(p: P(x: 1), k: 2, n: 0)",
+    "both(a: xs, b: bump())": "([P(x: 1), P(x: 2)], [P(x: 11)])",
+    "both(b: bump(), a: xs)": "([P(x: 11), P(x: 12)], [P(x: 11)])",
+}
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_an_operand_keeps_what_it_read(backend):
+    source = """
+type P = P(x: Int)
+type R = R(p: P, k: Int, n: Int)
+
+@untested("operands")
+func both(a: List[P], b: List[P]) -> (List[P], List[P])
+    return (a, b)
+end func
+"""
+    for number, form in enumerate(OPERANDS):
+        source += f"""
+@untested("operands")
+func operand_{number}() -> String
+    var xs = [P(1), P(2)]
+    var p = P(1)
+    var m = {{"a": P(1)}}
+    var r = R(P(1), 1, 1)
+    let w = fn() do
+        xs[0].x += 10
+        xs[1].x += 10
+        return xs[0].x
+    end fn
+    let bump = fn() -> [P(w())]
+    let wp = fn() do
+        p.x += 1
+        return p.x
+    end fn
+    let wm = fn() do
+        m["a"].x += 1
+        return 7
+    end fn
+    let wr = fn() do
+        r.k += 1
+        r.p.x += 1
+        r.n += 1
+        return r.k
+    end fn
+    return to_string({form})
+end func
+"""
+    calls = "".join(
+        f"    print(operand_{number}())\n" for number in range(len(OPERANDS))
+    )
+    source += f"\nfunc main() -> Unit with io, mutation\n{calls}end func\n"
+    printed = dict(zip(OPERANDS, backend(source).splitlines(), strict=True))
+    assert printed == OPERANDS
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_a_stored_key_is_the_one_that_was_read(backend):
+    body = """
+    var p = P(1, 1)
+    let write = fn() do
+        p.x += 1
+        return p.x
+    end fn
+    var m: MutableMap[P, Int] = mutable_map_new()
+    m[p] = write()
+    var ps = [P(1, 1)]
+    let write_first = fn() do
+        ps[0].x += 1
+        return 0
+    end fn
+    ps[write_first()].y = 5
+    print(f"{m} {p} {ps}")
+"""
+    assert backend(_program(body)) == (
+        "MutableMap({P(x: 1, y: 1): 2}) P(x: 2, y: 1) [P(x: 2, y: 5)]\n"
+    )
+
+
 def _main_code(source: str) -> str:
     code = compile_to_python(source)
     assert isinstance(code, str)

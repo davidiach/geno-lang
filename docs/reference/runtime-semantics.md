@@ -69,13 +69,16 @@ immutable collections.
 A `with` expression also creates an independent value, and its result may be
 bound with `var` and mutated.
 
-An element of a literal, an argument of a constructor and a value of a `with`
-update are snapshots too: each keeps what it read when it was evaluated, even
-if a later part of the same expression, or a loop or `match` over it, writes
-the record. On every backend, one position still shares a record that a `var`
-holds: a pattern variable that names the whole record (`match p with | q ->`)
-shows later field writes through the `var`. Bind the record with `let` first to
-keep its current value.
+The parts of an expression are snapshots too. An element of a literal, an
+argument, a value of a `with` update and an operand of `+`, `==`, `in`, an
+index, a slice or an f-string each keep what they read when they were
+evaluated, even if a later part of the same expression, or a loop or `match`
+over it, writes the record: in `p == P(next())` the comparison uses the `p`
+from before the call. On every backend, two positions still show later field
+writes through a `var`: a pattern variable that names the whole record
+(`match p with | q ->`), and a `for` loop over a list that a `var` holds, which
+reads each element when it reaches it. Bind the value with `let` first to keep
+it as it is.
 
 A field write such as `s.items[i].count = take(s)` evaluates the indices on its
 path and checks that they exist, then evaluates the value, and then writes what

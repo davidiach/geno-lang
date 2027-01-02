@@ -2,9 +2,10 @@
 
 Each program binds records, nested and recursive records, lists, maps, tuples,
 Options and Arrays of records, keeps them in closures, literals, loop and
-pattern variables, and writes their fields through ``var`` bindings. It prints
-every variable after every write, so a write that shows through a variable
-that should have kept its value changes the output.
+pattern variables, and writes their fields through ``var`` bindings. It also calls
+lambdas that write a captured variable between two operands of an expression.
+It prints every variable after every write, so a write that shows through a
+variable that should have kept its value changes the output.
 """
 
 import random
@@ -65,6 +66,16 @@ STEPS = {
     "AP": [("[0]", "P"), ("[1]", "P")],
     "TP": [(".0", "P"), (".1", "R")],
 }
+# Where a lambda writes an Int below a variable of each type.
+WRITTEN = {
+    "P": ".x",
+    "R": ".p.x",
+    "W": ".ps[0].x",
+    "N": ".p.x",
+    "LP": "[0].x",
+    "LN": "[0].v",
+    "MP": '["a"].x',
+}
 BOUND_TYPES = ["P", "P", "P", "R", "R", "W", "N", "N", "LP", "LN", "MP", "TP", "AP"]
 
 
@@ -82,10 +93,16 @@ class Name:
 
 
 class AliasingProgram:
-    """Builds the program for one seed."""
+    """Builds the program for one seed.
 
-    def __init__(self, seed: int) -> None:
+    Two places show later writes, as the language says: a pattern variable that
+    names all that a ``var`` holds, and a ``for`` loop over a ``var``. Without
+    *live* the program has neither, so every value it reads stays as it was.
+    """
+
+    def __init__(self, seed: int, live: bool = True) -> None:
         self.random = random.Random(seed)
+        self.live = live
         self.count = 0
 
     def source(self) -> str:
@@ -122,6 +139,9 @@ class AliasingProgram:
     def value(self, type_: str, scope: list[Name], depth: int = 3) -> str:
         """An expression of *type_* that reads what *scope* holds."""
         choose = self.random.choice
+        if type_ == "RUN":
+            writers = [name.text for name in scope if name.kind == "writer"]
+            return f"{choose(writers)}()" if writers else "0"
         options: list[Callable[[], str]] = []
         held = [name.text for name in scope if name.type == type_]
         if held:
@@ -179,6 +199,7 @@ class AliasingProgram:
         for _ in range(size):
             kinds = [self.binding, self.binding, self.write, self.write, self.write]
             kinds += [self.destructure, self.closure, self.keeper, self.writer]
+            kinds += [self.writer, self.observe, self.observe]
             kinds += [self.stored, self.nested, self.nested] if depth else []
             lines += self.random.choice(kinds)(scope, depth)
         return lines
@@ -227,18 +248,31 @@ class AliasingProgram:
 
     def writer(self, scope: list[Name], depth: int) -> list[str]:
         """A lambda that writes a field of a variable it captures."""
-        targets = [n for n in scope if n.kind == "var" and n.type in ("P", "R", "N")]
+        targets = [n for n in scope if n.kind == "var" and n.type in WRITTEN]
         if not targets:
             return []
         target = self.random.choice(targets)
-        path = f"{target.text}.{'x' if target.type == 'P' else 'p.x'}"
+        path = target.text + WRITTEN[target.type]
         name = self.fresh("w")
-        scope.append(Name(name, "", "writer"))
+        scope.append(Name(name, f"writes {target.text}", "writer"))
         return [
             f"let {name} = fn() do",
             f"    {path} += 10000",
             "    return 0",
             "end fn",
+        ]
+
+    def observe(self, scope: list[Name], depth: int) -> list[str]:
+        """Read a variable in one expression before a lambda writes it there."""
+        writers = [name for name in scope if name.kind == "writer"]
+        if not writers:
+            return []
+        writer = self.random.choice(writers)
+        held = next(name for name in scope if writer.type == f"writes {name.text}")
+        forms = self.random.sample(_OBSERVED[held.type] + _OBSERVED[""], 3)
+        return [
+            f"print({form.replace('V', held.text).replace('F', writer.text)})"
+            for form in forms
         ]
 
     def stored(self, scope: list[Name], depth: int) -> list[str]:
@@ -272,6 +306,8 @@ class AliasingProgram:
         variables = [n.text for n in scope if n.type == source and n.kind == "var"]
         if opened == "match" and variables:
             value = self.random.choice(variables)
+        if not self.live and opened in ("for", "match"):
+            value = f"same({value})"
         inner = [*scope, Name(name, type_, "let")]
         body = [*self.block(inner, 3, depth - 1), *self.prints(inner)]
         if opened == "for":
@@ -335,6 +371,29 @@ class AliasingProgram:
         return self.value(type_, scope)
 
 
+# What reads the variable V before F(), which writes it, is called.
+_OBSERVED = {
+    "": ['f"{V} {F()} {V}"', "(V, F(), V)", "V == same(V) or F() == 0"],
+    "P": [
+        "V == P(F(), V.t)",
+        "V in [P(F(), []), same(V)]",
+        "V with (t: [F()])",
+        "match V with | P(_, t) when F() > 0 -> [] | P(x, t) -> [x] end match",
+    ],
+    "R": ["V with (k: F())", "V == R(V.p, V.k + F())"],
+    "W": ["(V with (r: R(V.r.p, F()))).ps"],
+    "N": ["V with (v: F())", "[V, N(F(), V.p, [], None)]"],
+    "LP": [
+        "V + [P(F(), [])]",
+        "V.append(P(F(), []))",
+        "V[F()]",
+        "V[F():2]",
+        "[z.x for z in V if F() == 0]",
+        "V |> concat([P(F(), [])])",
+    ],
+    "LN": ["V + [N(F(), P(0, []), [], None)]", "V[F()].v"],
+    "MP": ['V.insert("z", P(F(), []))', 'V[if F() == 0 then "a" else "" end if]'],
+}
 _FORMS = {
     "P": [
         "<LP>[0]",
@@ -349,8 +408,20 @@ _FORMS = {
         "(if <P>.x > 50 then <P> else <P> end if)",
         "(match <TP> with | (z, _) -> z end match)",
         "(fn(q: P) -> q)(<P>)",
+        "P(<RUN>, [<RUN>])",
+        "<LP>[<RUN>]",
+        "(<P> with (x: <RUN>))",
+        "(if <P> == P(<RUN>, [1]) then <P> else <P> end if)",
+        "(match <P> with | P(_, t) when <RUN> > 0 -> P(0, t) | P(x, t) -> P(x, t) end match)",
     ],
-    "R": ["<TP>.1", "R(<P>, 4)", "(<R> with (p: <P>))", "same(<R>)"],
+    "R": [
+        "<TP>.1",
+        "R(<P>, 4)",
+        "(<R> with (p: <P>))",
+        "same(<R>)",
+        "R(<P>, <RUN>)",
+        "(<R> with (k: <RUN>))",
+    ],
     "W": ["W(<R>, <LP>, <MP>, <TP>, <AP>, <OP>)", "(<W> with (r: <R>))", "same(<W>)"],
     "N": [
         "<LN>[0]",
@@ -368,9 +439,19 @@ _FORMS = {
         "<LP>.map(fn(z) -> z)",
         "<LP>.reverse()",
         "<MP>.values()",
+        "(<LP> + [<P>])",
+        "(<LP> + [P(<RUN>, [])])",
+        "<LP>.append(P(<RUN>, []))",
+        "<LP>[<RUN>:2]",
+        "[z for z in same(<LP>) if <RUN> == 0]",
+        "(<LP> |> concat([P(<RUN>, [])]))",
     ],
     "LN": ["[<N>]", "<LN>.append(<N>)", "(<LN> + [<N>])"],
-    "MP": ['{"a": <P>, "b": <P>}', '<MP>.insert("c", <P>)'],
+    "MP": [
+        '{"a": <P>, "b": <P>}',
+        '<MP>.insert("c", <P>)',
+        '<MP>.insert("c", P(<RUN>, []))',
+    ],
     "TP": ["(<P>, <R>)"],
     "AP": ["array_from_list([<P>, <P>])", "array_new(2, <P>)"],
     "OP": ["Some(<P>)", "<LP>.first()", '<MP>.get("a")'],

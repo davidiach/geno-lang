@@ -12,7 +12,9 @@ holds the value of a written variable:
   expression makes a new one (a literal, a constructor call, ``append``);
 - a read of a written variable that keeps the value copies it, one level deep.
   A read that only looks at it does not: ``v.a``, ``v[i]``, ``v == w``, a
-  ``for`` loop's iterable, a list given to a builtin.
+  ``for`` loop's iterable, a list given to a builtin. But an operand must keep
+  the value it read until the others are evaluated, so ``v == f()`` copies
+  ``v`` if a lambda writes it, which ``f()`` could call.
 
 No other binding, argument or literal copies anything, whatever its type.
 
@@ -72,7 +74,6 @@ from .ast_nodes import (
 from .mutation_ownership import (
     _SCALAR_TYPES,
     _builtin_use,
-    _BuiltinUse,
     _resolved_builtin,
     _stage_builtin,
     _stage_placeholders,
@@ -121,6 +122,7 @@ def mark_reads(definition: Any, writes: Iterable[FieldAssignStatement]) -> bool:
     written = {root.name for root in roots if isinstance(root, Identifier)}
     declared: set[str] = set()
     captured: set[str] = set()
+    written_by_lambdas: set[str] = set()
     for node in _nodes(definition):
         if isinstance(node, VarStatement):
             declared.add(node.name)
@@ -134,9 +136,13 @@ def mark_reads(definition: Any, writes: Iterable[FieldAssignStatement]) -> bool:
                     captured.add(inner.name)
                 elif isinstance(inner, AssignStatement):
                     captured.add(inner.target)
+                elif isinstance(inner, FieldAssignStatement):
+                    root = field_write_root(inner)
+                    if isinstance(root, Identifier):
+                        written_by_lambdas.add(root.name)
     aliases: set[str] = set()
     while True:
-        marker = _ReadMarker(written, aliases, captured)
+        marker = _ReadMarker(written, aliases, captured, written_by_lambdas)
         marker.visit(definition)
         if marker.aliases <= aliases:
             break
@@ -194,11 +200,16 @@ class _ReadMarker:
     """One pass over a definition, marking the reads and bindings that copy."""
 
     def __init__(
-        self, written: set[str], aliases: set[str], captured: set[str]
+        self,
+        written: set[str],
+        aliases: set[str],
+        captured: set[str],
+        written_by_lambdas: set[str],
     ) -> None:
         self.written = written
         self.aliases = set(aliases)
         self._captured = captured
+        self._written_by_lambdas = written_by_lambdas
         self._unstable = written | aliases
         # Whether a ``return`` is a branch value of a match or if expression.
         self._in_expression = False
@@ -223,25 +234,44 @@ class _ReadMarker:
             node._reads_snapshot = True
 
     def _looked_at(self, node: Any, _borrowed: bool) -> None:
-        """Every operand is only looked at while the node is evaluated."""
+        """Every operand is only looked at, once all of them are evaluated."""
+        operands: list[Any] = []
         for child in _children(node):
-            if isinstance(child, list):
-                for item in child:
-                    self.visit(item, borrowed=True)
-            else:
-                self.visit(child, borrowed=True)
+            operands += child if isinstance(child, (list, tuple)) else [child]
+        for index, operand in enumerate(operands):
+            self.visit(operand, borrowed=self._keeps(operand, operands[index + 1 :]))
 
-    def _loop(self, node: ForStatement | ListComprehension, _borrowed: bool) -> None:
+    def _keeps(self, value: Any, others: Any, calls_back: bool = False) -> bool:
+        """Does *value* stay as it was read while *others* are evaluated?
+
+        It does not if it is what a variable holds that a lambda writes and
+        they run code, or are callbacks (*calls_back*): an expression writes a
+        field only through a lambda.
+        """
+        if not isinstance(value, Identifier) or value.name not in self._unstable:
+            return True
+        # An alias shares the value of some written variable.
+        names = {value.name} if value.name in self.written else self.written
+        if not names & self._written_by_lambdas:
+            return True
+        return not calls_back and _runs_no_code(others)
+
+    def _loop(self, node: ForStatement | ListComprehension, borrowed: bool) -> None:
+        # A ``for`` loop over a variable reads each element when it reaches it.
+        borrowed = isinstance(node, ForStatement) or self._keeps(
+            node.iterable, [node.element_expr, node.condition]
+        )
         for child in _children(node):
-            self.visit(child, borrowed=child is node.iterable)
+            self.visit(child, borrowed=child is node.iterable and borrowed)
 
     def _with(self, node: WithExpr, _borrowed: bool) -> None:
-        self.visit(node.target, borrowed=True)
+        self.visit(node.target, borrowed=self._keeps(node.target, node.updates))
         self.visit(node.updates)
 
     def _match(self, node: MatchStatement | MatchExpr, _borrowed: bool) -> None:
-        self.visit(node.scrutinee, borrowed=True)
         whole = node.scrutinee
+        guards = [arm.guard for arm in node.arms]
+        self.visit(whole, borrowed=self._keeps(whole, guards))
         if isinstance(whole, Identifier) and whole.name in self._unstable:
             self.aliases.update(
                 arm.pattern.name
@@ -283,16 +313,8 @@ class _ReadMarker:
                     if named
                     else index in use.borrowed
                 )
-                and self._stays_put(argument.value, use, node.arguments),
+                and self._keeps(argument.value, node.arguments, use.calls_back),
             )
-
-    def _stays_put(self, value: Expression, use: _BuiltinUse, others: Any) -> bool:
-        """Can no code write the variable *value* reads before the call ends?"""
-        return (
-            not isinstance(value, Identifier)
-            or value.name not in self._captured
-            or (not use.calls_back and _runs_no_code(others))
-        )
 
     def _pipeline(self, node: Pipeline, _borrowed: bool) -> None:
         first = node.stages[0]
@@ -306,7 +328,7 @@ class _ReadMarker:
             borrowed=use is not None
             and call is None
             and filled <= use.borrowed
-            and self._stays_put(node.initial, use, first.arguments),
+            and self._keeps(node.initial, first.arguments, use.calls_back),
         )
         for stage in node.stages:
             if stage._call is not None:
@@ -351,14 +373,19 @@ class _ReadMarker:
 
     def _index_assign(self, node: IndexAssignStatement, _borrowed: bool) -> None:
         self.visit(node.target, borrowed=True)
-        self.visit(node.index, borrowed=True)
+        self.visit(node.index, borrowed=self._keeps(node.index, node.value))
         self.visit(node.value)
 
     def _field_assign(self, node: FieldAssignStatement, _borrowed: bool) -> None:
-        self.visit(node.target, borrowed=True)
-        self.visit(node.value)
         root = field_write_root(node)
+        step = node.target
+        while isinstance(step, (FieldAccess, IndexAccess)):
+            if isinstance(step, IndexAccess):
+                self.visit(step.index)
+            step = step.target
+        self.visit(node.value)
         if not isinstance(root, Identifier):
+            self.visit(root)
             return
         runs_code = not (_runs_no_code(node.value) and _runs_no_code(node.target))
         if node.target is root:

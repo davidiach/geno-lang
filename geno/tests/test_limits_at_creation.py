@@ -20,6 +20,7 @@ from geno.interpreter import Interpreter, RuntimeLimitError
 from geno.js_compiler import compile_to_js
 from geno.parser import parse
 from geno.sandbox import SandboxConfig
+from geno.tests._script_runner import GENERATED_PROGRAM_TIMEOUT
 from geno.values import ArrayValue, BuiltinFunction, ConstructorValue, VecValue
 
 SIZE_LIMIT = 20
@@ -220,7 +221,7 @@ def test_compiled_python_cannot_make_it_either(case: str, tmp_path: Path) -> Non
         [sys.executable, "-c", PYTHON_RUNNER % (SIZE_LIMIT, BITS_LIMIT), program],
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=GENERATED_PROGRAM_TIMEOUT,
     )
 
     assert ran.returncode == 1
@@ -240,7 +241,12 @@ def test_compiled_javascript_cannot_make_it_either(case: str, tmp_path: Path) ->
         f"globalThis.__GENO_MAX_COLLECTION_SIZE = {SIZE_LIMIT};\n{code}",
         encoding="utf-8",
     )
-    ran = subprocess.run(["node", program], capture_output=True, text=True, timeout=30)
+    ran = subprocess.run(
+        ["node", program],
+        capture_output=True,
+        text=True,
+        timeout=GENERATED_PROGRAM_TIMEOUT,
+    )
 
     assert ran.returncode == 1
     assert message in ran.stderr
@@ -387,7 +393,7 @@ def _count_python(code: str, program: Path) -> subprocess.CompletedProcess[str]:
         [sys.executable, "-c", runner, program, "--cap", "print"],
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=GENERATED_PROGRAM_TIMEOUT,
     )
 
 
@@ -401,7 +407,10 @@ def _count_javascript(code: str, program: Path) -> subprocess.CompletedProcess[s
         encoding="utf-8",
     )
     return subprocess.run(
-        ["node", program, "--cap", "print"], capture_output=True, text=True, timeout=60
+        ["node", program, "--cap", "print"],
+        capture_output=True,
+        text=True,
+        timeout=GENERATED_PROGRAM_TIMEOUT,
     )
 
 
