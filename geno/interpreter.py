@@ -12,7 +12,7 @@ import math
 import sys
 import threading
 import time
-from collections.abc import Callable, Collection, Generator, Sequence
+from collections.abc import Callable, Collection, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -234,6 +234,37 @@ _INCREMENTAL_MUTATION_BUILTINS = frozenset(
     }
 )
 _UNSPECIFIED_CAPABILITIES = object()
+
+# These builtins make the parts of their result themselves, so a part can be
+# over a limit that its text or its bounds are within.
+_NEW_PARTS_BUILTINS = frozenset(
+    {
+        "bytes_to_list",
+        "cli_args",
+        "csv_parse",
+        "csv_parse_with_headers",
+        "env_get",
+        "env_get_or",
+        "json_parse",
+        "range",
+        "regex_find_all",
+        "toml_parse",
+    }
+)
+
+# What the collection limits call a value of each sized type.
+_SIZED_KINDS: dict[type, str] = {
+    int: "Int",
+    str: "String",
+    bytes: "Bytes",
+    list: "List",
+    tuple: "Tuple",
+    dict: "Map",
+    ArrayValue: "Array",
+    VecValue: "Vec",
+    SetValue: "Set",
+    MutableMapValue: "MutableMap",
+}
 
 _COLLECTION_LIMITED_BUILTINS = frozenset(
     {
@@ -678,11 +709,6 @@ class Interpreter:
         # One (display name, call site) entry per active Geno call; the name is
         # None for a lambda, which reports do not show as a frame (0018).
         self._call_stack: list[tuple[str | None, SourceLocation | None]] = []
-        # The arguments each active Geno call is bound with, innermost last,
-        # above an empty entry for no call. They have passed the collection
-        # limits, so a call from that call's body need not walk them again
-        # (see _check_collection_limits).
-        self._bound_arguments: list[Sequence[Any]] = [()]
 
         # Step counter for execution budgeting
         self.steps: int = 0
@@ -887,7 +913,7 @@ class Interpreter:
             ("count", self._builtin_count, 2, ["list", "predicate"]),
             ("sort_by", self._builtin_sort_by, 2, ["list", "key_fn"]),
             ("zip", _builtins.builtin_zip, 2, ["list1", "list2"]),
-            ("enumerate", _builtins.builtin_enumerate, 1, ["list"]),
+            ("enumerate", self._builtin_enumerate, 1, ["list"]),
             ("flat_map", self._builtin_flat_map, 2, ["list", "fn"]),
             # String operations
             ("split", _builtins.builtin_split, 2, ["text", "delimiter"]),
@@ -1063,7 +1089,7 @@ class Interpreter:
             ),
             # List stdlib builtins
             ("list_zip", _builtins.builtin_list_zip, 2, ["list1", "list2"]),
-            ("list_enumerate", _builtins.builtin_list_enumerate, 1, ["list"]),
+            ("list_enumerate", self._builtin_enumerate, 1, ["list"]),
             ("list_all", self._builtin_list_all, 2, ["list", "predicate"]),
             ("list_flatten", _builtins.builtin_list_flatten, 1, ["lists"]),
             ("list_chunk", _builtins.builtin_list_chunk, 2, ["list", "size"]),
@@ -1479,7 +1505,13 @@ class Interpreter:
             if name == "to_string":
                 self._builtin_stringify_value = func
             resolved_param_names = shared_param_names.get(name, param_names)
-            builtin = BuiltinFunction(name, func, arity, resolved_param_names.copy())
+            builtin = BuiltinFunction(
+                name,
+                func,
+                arity,
+                resolved_param_names.copy(),
+                "new" if name in _NEW_PARTS_BUILTINS else "program",
+            )
             self._builtin_functions[name] = builtin
             self.global_env.bind(name, builtin)
 
@@ -1504,36 +1536,42 @@ class Interpreter:
     # Built-in Function Implementations (callback-dependent)
     # =========================================================================
 
+    def _builtin_enumerate(self, lst: Any) -> list:
+        pairs = _builtins.builtin_enumerate(lst)
+        if pairs:
+            self._check_value_size(pairs[-1][0], None)
+        return pairs
+
     def _builtin_filter(self, lst: Any, pred: Any) -> list:
         if not isinstance(lst, list):
             raise RuntimeError(f"filter expects list, got {type(lst).__name__}")
         result: list[Any] = []
         for item in lst:
-            if self._call_function(pred, [item]):
+            if self._call_function(pred, [item], trusted=True):
                 result.append(item)
         return result
 
     def _builtin_count(self, lst: Any, pred: Any) -> int:
         if not isinstance(lst, list):
             raise RuntimeError(f"count expects list, got {type(lst).__name__}")
-        return sum(1 for item in lst if self._call_function(pred, [item]))
+        return sum(1 for item in lst if self._call_function(pred, [item], trusted=True))
 
     def _builtin_map(self, lst: Any, func: Any) -> list:
         if not isinstance(lst, list):
             raise RuntimeError(f"map expects list, got {type(lst).__name__}")
-        return [self._call_function(func, [item]) for item in lst]
+        return [self._call_function(func, [item], trusted=True) for item in lst]
 
     def _builtin_list_map(self, lst: Any, func: Any) -> list:
         if not isinstance(lst, list):
             raise RuntimeError(f"list_map expects list, got {type(lst).__name__}")
-        return [self._call_function(func, [item]) for item in lst]
+        return [self._call_function(func, [item], trusted=True) for item in lst]
 
     def _builtin_list_filter(self, lst: Any, pred: Any) -> list:
         if not isinstance(lst, list):
             raise RuntimeError(f"list_filter expects list, got {type(lst).__name__}")
         result: list[Any] = []
         for item in lst:
-            if self._call_function(pred, [item]):
+            if self._call_function(pred, [item], trusted=True):
                 result.append(item)
         return result
 
@@ -1543,7 +1581,7 @@ class Interpreter:
         limit = self.sandbox_config.max_collection_size
         result: list[Any] = []
         for item in lst:
-            mapped = self._call_function(func, [item])
+            mapped = self._call_function(func, [item], trusted=True)
             if not isinstance(mapped, list):
                 raise RuntimeError("flat_map: function must return a list")
             expected = len(result) + len(mapped)
@@ -1561,7 +1599,7 @@ class Interpreter:
         acc = init
         limit = self.sandbox_config.max_collection_size
         for item in lst:
-            acc = self._call_function(func, [acc, item])
+            acc = self._call_function(func, [acc, item], trusted=True)
             # Match compiler semantics: check intermediate accumulator size
             if isinstance(acc, (str, bytes, list)):
                 if len(acc) > limit:
@@ -1581,7 +1619,7 @@ class Interpreter:
             raise RuntimeError(f"take_while expects list, got {type(lst).__name__}")
         result = []
         for item in lst:
-            if self._call_function(pred, [item]):
+            if self._call_function(pred, [item], trusted=True):
                 result.append(item)
             else:
                 break
@@ -1590,7 +1628,7 @@ class Interpreter:
     def _builtin_all(self, lst: Any, pred: Any) -> bool:
         if not isinstance(lst, list):
             raise RuntimeError(f"all expects list, got {type(lst).__name__}")
-        return all(self._call_function(pred, [item]) for item in lst)
+        return all(self._call_function(pred, [item], trusted=True) for item in lst)
 
     def _builtin_list_find(self, lst: Any, pred: Any) -> Any:
         if not isinstance(lst, list):
@@ -1598,7 +1636,7 @@ class Interpreter:
         from .values import ConstructorValue
 
         for item in lst:
-            if self._call_function(pred, [item]):
+            if self._call_function(pred, [item], trusted=True):
                 return ConstructorValue("Some", {"value": item})
         return ConstructorValue("None", {})
 
@@ -1610,19 +1648,19 @@ class Interpreter:
         from .values import ConstructorValue
 
         for i, item in enumerate(lst):
-            if self._call_function(pred, [item]):
+            if self._call_function(pred, [item], trusted=True):
                 return ConstructorValue("Some", {"value": i})
         return ConstructorValue("None", {})
 
     def _builtin_list_all(self, lst: Any, pred: Any) -> bool:
         if not isinstance(lst, list):
             raise RuntimeError(f"list_all expects list, got {type(lst).__name__}")
-        return all(self._call_function(pred, [item]) for item in lst)
+        return all(self._call_function(pred, [item], trusted=True) for item in lst)
 
     def _builtin_list_any(self, lst: Any, pred: Any) -> bool:
         if not isinstance(lst, list):
             raise RuntimeError(f"list_any expects list, got {type(lst).__name__}")
-        return any(self._call_function(pred, [item]) for item in lst)
+        return any(self._call_function(pred, [item], trusted=True) for item in lst)
 
     def _builtin_list_fold_right(self, lst: Any, init: Any, f: Any) -> Any:
         if not isinstance(lst, list):
@@ -1631,7 +1669,7 @@ class Interpreter:
             )
         acc = init
         for item in reversed(lst):
-            acc = self._call_function(f, [item, acc])
+            acc = self._call_function(f, [item, acc], trusted=True)
         return acc
 
     def _builtin_list_group_by(self, lst: Any, key_fn: Any) -> list:
@@ -1639,7 +1677,7 @@ class Interpreter:
             raise RuntimeError(f"list_group_by expects list, got {type(lst).__name__}")
         groups: list[tuple[Any, list[Any]]] = []
         for item in lst:
-            k = self._call_function(key_fn, [item])
+            k = self._call_function(key_fn, [item], trusted=True)
             for existing_key, items in groups:
                 if self._values_equal(existing_key, k):
                     items.append(item)
@@ -1653,21 +1691,26 @@ class Interpreter:
             raise RuntimeError(f"map_filter_map expects map, got {type(m).__name__}")
         result = {}
         for k, v in m.items():
-            if self._call_function(pred, [k, v]):
+            if self._call_function(pred, [k, v], trusted=True):
                 result[k] = v
         return result
 
     def _builtin_map_map_values(self, m: Any, f: Any) -> dict:
         if not isinstance(m, dict):
             raise RuntimeError(f"map_map_values expects map, got {type(m).__name__}")
-        return {k: self._call_function(f, [v]) for k, v in m.items()}
+        return {k: self._call_function(f, [v], trusted=True) for k, v in m.items()}
 
     def _builtin_result_map(self, result: Any, f: Any) -> Any:
         from .values import ConstructorValue
 
         if isinstance(result, ConstructorValue) and result.constructor == "Ok":
             return ConstructorValue(
-                "Ok", {"value": self._call_function(f, [result.fields["value"]])}
+                "Ok",
+                {
+                    "value": self._call_function(
+                        f, [result.fields["value"]], trusted=True
+                    )
+                },
             )
         return result
 
@@ -1676,7 +1719,12 @@ class Interpreter:
 
         if isinstance(result, ConstructorValue) and result.constructor == "Err":
             return ConstructorValue(
-                "Err", {"error": self._call_function(f, [result.fields["error"]])}
+                "Err",
+                {
+                    "error": self._call_function(
+                        f, [result.fields["error"]], trusted=True
+                    )
+                },
             )
         return result
 
@@ -1684,7 +1732,7 @@ class Interpreter:
         from .values import ConstructorValue
 
         if isinstance(result, ConstructorValue) and result.constructor == "Ok":
-            return self._call_function(f, [result.fields["value"]])
+            return self._call_function(f, [result.fields["value"]], trusted=True)
         return result
 
     def _builtin_option_map(self, option: Any, f: Any) -> Any:
@@ -1692,7 +1740,12 @@ class Interpreter:
 
         if isinstance(option, ConstructorValue) and option.constructor == "Some":
             return ConstructorValue(
-                "Some", {"value": self._call_function(f, [option.fields["value"]])}
+                "Some",
+                {
+                    "value": self._call_function(
+                        f, [option.fields["value"]], trusted=True
+                    )
+                },
             )
         # Match compiled behaviour: any non-Some (including ill-typed inputs)
         # collapses to a fresh None.
@@ -1702,7 +1755,7 @@ class Interpreter:
         from .values import ConstructorValue
 
         if isinstance(option, ConstructorValue) and option.constructor == "Some":
-            return self._call_function(f, [option.fields["value"]])
+            return self._call_function(f, [option.fields["value"]], trusted=True)
         return ConstructorValue("None", {})
 
     def _builtin_sort(self, lst: Any, cmp: Any = None) -> list:
@@ -1713,7 +1766,7 @@ class Interpreter:
         import functools
 
         def comparator(a, b):
-            return self._call_function(cmp, [a, b])
+            return self._call_function(cmp, [a, b], trusted=True)
 
         if self._comparator_sorts >= _MAX_NESTED_COMPARATOR_SORTS:
             raise RecursionLimitError(
@@ -1730,7 +1783,10 @@ class Interpreter:
         if not isinstance(lst, list):
             raise RuntimeError(f"sort_by expects list, got {type(lst).__name__}")
         # Keys first: a callback inside sorted() recurses through its C frame.
-        keys = [_builtins._geno_sort_key(self._call_function(key_fn, [x])) for x in lst]
+        keys = [
+            _builtins._geno_sort_key(self._call_function(key_fn, [x], trusted=True))
+            for x in lst
+        ]
         return [lst[i] for i in sorted(range(len(lst)), key=keys.__getitem__)]
 
     def _builtin_print(self, value: Any) -> None:
@@ -2698,9 +2754,7 @@ class Interpreter:
     def _eval_list_literal(self, expr: ListLiteral, env: Environment) -> list:
         self._check_collection_size("List", len(expr.elements), expr.location)
         list_result = [self.eval_expr(e, env) for e in expr.elements]
-        self._check_collection_limits([list_result], expr.location)
-        # Widen evaluated Int expressions as well as literals. Check the
-        # original values first so conversion cannot bypass integer limits.
+        # Widen evaluated Int expressions as well as literals.
         return list(map(_promote_stored, list_result, expr.elements))
 
     def _eval_map_literal(self, expr: MapLiteral, env: Environment) -> dict:
@@ -2799,6 +2853,7 @@ class Interpreter:
                     self._eval_argument(expr.right, env),
                 ],
                 expr.location,
+                trusted=True,
             )
 
         left = self.eval_expr(expr.left, env)
@@ -2809,6 +2864,7 @@ class Interpreter:
                 self._builtin_functions[_membership_builtin(expr, right)],
                 [right, left],
                 expr.location,
+                trusted=True,
             )
 
         op_func = _BINOP_FUNCS.get(operator)
@@ -2862,7 +2918,9 @@ class Interpreter:
         elif expr.operator == "not":
             return not operand
         elif expr.operator == "~":
-            return ~operand
+            result = ~operand
+            self._check_value_size(result, expr.location)
+            return result
 
         raise RuntimeError(f"Unknown unary operator: {expr.operator}", expr.location)
 
@@ -2917,7 +2975,7 @@ class Interpreter:
             # The frame of the function this call is in restarts with these
             # arguments (proposal 0022); see _call_function.
             raise TailCallException(args, expr.location)
-        return self._call_function(func, args, expr.location, self._bound_arguments[-1])
+        return self._call_function(func, args, expr.location, trusted=True)
 
     def _named_trait_call(
         self, method: TraitMethod, expr: FunctionCall, env: Environment
@@ -2994,7 +3052,6 @@ class Interpreter:
         arguments = self._reorder_named_args(
             expr.arguments, builtin.param_names, env, expr.location
         )
-        self._check_collection_limits(arguments, expr.location)
         self._step()
         bound = {key: value.func for key, value in self._builtin_functions.items()}
         try:
@@ -3098,9 +3155,14 @@ class Interpreter:
         self,
         roots: list[Any],
         location: SourceLocation | None,
-        known: Sequence[Any] = (),
     ) -> None:
         """Enforce ``max_collection_size`` on every reachable container.
+
+        For values that come from outside the program: a host's arguments, and
+        what a host function or a parsing builtin returns. A value the program
+        makes is checked as it is made or grown, so inside the program
+        ``_check_value_size`` is enough; walking a whole collection at each
+        call would make a loop over it quadratic.
 
         The previous implementation only inspected the top-level builtin
         arguments and return value, so nested containers (e.g. a small outer
@@ -3114,17 +3176,6 @@ class Interpreter:
         return values) are handled without allocating the visited set and
         work stack; any container or unrecognised root falls through to
         the full reachability walk.
-
-        A root that is one of *known*, the very objects a Geno call was
-        bound with, is not walked: it passed these limits when that call was
-        bound, and it has stayed within them, because a value changes in
-        place only through a write that checks what it adds (the container
-        writes of ``_INCREMENTAL_MUTATION_BUILTINS``, index and field
-        assignment), and every other builtin walks its reference-typed
-        arguments again once it returns (a value-typed one it cannot change).
-        Without this, a call passing a collection along, above all a self
-        tail call (proposal 0022), costs the collection's size, and threading
-        one through a recursion costs quadratic time.
         """
         max_bits = self.sandbox_config.max_integer_bits
         size_limit = self.sandbox_config.max_collection_size
@@ -3143,19 +3194,6 @@ class Interpreter:
                 break
         else:
             return
-
-        if known:
-            # Only the roots: a part a new root shares with a known value is
-            # walked with that root, so a mutable part still keeps the
-            # constructors around it unmarked.
-            fresh: list[Any] = []
-            for value in roots:
-                for seen in known:
-                    if value is seen:
-                        break
-                else:
-                    fresh.append(value)
-            roots = fresh
 
         # A constructor value changes only through a field assignment, which
         # clears its mark, so once everything it reaches is known to fit these
@@ -3247,6 +3285,17 @@ class Interpreter:
             for constructor in constructors:
                 object.__setattr__(constructor, "_limits_checked", limits)
 
+    def _check_value_size(self, value: Any, location: SourceLocation | None) -> None:
+        """Enforce the limits on *value* itself, not on what it holds."""
+        kind = _SIZED_KINDS.get(type(value))
+        if kind is None:
+            return
+        if kind == "Int":
+            if value.bit_length() > self.sandbox_config.max_integer_bits:
+                self._check_integer_bits(value, location)
+        elif len(value) > self.sandbox_config.max_collection_size:
+            self._check_collection_size(kind, len(value), location)
+
     def _check_collection_size(
         self, kind: str, size: int, location: SourceLocation | None
     ) -> None:
@@ -3274,17 +3323,15 @@ class Interpreter:
         func: Any,
         args: list[Any],
         location: SourceLocation | None = None,
-        known: Sequence[Any] = (),
+        trusted: bool = False,
     ) -> Any:
         """Call a function with arguments.
 
         Tracks recursion depth so that calls originating from builtins
         (map, filter, fold, etc.) are counted towards the depth limit.
 
-        A call site in the program passes as *known* the arguments of the
-        call whose body it is in (``self._bound_arguments[-1]``); a Geno
-        function's binding does not walk those again. Calls from builtins and
-        hosts pass nothing, so what they pass is always walked.
+        *trusted* says that the running program made the arguments, so what
+        they hold is within the collection limits. A host's are walked.
         """
         self._check_timeout(location)
         if isinstance(func, Closure):
@@ -3294,7 +3341,7 @@ class Interpreter:
                 raise self._recursion_limit_error(location)
             self.call_depth += 1
             try:
-                args = self._bind_call_arguments(func, args, location, known)
+                args = self._bind_call_arguments(func, args, location, trusted)
 
                 # For async functions, return an AsyncValue instead of executing
                 if func.is_async:
@@ -3312,15 +3359,8 @@ class Interpreter:
                 # A lambda's entry has no name: it is not a report frame
                 # (proposal 0018), but it keeps the stack depth honest.
                 entry = (func.display_name or func.name, location)
-                # The arguments the running logical call was bound with. The
-                # call that replaces it does not walk the ones it passes on
-                # unchanged again, so a tail call that threads a collection
-                # costs what a loop iteration does.
-                checked: Sequence[Any] = args
-                bound_arguments = self._bound_arguments
                 while True:
                     self._call_stack.append(entry)
-                    bound_arguments.append(checked)
                     try:
                         if replaced:
                             # The next logical call starts inside this frame,
@@ -3328,9 +3368,8 @@ class Interpreter:
                             # at the tail call.
                             self._check_timeout(tail_location)
                             args = self._bind_call_arguments(
-                                func, args, tail_location, checked
+                                func, args, tail_location, trusted=True
                             )
-                            checked = bound_arguments[-1] = args
 
                         # Create new environment with parameters bound
                         # (immutable binds are plain dict entries, so build the
@@ -3406,9 +3445,7 @@ class Interpreter:
                             else:
                                 self._check_ensures(func, call_env, result, args)
 
-                        # A result that is one of the arguments, unchanged
-                        # but for checked writes, was walked at the binding.
-                        self._check_collection_limits([result], location, checked)
+                        self._check_value_size(result, location)
                         self._check_timeout(location)
                         return result
                     except (RuntimeError, SandboxError) as e:
@@ -3423,7 +3460,6 @@ class Interpreter:
                         raise
                     finally:
                         self._call_stack.pop()
-                        bound_arguments.pop()
             finally:
                 self.call_depth -= 1
 
@@ -3433,19 +3469,12 @@ class Interpreter:
                     f"Builtin {func.name} expects {func.arity} arguments, got {len(args)}",
                     location,
                 )
-            incremental_mutation = func.name in _INCREMENTAL_MUTATION_BUILTINS
-            checked_args = args[1:] if incremental_mutation else args
-            # An argument the running call was bound with is within the
-            # limits; a builtin can change one in place only if it is a
-            # reference value, so a value-typed one need not be walked after.
-            self._check_collection_limits(checked_args, location, known)
-            unchanged = [
-                seen
-                for seen in known
-                if not isinstance(
-                    seen, (ArrayValue, VecValue, MutableMapValue, SetValue)
-                )
-            ]
+            if trusted:
+                for arg in args:
+                    self._check_value_size(arg, location)
+            else:
+                skip = 1 if func.name in _INCREMENTAL_MUTATION_BUILTINS else 0
+                self._check_collection_limits(args[skip:], location)
             self._step()
             implementation = func.func
             try:
@@ -3499,8 +3528,16 @@ class Interpreter:
                     e,
                 )
                 raise RuntimeError(str(e), location) from None
-            result_roots = [result] if incremental_mutation else [result, *args]
-            self._check_collection_limits(result_roots, location, unchanged)
+            if func.result_parts == "host":
+                # A host can also have changed a reference it was passed.
+                self._check_collection_limits([result, *args], location)
+            elif func.result_parts == "new":
+                self._check_collection_limits([result], location)
+            else:
+                self._check_value_size(result, location)
+                if type(result) is ConstructorValue:
+                    for part in result.fields.values():
+                        self._check_value_size(part, location)
             self._check_timeout(location)
             return result
 
@@ -3517,7 +3554,7 @@ class Interpreter:
                     f"No trait implementation of '{func.name}' for type '{type_name}'",
                     location,
                 )
-            result = self._call_function(impl, args, location, known)
+            result = self._call_function(impl, args, location, trusted)
             return _promote_to_float_shape(result, func.result_shape)
 
         elif isinstance(func, PromotedFunction):
@@ -3525,7 +3562,7 @@ class Interpreter:
                 _promote_to_float_shape(arg, shape, func.enclosing)
                 for arg, shape in zip(args, func.parameters)
             ]
-            result = self._call_function(func.function, args, location, known)
+            result = self._call_function(func.function, args, location, trusted)
             return _promote_to_float_shape(result, func.result, func.enclosing)
 
         else:
@@ -3556,13 +3593,12 @@ class Interpreter:
         func: Closure,
         args: list[Any],
         location: SourceLocation | None,
-        known: Sequence[Any] = (),
+        trusted: bool,
     ) -> list[Any]:
         """The values *func*'s parameters take for a call made with *args*.
 
         Fills defaults, widens Ints bound to Float parameters and enforces
-        the collection limits, except on a value that is one of *known*,
-        arguments an earlier binding checked. Runs while the invocation
+        the collection limits (see ``_call_function``). Runs while the invocation
         counts toward the recursion limit, so a recursive default raises a
         Geno error instead of escaping as a host-language RecursionError.
         """
@@ -3609,7 +3645,11 @@ class Interpreter:
             )
             for param, arg in zip(func.params, args)
         ]
-        self._check_collection_limits(args, location, known)
+        if trusted:
+            for arg in args:
+                self._check_value_size(arg, location)
+        else:
+            self._check_collection_limits(args, location)
         return args
 
     def _eval_default_argument(
@@ -3953,7 +3993,6 @@ class Interpreter:
             if len(result) >= self.sandbox_config.max_collection_size:
                 self._check_collection_size("List", len(result) + 1, expr.location)
             item = self.eval_expr(expr.element_expr, comp_env)
-            self._check_collection_limits([item], expr.element_expr.location)
             result.append(_promote_stored(item, expr.element_expr))
         return result
 
@@ -4036,7 +4075,7 @@ class Interpreter:
                 raise RuntimeError("'continue' outside of loop", location)
             if func.specs:
                 self._check_ensures(func, call_env, result, value.args)
-            self._check_collection_limits([result], location)
+            self._check_value_size(result, location)
             return result
         except (RuntimeError, SandboxError) as e:
             if e.geno_stack is None:
@@ -4083,9 +4122,7 @@ class Interpreter:
                 else:
                     args.append(self._eval_argument(arg_expr, env))
 
-            current = self._call_function(
-                func, args, stage.location, self._bound_arguments[-1]
-            )
+            current = self._call_function(func, args, stage.location, trusted=True)
             stage_type = stage.function._resolved_type
             current_type = (
                 stage_type.return_type if isinstance(stage_type, FuncType) else None
@@ -4204,7 +4241,6 @@ class Interpreter:
             return ()  # Unit
         self._check_collection_size("Tuple", len(expr.elements), expr.location)
         result = tuple(self.eval_expr(e, env) for e in expr.elements)
-        self._check_collection_limits([result], expr.location)
         return tuple(map(_promote_stored, result, expr.elements))
 
     def _eval_match_expr(self, expr: MatchExpr, env: Environment) -> Any:
@@ -4581,7 +4617,8 @@ class Interpreter:
         target = self.eval_expr(stmt.target, env)
         index = self._eval_stored(stmt.index, env)
         value = self._deep_copy_value(self._eval_stored(stmt.value, env))
-        self._check_collection_limits([index, value], stmt.location)
+        self._check_value_size(index, stmt.location)
+        self._check_value_size(value, stmt.location)
 
         if isinstance(target, ArrayValue):
             if not isinstance(index, int):
@@ -4679,18 +4716,7 @@ class Interpreter:
         """Execute a field assignment: obj.field = value."""
         target = self._eval_write_target(stmt.target, env)
         value = self._deep_copy_value(self._eval_stored(stmt.value, env))
-        # Like an index assignment, check what the write adds: the value it
-        # lands in may be one a call's binding no longer walks. The value the
-        # field holds, put back, or an argument the running call was bound
-        # with adds nothing that is not already within the limits.
-        held = (
-            target.fields.get(stmt.field_name)
-            if isinstance(target, ConstructorValue)
-            else None
-        )
-        self._check_collection_limits(
-            [value], stmt.location, (held, *self._bound_arguments[-1])
-        )
+        self._check_value_size(value, stmt.location)
 
         if isinstance(target, ConstructorValue):
             if stmt.field_name in target.fields:

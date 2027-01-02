@@ -661,6 +661,13 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 
 #### Compilers and runtimes
 
+- The interpreter (`geno test`, examples, the REPL, `--unsafe` and the embedding
+  API) no longer walks a whole collection at every call that is given or returns
+  one. It checks a value against the collection and integer limits when it is
+  made or grown, and walks only what a host or a parsing builtin hands in, so
+  `xs.length()`, `k in seen` or `m.get(k)` in a loop no longer cost the
+  collection's size. A value over a limit is reported where it is made, which can
+  be earlier than the call it was passed to.
 - The interpreter compares every record of two lists, maps or tuples. It could
   report values as equal when they differed only in a later record, so `geno
   test` and example verification accepted wrong results.
