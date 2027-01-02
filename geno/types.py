@@ -387,41 +387,55 @@ class TypeFacts(NamedTuple):
 
     ``parts`` and ``levels`` measure the type written out, where a part it
     shares counts each time. ``variables`` are the type variables in it.
+    ``converts`` says that a value of another type can stand for a part of it:
+    an Int for a Float, a function with fewer effects, an expression that never
+    returns for anything.
     """
 
     parts: int = 1
     levels: int = 1
     variables: frozenset[TypeVar] = frozenset()
     has_any: bool = False
+    converts: bool = False
 
 
 _LEAF_FACTS = TypeFacts()
 _ANY_FACTS = TypeFacts(has_any=True)
+_CONVERTING_FACTS = TypeFacts(converts=True)
 _NO_VARIABLES: frozenset[TypeVar] = frozenset()
+_CONVERTING_TYPES: frozenset[type[Type]] = frozenset({FloatType, NeverType, FuncType})
 
 
 def type_facts(t: Type) -> TypeFacts:
     """The facts of *t*, worked out once for each type object."""
     if t._facts is not None:
         return t._facts
-    decomposed = type_children(t)
+    cls = type(t)
+    decomposed = None if cls in _SIMPLE_LEAF_TYPES else type_children(t)
     if decomposed is None:
-        if isinstance(t, TypeVar):
-            found = TypeFacts(variables=frozenset({t}))
+        if cls is TypeVar:
+            found = TypeFacts(variables=frozenset({cast(TypeVar, t)}))
+        elif cls is AnyType:
+            found = _ANY_FACTS
         else:
-            found = _ANY_FACTS if isinstance(t, AnyType) else _LEAF_FACTS
+            found = _CONVERTING_FACTS if cls in _CONVERTING_TYPES else _LEAF_FACTS
     else:
         parts, levels, variables, has_any = 1, 1, _NO_VARIABLES, False
+        converts = cls in _CONVERTING_TYPES
         for child in decomposed[0]:
             if type(child) in _SIMPLE_LEAF_TYPES:
                 parts += 1
+                converts = converts or type(child) in _CONVERTING_TYPES
                 continue
             facts = child._facts or type_facts(child)
             parts += facts.parts
+            if facts is _LEAF_FACTS:
+                continue
             levels = max(levels, facts.levels)
             variables = variables | facts.variables if variables else facts.variables
             has_any = has_any or facts.has_any
-        found = TypeFacts(parts, levels + 1, variables, has_any)
+            converts = converts or facts.converts
+        found = TypeFacts(parts, levels + 1, variables, has_any, converts)
     object.__setattr__(t, "_facts", found)
     return found
 

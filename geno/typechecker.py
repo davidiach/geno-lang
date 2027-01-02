@@ -17,7 +17,7 @@ from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
-from itertools import cycle, repeat, zip_longest
+from itertools import chain, cycle, repeat, zip_longest
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -229,6 +229,9 @@ _MAKING_EXPRS = frozenset(
         FunctionCall,
     }
 )
+
+# What these make has parts that ``_made_from`` finds.
+_GIVING_EXPRS = _CONTEXT_EXPRS | {TupleExpr, ConstructorCall}
 
 # What these bind hides other names in the values they give.
 _NAMING_EXPRS = (LambdaExpr, MatchExpr, ListComprehension)
@@ -7879,6 +7882,8 @@ class TypeChecker(ExhaustivenessMixin):
             and isinstance(expected, UserType)
         ):
             expr._float_promotion = None  # its parts are widened, below
+        elif not (expected._facts or type_facts(expected)).converts:
+            expr._float_promotion = None  # no Float in it
         elif not isinstance(
             expr,
             (IntegerLiteral, ListLiteral, MapLiteral, TupleExpr, ListComprehension),
@@ -8168,6 +8173,10 @@ class TypeChecker(ExhaustivenessMixin):
             return type_
         if not mismatches and (
             type(context) in _SIMPLE_LEAF_TYPES
+            or not (
+                (context._facts or type_facts(context)).converts
+                or (type_._facts or type_facts(type_)).converts
+            )
             or self._types_strictly_compatible(context, type_)
         ):
             return type_
@@ -8647,7 +8656,6 @@ class TypeChecker(ExhaustivenessMixin):
         known = self._known_receiver
         if known is not None and known[0] is expr and known[1] is env:
             return cast(Type, expr._resolved_type)
-        check_front_end_deadline()
         if self._effect_reads is not None:
             if type(expr) is Identifier:
                 self._effect_reads.add(expr.name)
@@ -8655,14 +8663,20 @@ class TypeChecker(ExhaustivenessMixin):
                 # Computed callees and initializer checks can themselves
                 # perform inference, rewrite nodes or produce diagnostics.
                 self._effect_reads = None
-        if expr._context_type is not None and type(expr) in _CONTEXT_EXPRS:
-            for part, type_ in self._parts(expr, expr._context_type):
+        kind = type(expr)
+        if kind in _LEAF_EXPRS:
+            result = expr._resolved_type = self._check_expression_inner(expr, env)
+            return result
+        check_front_end_deadline()
+        context = expr._context_type
+        if context is not None and kind in _CONTEXT_EXPRS:
+            for part, type_ in self._parts(expr, context):
                 part._context_type = type_
-        result = self._check_expression_inner(expr, env)
-        if type(expr) not in _LEAF_EXPRS:
-            result = self._bounded_type(result, expr.location)
-            if expr._context_type is not None and type(expr) in _MAKING_EXPRS:
-                result = self._as_expected(expr, result)
+        result = self._bounded_type(
+            self._check_expression_inner(expr, env), expr.location
+        )
+        if context is not None and kind in _MAKING_EXPRS:
+            result = self._as_expected(expr, result)
         expr._resolved_type = result
         return result
 
@@ -8677,11 +8691,9 @@ class TypeChecker(ExhaustivenessMixin):
         Each `let b = (a, a)` doubles a type, so a few lines make one that no
         message, and nothing else that walks it, could get through.
         """
-        if type(type_) in _SIMPLE_LEAF_TYPES or (
-            isinstance(type_, UserType) and not type_.type_args
-        ):
+        if type(type_) in _SIMPLE_LEAF_TYPES:
             return type_
-        facts = type_facts(type_)
+        facts = type_._facts or type_facts(type_)
         if facts.parts <= MAX_TYPE_PARTS and facts.levels <= MAX_TYPE_LEVELS:
             return type_
         if facts.has_any and self.errors:
@@ -10419,9 +10431,7 @@ class TypeChecker(ExhaustivenessMixin):
         # When the signature contains TypeVars, we collect bindings so that
         # e.g. append([1,2,3], "oops") is rejected (T bound to Int, then
         # String doesn't match).
-        use_subs = any(
-            self._has_type_vars(pt) for pt in func_type.param_types
-        ) or self._has_type_vars(func_type.return_type)
+        use_subs = self._has_type_vars(func_type)
         subs: dict[str, Type] = {}
         slots: Sequence[tuple[Expression | None, Type]] = ()
         mismatches: list[TypeError] = []
@@ -10900,10 +10910,11 @@ class TypeChecker(ExhaustivenessMixin):
 
     def _name_env(self, expr: Expression, env: TypeEnv) -> TypeEnv:
         """The environment the name *expr* is looked up in, from scope *env*."""
-        if isinstance(expr, Identifier) and expr._builtin_callee:
-            return self._builtin_env
-        if isinstance(expr, Identifier) and expr._global_callee:
-            return self.global_env
+        if type(expr) is Identifier:
+            if expr._builtin_callee:
+                return self._builtin_env
+            if expr._global_callee:
+                return self.global_env
         return env
 
     def _overload_target(
@@ -11858,9 +11869,7 @@ class TypeChecker(ExhaustivenessMixin):
             )
             return current_type
 
-        use_subs = any(
-            self._has_type_vars(pt) for pt in func_type.param_types
-        ) or self._has_type_vars(func_type.return_type)
+        use_subs = self._has_type_vars(func_type)
         subs: dict[str, Type] = {}
         open_arguments: list[tuple[Type, SourceLocation]] = []
         piped_open = self._has_type_vars(current_type)
@@ -12370,12 +12379,14 @@ class TypeChecker(ExhaustivenessMixin):
         and what gives one, as `Some(fn(x) -> x)` and `fn(a: Int) -> fn(b) ->
         a + b` do. *env* is the scope of *value*, if it has no names of its own.
         """
+        if type(value) is Identifier:
+            return env is not None and self._is_chosen_by_type(value, env)
+        if type(value) not in _GIVING_EXPRS:
+            return False
         if isinstance(value, LambdaExpr) and any(
             isinstance(param.param_type, InferredType) for param in value.params
         ):
             return True
-        if isinstance(value, Identifier):
-            return env is not None and self._is_chosen_by_type(value, env)
         if isinstance(value, _NAMING_EXPRS):
             env = None
         return any(self._needs_context(part, env) for part in _made_from(value))
@@ -12389,6 +12400,10 @@ class TypeChecker(ExhaustivenessMixin):
         """
         if value._written_name is not None:
             return True  # an earlier check chose one
+        if value.name not in self.trait_methods and (
+            value.name not in _overloaded_builtins()
+        ):
+            return False
         if not self._may_name_trait_method(value, env):
             counts = _overloaded_builtins().get(value.name, ())
             if isinstance(expected, FuncType):
@@ -12430,7 +12445,7 @@ class TypeChecker(ExhaustivenessMixin):
         context: Type | None,
         subs: dict[str, Type],
         env: TypeEnv,
-    ) -> Iterator[int]:
+    ) -> Iterable[int]:
         """The order in which to check the arguments of a call.
 
         Each of *slots* is an argument and its parameter's type. An argument
@@ -12441,16 +12456,30 @@ class TypeChecker(ExhaustivenessMixin):
         `let all: List[Int] = xs.fold([], fn(acc, x) -> acc + x)` it is the
         element type of `[]`.
         """
-        waiting: dict[int, tuple[Expression, Type]] = {}
-        for index, (value, expected) in enumerate(slots):
-            if value is not None and (
+        waiting = {
+            index: (value, expected)
+            for index, (value, expected) in enumerate(slots)
+            if value is not None
+            and (
                 self._is_chosen_by_type(value, env, expected)
                 if isinstance(value, Identifier)
                 else self._needs_context(value, env)
-            ):
-                waiting[index] = value, expected
-            else:
-                yield index
+            )
+        }
+        if not waiting:
+            return range(len(slots))
+        known = [index for index in range(len(slots)) if index not in waiting]
+        return chain(known, self._waiting_order(waiting, result, context, subs, env))
+
+    def _waiting_order(
+        self,
+        waiting: dict[int, tuple[Expression, Type]],
+        result: Type,
+        context: Type | None,
+        subs: dict[str, Type],
+        env: TypeEnv,
+    ) -> Iterator[int]:
+        """The order of the arguments that are *waiting* for their context."""
         while waiting:
             awaited = {
                 index: [
@@ -13574,6 +13603,8 @@ class TypeChecker(ExhaustivenessMixin):
         """
         if expected is actual and (in_recovery or not self._contains_any(expected)):
             return True
+        if type(expected) is UserType and not expected.type_args and expected == actual:
+            return True
         if isinstance(expected, AnyType) or isinstance(actual, AnyType):
             return in_recovery
         # NeverType (bottom) is assignable to any type — a divergent
@@ -13759,7 +13790,8 @@ class TypeChecker(ExhaustivenessMixin):
     @staticmethod
     def _occurs_in(name: str, t: Type) -> bool:
         """Return True if the TypeVar *name* appears anywhere inside *t*."""
-        return any(var.name == name for var in type_facts(t).variables)
+        variables = (t._facts or type_facts(t)).variables
+        return bool(variables) and any(var.name == name for var in variables)
 
     def _fresh_type_var(self, hint: str = "T") -> TypeVar:
         """Generate a unique fresh TypeVar for inference placeholders.
@@ -13839,7 +13871,8 @@ class TypeChecker(ExhaustivenessMixin):
                 return True
             if (
                 type(expected) not in _SIMPLE_LEAF_TYPES
-                and type_facts(expected).parts + type_facts(actual).parts
+                and (expected._facts or type_facts(expected)).parts
+                + (actual._facts or type_facts(actual)).parts
                 > 2 * MAX_TYPE_PARTS
             ):
                 return False  # chained arguments can double it each time
