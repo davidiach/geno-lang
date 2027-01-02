@@ -393,17 +393,11 @@ class TestJsonCompiledJS:
         assert result.stdout.strip() == "99"
 
     def test_json_stringify_large_json_int_fails_loudly_js(self):
-        from geno.js_compiler import compile_to_js
+        from geno.js_runtime_prelude import JS_RUNTIME_PRELUDE
 
-        js_code = compile_to_js(
-            """
-            func main() -> Unit
-                return ()
-            end func
-            """
-        )
-        assert isinstance(js_code, str)
-        js_code += """
+        js_code = (
+            JS_RUNTIME_PRELUDE
+            + """
 try {
     json_stringify({ _tag: "JsonInt", value: 9007199254740992 });
     console.log("no-error");
@@ -411,22 +405,17 @@ try {
     console.log(String(error.message).includes("safe integer range"));
 }
 """
+        )
         result = run_node_code(js_code)
         assert result.returncode == 0
         assert result.stdout.strip().splitlines()[-1] == "true"
 
     def test_json_stringify_non_finite_json_float_fails_loudly_js(self):
-        from geno.js_compiler import compile_to_js
+        from geno.js_runtime_prelude import JS_RUNTIME_PRELUDE
 
-        js_code = compile_to_js(
-            """
-            func main() -> Unit
-                return ()
-            end func
-            """
-        )
-        assert isinstance(js_code, str)
-        js_code += """
+        js_code = (
+            JS_RUNTIME_PRELUDE
+            + """
 for (const value of [Infinity, -Infinity, NaN]) {
     try {
         json_stringify({ _tag: "JsonFloat", value });
@@ -436,6 +425,7 @@ for (const value of [Infinity, -Infinity, NaN]) {
     }
 }
 """
+        )
         result = run_node_code(js_code)
         assert result.returncode == 0
         assert result.stdout.strip().splitlines()[-3:] == ["true", "true", "true"]
@@ -594,17 +584,11 @@ class TestJsonToStringCompiled:
         assert result.stdout.strip() == "[1,2,3]"
 
     def test_non_finite_float_fails_loudly_js(self):
-        from geno.js_compiler import compile_to_js
+        from geno.js_runtime_prelude import JS_RUNTIME_PRELUDE
 
-        js_code = compile_to_js(
-            """
-            func main() -> Unit
-                return ()
-            end func
-            """
-        )
-        assert isinstance(js_code, str)
-        js_code += """
+        js_code = (
+            JS_RUNTIME_PRELUDE
+            + """
 for (const value of [Infinity, -Infinity, NaN]) {
     try {
         json_to_string(value);
@@ -614,6 +598,7 @@ for (const value of [Infinity, -Infinity, NaN]) {
     }
 }
 """
+        )
         result = run_node_code(js_code)
         assert result.returncode == 0
         assert result.stdout.strip().splitlines()[-3:] == ["true", "true", "true"]
