@@ -51,6 +51,11 @@ geno test .
 geno run Main.geno
 ```
 
+`geno init .` starts a project in the current folder. It keeps a `README.md` and a
+`.gitignore` that are already there, and refuses to overwrite any other file.
+Each template has a `.gitignore` for the installed packages in `geno_modules/`
+and for build output.
+
 When you change a helper in `Main.geno`, add an `example` for the new behavior
 and repeat the last three commands. See [Common Pitfalls](../reference/common-pitfalls.md)
 for the named-argument and example rules.

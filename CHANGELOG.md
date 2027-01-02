@@ -1125,6 +1125,10 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   there. It was "Unexpected character: '\ufeff'" and "Manifest Error: Invalid
   statement". No location counts the mark, and `geno fmt`, `geno check --fix`
   and `geno migrate` keep it.
+- `geno init` writes a `.gitignore` for `geno_modules/` and build output, and the
+  CI workflow of its templates runs `geno install` first, so a project with a
+  package passes. `geno init .` keeps a `README.md` and a `.gitignore` that the
+  folder has already, where it refused the folder.
 
 #### Editors, REPL and MCP server
 
