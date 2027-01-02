@@ -354,6 +354,7 @@ def test_a_list_of_async_calls_that_is_dropped_warns(line: str) -> None:
         ("let a = 1.5 * (n / 2)", "let a = 1.5 * (n.to_float() / 2)"),
         ("let a = n / 2 > 0.5", "let a = n.to_float() / 2 > 0.5"),
         ("let a = [n / 2, 0.5]", "let a = [n.to_float() / 2, 0.5]"),
+        ("let a = floor(n / 2 * 1.5)", "let a = floor(n.to_float() / 2 * 1.5)"),
         ("let a = sqrt(n / 2)", "let a = sqrt(n.to_float() / 2)"),
         ("let a = max(n / 2, 0.5)", "let a = max(n.to_float() / 2, 0.5)"),
         ("let a = (n / 2) |> sqrt", "let a = (n.to_float() / 2) |> sqrt"),
@@ -406,6 +407,9 @@ def test_a_contract_that_divides_ints_warns() -> None:
         "let a: Float = 6 / 3",
         "let a: Float = n.to_float() / 2",
         "let a = 1.5 * n / 2",
+        "let a = floor(n / 2)",
+        "let a = (n / 2).floor()",
+        "let a = (n / 2) |> floor",
         'let a = f"{n / 2:4d}"',
         'let a = f"{n / 2}"',
     ],
@@ -415,6 +419,15 @@ def test_an_int_division_on_purpose_does_not_warn(line: str) -> None:
         f"let xs = [1, 2, 3]\nlet n = xs.length()\n{line}\nprint(a)\nprint(n)"
     )
     assert _warnings(source) == []
+
+
+def test_a_call_into_a_module_is_known_by_its_name() -> None:
+    source = "import Math\n\n" + _main(
+        "let n = 3\nprint(Math.floor(n / 2))\nMath.sqrt(2.0)"
+    )
+    (warning,) = _warnings(source)
+    assert warning.code == ErrorCode.WARN_UNUSED_VALUE
+    assert warning.message.startswith("'Math.sqrt' only returns a value")
 
 
 def test_a_piped_conversion_is_explained_without_a_fix() -> None:

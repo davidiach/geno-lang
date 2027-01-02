@@ -6163,8 +6163,8 @@ class TypeChecker(ExhaustivenessMixin):
             expression_type = self._check_expression(expr_stmt.expression, env)
             expr_stmt._diverges = isinstance(expression_type, NeverType)
             self._last_expression_type = expression_type
-            if expression_type != _UNIT_TYPE and not self._effect_inference_depth:
-                self._note_unused_value(expr_stmt, expression_type, env)
+            if not self._effect_inference_depth:
+                expr_stmt._unused = self._unused_value(expr_stmt, expression_type, env)
         elif stmt_type is AssertStatement:
             assert_stmt = cast(AssertStatement, stmt)
             expr_type = self._check_expression(assert_stmt.expression, env)
@@ -6176,13 +6176,12 @@ class TypeChecker(ExhaustivenessMixin):
                     stmt.location,
                 )
 
-    def _note_unused_value(
+    def _unused_value(
         self, stmt: ExpressionStatement, value_type: Type, env: TypeEnv
-    ) -> None:
-        """Keep what the warning about a dropped value asks of this scope."""
-        if isinstance(value_type, (NeverType, AnyType, TypeVar)):
-            stmt._unused = None
-            return
+    ) -> UnusedValue | None:
+        """What the warning about a dropped value asks of this scope."""
+        if isinstance(value_type, (UnitType, NeverType, AnyType, TypeVar)):
+            return None
         from .typed_lints import place_root, updated_place
 
         place, new_type = updated_place(stmt.expression, value_type)
@@ -6196,7 +6195,7 @@ class TypeChecker(ExhaustivenessMixin):
             place = None
         scope = None if root is None else env.binding_scope(root)
         returned = self.current_return_type
-        stmt._unused = UnusedValue(
+        return UnusedValue(
             place=place,
             assignable=root is not None and env.is_mutable(root),
             declared_by_let=scope is not None and root in scope.let_locations,

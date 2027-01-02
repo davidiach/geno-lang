@@ -217,7 +217,8 @@ end func
 `geno check` reports W307 when the quotient of two Ints is returned, bound,
 passed or compared as a `Float`, converted with `to_float`, or formatted with
 `f`, `e` or `%` (`f"{done / all:.1%}"`). A quotient that stays an `Int` does not
-warn. To round down on purpose, name the `Int` first: `let whole = a / b`.
+warn, nor does `floor(a / b)`. To round down on purpose, name the `Int` first:
+`let whole = a / b`.
 
 ## 10. Block Delimiters
 

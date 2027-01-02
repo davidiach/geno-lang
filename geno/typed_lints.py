@@ -119,6 +119,8 @@ _NUMBER_BUILTINS = frozenset({"add", "clamp", "max", "min", "multiply", "subtrac
 
 _SCALAR_TYPES = (IntType, FloatType, BoolType, StringType)
 
+_ROUNDING_DOWN = frozenset({"floor", "math_floor"})
+
 _PATTERN_BUILTINS = frozenset({"regex_find_all", "regex_match", "regex_replace"})
 
 # These do nothing but make their own value, whatever their operands do.
@@ -476,9 +478,12 @@ class _Linter:
         self._bodies: list[_Body] = []
         # The last statement of each block, by id.
         self._block_ends: set[int] = set()
-        # The body of an or-pattern arm is in the tree once per alternative.
+        # The arguments of `floor`, by id.
+        self._whole: set[int] = set()
         # Names bound to an async call, which is lost if nothing reads the name.
         self._async_bindings: list[tuple[LetStatement | VarStatement, _Body]] = []
+        # By location, as the body of an or-pattern arm is in the tree once per
+        # alternative.
         self._found: dict[tuple[ErrorCode, SourceLocation], Diagnostic] = {}
 
     def run(self) -> list[Diagnostic]:
@@ -583,7 +588,7 @@ class _Linter:
                 type(right._resolved_type),
             )
             if left_type is right_type:
-                if node._float_promotion == "F":
+                if node._float_promotion == "F" and id(node) not in self._whole:
                     self._widened(node)
             elif left_type is IntType and right_type is FloatType:
                 self._widened(left)
@@ -600,7 +605,10 @@ class _Linter:
 
     def _call(self, node: FunctionCall, body: _Body) -> None:
         builtin = node._resolved_builtin_name
-        if builtin == "int_to_float":
+        if builtin in _ROUNDING_DOWN or _call_name(node) == "Math.floor":
+            # `floor(n / 2)` asks for the whole number that `/` gives.
+            self._whole.update(id(argument.value) for argument in node.arguments)
+        elif builtin == "int_to_float":
             if node.arguments:
                 self._widened(node.arguments[0].value, node)
         elif builtin in _NUMBER_BUILTINS and type(node._resolved_type) is FloatType:
@@ -667,7 +675,10 @@ class _Linter:
 
     def _pipeline(self, node: Pipeline, body: _Body) -> None:
         first = node.stages[0]
-        converts = first.function._resolved_builtin_name == "int_to_float"
+        builtin = first.function._resolved_builtin_name
+        if builtin in _ROUNDING_DOWN:
+            return
+        converts = builtin == "int_to_float"
         if converts or first._piped_promotions.get(0) == "F":
             self._widened(node.initial, fixable=not converts)
 
@@ -1250,6 +1261,8 @@ def _call_name(expression: Expression) -> str | None:
         callee = expression.function
     else:
         return None
+    if isinstance(callee, FieldAccess) and isinstance(callee.target, TypeIdentifier):
+        return f"{callee.target.name}.{callee.field_name}"
     return _place_text(callee) if place_root(callee) is not None else None
 
 
