@@ -118,7 +118,7 @@ def _parameter_information(label: str) -> Any:
 
 
 def _warning_diagnostics_by_uri(dep_graph: Any, files: Any) -> dict[str, list[Any]]:
-    """Group a checked project's W300 warnings by the URI of each file."""
+    """Group a checked project's warnings by the URI of each file."""
     from geno.var_shadowing import project_warnings
 
     uris = {Path(rf.path).resolve(): rf.path.as_uri() for rf in files}

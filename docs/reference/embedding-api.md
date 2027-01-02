@@ -202,9 +202,14 @@ class CheckResult:
 `ok` is true when the program type-checks. `diagnostics` can still hold
 warnings with `Severity.WARNING`: W300 for a `let` or `var` that redeclares a
 mutable variable, W301 for a plain string that interpolates nothing because it
-lacks the `f` prefix, W302 for `a // b` written as division, and W303 for a
-statement after `return`, `break` or `continue` that never runs. W301 and W302
-carry a fix. Warnings are reported only for programs that
+lacks the `f` prefix, W302 for `a // b` written as division, W303 for a
+statement after `return`, `break` or `continue` that never runs, W304 for a
+line that computes a value, does nothing else and drops it, W305 for a call
+whose `Result` is dropped, W306 for an async call that nothing awaits, W307 for
+`Int / Int` whose whole result is then used as a Float, W308 for a `match` arm
+that never runs, W309 for a regular expression in the source that the runtime
+always refuses, and W310 for a typed hole that is not filled in. Most carry a
+fix. Warnings are reported only for programs that
 pass, and `check_path()` reports them for the project's own modules, not the
 standard library or installed dependencies.
 

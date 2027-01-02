@@ -453,8 +453,9 @@ recognizes canonical Windows drive paths such as `C:/work/file`.
 
 `regex_match`, `regex_find_all` and `regex_replace` accept a small dialect that
 reads the same on every backend and cannot take excessively long to match. A
-pattern outside it fails at run time with an error that names the construct,
-for example:
+pattern outside it fails at run time with an error that names the construct.
+`geno check` warns with the same text (W309) when the pattern is a string in the
+source, for example:
 
 ```text
 Runtime Error: regex_find_all: '-' after '[0-9]+' is not supported, because
