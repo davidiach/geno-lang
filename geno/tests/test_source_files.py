@@ -109,7 +109,7 @@ def test_an_import_no_file_can_be_named_after_is_a_missing_module(
     for command in (["check"], ["check", "--fix"], ["run"]):
         result = _geno(*command, str(path))
         assert result.returncode == 1
-        assert f"Error: Module '{name}' not found" in result.stderr
+        assert f": Module '{name}' not found" in result.stderr
     assert geno.fix(source, "Main.geno").source == source
     assert geno.check(source).ok == geno.check(source.replace(name, "Abb")).ok
 

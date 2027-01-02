@@ -853,7 +853,20 @@ def test_import_quick_fix_for_every_kind_of_name(tmp_path, use) -> None:
     main = f"func main() -> Unit\n    let b = {use}\nend func\n"
     paths = _project(tmp_path, _MANIFEST, Main=main, Util=util)
     editor = _Editor(main, paths["Main"].as_uri())
-    assert "Import 'Util'" in editor.quick_fixes()
+    assert "Add 'import Util'" in editor.quick_fixes()
+
+
+def test_missing_arm_quick_fix() -> None:
+    source = (
+        "type Light = Red | Green\nfunc f(l: Light) -> Int\n    example Red -> 1\n"
+        "    return match l with\n        | Red -> 1\n    end match\nend func\n"
+    )
+    action = _Editor(source).quick_fixes()["Add '| Green -> ...'"]
+    assert not action.is_preferred  # its body is for the author to write
+    (edits,) = action.edit.changes.values()
+    assert _apply(source, edits) == source.replace(
+        "-> 1\n    end", '-> 1\n        | Green -> panic("todo")\n    end'
+    )
 
 
 _MEMBERS = """\

@@ -63,7 +63,7 @@ def test_a_habit_gets_the_geno_spelling(line: str, phrase: str) -> None:
         ("let y = float(x)", "Change 'float' to 'int_to_float'", "int_to_float(x)"),
         ("let n = xs.length", "Add ()", "xs.length()"),
         ('let y = s.index("a")', "Change 'index' to 'index_of'", 's.index_of("a")'),
-        ("let t = s.substr(1)", "Change 'substr' to 'substring'", "s.substring(1)"),
+        ('let t = s.find("a")', "Change 'find' to 'index_of'", 's.index_of("a")'),
     ],
 )
 def test_a_certain_rewrite_carries_a_fix(line: str, title: str, fixed: str) -> None:

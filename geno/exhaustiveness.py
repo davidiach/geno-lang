@@ -8,19 +8,22 @@ broader typechecker while preserving TypeChecker as the caller-facing API.
 from __future__ import annotations
 
 import re
-from typing import Any, cast
+from collections.abc import Sequence
+from typing import cast
 
 from .ast_nodes import (
     ConstructorPattern,
     ListPattern,
     LiteralPattern,
-    MatchArm,
+    MatchExpr,
+    MatchStatement,
     Pattern,
     RestPattern,
     TuplePattern,
     VariablePattern,
     WildcardPattern,
 )
+from .diagnostics import ErrorCode, Fix, TextEdit
 from .tokens import SourceLocation
 from .types import (
     AnyType,
@@ -45,6 +48,9 @@ from .types import (
 # default arm.
 _MAX_ELEMENT_CASE_SPLITS = 20_000
 
+# More missing cases than this get one catch-all arm from the fix.
+_MAX_ADDED_ARMS = 20
+
 
 class ExhaustivenessMixin:
     """Mixin for TypeChecker pattern exhaustiveness helpers."""
@@ -55,17 +61,24 @@ class ExhaustivenessMixin:
     def _user_type_info(self, type_: UserType) -> TypeDefInfo | None:
         raise NotImplementedError
 
-    def _error(self, message: str, location: SourceLocation) -> TypeError:
+    def _error(
+        self,
+        message: str,
+        location: SourceLocation,
+        error_code: ErrorCode | None = None,
+        fixes: Sequence[Fix] = (),
+    ) -> TypeError:
         raise NotImplementedError
 
     def _substitute_type_vars(self, t: Type, substitutions: dict[str, Type]) -> Type:
         raise NotImplementedError
 
     def _check_pattern_exhaustiveness(
-        self, scrutinee_type: Type, arms: list[MatchArm], location: SourceLocation
+        self, scrutinee_type: Type, match: MatchStatement | MatchExpr
     ) -> None:
         """Check that patterns exhaustively cover all cases."""
-        patterns = [arm.pattern for arm in arms if arm.guard is None]
+        location = match.location
+        patterns = [arm.pattern for arm in match.arms if arm.guard is None]
 
         # Unguarded wildcard or variable patterns cover everything.
         if any(
@@ -83,6 +96,7 @@ class ExhaustivenessMixin:
                 f"Non-exhaustive patterns: match on {scrutinee_type} "
                 "requires a default arm: add '| _ -> ...' as the last arm",
                 location,
+                fixes=_arms_fix(match, ["_"]),
             )
             return
 
@@ -90,18 +104,7 @@ class ExhaustivenessMixin:
             arity = len(scrutinee_type.element_types)
             if self._tuple_patterns_are_exhaustive(patterns, arity):
                 return
-            tuple_missing = self._find_missing_pattern_vectors(
-                [scrutinee_type], [[pattern] for pattern in patterns], location, limit=3
-            )
-            if tuple_missing:
-                rendered = ", ".join(
-                    self._render_pattern_vector(vector) for vector in tuple_missing
-                )
-                self._error(
-                    f"Non-exhaustive patterns: missing {rendered}"
-                    + _missing_arm_hint(tuple_missing[0], self._render_pattern_vector),
-                    location,
-                )
+            self._report_missing_patterns(scrutinee_type, patterns, match)
             return
 
         # Finite types (Bool, Option, Result, ADTs) get full case analysis below.
@@ -114,6 +117,7 @@ class ExhaustivenessMixin:
                     f"Non-exhaustive patterns: match on {scrutinee_type} "
                     "requires a default arm: add '| _ -> ...' as the last arm",
                     location,
+                    fixes=_arms_fix(match, ["_"]),
                 )
             return
 
@@ -140,18 +144,63 @@ class ExhaustivenessMixin:
                 if len(covered) >= len(expected_ctors) and expected_ctors <= covered:
                     return
 
-        missing = self._find_missing_pattern_vectors(
-            [scrutinee_type], [[pattern] for pattern in patterns], location, limit=3
+        self._report_missing_patterns(scrutinee_type, patterns, match)
+
+    def _report_missing_patterns(
+        self,
+        scrutinee_type: Type,
+        patterns: list[Pattern],
+        match: MatchStatement | MatchExpr,
+    ) -> None:
+        """Report the cases that no pattern covers, with a fix that adds them."""
+        missing = [
+            self._render_pattern_vector(vector)
+            for vector in self._find_missing_pattern_vectors(
+                [scrutinee_type],
+                [[pattern] for pattern in patterns],
+                match.location,
+                limit=_MAX_ADDED_ARMS + 1,
+            )
+        ]
+        if not missing:
+            return
+        self._error(
+            f"Non-exhaustive patterns: missing {', '.join(missing[:3])}. Add an arm "
+            f"for each, as in '| {_as_pattern(missing[0])} -> ...', or a catch-all "
+            "'| _ -> ...'",
+            match.location,
+            fixes=_arms_fix(match, self._arms_for(scrutinee_type, patterns, missing)),
         )
-        if missing:
-            rendered = ", ".join(
-                self._render_pattern_vector(vector) for vector in missing
-            )
-            self._error(
-                f"Non-exhaustive patterns: missing {rendered}"
-                + _missing_arm_hint(missing[0], self._render_pattern_vector),
-                location,
-            )
+
+    def _arms_for(
+        self, scrutinee_type: Type, patterns: list[Pattern], missing: list[str]
+    ) -> list[str]:
+        """The patterns that cover all that ``patterns`` leave.
+
+        Each of the ``missing`` cases is only an example, so a constructor gets
+        an arm of its own where no pattern names it, and the rest share ``_``.
+        """
+        if isinstance(scrutinee_type, BoolType):
+            return missing
+        fields = {"Some": 1, "Ok": 1, "Err": 1}
+        if isinstance(scrutinee_type, UserType):
+            info = self._user_type_info(scrutinee_type)
+            variants = info.variants if info is not None else {}
+            fields = {name: len(shape) for name, shape in variants.items()}
+        elif not isinstance(scrutinee_type, (OptionType, ResultType)):
+            return ["_"]
+        written = {
+            pattern._resolved_constructor or pattern.constructor
+            for pattern in patterns
+            if isinstance(pattern, ConstructorPattern)
+        }
+        names = list(dict.fromkeys(case.partition("(")[0] for case in missing))
+        if len(missing) > _MAX_ADDED_ARMS or not written.isdisjoint(names):
+            return ["_"]
+        return [
+            f"{name}({', '.join('_' * fields[name])})" if fields.get(name) else name
+            for name in names
+        ]
 
     def _supports_exhaustiveness(self, t: Type) -> bool:
         """Return whether this type has a finite set of statically-known cases."""
@@ -542,13 +591,28 @@ class ExhaustivenessMixin:
         return f"({', '.join(vector)})"
 
 
-def _missing_arm_hint(vector: Any, render: Any) -> str:
-    """``. Add an arm for it, as in | Tri(_) -> ...`` for a missing case.
+def _as_pattern(case: str) -> str:
+    """``Tri(_)`` for the missing case ``Tri(<Int>)``."""
+    while (pattern := re.sub(r"<[^<>]*>", "_", case)) != case:
+        case = pattern
+    return case
 
-    The rendered case names each unknown part as ``<type>``; an arm binds it
-    with ``_``.
-    """
-    arm = re.sub(r"<[^<>]*>", "_", render(vector))
-    while re.search(r"<[^<>]*>", arm):
-        arm = re.sub(r"<[^<>]*>", "_", arm)
-    return f". Add an arm for each, as in '| {arm} -> ...', or a catch-all '| _ -> ...'"
+
+def _arms_fix(
+    match: MatchStatement | MatchExpr, patterns: list[str]
+) -> tuple[Fix, ...]:
+    """The fix that adds an arm to fill in for each of ``patterns``."""
+    place = match._next_arm
+    if place is None:
+        return ()
+    title = (
+        f"Add '| {patterns[0]} -> ...'"
+        if len(patterns) == 1
+        else f"Add the {len(patterns)} missing arms"
+    )
+    text = "".join(
+        f'{place.before}{pattern} -> panic("todo"){place.after}' for pattern in patterns
+    )
+    at = place.location
+    edit = TextEdit(at.line, at.column, at.line, at.column, text)
+    return (Fix(title, (edit,), placeholder=True),)

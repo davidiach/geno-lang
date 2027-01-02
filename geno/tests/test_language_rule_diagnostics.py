@@ -48,7 +48,7 @@ RULES = {
     ),
     "reserved words are not parameter names": (
         _function("return end", signature="f(end: Int) -> Int"),
-        "Expected parameter name",
+        "'end' is a reserved word and cannot be a name",
     ),
     "blocks close with their own terminator": (
         _function("if n > 0 then\n    return n\nend\nreturn 0"),
