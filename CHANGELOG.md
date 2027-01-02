@@ -114,6 +114,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   selective import it needs, with a fix; they were an identifier expected.
   After `import Shapes as S`, an unknown `Circle` says that Shapes has it.
   `Math.PI` is fixed to `Math.pi()`.
+- A function that ends with a `match` or `if` of values gets the fix
+  `return match ...`, or a `return` before each value where a branch has more
+  statements. The error said that the function may not return on all paths.
 - A `func`, `type`, `export` or `@untested` below a function that has no
   `end func` asks for that `end`, with a fix, where it was an expression
   expected.

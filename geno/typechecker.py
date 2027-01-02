@@ -672,6 +672,15 @@ def _first_effect_causes(
     return causes
 
 
+def _branches(stmt: Statement) -> list[list[Statement]]:
+    """The bodies of an ``if`` or ``match``, one of which runs."""
+    if isinstance(stmt, IfStatement):
+        return [stmt.then_body, stmt.else_body]
+    if isinstance(stmt, MatchStatement):
+        return [arm.body for arm in stmt.arms]
+    return []
+
+
 def _block_returns(statements: list[Statement]) -> Iterator[ReturnStatement]:
     """Yield the returns of a statement block, not those of nested lambdas."""
     for stmt in statements:
@@ -1761,7 +1770,8 @@ class TypeChecker(ExhaustivenessMixin):
         self.effects_settled: bool = False
         # The type of the expression statement checked last: a function body
         # that ends with one may be missing its `return`.
-        self._last_expression_type: Type | None = None
+        # The type of each expression statement of the function being checked.
+        self._statement_types: dict[int, Type] = {}
         self.module_checkers: dict[str, TypeChecker] = {}
         self._user_defined_names: set[str] = set()
         # Module-level constants: name -> type, rebuilt per check_program.
@@ -4793,6 +4803,7 @@ class TypeChecker(ExhaustivenessMixin):
             self._lambda_return_types = []
 
         # Check body
+        self._statement_types.clear()
         for stmt in defn.body:
             self._check_statement(stmt, local_env)
         self._record_unit_ownership(defn)
@@ -6437,7 +6448,7 @@ class TypeChecker(ExhaustivenessMixin):
             self._discarded_call = expr_stmt.expression
             expression_type = self._check_expression(expr_stmt.expression, env)
             expr_stmt._diverges = isinstance(expression_type, NeverType)
-            self._last_expression_type = expression_type
+            self._statement_types[id(stmt)] = expression_type
         elif stmt_type is AssertStatement:
             assert_stmt = cast(AssertStatement, stmt)
             expr_type = self._check_expression(assert_stmt.expression, env)
@@ -6452,31 +6463,84 @@ class TypeChecker(ExhaustivenessMixin):
     def _report_missing_return(self, defn: FunctionDef) -> None:
         """A function body that can end without returning its value.
 
-        A body that ends with an expression of the return type is the
-        implicit return of Rust, Ruby and Scala: the fix writes `return`.
+        A body that ends with an expression of the return type, or an `if` or
+        `match` of them, is the implicit return of Rust, Ruby and Scala: the
+        fix writes `return`.
         """
-        last = defn.body[-1] if defn.body else None
-        if (
-            isinstance(last, ExpressionStatement)
-            and self._last_expression_type is not None
-            and not isinstance(self._last_expression_type, AnyType)
-            and self.current_return_type is not None
-            and self._types_strictly_compatible(
-                self.current_return_type, self._last_expression_type
-            )
-        ):
+        values = self._ending_values(defn.body)
+        if values:
+            last = defn.body[-1]
+            whole = values == [last] or self._reads_as_expression(last)
+            targets = [last] if whole else values
+            where = ""
+            if values != [last]:
+                block = "'match'" if isinstance(last, MatchStatement) else "'if'"
+                where = f", here before {f'the {block}' if whole else 'each value'}"
             self._error(
                 f"Function '{defn.name}' ends with a value it does not return: "
-                "Geno returns with 'return'",
-                last.location,
-                fixes=(insert_fix("Add 'return'", [(last.location, "return ")]),),
+                f"Geno returns with 'return'{where}",
+                targets[0].location,
+                fixes=(
+                    insert_fix(
+                        "Add 'return'", [(stmt.location, "return ") for stmt in targets]
+                    ),
+                ),
             )
             return
+        ends_with_match = bool(defn.body) and isinstance(defn.body[-1], MatchStatement)
         self._error(
-            f"Function '{defn.name}' may not return a value on all paths: "
-            "end it with a return, or give the last 'if' an 'else' that returns",
+            f"Function '{defn.name}' may not return a value on all paths: end it with "
+            + (
+                "a return, or every arm of its last 'match' with one"
+                if ends_with_match
+                else "a return, or give the last 'if' an 'else' that returns"
+            ),
             defn.location,
         )
+
+    def _ending_values(self, body: Sequence[Statement]) -> list[Statement]:
+        """The expression statements that ``body`` ends with on the paths that
+        do not return; none if one of them is no value of the return type."""
+        last = body[-1] if body else None
+        if last is None or self.current_return_type is None:
+            return []
+        if isinstance(last, ExpressionStatement):
+            value = self._statement_types.get(id(last), _ANY_TYPE)
+            fits = not isinstance(value, AnyType) and self._types_strictly_compatible(
+                self.current_return_type, value
+            )
+            return [last] if fits else []
+        values: list[Statement] = []
+        for branch in _branches(last):
+            if not self._definitely_returns(branch):
+                ending = self._ending_values(branch)
+                if not ending:
+                    return []
+                values += ending
+        return values
+
+    def _reads_as_expression(self, stmt: Statement) -> bool:
+        """Whether ``return`` may stand before the whole ``if`` or ``match``:
+        each branch is one value, all of one type."""
+        types: list[Type] = []
+        pending = [stmt]
+        while pending:
+            statement = pending.pop()
+            if isinstance(statement, ExpressionStatement):
+                type_ = self._statement_types.get(id(statement), _ANY_TYPE)
+                if not isinstance(type_, NeverType):
+                    types.append(type_)
+                continue
+            if (
+                not isinstance(statement, IfStatement | MatchStatement)
+                or statement.label is not None
+            ):
+                return False
+            for branch in _branches(statement):
+                if len(branch) != 1:
+                    return False
+                pending += branch
+        return all(type_ == types[0] for type_ in types)
 
     def _record_binding(
         self,

@@ -393,6 +393,66 @@ def test_an_implicit_return_gets_a_return() -> None:
     assert geno.check(fixed).ok
 
 
+_LEVEL = "type Level = Low | High(n: Int)\n\nfunc value(level: Level) -> Int\n"
+
+
+@pytest.mark.parametrize(
+    ("body", "fixed", "where"),
+    [
+        (
+            "match level with\n    | Low -> 1\n    | High(n) -> n * 2\nend match",
+            "return match level with\n    | Low -> 1\n    | High(n) -> n * 2\nend match",
+            "before the 'match'",
+        ),
+        (
+            "if level == Low then\n    1\nelse if level == High(2) then\n    4\n"
+            'else\n    panic("high")\nend if',
+            "return if level == Low then\n    1\nelse if level == High(2) then\n    4\n"
+            'else\n    panic("high")\nend if',
+            "before the 'if'",
+        ),
+        (
+            "match level with\n    | Low -> return 1\n    | High(n) ->\n"
+            "        let m = n * 2\n        if m > 4 then\n            4\n"
+            "        else\n            m\n        end if\nend match",
+            "match level with\n    | Low -> return 1\n    | High(n) ->\n"
+            "        let m = n * 2\n        if m > 4 then\n            return 4\n"
+            "        else\n            return m\n        end if\nend match",
+            "before each value",
+        ),
+    ],
+)
+def test_a_final_match_or_if_of_values_gets_a_return(
+    body: str, fixed: str, where: str
+) -> None:
+    def program(lines: str) -> str:
+        return (
+            f"{_LEVEL}    example Low -> 1\n    example High(2) -> 4\n"
+            + "".join(f"    {line}\n" for line in lines.split("\n"))
+            + "end func\n"
+        )
+
+    (diagnostic,) = geno.check(program(body)).diagnostics
+    assert "Function 'value' ends with a value it does not return" in diagnostic.message
+    assert where in diagnostic.message
+    assert apply_fix(program(body), diagnostic.fixes[0]) == program(fixed)
+    assert geno.check(program(fixed)).ok
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "if level == Low then\n        1\n    end if",
+        'match level with\n        | Low -> 1\n        | High(_) -> "two"\n    end match',
+    ],
+)
+def test_a_final_match_or_if_with_a_path_of_no_value_gets_no_fix(body: str) -> None:
+    source = f"{_LEVEL}    example Low -> 1\n    {body}\nend func\n"
+    (diagnostic,) = geno.check(source).diagnostics
+    assert "may not return a value on all paths" in diagnostic.message
+    assert diagnostic.fixes == ()
+
+
 def test_a_final_expression_of_the_wrong_type_gets_no_return_fix() -> None:
     source = 'func f(n: Int) -> Int\n    example 2 -> 4\n    print("x")\nend func\n'
     diagnostic = geno.check(source).diagnostics[0]
