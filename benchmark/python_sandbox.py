@@ -19,15 +19,13 @@ import importlib
 import math
 import operator
 import os
+import re
+import string
 import sys
 import sysconfig
 import textwrap
 import types
 import typing
-from _string import (  # type: ignore[import-not-found]
-    formatter_field_name_split,
-    formatter_parser,
-)
 from typing import Any, Callable, Mapping
 
 from geno.sandbox import (
@@ -318,12 +316,11 @@ def _check_format_text(text: str, depth: int = 0) -> None:
     """Refuse a format string that reads a refused attribute."""
     if depth > 2:
         raise ValueError("Max string recursion exceeded")
-    for _literal, field_name, spec, _conversion in formatter_parser(text):
+    for _literal, field_name, spec, _conversion in string.Formatter().parse(text):
         if field_name is None:
             continue
-        for is_attribute, name in formatter_field_name_split(field_name)[1]:
-            if is_attribute:
-                _checked_name(name)
+        for name in re.split(r"[.\[\]]", field_name)[1:]:
+            _checked_name(name)
         if spec:
             _check_format_text(spec, depth + 1)
 
@@ -599,11 +596,7 @@ def plain_result(value: Any) -> Any:
         return {plain_result(item) for item in set.__iter__(value)}
     if isinstance(value, frozenset):
         return frozenset(plain_result(item) for item in frozenset.__iter__(value))
-    try:
-        text = repr(value)
-    except Exception:
-        text = "<value without a text form>"
-    return ForeignValue(str.__str__(text))
+    return ForeignValue(f"<{type(value).__name__}>")
 
 
 # =============================================================================

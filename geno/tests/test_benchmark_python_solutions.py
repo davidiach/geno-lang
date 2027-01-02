@@ -455,6 +455,7 @@ def test_plain_result_keeps_data_and_drops_classes():
     assert type(plain["b"]) is list
     assert type(plain["b"][0]) is str
     assert plain_result(-0.0).hex() == "-0x0.0p+0"
+    assert repr(plain_result([Names, iter([])])) == "[<type>, <list_iterator>]"
 
 
 ADD = """
