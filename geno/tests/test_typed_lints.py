@@ -10,7 +10,7 @@ import geno
 from geno.__main__ import main as geno_main
 from geno.diagnostics import Diagnostic, ErrorCode, Severity, apply_fix
 
-_NEW_CODES = frozenset({"W304", "W305", "W306"})
+_NEW_CODES = frozenset({"W304", "W305", "W306", "W307"})
 
 
 def _warnings(source: str) -> list[Diagnostic]:
@@ -310,6 +310,99 @@ def test_an_async_call_that_is_read_does_not_warn(body: str) -> None:
 def test_a_list_of_async_calls_that_is_dropped_warns(line: str) -> None:
     warning = _one(_LOAD + _main(line), ErrorCode.WARN_NOT_AWAITED)
     assert warning.fixes == ()
+
+
+# --- W307: an Int division used as a Float -------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("line", "fixed"),
+    [
+        ("let a: Float = n / 2", "let a: Float = n.to_float() / 2"),
+        ("let a: Float = 1 / 3", "let a: Float = 1.0 / 3"),
+        ("let a: Float = n / 2 * 100", "let a: Float = n.to_float() / 2 * 100"),
+        ("let a: Float = n / 2 / 2", "let a: Float = n.to_float() / 2 / 2"),
+        ("let a: Float = -(n / 2)", "let a: Float = -(n.to_float() / 2)"),
+        ("let a: Float = (n + 1) / 2", "let a: Float = (n + 1).to_float() / 2"),
+        ("let a: Float = n * 3 / 2", "let a: Float = int_to_float(n * 3) / 2"),
+        ("let a: Float = -3 / 2", "let a: Float = int_to_float(-3) / 2"),
+        (
+            "let a: Float = xs.sum() / xs.length()",
+            "let a: Float = xs.sum().to_float() / xs.length()",
+        ),
+        (
+            "let a: Float = if n > 1 then n / 2 else 0.5 end if",
+            "let a: Float = if n > 1 then n.to_float() / 2 else 0.5 end if",
+        ),
+        ("let a = 1.5 * (n / 2)", "let a = 1.5 * (n.to_float() / 2)"),
+        ("let a = n / 2 > 0.5", "let a = n.to_float() / 2 > 0.5"),
+        ("let a = [n / 2, 0.5]", "let a = [n.to_float() / 2, 0.5]"),
+        ("let a = sqrt(n / 2)", "let a = sqrt(n.to_float() / 2)"),
+        ("let a = max(n / 2, 0.5)", "let a = max(n.to_float() / 2, 0.5)"),
+        ("let a = (n / 2) |> sqrt", "let a = (n.to_float() / 2) |> sqrt"),
+        ("let a = int_to_float(n / 2)", "let a = n.to_float() / 2"),
+        ("let a = (n / 2).to_float()", "let a = n.to_float() / 2"),
+        ("let a = 2.0 ** int_to_float(n / 2)", "let a = 2.0 ** (n.to_float() / 2)"),
+        ('let a = f"{n / 2:.1f}%"', 'let a = f"{n.to_float() / 2:.1f}%"'),
+        ('let a = f"{2 / 3 * 100:.1f}%"', 'let a = f"{2.0 / 3 * 100:.1f}%"'),
+    ],
+)
+def test_an_int_division_used_as_a_float_warns(line: str, fixed: str) -> None:
+    source = _main(f"let xs = [1, 2]\nlet n = xs.length()\n{line}\nprint(a)\nprint(n)")
+    warning = _one(source, ErrorCode.WARN_INT_DIVISION)
+    assert warning.message.startswith("'/' between two Ints drops the fraction")
+    assert f"    {fixed}\n" in _fixed(source, ErrorCode.WARN_INT_DIVISION)
+
+
+def test_the_fixed_average_keeps_its_fraction() -> None:
+    source = (
+        "func average(xs: List[Int]) -> Float\n"
+        "    example [1, 2] -> 1.5\n"
+        "    return xs.sum() / xs.length()\n"
+        "end func\n\n" + _main("print(average([1, 2]))")
+    )
+    fixed = _fixed(source, ErrorCode.WARN_INT_DIVISION)
+    result = geno.run(fixed, config=geno.RunConfig(capabilities=["print"]))
+    assert (result.ok, result.output) == (True, "1.5\n")
+
+
+def test_a_contract_that_divides_ints_warns() -> None:
+    source = (
+        "func half(n: Int) -> Float\n"
+        "    requires n > 0\n"
+        "    ensures result == n / 2\n"
+        "    example 2 -> 1.0\n"
+        "    return n.to_float() / 2.0\n"
+        "end func\n"
+    )
+    _one(source, ErrorCode.WARN_INT_DIVISION)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "let a = n / 2",
+        "let whole = n / 2\n    let a: Float = whole",
+        "let a: Float = n / 10 * 10",
+        "let a: Float = n / 10 % 10",
+        "let a: Float = xs[n / 2]",
+        "let a: Float = 6 / 3",
+        "let a: Float = n.to_float() / 2",
+        "let a = 1.5 * n / 2",
+        'let a = f"{n / 2:4d}"',
+        'let a = f"{n / 2}"',
+    ],
+)
+def test_an_int_division_on_purpose_does_not_warn(line: str) -> None:
+    source = _main(
+        f"let xs = [1, 2, 3]\nlet n = xs.length()\n{line}\nprint(a)\nprint(n)"
+    )
+    assert _warnings(source) == []
+
+
+def test_a_piped_conversion_is_explained_without_a_fix() -> None:
+    source = _main("let n = 3\nprint((n / 2) |> int_to_float)")
+    assert _one(source, ErrorCode.WARN_INT_DIVISION).fixes == ()
 
 
 # --- Every surface -----------------------------------------------------------

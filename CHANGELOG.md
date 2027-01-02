@@ -70,6 +70,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Result` with the same error type the fix writes `?`. W306 warns about an
   async call that nothing awaits, also when it is bound to a name that nothing
   reads, and its fix writes `await`. `let _ignored = ...` leaves either alone.
+- W307 warns about `Int / Int` whose result is then used as a Float, which has
+  lost its fraction by then: `return xs.sum() / xs.length()` from a function
+  that returns a Float, `let half: Float = 1 / 2`, `(a / b).to_float()` and
+  `f"{a / b:.1f}"`. The fix makes one side a Float. Division that stays an Int,
+  `n / 10 * 10` and a quotient that is named first do not warn.
 - Other languages' type names name the Geno type. `Integer`, `Long`,
   `Boolean`, `Double`, `Char`, `Str`, `Void`, `Dict`, `HashMap`, `HashSet`,
   `Vector`, `ArrayList` and `Maybe` carry a fix to `Int`, `Bool`, `Float`,

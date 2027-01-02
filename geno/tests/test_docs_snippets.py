@@ -547,7 +547,12 @@ def test_common_pitfalls_divisor_sample_gives_the_warning_it_shows():
 
 def test_common_pitfalls_lint_samples_give_the_warnings_they_show():
     text = (ROOT / "docs/reference/common-pitfalls.md").read_text(encoding="utf-8")
-    for number in (17, 18):
-        sample = text.partition(f"## {number}. ")[2].split("```")[1]
+    samples = [
+        sample
+        for sample in text.split("```")[1::2]
+        if re.match(r"\n// Warning \[W30[4-9]\]", sample)
+    ]
+    assert len(samples) == 3
+    for sample in samples:
         (shown,) = re.findall(r"Warning \[(W\d+)\]", sample)
         assert [d.code.value for d in check(sample).diagnostics] == [shown]

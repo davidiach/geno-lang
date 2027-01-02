@@ -6,7 +6,9 @@ than it seems to, without an error at run time:
 - **W304**: a line whose value is dropped and that does nothing else, as in
   ``xs.append(4)``, which returns a new list and leaves ``xs`` as it was;
 - **W305**: a call whose ``Result`` is dropped, with the error it may hold;
-- **W306**: an async call that nothing awaits, so that it may never run.
+- **W306**: an async call that nothing awaits, so that it may never run;
+- **W307**: ``Int / Int`` whose whole result is then used as a Float, as in
+  ``return xs.sum() / xs.length()`` from a function that returns a Float.
 
 The type checker leaves the types on the tree, with what the lints need from a
 scope: ``ExpressionStatement._unused``. So the lints read the tree once it is
@@ -15,11 +17,13 @@ checked, next to those of ``source_lints``.
 
 from __future__ import annotations
 
+import re
 from bisect import bisect_right
 from collections.abc import Callable, Iterator
 from typing import Any
 
 from .ast_nodes import (
+    FORMAT_OPERATOR,
     AwaitExpr,
     BinaryOp,
     BooleanLiteral,
@@ -41,11 +45,13 @@ from .ast_nodes import (
     ListComprehension,
     ListLiteral,
     MapLiteral,
+    MatchExpr,
     ModuleConstant,
     Pipeline,
     PipelineStage,
     Program,
     PropagateExpr,
+    ReturnStatement,
     SimpleType,
     Statement,
     StringLiteral,
@@ -88,6 +94,15 @@ _READING_EFFECTS = frozenset({"clock", "env", "regex"})
 _CHECKING_BUILTINS = frozenset(
     {"unwrap", "option_expect", "result_expect", "result_unwrap"}
 )
+
+# Operators that give a Float when one side is a Float and the other an Int, and
+# those that compare the two.
+_WIDENING_OPERATORS = frozenset(
+    {"+", "-", "*", "/", "%", "**", "==", "!=", "<", ">", "<=", ">="}
+)
+
+# Builtins over any number: with a Float among the arguments, all are Floats.
+_NUMBER_BUILTINS = frozenset({"add", "clamp", "max", "min", "multiply", "subtract"})
 
 _SCALAR_TYPES = (IntType, FloatType, BoolType, StringType)
 
@@ -372,6 +387,55 @@ class _SourceText:
         start = index - len(operator)
         return start if start > 0 and self.text[start:index] == operator else None
 
+    def operand_before(
+        self, location: SourceLocation, operator: int, signs: int
+    ) -> tuple[int, int] | None:
+        """The operand from *location* up to *operator*, with its parentheses.
+
+        A location is past the parentheses and the *signs* (``-``) that an
+        operand starts with.
+        """
+        text = self.text
+        end = operator
+        while end > 0 and text[end - 1] in " \t\r\n":
+            end -= 1
+        start = index = self.offset(location)
+        outer = 0  # parentheses that close in the operand and open before it
+        while index < end:
+            char = text[index]
+            if char in "([{":
+                close = self.close_of(index)
+                if close is None or close > end:
+                    return None
+                index = close
+                continue
+            if char == '"':
+                index = self._string_end(index)
+                continue
+            if text.startswith(("//", "/*"), index):
+                return None
+            outer += char == ")"
+            index += 1
+        while outer or signs:
+            start -= 1
+            while start > 0 and text[start] in " \t\r\n":
+                start -= 1
+            if start >= 0 and outer and text[start] == "(":
+                outer -= 1
+            elif start >= 0 and signs and text[start] in "-~":
+                signs -= 1
+            else:
+                return None
+        return (start, end) if start < end else None
+
+    def stands_alone(self, start: int, end: int) -> bool:
+        """Whether no operator or call is next to the text from start to end."""
+        line = self.text.rfind("\n", 0, start) + 1
+        return bool(
+            _BEFORE_VALUE.search(self.text, line, start)
+            and _AFTER_VALUE.match(self.text, end)
+        )
+
 
 class _Body:
     """A list of statements or expressions that is walked on its own."""
@@ -492,6 +556,115 @@ class _Linter:
         )
 
     # -- Handlers, by the type of the node -----------------------------------
+
+    def _binary_op(self, node: BinaryOp, body: _Body) -> None:
+        operator = node.operator
+        if operator in _WIDENING_OPERATORS:
+            left, right = node.left, node.right
+            left_type, right_type = (
+                type(left._resolved_type),
+                type(right._resolved_type),
+            )
+            if left_type is right_type:
+                if node._float_promotion == "F":
+                    self._widened(node)
+            elif left_type is IntType and right_type is FloatType:
+                self._widened(left)
+            elif left_type is FloatType and right_type is IntType:
+                self._widened(right)
+        elif operator == FORMAT_OPERATOR and node._resolved_builtin_name == "float":
+            # `{a / b:.1f}`: the spec writes an Int as a Float.
+            if type(node.left._resolved_type) is IntType:
+                self._widened(node.left)
+
+    def _negation(self, node: UnaryOp, body: _Body) -> None:
+        if node._float_promotion == "F":
+            self._widened(node)
+
+    def _call(self, node: FunctionCall, body: _Body) -> None:
+        builtin = node._resolved_builtin_name
+        if builtin == "int_to_float":
+            if node.arguments:
+                self._widened(node.arguments[0].value, node)
+        elif builtin in _NUMBER_BUILTINS and type(node._resolved_type) is FloatType:
+            for argument in node.arguments:
+                if type(argument.value._resolved_type) is IntType:
+                    self._widened(argument.value)
+
+    def _pipeline(self, node: Pipeline, body: _Body) -> None:
+        first = node.stages[0]
+        converts = first.function._resolved_builtin_name == "int_to_float"
+        if converts or first._piped_promotions.get(0) == "F":
+            self._widened(node.initial, fixable=not converts)
+
+    def _widened(
+        self,
+        value: Expression,
+        conversion: FunctionCall | None = None,
+        *,
+        fixable: bool = True,
+    ) -> None:
+        """Warn about each ``/`` of two Ints in *value*, an Int used as a Float.
+
+        Only through arithmetic on the quotient: any other use of it, a name or
+        a ``%`` included, takes the whole number on purpose, and so does
+        rounding down to a multiple, ``n / 10 * 10``. *conversion* is the
+        ``int_to_float`` call that *value* is given to.
+        """
+        pending = [value]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, UnaryOp):
+                pending.append(node.operand)
+            elif isinstance(node, MatchExpr):
+                fixable = fixable and conversion is None
+                pending.extend(
+                    arm.body[0].value
+                    for arm in node.arms
+                    if arm.body and isinstance(arm.body[0], ReturnStatement)
+                )
+            elif not isinstance(node, BinaryOp):
+                continue
+            elif node.operator == "/":
+                while isinstance(node.left, BinaryOp) and node.left.operator == "/":
+                    node = node.left
+                left, right = node.left, node.right
+                if not (
+                    isinstance(left, IntegerLiteral)
+                    and isinstance(right, IntegerLiteral)
+                    and right.value != 0
+                    and left.value % right.value == 0
+                ):
+                    self._int_division(node, conversion, fixable)
+            elif node.operator in ("+", "-") or (
+                node.operator == "*" and not _rounds_down(node)
+            ):
+                pending += (node.left, node.right)
+            elif node.operator == "**":
+                pending.append(node.left)
+
+    def _int_division(
+        self, division: BinaryOp, conversion: FunctionCall | None, fixable: bool
+    ) -> None:
+        converted = "a.to_float() / b"
+        fixes: tuple[Fix, ...] = ()
+        text = self._text() if fixable else None
+        if text is not None:
+            found = _float_division_fix(text, division, conversion)
+            if found is not None:
+                left, fix = found
+                fixes = (fix,)
+                if len(left) <= 40 and "\n" not in left:
+                    converted = left
+        self._warn(
+            ErrorCode.WARN_INT_DIVISION,
+            "'/' between two Ints drops the fraction, as 1 / 2 is 0, and the result "
+            "is then used as a Float. To keep the fraction, make one side a Float, as "
+            f"in {converted}. To round down on purpose, name the Int first: "
+            "let whole = ...",
+            division.location,
+            fixes,
+        )
 
     def _lambda(self, node: LambdaExpr, body: _Body) -> None:
         if node.block_body is None:
@@ -682,7 +855,9 @@ class _Linter:
             return named, ()
         if isinstance(value_type, FuncType) and isinstance(expr, Identifier):
             fixes: tuple[Fix, ...] = ()
-            if not value_type.param_types:
+            if not value_type.param_types and (
+                value_type.effects or isinstance(value_type.return_type, UnitType)
+            ):
                 text = f"{expr.name}()"
                 fixes = (_replace_name(expr, text),)
             return (f"'{expr.name}' is not called here. Write {expr.name}(...)", fixes)
@@ -711,6 +886,128 @@ class _Linter:
         if start is None:
             return ()
         return (Fix("Assign with '='", (text.edit(start, start + 2, "="),)),)
+
+
+def _rounds_down(product: BinaryOp) -> bool:
+    """``n / 10 * 10``: the multiple of 10 at or below ``n``."""
+    for quotient, factor in (
+        (product.left, product.right),
+        (product.right, product.left),
+    ):
+        if isinstance(quotient, BinaryOp) and quotient.operator == "/":
+            if _same_operand(quotient.right, factor):
+                return True
+    return False
+
+
+def _same_operand(left: Expression, right: Expression) -> bool:
+    if isinstance(left, IntegerLiteral) and isinstance(right, IntegerLiteral):
+        return left.value == right.value
+    return (
+        place_root(left) is not None
+        and place_root(right) is not None
+        and _place_text(left) == _place_text(right)
+    )
+
+
+_TO_FLOAT_METHOD = re.compile(r"\s*\.\s*to_float\s*\(\s*\)")
+_TO_FLOAT_CALL = re.compile(r"int_to_float\s*(?=\()")
+# What a value without parentheses can follow and be followed by.
+_BEFORE_VALUE = re.compile(r"(?:[=(,\[{:]|->|\b(?:return|then|else))[ \t]*$")
+_AFTER_VALUE = re.compile(r"[ \t]*(?:[),\]}:\r\n]|$)")
+
+
+def _float_division_fix(
+    text: _SourceText, division: BinaryOp, conversion: FunctionCall | None
+) -> tuple[str, Fix] | None:
+    """The left operand as a Float, and the fix that writes it."""
+    operator = text.operator_before(division.right.location, "/")
+    if operator is None:
+        return None
+    signs = _leading_signs(division.left)
+    span = text.operand_before(division.left.location, operator, signs)
+    if span is None:
+        return None
+    start, end = span
+    written = text.text[start:end]
+    edits: list[TextEdit]
+    if isinstance(division.left, IntegerLiteral) and written.isdigit():
+        written += ".0"
+        edits = [text.edit(end, end, ".0")]
+    elif text.close_of(start) == end or isinstance(
+        division.left, (FieldAccess, FunctionCall, Identifier, IndexAccess)
+    ):
+        written += ".to_float()"
+        edits = [text.edit(end, end, ".to_float()")]
+    else:
+        written = f"int_to_float({written})"
+        edits = [
+            text.edit(start, start, "int_to_float("),
+            text.edit(end, end, ")"),
+        ]
+    if conversion is not None:
+        # `int_to_float(a / b)` takes an Int: the quotient is a Float already.
+        removed = _conversion_edits(text, conversion)
+        if removed is None:
+            return None
+        edits += removed
+    return written, Fix("Divide as Floats", tuple(edits))
+
+
+def _conversion_edits(
+    text: _SourceText, conversion: FunctionCall
+) -> list[TextEdit] | None:
+    """The edits that leave only the argument of an ``int_to_float`` call."""
+    argument = conversion.arguments[0]
+    if conversion._method_call is None:
+        if argument.name is not None:
+            return None
+        start = text.offset(conversion.location)
+        call = _TO_FLOAT_CALL.match(text.text, start)
+        close = None if call is None else text.close_of(call.end())
+        if call is None or close is None:
+            return None
+        if text.stands_alone(start, close):
+            return [
+                text.edit(start, call.end() + 1, ""),
+                text.edit(close - 1, close, ""),
+            ]
+        return [text.edit(start, call.end(), "")]
+    opened = text.offset(argument.value.location)
+    while True:
+        while opened > 0 and text.text[opened - 1] in " \t\r\n":
+            opened -= 1
+        if opened == 0 or text.text[opened - 1] != "(":
+            return None
+        opened -= 1
+        close = text.close_of(opened)
+        call = None if close is None else _TO_FLOAT_METHOD.match(text.text, close)
+        if close is not None and call is not None:
+            break
+    if text.stands_alone(opened, call.end()):
+        return [
+            text.edit(opened, opened + 1, ""),
+            text.edit(close - 1, call.end(), ""),
+        ]
+    return [text.edit(close, call.end(), "")]
+
+
+def _leading_signs(expression: Expression) -> int:
+    """How many ``-`` and ``~`` the text of *expression* starts with."""
+    signs = 0
+    node: Any = expression
+    while True:
+        if isinstance(node, UnaryOp):
+            signs += 1
+            node = node.operand
+        elif isinstance(node, BinaryOp):
+            node = node.left
+        elif isinstance(node, (FieldAccess, IndexAccess)):
+            node = node.target
+        elif isinstance(node, FunctionCall):
+            node = node.arguments[0].value if node._method_call else node.function
+        else:
+            return signs
 
 
 def _holds_async(type_: Any) -> bool:
@@ -776,13 +1073,17 @@ def _dots(call: FunctionCall) -> str:
 
 
 _HANDLERS: dict[type, Callable[[_Linter, Any, _Body], None]] = {
+    BinaryOp: _Linter._binary_op,
     ExpressionStatement: _Linter._expression_statement,
     LambdaExpr: _Linter._lambda,
+    FunctionCall: _Linter._call,
     LetStatement: _Linter._async_binding,
+    Pipeline: _Linter._pipeline,
+    UnaryOp: _Linter._negation,
     VarStatement: _Linter._async_binding,
 }
 
 
 def typed_lint_warnings(program: Program, source: str | None) -> list[Diagnostic]:
-    """W304 to W306 for one module that the type checker has checked."""
+    """W304 to W307 for one module that the type checker has checked."""
     return _Linter(program, source).run()

@@ -192,11 +192,32 @@ let x: Int = 7 / 2    // x = 3 (not 3.5)
 let y: Int = -7 / 2   // y = -3 (truncates toward zero)
 ```
 
-This matches C and JavaScript semantics. For float division, convert first:
+This is integer division, as in C. For float division, convert first:
 
 ```geno
 let x: Float = int_to_float(7) / int_to_float(2)   // x = 3.5
 ```
+
+One Float side is enough, so `total.to_float() / count` works too. An `Int`
+fits where a `Float` is expected, which makes a lost fraction easy to miss:
+
+```
+// Warning [W307]: '/' between two Ints drops the fraction, as 1 / 2 is 0
+func average(xs: List[Int]) -> Float
+    example [2, 4] -> 3.0
+    return xs.sum() / xs.length()     // average([1, 2]) is 1.0
+end func
+```
+
+```
+// Fix: make one side a Float
+    return xs.sum().to_float() / xs.length()
+```
+
+`geno check` reports W307 when the quotient of two Ints is returned, bound,
+passed or compared as a `Float`, converted with `to_float`, or formatted with
+`f`, `e` or `%` (`f"{done / all:.1%}"`). A quotient that stays an `Int` does not
+warn. To round down on purpose, name the `Int` first: `let whole = a / b`.
 
 ## 10. Block Delimiters
 
