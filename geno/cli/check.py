@@ -14,6 +14,7 @@ from ._util import (
     _format_source_snippet,
     _print_error,
     _print_warning,
+    print_skipped_files,
     report_deep_nesting_error,
     report_unreadable_source,
 )
@@ -28,12 +29,13 @@ def check_file(filename: str, target: str | None = None):
     )
     from ..lexer import LexerError
     from ..parser import ParseError, ParseErrors
-    from ..project_graph import ProjectGraphError
+    from ..project_graph import ProjectGraphError, find_skipped_files
     from ..project_resolution import ProjectResolutionError, resolve_project_context
     from ..typechecker import TypeChecker, TypeError
     from ..var_shadowing import project_warnings
 
     try:
+        print_skipped_files(find_skipped_files(Path(filename)), "checked")
         resolved = resolve_project_context(filename)
         pg = resolved.project
         dg = resolved.dependency_graph

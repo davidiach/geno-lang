@@ -1083,6 +1083,13 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   as `geno check` does.
 - `geno run app.geno >&-` prints the program's own error when `main` returns
   `Err`. It ended with a Python traceback.
+- `geno test` and `geno check` on a directory name the `.geno` files of the
+  project that they leave out, because `files` in `geno.toml` does not list them
+  or because they are in a sub-folder of a project without `files`. A test
+  module missing from `files` never ran and nothing said so. The warning goes to
+  standard error, `geno test --json` and the MCP tool `geno_test` list the files
+  under `skipped_files`, and the exit status does not change. `geno init` no
+  longer writes `files`, so a new module next to `geno.toml` is picked up.
 
 #### Editors, REPL and MCP server
 

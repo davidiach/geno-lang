@@ -29,6 +29,7 @@ from .harness import (
     example_call_args,
     extract_harnesses,
 )
+from .project_graph import SkippedFiles, find_skipped_files
 from .project_resolution import describe_project_resolution_error
 from .sandbox import SandboxConfig
 from .tokens import SourceLocation
@@ -442,6 +443,8 @@ class SuiteResult:
     property_config: PropertyConfig | None = None
     # The backend the examples and test blocks ran on (proposal 0024).
     backend: str = INTERPRETER_BACKEND
+    # Files of a tested project directory that are not part of the project
+    skipped: SkippedFiles = field(default_factory=SkippedFiles)
 
     @property
     def property_results(self) -> list[PropertyResult]:
@@ -515,7 +518,8 @@ class SuiteResult:
         The ``properties`` key appears only when the suite ran property
         checks, and ``backend`` (on the payload and on each file) only for a
         compiled backend or inside a ``--backend all`` report (proposal
-        0024), so the payload of a plain run is unchanged.
+        0024), so the payload of a plain run is unchanged. ``skipped_files``
+        appears only when the project leaves files out.
         """
         if name_backend is None:
             name_backend = self.backend != INTERPRETER_BACKEND
@@ -551,6 +555,8 @@ class SuiteResult:
             "untested": self.untested,
             "success": self.success,
         }
+        if self.skipped.paths:
+            payload["skipped_files"] = [str(path) for path in self.skipped.paths]
         report = self.property_report()
         if report is not None:
             payload["properties"] = report.to_dict()
@@ -665,6 +671,11 @@ class BackendComparison:
     backend: str = "all"
     property_config: None = None
 
+    @property
+    def skipped(self) -> SkippedFiles:
+        """Every backend tests the same project."""
+        return next((s.skipped for s in self.suites.values()), SkippedFiles())
+
     def _sum(self, name: str) -> int:
         return sum(getattr(suite, name) for suite in self.suites.values())
 
@@ -696,7 +707,7 @@ class BackendComparison:
         )
 
     def to_dict(self) -> dict:
-        return {
+        payload = {
             "backend": self.backend,
             "backends": {
                 name: suite.to_dict(name_backend=True)
@@ -710,6 +721,9 @@ class BackendComparison:
             "untested": self.untested,
             "success": self.success,
         }
+        if self.skipped.paths:
+            payload["skipped_files"] = [str(path) for path in self.skipped.paths]
+        return payload
 
 
 def _violation_dict(violation: SpecViolation) -> dict:
@@ -890,11 +904,13 @@ def run_project_test_suite(
 
     sandbox_config = sandbox_config or default_test_sandbox_config()
     property_config = _suite_property_config(properties, filter_pattern)
+    skipped = find_skipped_files(project_path)
     if backend != INTERPRETER_BACKEND:
         from .compiled_tests import run_compiled_project
 
         return SuiteResult(
             backend=backend,
+            skipped=skipped,
             file_results=run_compiled_project(
                 project_path,
                 backend,
@@ -905,7 +921,7 @@ def run_project_test_suite(
         )
 
     def _project_error_result(message: str) -> SuiteResult:
-        suite = SuiteResult(property_config=property_config)
+        suite = SuiteResult(property_config=property_config, skipped=skipped)
         suite.file_results.append(FileTestResult(path=str(project_path), error=message))
         return suite
 
@@ -994,7 +1010,7 @@ def run_project_test_suite(
     # Load all contexts before testing, as before: exhaustion during a test
     # should fail subsequent tests rather than turn module loading into a
     # project error that discards the results already collected.
-    suite = SuiteResult(property_config=property_config)
+    suite = SuiteResult(property_config=property_config, skipped=skipped)
     for mod_name, program, interp in all_programs:
         resolved_file = dg.file_map.get(mod_name)
         file_path = str(resolved_file.path) if resolved_file else mod_name

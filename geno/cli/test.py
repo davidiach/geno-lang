@@ -12,6 +12,7 @@ from .._cli_format import red as _red
 from .._cli_format import yellow as _yellow
 from ..execution_limits import DEFAULT_PROPERTY_SEED, DEFAULT_PROPERTY_TRIALS
 from ..test_runner import DEFAULT_TEST_MAX_STEPS, DEFAULT_TEST_TIMEOUT
+from ._util import print_skipped_files
 
 if TYPE_CHECKING:
     # The property-check engine is imported only under --properties.
@@ -193,7 +194,13 @@ def _print_test_results(suite_result, elapsed: float, verbose: bool = False):
     """Print test results with color, timing, and untested counts."""
     if getattr(suite_result, "backend", "interpreter") == "all":
         _print_comparison(suite_result, elapsed, verbose=verbose)
-        return
+    else:
+        _print_suite(suite_result, elapsed, verbose=verbose)
+    sys.stdout.flush()
+    print_skipped_files(suite_result.skipped, "tested")
+
+
+def _print_suite(suite_result: SuiteResult, elapsed: float, verbose: bool) -> None:
     if suite_result.backend != "interpreter":
         print(f"Backend: {suite_result.backend}")
     total_untested = _print_file_results(suite_result, verbose=verbose)

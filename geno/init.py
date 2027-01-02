@@ -43,7 +43,6 @@ _TEMPLATES: Dict[str, Dict[str, str]] = {
             'version = "0.1.0"\n'
             'entrypoint = "Main"\n'
             'targets = ["python-cli"]\n'
-            'files = [\n    "Main",\n]\n'
         ),
         "Main.geno": (
             "func greet(name: String) -> String\n"
@@ -64,7 +63,6 @@ _TEMPLATES: Dict[str, Dict[str, str]] = {
             'version = "0.1.0"\n'
             'entrypoint = "Main"\n'
             'targets = ["python-cli"]\n'
-            'files = [\n    "Main",\n]\n'
         ),
         "Main.geno": (
             "import String\n"
@@ -129,7 +127,6 @@ _TEMPLATES: Dict[str, Dict[str, str]] = {
             'version = "0.1.0"\n'
             'entrypoint = "Main"\n'
             'targets = ["browser"]\n'
-            'files = [\n    "Main",\n]\n'
         ),
         "Main.geno": (
             "/// A browser app using the init/update/render lifecycle.\n"
@@ -212,7 +209,6 @@ _TEMPLATES: Dict[str, Dict[str, str]] = {
             'version = "0.1.0"\n'
             'entrypoint = "Main"\n'
             'targets = ["python-cli"]\n'
-            'files = [\n    "Main",\n    "Routes",\n]\n'
         ),
         "Main.geno": (
             "/// Shows the response to one request.\n"
@@ -290,7 +286,6 @@ _TEMPLATES: Dict[str, Dict[str, str]] = {
             'version = "0.1.0"\n'
             'entrypoint = "Lib"\n'
             'targets = ["python-cli", "node-cli"]\n'
-            'files = [\n    "Lib",\n]\n'
             "\n"
             "[exports]\n"
             'modules = ["Lib"]\n'
@@ -358,7 +353,6 @@ _TEMPLATES: Dict[str, Dict[str, str]] = {
             'version = "0.1.0"\n'
             'entrypoint = "Main"\n'
             'targets = ["browser"]\n'
-            'files = [\n    "Main",\n]\n'
         ),
         "Main.geno": (
             "type Model = Model(count: Int)\n"

@@ -14,6 +14,7 @@ from ..version_support import is_supported_python, unsupported_python_message
 
 if TYPE_CHECKING:
     from ..diagnostics import Diagnostic
+    from ..project_graph import SkippedFiles
 
 
 def _format_source_snippet(location) -> str:
@@ -90,6 +91,17 @@ def print_start_notice(notice: str | None) -> None:
     # Without a standard error, `print` would write to the program's output.
     if notice is not None and sys.stderr is not None:
         print(f"Warning: {notice}", file=sys.stderr)
+
+
+def print_skipped_files(skipped: SkippedFiles, action: str) -> None:
+    """Warn that files of the project were not *action*, and name them."""
+    if not skipped.paths or sys.stderr is None:
+        return
+    here = Path.cwd().resolve()
+    print(f"Warning: {skipped.notice(action)}", file=sys.stderr)
+    for path in skipped.paths:
+        shown = path.relative_to(here) if path.is_relative_to(here) else path
+        print(f"  {shown}", file=sys.stderr)
 
 
 def report_deep_nesting_error(filename: str) -> None:

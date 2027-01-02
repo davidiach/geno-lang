@@ -208,7 +208,12 @@ Returning the integer 42 instead would exit 42 without displaying it. See
 Import resolution looks for `ModuleName.geno` in the same directory as the importing file.
 A command given the project's directory, such as `geno run .`, takes only the
 modules that `files` in `geno.toml` lists, or every `.geno` file next to
-`geno.toml` when it has no `files`.
+`geno.toml` when it has no `files`. Given a directory, `geno check` and
+`geno test` name the other `.geno` files below it that they leave out, as a
+warning that does not change the exit status; `geno test --json` lists them
+under `skipped_files`. A new project has no `files`, so a module or test module
+added next to `geno.toml` is picked up. To keep modules in sub-folders, list all
+of them: `files = ["Main", "src/Shapes"]`.
 
 ## Capabilities
 
