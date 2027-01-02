@@ -8,7 +8,7 @@ Type representations used by the type checker.
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from typing import Any, NamedTuple, Optional, cast
+from typing import Any, ClassVar, NamedTuple, Optional, cast
 
 from .tokens import SourceLocation
 
@@ -71,6 +71,9 @@ class Type:
     ``str()`` writes a type out in full, as keys need it. In an f-string, as in
     a message, a large type is abridged.
     """
+
+    # Set on a type object by ``type_facts``.
+    _facts: ClassVar["TypeFacts | None"] = None
 
     def __format__(self, spec: str) -> str:
         return format(str(_abridged(self, _SHOWN_TYPE_PARTS)), spec)
@@ -399,9 +402,8 @@ _NO_VARIABLES: frozenset[TypeVar] = frozenset()
 
 def type_facts(t: Type) -> TypeFacts:
     """The facts of *t*, worked out once for each type object."""
-    known: TypeFacts | None = t.__dict__.get("_facts")
-    if known is not None:
-        return known
+    if t._facts is not None:
+        return t._facts
     decomposed = type_children(t)
     if decomposed is None:
         if isinstance(t, TypeVar):
@@ -414,7 +416,7 @@ def type_facts(t: Type) -> TypeFacts:
             if type(child) in _SIMPLE_LEAF_TYPES:
                 parts += 1
                 continue
-            facts = child.__dict__.get("_facts") or type_facts(child)
+            facts = child._facts or type_facts(child)
             parts += facts.parts
             levels = max(levels, facts.levels)
             variables = variables | facts.variables if variables else facts.variables
@@ -634,19 +636,15 @@ class TypeEnv:
 
     def lookup(self, name: str) -> Type | None:
         """Look up a name in the environment."""
-        if name in self.bindings:
-            return self.bindings[name]
-        if self.parent:
-            return self.parent.lookup(name)
-        return None
+        scope = self.binding_scope(name)
+        return None if scope is None else scope.bindings[name]
 
     def binding_scope(self, name: str) -> Optional["TypeEnv"]:
         """Return the scope owning the nearest binding, preserving its identity."""
-        if name in self.bindings:
-            return self
-        if self.parent:
-            return self.parent.binding_scope(name)
-        return None
+        scope: TypeEnv | None = self
+        while scope is not None and name not in scope.bindings:
+            scope = scope.parent
+        return scope
 
     def bind(self, name: str, type_: Type, mutable: bool = False) -> None:
         """Bind a name to a type."""

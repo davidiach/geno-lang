@@ -364,6 +364,11 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   parsing and checking the program too, and ends them with E501. It covered
   the run alone, so a program that was slow to check held a server's worker for
   the full 30 seconds.
+- Checking a chain of calls takes time in proportion to its length. A chain of
+  150 `.insert` calls took 4.7 seconds and one of 100 `.map` calls 2.3; each
+  now takes about 0.05. Trait method calls nested as arguments doubled the time
+  at each level. Programs with hundreds of undefined names no longer spend
+  seconds on spelling suggestions.
 - `geno check --fix` no longer merges two variables. An assignment to a name
   that nothing declares (`ns = 0` beside `let n = 10`) was renamed to the
   nearest variable, so the fixed program checked and printed the wrong number;

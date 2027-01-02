@@ -175,3 +175,68 @@ def test_a_host_callback_may_check_a_program_during_a_run() -> None:
         ),
     )
     assert result.value == "True", result.diagnostics
+
+
+def _seconds_to_check(source: str) -> float:
+    start = time.process_time()
+    geno.check(source)
+    return time.process_time() - start
+
+
+_TRAIT = """
+trait Step
+    func step(self) -> Self
+end trait
+type P = P(x: Int)
+impl Step for P
+    func step(self) -> P
+        example P(1) -> P(1)
+        return self
+    end func
+end impl
+"""
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        '{"a": 1}' + "".join(f'.insert("k{i}", 0)' for i in range(120)),
+        "[1]" + ".map(fn(x) -> x + 1)" * 120,
+        "P(1)" + ".step()" * 120,
+        "step(" * 40 + "P(1)" + ")" * 40,
+        "sort(" * 40 + "[1]" + ")" * 40,
+    ],
+    ids=["insert", "map", "trait-methods", "trait-calls", "overloads"],
+)
+def test_a_chain_of_calls_is_checked_in_linear_time(value: str) -> None:
+    source = f"{_TRAIT}\nfunc main() -> Unit with io\n    let v = {value}\n"
+    source += "    print(v)\nend func\n"
+    result = _check_in_time(source, 2.0)
+    assert result.ok, result.diagnostics
+
+
+def test_a_chain_of_calls_keeps_its_types_and_widening() -> None:
+    source = (
+        "func main() -> Unit with io\n"
+        "    let a: List[Float] = [1].map(fn(x) -> x + 1).append(3).reverse()\n"
+        '    let b: Map[String, Float] = {"a": 1}.insert("b", 2).insert("c", 3)\n'
+        "    let c = [].append(1).append(2)\n"
+        "    print(a)\n    print(b)\n    print(c)\nend func\n"
+    )
+    result = geno.run(source, config=geno.RunConfig(capabilities={"print"}))
+    assert result.output.splitlines() == [
+        "[3.0, 2.0]",
+        '{"a": 1.0, "b": 2.0, "c": 3.0}',
+        "[1, 2]",
+    ]
+
+
+def test_many_undefined_names_are_reported_quickly() -> None:
+    def program(names: list[str]) -> str:
+        lines = "".join(f"    print({name})\n" for name in names)
+        return f"func main() -> Unit with io\n{lines}end func\n"
+
+    geno.check(program(["first"]))
+    assert _seconds_to_check(program([f"missing_name{i}" for i in range(300)])) < 2.0
+    [error] = geno.check(program(["lenght"])).diagnostics
+    assert "Did you mean 'length'?" in error.message

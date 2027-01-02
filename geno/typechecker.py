@@ -12,6 +12,7 @@ import dataclasses
 import functools
 import heapq
 import re
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
@@ -197,7 +198,7 @@ from .types import (
 )
 
 _NON_TV_LEAF_TYPES = _SIMPLE_LEAF_TYPES | frozenset({AnyType, TypeParam})
-_EFFECT_LEAF_EXPRS = frozenset(
+_LEAF_EXPRS = frozenset(
     {
         Identifier,
         IntegerLiteral,
@@ -713,14 +714,6 @@ def _mentions(root: object, name: str) -> int:
     )
 
 
-def _assigns(root: object, name: str) -> bool:
-    """Whether the code in ``root`` assigns the variable ``name``."""
-    return any(
-        isinstance(node, AssignStatement) and node.target == name
-        for node in _walk(root)
-    )
-
-
 def _block_holding(root: object, stmt: Statement) -> list[Statement]:
     """The statements from ``stmt`` to the end of the block that it is in."""
     for node in _walk(root):
@@ -793,7 +786,14 @@ def _closest_name(
     """
     max_dist = min(max_dist, 1 if len(name) < 6 else 2)
     best, best_dist = None, max_dist + 1
+    letters = Counter(name)
     for c in candidates:
+        # Each edit changes the length, and how often a letter occurs, by one.
+        if (
+            abs(len(c) - len(name)) > max_dist
+            or (letters - Counter(c)).total() > max_dist
+        ):
+            continue
         d = _transposition_distance(name, c)
         if d < best_dist or (d == best_dist and best is not None and c < best):
             best, best_dist = c, d
@@ -1760,12 +1760,16 @@ class TypeChecker(ExhaustivenessMixin):
         # The pipeline stage being checked: `xs.name` there is already called.
         self._stage_checked: Expression | None = None
         self._stage_receiver: Type = _ANY_TYPE  # its first argument, if piped
+        # The first argument of the call being checked and the scope of both,
+        # once it has been checked (``_check_receiver``).
+        self._known_receiver: tuple[Expression, TypeEnv] | None = None
         # The call whose result the statement being checked does not use.
         self._discarded_call: Expression | None = None
 
         # The function or test block being checked, and each variable it assigns
         # without declaring it: the error that says so and the value's type.
         self._unit_body: list[Statement] = []
+        self._assigned_names: tuple[list[Statement], set[str]] = ([], set())
         self._undeclared: dict[str, tuple[TypeError, Type]] = {}
         # Names that a failed import or a rejected impl would have bound.
         self._lost_names: set[str] = set()
@@ -5670,7 +5674,9 @@ class TypeChecker(ExhaustivenessMixin):
         self, expr: FunctionCall, env: TypeEnv
     ) -> frozenset[str]:
         """Use the same lexical dispatch and receiver ordering as call checking."""
+        outer = self._known_receiver
         resolved = self._resolve_trait_call(expr, env)
+        self._known_receiver = outer
         return resolved[0].effects if resolved is not None else frozenset()
 
     def _may_name_trait_method(self, callee: Identifier, env: TypeEnv) -> bool:
@@ -5701,7 +5707,7 @@ class TypeChecker(ExhaustivenessMixin):
             ordered_args = self._try_reorder_call_args(expr.arguments, param_names)
             if not ordered_args or ordered_args[0] is None:
                 continue
-            receiver_type = self._check_expression(ordered_args[0].value, env)
+            receiver_type = self._check_receiver(ordered_args[0].value, env)
             method_type = self._trait_method_type(
                 trait_name, callee.name, receiver_type
             )
@@ -5870,7 +5876,7 @@ class TypeChecker(ExhaustivenessMixin):
 
     def _infer_expr_effects(self, expr: Expression, env: TypeEnv) -> set[str]:
         """Infer effects from an expression."""
-        if type(expr) in _EFFECT_LEAF_EXPRS:
+        if type(expr) in _LEAF_EXPRS:
             return set()
         effects: set[str] = set()
 
@@ -7677,6 +7683,8 @@ class TypeChecker(ExhaustivenessMixin):
                 actual = replace(actual, return_type=expected.return_type)
             expr._float_promotion = self._promotion_shape(expected, actual)
 
+        if type(expr) in _LEAF_EXPRS:
+            return  # no part of it has a type of its own
         if isinstance(expr, ListLiteral) and isinstance(expected, ListType):
             for element in expr.elements:
                 self._record_expected_runtime_type(element, expected.element_type)
@@ -7714,8 +7722,11 @@ class TypeChecker(ExhaustivenessMixin):
             output_type = getattr(expr, "_resolved_type", None)
             if isinstance(function_type, FuncType) and isinstance(output_type, Type):
                 substitutions: dict[str, Type] = {}
-                if self._types_compatible_with_subs(
-                    output_type, expected, substitutions
+                # A call whose type was settled has settled its arguments.
+                if self._has_type_vars(output_type) and (
+                    self._types_compatible_with_subs(
+                        output_type, expected, substitutions
+                    )
                 ):
                     for call_argument in expr.arguments:
                         argument_expected = getattr(
@@ -8204,6 +8215,9 @@ class TypeChecker(ExhaustivenessMixin):
 
     def _check_expression(self, expr: Expression, env: TypeEnv) -> Type:
         """Type check an expression and return its type."""
+        known = self._known_receiver
+        if known is not None and known[0] is expr and known[1] is env:
+            return cast(Type, expr._resolved_type)
         check_front_end_deadline()
         if self._effect_reads is not None:
             if type(expr) is Identifier:
@@ -8212,9 +8226,9 @@ class TypeChecker(ExhaustivenessMixin):
                 # Computed callees and initializer checks can themselves
                 # perform inference, rewrite nodes or produce diagnostics.
                 self._effect_reads = None
-        result = self._bounded_type(
-            self._check_expression_inner(expr, env), expr.location
-        )
+        result = self._check_expression_inner(expr, env)
+        if type(expr) not in _LEAF_EXPRS:
+            result = self._bounded_type(result, expr.location)
         expr._resolved_type = result
         return result
 
@@ -8390,8 +8404,8 @@ class TypeChecker(ExhaustivenessMixin):
                 return _ANY_TYPE
             removed = _removed_builtin_hint(expr.name)
             fixes: tuple[Fix, ...] = ()
-            assigned = expr is not self._stage_checked and _assigns(
-                self._unit_body, expr.name
+            assigned = (
+                expr is not self._stage_checked and expr.name in self._unit_assigned()
             )
             if expr.name in _NULL_NAMES:
                 message = (
@@ -8480,6 +8494,18 @@ class TypeChecker(ExhaustivenessMixin):
         if target is not None:
             return self._refer_to_generic(expr, target, type_)
         return type_
+
+    def _unit_assigned(self) -> set[str]:
+        """The variables that the function or test block being checked assigns."""
+        body, names = self._assigned_names
+        if body is not self._unit_body:
+            names = {
+                node.target
+                for node in _walk(self._unit_body)
+                if isinstance(node, AssignStatement)
+            }
+            self._assigned_names = (self._unit_body, names)
+        return names
 
     def _stage_name_hint(
         self, stage: Identifier, env: TypeEnv
@@ -9490,6 +9516,24 @@ class TypeChecker(ExhaustivenessMixin):
 
     def _check_function_call(self, expr: FunctionCall, env: TypeEnv) -> Type:
         """Type check a function call."""
+        outer = self._known_receiver
+        try:
+            return self._check_call(expr, env)
+        finally:
+            self._known_receiver = outer
+
+    def _check_receiver(self, receiver: Expression, env: TypeEnv) -> Type:
+        """Check the first argument of the call being checked.
+
+        What the call means can depend on its type. The argument is not checked
+        again with the others: in a chain of calls that would take exponential
+        time.
+        """
+        type_ = self._check_expression(receiver, env)
+        self._known_receiver = (receiver, env)
+        return type_
+
+    def _check_call(self, expr: FunctionCall, env: TypeEnv) -> Type:
         if expr._type_argument is not None and isinstance(expr.function, IndexAccess):
             indexed_name = cast(Identifier, expr.function.target)
             if self._identifier_resolves_to_builtin(
@@ -9560,7 +9604,7 @@ class TypeChecker(ExhaustivenessMixin):
             self._validate_special_builtin_named_args(
                 arguments, ["list"], expr.location
             )
-            arg_type = self._check_expression(arguments[0].value, env)
+            arg_type = self._check_receiver(arguments[0].value, env)
             arg_type = self._await_result(arguments[0].value, arg_type, alone=True)
             if not isinstance(
                 arg_type, (ListType, StringType, BytesType, ArrayType, NeverType)
@@ -9581,7 +9625,7 @@ class TypeChecker(ExhaustivenessMixin):
             self._validate_special_builtin_named_args(
                 arguments, ["list"], expr.location
             )
-            arg_type = self._check_expression(arguments[0].value, env)
+            arg_type = self._check_receiver(arguments[0].value, env)
             arg_type = self._await_result(arguments[0].value, arg_type, alone=True)
             if isinstance(arg_type, (ListType, NeverType)):
                 return arg_type
@@ -9718,7 +9762,7 @@ class TypeChecker(ExhaustivenessMixin):
         ):
             # `max(xs)`: a call the named function rejects by its argument
             # count may still be the method call it spells (`xs.max()`).
-            first_type = self._check_expression(arguments[0].value, env)
+            first_type = self._check_receiver(arguments[0].value, env)
             target = self._overload_target(expr, first_type, env)
             if target is not None:
                 return self._check_overloaded_call(expr, target, env)
@@ -9826,7 +9870,7 @@ class TypeChecker(ExhaustivenessMixin):
                 and not self._needs_context(arguments[0].value)
             ):
                 # The names may be those of the method call this one spells.
-                first_type = self._check_expression(arguments[0].value, env)
+                first_type = self._check_receiver(arguments[0].value, env)
                 if not self._types_compatible(func_type.param_types[0], first_type):
                     target = self._overload_target(expr, first_type, env)
                     if target is not None:
@@ -10056,7 +10100,8 @@ class TypeChecker(ExhaustivenessMixin):
 
     def _settle_open(self, expr: Expression, expected: Type) -> None:
         """Settle *expr* if its type is open; what uses its value widens it."""
-        if self._has_type_vars(cast(Type, expr._resolved_type)):
+        type_ = expr._resolved_type
+        if isinstance(type_, Type) and self._has_type_vars(type_):
             self._record_expected_runtime_type(expr, expected)
             expr._float_promotion = None
 
@@ -10143,7 +10188,7 @@ class TypeChecker(ExhaustivenessMixin):
             return None
         errors_before = len(self.errors)
         self._access_checked = callee
-        receiver_type = self._check_expression(target, env)
+        receiver_type = self._check_receiver(target, env)
         if len(self.errors) > errors_before:
             return _ANY_TYPE
         if isinstance(receiver_type, (AnyType, ModuleType)):
@@ -10322,6 +10367,7 @@ class TypeChecker(ExhaustivenessMixin):
                 if location is not None:
                     self.member_uses.append((location, "", ""))
         expr.function = self._global_callee(target, expr.function.location)
+        self._known_receiver = (expr.arguments[0].value, env)
         return self._check_function_call(expr, env)
 
     def _method_target(
@@ -12756,8 +12802,7 @@ class TypeChecker(ExhaustivenessMixin):
         """Return True if the type contains any TypeVar."""
         if type(t) in _NON_TV_LEAF_TYPES:
             return False
-        facts = t.__dict__.get("_facts") or type_facts(t)
-        return bool(facts.variables)
+        return bool((t._facts or type_facts(t)).variables)
 
     @staticmethod
     def _contains_any(t: Type) -> bool:
@@ -12936,12 +12981,8 @@ class TypeChecker(ExhaustivenessMixin):
             )
 
         def matches_invariant(expected_inner: Type, actual_inner: Type) -> bool:
-            inner_class = type(expected_inner)
-            if inner_class in _SIMPLE_LEAF_TYPES or (
-                isinstance(expected_inner, UserType) and not expected_inner.type_args
-            ):
-                if inner_class is type(actual_inner):
-                    return bool(expected_inner == actual_inner)
+            if expected_inner is actual_inner and not self._contains_any(actual_inner):
+                return True
             if not self._has_type_vars(expected_inner) and not self._has_type_vars(
                 actual_inner
             ):
