@@ -8,6 +8,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Callable, TypeVar, cast
 
+from .stdin_source import source_label
+
 # Enough for ordinary recursive programs: walking a 10,000-element list
 # recursively, or fib(30)-sized call trees (proposal 0011). The hosted server
 # keeps its own, smaller limits.
@@ -71,7 +73,7 @@ T = TypeVar("T")
 def deep_nesting_message(filename: str) -> str:
     """What every entry point says when the toolchain itself recursed too deep."""
     return (
-        f"expression nesting is too deep to process in {filename} "
+        f"expression nesting is too deep to process in {source_label(filename)} "
         "(exceeded the interpreter's recursion limit). Simplify deeply nested "
         "expressions such as very long operator chains, and very long "
         "`else if` chains."

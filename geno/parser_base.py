@@ -19,7 +19,14 @@ from .diagnostics import ErrorCode, Fix, TextEdit, insert_fix, replace_fix
 from .lexer import _NUMBER_RE, Lexer, LexerError, string_literal_end
 from .misspellings import misspelled_keyword
 from .runtime_report import CLAUSE_TEXT_LIMIT, truncate_display
-from .tokens import KEYWORDS, SourceLocation, Token, TokenType, token_type_to_str
+from .tokens import (
+    BYTE_ORDER_MARK,
+    KEYWORDS,
+    SourceLocation,
+    Token,
+    TokenType,
+    token_type_to_str,
+)
 
 if TYPE_CHECKING:
     from .ast_nodes import (
@@ -526,7 +533,11 @@ class ParserBase:
             source: The text the tokens came from, when known; some errors
                 then carry a fix placed relative to it
         """
-        self._source_lines = source.split("\n") if source is not None else None
+        self._source_lines = (
+            source.removeprefix(BYTE_ORDER_MARK).split("\n")
+            if source is not None
+            else None
+        )
         self.tokens = tokens
         self._tokens_len = len(tokens)
         self.pos = 0

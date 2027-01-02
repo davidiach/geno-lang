@@ -100,6 +100,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - W303 warns about a statement after `return`, `break` or `continue` in the
   same block, which never runs. Comparing an Option or a Result with a plain
   value (`o == 5`) suggests `Some(5)` or `Ok(5)`.
+- W304 warns about a line that computes a value, does nothing else and drops
+  it: `xs.append(4)`, `xs.sort()`, `m.insert(k, v)`, `p with (x: 1)`,
+  `n == 2`, or the last line of a `do ... end fn` lambda without `return`. The
+  fix assigns the result when the line starts from a `var` (`xs =
+  xs.append(4)`), or writes `return`, `assert` or `=`. A call with an effect
+  does not warn, and `let _ignored = ...` drops a value on purpose.
+- W305 warns about a call whose `Result` nobody looks at, so that an error
+  such as a failed `fs_write_text` goes unnoticed. In a function that returns a
+  `Result` with the same error type the fix writes `?`. W306 warns about an
+  async call that nothing awaits, also when it is bound to a name that nothing
+  reads, and its fix writes `await`. `let _ignored = ...` leaves either alone.
+- W307 warns about `Int / Int` whose result is then used as a Float, which has
+  lost its fraction by then: `return xs.sum() / xs.length()` from a function
+  that returns a Float, `let half: Float = 1 / 2`, `(a / b).to_float()` and
+  `f"{a / b:.1f}"`. The fix makes one side a Float. Division that stays an Int,
+  `floor(a / b)`, `n / 10 * 10` and a quotient that is named first do not warn.
+- W308 warns about a `match` arm that never runs because the arms before it
+  take every value it matches: an arm after `| _ ->`, `| Some(3) ->` after
+  `| Some(n) ->`, and the arms after `| red ->`, where `red` is a new variable
+  and not the constructor `Red`. The fix writes the constructors, or
+  `| value when value == limit ->` where the name is a constant or a local.
+  `if let n = option then`, which is always true, warns too. A last `| _ ->`
+  beside arms that name every case does not.
+- W309 warns about a regular expression written in the source that the runtime
+  always refuses (`"\\d+"`, `"[0-9]+-[0-9]+"`, `"x$"`), with the reason the
+  program would stop with, also when a `let` or a constant holds it. W310 warns
+  about a typed hole (`?todo: Int`) that is not filled in.
 - Other languages' type names name the Geno type. `Integer`, `Long`,
   `Boolean`, `Double`, `Char`, `Str`, `Void`, `Dict`, `HashMap`, `HashSet`,
   `Vector`, `ArrayList` and `Maybe` carry a fix to `Int`, `Bool`, `Float`,
@@ -204,6 +231,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `xs.length` without `()`, the missing `import Math`, and JavaScript and
   Python names such as `substr`, `charAt`, `index`, `flatMap`, `every`,
   `some`, `foldLeft` and `unwrapOr` carry a fix.
+- `geno test`, `geno watch` and `geno repl` take `--cap` and `--allow-env`, with
+  the meaning they have in `geno run`: the grant is exactly the list, and
+  `env_get` reads only the named variables. In `geno test` it holds on every
+  `--backend`. Examples of a function that uses `regex`, `fs`, `env` or `http`
+  could only be marked `@untested`. Without `--cap` the grant stays `print`,
+  `clock` and `random`. `process`, `serve`, `stdin` and `ffi` are refused, as in
+  the default `geno run` ([capability
+  reference](docs/reference/capabilities.md#tests-and-the-repl-geno-test-geno-watch-geno-repl)).
+- `geno check --json` prints the result as JSON for scripts and CI: every error
+  and warning with its code, severity, message, location and fixes, in the shape
+  that `geno run --json` uses, and one entry for each path. `geno check` and
+  `geno fmt` take several paths, and `geno check` without a path checks the
+  current directory. An error that several paths reach is shown once, and
+  `--fix` goes over the paths until none of them has a fix left. `-` is a
+  program on standard input in `geno check -`, `geno run -` and `geno fmt -`
+  (which writes to standard output); its imports are resolved from the current
+  directory.
+- `geno run --entry NAME` runs another function of the entry module instead of
+  `main`, for example a `seed` beside the program it prepares data for. The
+  function takes no parameters, and its result, exit status and failures are
+  handled as those of `main`, also with `--unsafe` and `--json`. A name that
+  cannot run lists the functions that can
+  ([#80](https://github.com/davidiach/geno-lang/issues/80)).
 
 ### Changed
 
@@ -380,6 +430,21 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 - `geno run`, the embedding API and `geno serve` now verify the examples of
   `impl` methods, as `geno test` already did. A program with a false one stops
   with E409 before `main` runs.
+- `geno test --filter` exits 1 when the pattern matches no example, test block
+  or property check, and says so, also in `--json` under `error`. It printed
+  `0 passed, 0 failed` and exited 0, so a misspelled filter in CI passed without
+  running anything. Correct the pattern; to match a part of a name, write
+  `'*part*'`.
+- `geno run` no longer ignores a mistyped option. One that Geno does not have is
+  a usage error before the file, or between the file and `--`. After the file,
+  without a `--`, it still goes to the program, and one that looks like an
+  option of Geno, such as `--timout 5`, also prints a warning that names it.
+  `geno run --timout 5 app.geno` ran `5`, and the other order ran with the
+  default time limit.
+- Options have to be written in full in every command. An abbreviation was
+  accepted, so the typo `geno run --unsaf` ran the program without the sandbox.
+- `geno compile` refuses `--esm` and `--source-map` without `--target js`. It
+  ignored them.
 
 ### Deprecated
 
@@ -1317,6 +1382,22 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   as `geno check` does.
 - `geno run app.geno >&-` prints the program's own error when `main` returns
   `Err`. It ended with a Python traceback.
+- `geno test` and `geno check` on a directory name the `.geno` files of the
+  project that they leave out, because `files` in `geno.toml` does not list them
+  or because they are in a sub-folder of a project without `files`. A test
+  module missing from `files` never ran and nothing said so. The warning goes to
+  standard error, `geno test --json` and the MCP tool `geno_test` list the files
+  under `skipped_files`, and the exit status does not change. `geno init` no
+  longer writes `files`, so a new module next to `geno.toml` is picked up.
+- A `.geno` file or a `geno.toml` that starts with a UTF-8 byte order mark, as
+  some Windows editors and PowerShell write it, is read as if the mark were not
+  there. It was "Unexpected character: '\ufeff'" and "Manifest Error: Invalid
+  statement". No location counts the mark, and `geno fmt`, `geno check --fix`
+  and `geno migrate` keep it.
+- `geno init` writes a `.gitignore` for `geno_modules/` and build output, and the
+  CI workflow of its templates runs `geno install` first, so a project with a
+  package passes. `geno init .` keeps a `README.md` and a `.gitignore` that the
+  folder has already, where it refused the folder.
 
 #### Editors, REPL and MCP server
 
@@ -1442,6 +1523,14 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 - The version line of the REPL banner fits its box.
 - Renaming a function that is named like a builtin leaves calls of the builtin
   alone. The rename was refused, and find-references listed those calls.
+- The prompt of `geno repl` takes statements as the body of `main` does: a `let`
+  or `var` with any value (only a literal `let` worked), assignments, `for`,
+  `while` and `if` statements, and `await`. Names stay bound for later inputs.
+- An input of `geno repl` goes on in the next line while a bracket is open or
+  the line ends in an operator, `=`, `|` or `,`, and a `type` goes on over the
+  lines that start with `|`; an empty line, or the next input, ends it. Such a
+  type was defined with its first variant only. An input that the end of the
+  input cuts short is reported instead of dropped.
 
 #### Sandbox and servers
 

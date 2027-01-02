@@ -615,7 +615,7 @@ def test_a_host_error_never_satisfies_a_panics_example(backend):
 
 @pytest.mark.parametrize("backend", COMPILED)
 def test_a_compiled_denial_does_not_advise_a_cap_flag(tmp_path, backend):
-    """`geno test` takes no --cap, so its denials do not suggest one."""
+    """A denial reads as in the interpreter, which does not suggest --cap."""
     harness = _suite(_write(tmp_path, LIMITS), backend).file_results[0].harness_result
     assert harness is not None
     secret = harness.violations[-1]

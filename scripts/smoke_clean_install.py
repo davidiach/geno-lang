@@ -92,7 +92,11 @@ def _find_command(name: str) -> str | None:
 def _smoke_mcp(geno: list[str], tmp: Path) -> None:
     _run([*geno, "init", "mcp-smoke"], tmp)
     project = tmp / "mcp-smoke"
-    (project / "Broken.geno").write_text(
+    # A project of its own: a broken file of the starter would fail its tests.
+    broken = project / "broken"
+    broken.mkdir()
+    (broken / "geno.toml").write_text('entrypoint = "Broken"\n', encoding="utf-8")
+    (broken / "Broken.geno").write_text(
         'func main() -> Int\n    return "not an integer"\nend func\n',
         encoding="utf-8",
     )
@@ -107,7 +111,10 @@ def _smoke_mcp(geno: list[str], tmp: Path) -> None:
         ),
         ("notifications/initialized", {}),
         ("tools/list", {}),
-        ("tools/call", {"name": "geno_check", "arguments": {"path": "Broken.geno"}}),
+        (
+            "tools/call",
+            {"name": "geno_check", "arguments": {"path": "broken/Broken.geno"}},
+        ),
         ("tools/call", {"name": "geno_test", "arguments": {"path": "."}}),
         ("resources/read", {"uri": "geno://stdlib/Math"}),
     ]

@@ -204,11 +204,33 @@ let x: Int = 7 / 2    // x = 3 (not 3.5)
 let y: Int = -7 / 2   // y = -3 (truncates toward zero)
 ```
 
-This matches C and JavaScript semantics. For float division, convert first:
+This is integer division, as in C. For float division, convert first:
 
 ```geno
 let x: Float = int_to_float(7) / int_to_float(2)   // x = 3.5
 ```
+
+One Float side is enough, so `total.to_float() / count` works too. An `Int`
+fits where a `Float` is expected, which makes a lost fraction easy to miss:
+
+```
+// Warning [W307]: '/' between two Ints drops the fraction, as 1 / 2 is 0
+func average(xs: List[Int]) -> Float
+    example [2, 4] -> 3.0
+    return xs.sum() / xs.length()     // average([1, 2]) is 1.0
+end func
+```
+
+```
+// Fix: make one side a Float
+    return xs.sum().to_float() / xs.length()
+```
+
+`geno check` reports W307 when the quotient of two Ints is returned, bound,
+passed or compared as a `Float`, converted with `to_float`, or formatted with
+`f`, `e` or `%` (`f"{done / all:.1%}"`). A quotient that stays an `Int` does not
+warn, nor does `floor(a / b)`. To round down on purpose, name the `Int` first:
+`let whole = a / b`.
 
 ## 10. Block Delimiters
 
@@ -454,3 +476,103 @@ end func
 
 An example's input is the arguments, so `greet("Ann")` would pass the result
 of `greet("Ann")` to `greet` again. `geno check --fix` removes the name.
+
+## 17. A Line Whose Value Is Not Used
+
+```
+// Warning [W304]: 'append' returns a new List[Int] and leaves 'out' as it was;
+// the new one is not used. Write out = out.append(x)
+func positive(xs: List[Int]) -> List[Int]
+    example [1, -2] -> [1]
+    var out: List[Int] = []
+    for x in xs do
+        if x > 0 then
+            out.append(x)     // out stays []
+        end if
+    end for
+    return out
+end func
+```
+
+```
+// Fix: assign the result
+            out = out.append(x)
+```
+
+Lists, maps, strings and records are values: `append`, `sort`, `insert`,
+`replace` and `p with (x: 1)` make a new one. `geno check` reports W304 for a
+line that only computes a value: a call of a function without effects, an
+operator (`n == 2` for `n = 2`), or a last line of a `do ... end fn` lambda that
+lacks `return`. The fix assigns the result when the line starts from a `var`,
+unless that is a variable from outside a lambda, as `map` and `filter` refuse a
+lambda that changes one. A call with an effect, such as `v.vec_pop()`, does not
+warn. A `match` arm that does nothing is `| _ -> ()`. To drop a value on
+purpose, give it a name:
+
+```geno
+let _ignored = slow_check(3)
+```
+
+## 18. A `Result` or an Async Call That Is Dropped
+
+```
+// Warning [W305]: The Result of 'fs_write_text' is not used, so an error in it
+// goes unnoticed
+func main() -> Unit with fs, io
+    fs_write_text("/no/such/folder/out.txt", "text")
+    print("saved")            // printed, though nothing was written
+end func
+```
+
+```
+// Fix: look at the Result
+    match fs_write_text("/no/such/folder/out.txt", "text") with
+        | Ok(_) -> print("saved")
+        | Err(message) -> print(f"cannot save: {message}")
+    end match
+```
+
+In a function that returns a `Result`, `?` after the call passes the error on
+(`fs_write_text(path, text)?`), and `geno check` offers that as the fix.
+`.unwrap()` stops the program on an error.
+
+An async call does nothing until something awaits it, so `load(3)` alone may
+never run its body. `geno check` reports W306 for one that is dropped, or bound
+to a name that nothing reads; write `await load(3)`. To leave a `Result` or an
+async call alone on purpose, bind it to a name that starts with `_`:
+
+```geno
+let _ignored = fs_write_text("cache.txt", text)
+```
+
+## 19. A Lowercase Name in a Pattern Is a New Variable
+
+```
+type Color = Red | Green | Blue
+
+// Warning [W308]: 'red' is a new variable here and takes any value, so the arm
+// at line 9 never runs. To match the constructor, write Red
+func name(c: Color) -> String
+    example Blue -> "red"     // not "blue"
+    match c with
+        | red -> return "red"
+        | green -> return "green"
+        | blue -> return "blue"
+    end match
+end func
+```
+
+```
+// Fix: constructors start with a capital letter
+        | Red -> return "red"
+        | Green -> return "green"
+        | Blue -> return "blue"
+```
+
+A name in a pattern binds the value it meets; it does not compare with a
+constant or a variable of that name. To compare, use a guard:
+`| value when value == limit -> ...`. `geno check` reports W308 for any arm that
+the arms before it leave nothing for, such as `| Some(3) ->` after
+`| Some(n) ->`, and for `if let n = option then`, which is always true where
+`if let Some(n) = option then` was meant. A last `| _ -> ...` beside arms that
+name every case does not warn.

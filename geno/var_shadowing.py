@@ -320,7 +320,7 @@ def is_std_module_path(path: str | Path) -> bool:
 
 
 def project_warnings(dep_graph: Any) -> list[Diagnostic]:
-    """Return W300-W302 warnings for a project's own modules.
+    """Return the W3xx warnings for a project's own modules.
 
     Standard-library modules and installed dependencies are skipped: their
     authors, not the project, can act on the warning.

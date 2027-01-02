@@ -38,7 +38,11 @@ from .builtin_registry import allowed_gated_builtins
 from .capabilities import normalize_capability_values
 from .dependency_graph import DependencyGraphError
 from .diagnostics import ContractDetails, Diagnostic, ErrorCode, GenoStack, Severity
-from .entrypoint import EntrypointResultKind, classify_entrypoint_result
+from .entrypoint import (
+    EntrypointResultKind,
+    classify_entrypoint_result,
+    require_entrypoint,
+)
 from .execution_limits import (
     DEFAULT_INTERPRETER_MAX_STEPS,
     DEFAULT_MAX_RECURSION_DEPTH,
@@ -924,6 +928,7 @@ def _run_front_end(
     module_name: str,
     declared_entrypoint: bool,
     module_policies: Mapping[str, str] | None,
+    entry: str | None,
 ) -> tuple[Program, dict[str, Program]] | None:
     """Parse and check *source* and its modules for ``run``.
 
@@ -994,6 +999,8 @@ def _run_front_end(
             entrypoint=module_name,
             declared_entrypoint=declared_entrypoint,
         )
+        if entry is not None:
+            require_entrypoint(program, entry)
     except (ValueError, RuntimeError) as e:
         timing.typecheck_ms = (time.perf_counter() - t_tc) * 1000
         diagnostics.append(_make_config_diagnostic(_front_end_error_text(e, filename)))
@@ -1021,6 +1028,7 @@ def run(
     _module_policies: Mapping[str, str] | None = None,
     _dependencies: Collection[str] = (),
     _started: float | None = None,
+    _entry: str | None = None,
 ) -> RunResult:
     """
     Parse, type-check, and execute a Geno program.
@@ -1079,6 +1087,7 @@ def run(
                 module_name=_module_name or "",
                 declared_entrypoint=_declared_entrypoint,
                 module_policies=_module_policies,
+                entry=_entry,
             )
     except FrontEndTimeout:
         diagnostics.append(_front_end_timeout_diagnostic(cfg))
@@ -1123,9 +1132,10 @@ def run(
         # The time that parsing and checking took counts. A host callback may
         # check another program, which has a deadline of its own or none.
         interp._deadline = deadline
+        entry = _entry or "main"
         with front_end_deadline(None):
             result_raw = interp.run(
-                program, modules=parsed_modules, dependencies=_dependencies
+                program, modules=parsed_modules, dependencies=_dependencies, entry=entry
             )
         output = interp.get_output()
         steps = interp.steps
@@ -1145,7 +1155,9 @@ def run(
                 steps_used=steps,
                 # Classified from the same resolved program that just ran, so a
                 # process boundary above this call does not resolve it again.
-                entrypoint_kind=classify_entrypoint_result(program, parsed_modules),
+                entrypoint_kind=classify_entrypoint_result(
+                    program, parsed_modules, entry
+                ),
             ),
         )
 
@@ -1263,18 +1275,26 @@ def _partial_output(interp: Interpreter | None) -> str:
     return interp.get_output() if interp is not None else ""
 
 
-def run_path(path: str, config: RunConfig | None = None) -> RunResult:
+def run_path(
+    path: str,
+    config: RunConfig | None = None,
+    *,
+    _source: str | None = None,
+    _entry: str | None = None,
+) -> RunResult:
     """
     Resolve a Geno file or project from disk, then execute its entrypoint.
 
     Explicit ``RunConfig.modules`` overlays take precedence over filesystem
-    project modules, but the resolved entrypoint source always comes from *path*.
+    project modules, but the resolved entrypoint source always comes from *path*,
+    or is ``_source``, which stands in for the text of that file. ``_entry``
+    names the function to run instead of ``main``.
     """
     cfg = config or RunConfig()
     t0 = time.perf_counter()
     try:
         with front_end_deadline(None if cfg.timeout is None else t0 + cfg.timeout):
-            return _run_path(path, cfg, t0)
+            return _run_path(path, cfg, t0, _source, _entry)
     except FrontEndTimeout:
         return _emit_monitoring_hook(
             cfg,
@@ -1286,13 +1306,21 @@ def run_path(path: str, config: RunConfig | None = None) -> RunResult:
         )
 
 
-def _run_path(path: str, cfg: RunConfig, t0: float) -> RunResult:
+def _run_path(
+    path: str,
+    cfg: RunConfig,
+    t0: float,
+    _source: str | None,
+    _entry: str | None,
+) -> RunResult:
     timing = Timing()
     in_memory: dict[str | Path, str] = {}
 
     try:
         in_memory = _in_memory_modules(path, cfg.modules)
-        resolved = resolve_project_context(path, source_overrides=in_memory)
+        resolved = resolve_project_context(
+            path, source_override=_source, source_overrides=in_memory
+        )
         merged_inputs = resolved.merged_module_inputs(cfg.modules)
         effective_modules = merged_inputs.module_sources
         overlay_names = merged_inputs.overlay_graph_keys or None
@@ -1348,7 +1376,7 @@ def _run_path(path: str, cfg: RunConfig, t0: float) -> RunResult:
         )
 
     if resolved.start_notice is not None:
-        warnings.warn(resolved.start_notice, DeprecationWarning, stacklevel=2)
+        warnings.warn(resolved.start_notice, DeprecationWarning, stacklevel=3)
     example_policy = (
         cfg.example_policy
         if cfg.example_policy is not None
@@ -1395,6 +1423,7 @@ def _run_path(path: str, cfg: RunConfig, t0: float) -> RunResult:
         _module_policies=resolved.dependency_example_policies,
         _dependencies=merged_inputs.dependencies,
         _started=t0,
+        _entry=_entry,
         filename=resolved.filename,
         config=replace(
             cfg,
@@ -1579,7 +1608,7 @@ def _redeclared_var_warnings(
     source: str | None = None,
     module_sources: Mapping[str, str] | None = None,
 ) -> list[Diagnostic]:
-    """W300-W302 warnings for the entrypoint and the caller's own modules.
+    """The W3xx warnings for the entrypoint and the caller's own modules.
 
     ``lint_modules`` names the modules to report on. When it is None, every
     supplied module is reported except an unmodified shipped standard-library

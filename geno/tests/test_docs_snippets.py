@@ -543,3 +543,16 @@ def test_common_pitfalls_divisor_sample_gives_the_warning_it_shows():
     text = (ROOT / "docs/reference/common-pitfalls.md").read_text(encoding="utf-8")
     sample = text.partition("## 15. ")[2].split("```")[1]
     assert [d.code.value for d in check(sample).diagnostics] == ["W302"]
+
+
+def test_common_pitfalls_lint_samples_give_the_warnings_they_show():
+    text = (ROOT / "docs/reference/common-pitfalls.md").read_text(encoding="utf-8")
+    samples = [
+        sample
+        for sample in text.split("```")[1::2]
+        if re.search(r"^// Warning \[W30[4-9]\]", sample, re.M)
+    ]
+    assert len(samples) == 4
+    for sample in samples:
+        (shown,) = re.findall(r"Warning \[(W\d+)\]", sample)
+        assert [d.code.value for d in check(sample).diagnostics] == [shown]
