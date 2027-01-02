@@ -84,6 +84,7 @@
 !geno/lsp_server.py
 !geno/lsp_syntax.py
 !geno/manifest.py
+!geno/manifest_edit.py
 !geno/mcp_server.py
 !geno/migrate.py
 !geno/module_resolver.py
