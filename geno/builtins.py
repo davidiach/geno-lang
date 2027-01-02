@@ -1051,8 +1051,8 @@ class _ValueText:
     def __init__(self) -> None:
         self.parts: list[str] = []
 
-    def append(self, text: str) -> None:
-        self.parts.append(text)
+    # Takes the next piece. A writer with a limit has a method for it.
+    append: Callable[[str], None]
 
     def append_value(self, value: Any, *, top_level: bool = False) -> None:
         """Write *value*; a String at the top level is not quoted."""
@@ -1153,7 +1153,7 @@ class _ValueText:
 def format_value(value: Any) -> str:
     """Format a value for display, with a String in quotes."""
     writer = _ValueText()
-    writer.append = writer.parts.append  # type: ignore[method-assign,assignment]
+    writer.append = writer.parts.append
     writer.append_value(value)
     return "".join(writer.parts)
 

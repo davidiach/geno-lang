@@ -475,7 +475,7 @@ def _geno_format(value: Any, *, _top_level: bool = True) -> str:
     if _top_level and type(value) is str:
         return value
     writer = _GenoText()
-    writer.append = writer.parts.append  # type: ignore[method-assign,assignment]
+    writer.append = writer.parts.append
     writer.append_value(value, top_level=_top_level)
     return writer.finish()
 
@@ -2093,8 +2093,8 @@ class _GenoText:
     def __init__(self) -> None:
         self.parts: list[str] = []
 
-    def append(self, part: str) -> None:
-        self.parts += [part]
+    # Takes the next piece. A writer with a limit has a method for it.
+    append: Callable[[str], None]
 
     def append_value(self, value: Any, *, top_level: bool = True) -> None:
         """Write *value*; a String at the top level is not quoted."""
