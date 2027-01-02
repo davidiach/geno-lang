@@ -25,6 +25,7 @@ def _program(body: str) -> str:
         "    let x = 2\n"
         f"    {body}\n"
         "end func\n"
+        "type Ring = Ring(radius: Int)\n"
     )
 
 
@@ -50,10 +51,12 @@ def _program(body: str) -> str:
         ("let n = lenght([1])", "Did you mean 'length'?", "Change 'lenght'"),
         ("let n = [1].lenght()", "Did you mean 'length'?", "Change 'lenght'"),
         ('let t: Strin = "a"', "Did you mean 'String'?", "Change 'Strin'"),
-        ("let p = Pnt(1)", "Did you mean 'Pt'?", "Change 'Pnt'"),
+        ("let p = Pnt(1)", "Did you mean 'Pt'?", None),
+        ("let p = Rign(1)", "Did you mean 'Ring'?", "Change 'Rign'"),
         ("print(lengthh)", "Did you mean 'length'?", "Change 'lengthh'"),
         ("print(Pt(1).width)", "Unknown field 'width'", None),
-        ("print(Pt(1).xx)", "Did you mean 'x'?", "Change 'xx' to 'x'"),
+        ("print(Pt(1).xx)", "Did you mean 'x'?", None),
+        ("print(Ring(1).raduis)", "Did you mean 'radius'?", "Change 'raduis'"),
         (
             'print(contains_substring("ab", "b"))',
             "was removed in Geno 0.6",
@@ -87,7 +90,8 @@ def _program(body: str) -> str:
         ("print([1].size())", "Did you mean 'length'?", "Change 'size' to 'length'"),
         ("print(str(x))", "Did you mean 'to_string'?", "Change 'str'"),
         ('print("a".upper())', "Did you mean 'to_upper'?", "Change 'upper'"),
-        ("print(xx + 1)", "Did you mean 'x'?", "Change 'xx' to 'x'"),
+        ("print(xx + 1)", "Did you mean 'x'?", None),
+        ("let count = 1\n    print(cuont + 1)", "Did you mean 'count'?", "Change"),
     ],
 )
 def test_a_diagnostic_carries_a_fix_that_resolves_it(body, message, title) -> None:
@@ -191,7 +195,7 @@ def test_rejected_overlap_never_slices_with_invalid_coordinates() -> None:
 def test_geno_check_fix_applies_every_fix(tmp_path: Path) -> None:
     path = tmp_path / "fixme.geno"
     path.write_text(
-        "type Point = Pt(x: Int)\n\n"
+        "type Point = Point(x: Int)\n\n"
         "func main() -> Unit\n"
         "    let mut total = 0\n"
         "    let ok = True\n"
@@ -199,7 +203,7 @@ def test_geno_check_fix_applies_every_fix(tmp_path: Path) -> None:
         '        print(substring("abc", 0, 2))\n'
         "    end if\n"
         "    print([1].lenght())\n"
-        "    total = total + Pnt(1).x\n"
+        "    total = total + Piont(1).x\n"
         "end func\n",
         encoding="utf-8",
     )
@@ -224,7 +228,7 @@ def test_geno_check_fix_applies_every_fix(tmp_path: Path) -> None:
     assert "Applied 6 fixes" in fixed.stdout
     assert "Type check passed" in fixed.stdout
     assert path.read_text(encoding="utf-8") == (
-        "type Point = Pt(x: Int)\n\n"
+        "type Point = Point(x: Int)\n\n"
         "func main() -> Unit\n"
         "    var total = 0\n"
         "    let ok = true\n"
@@ -232,7 +236,7 @@ def test_geno_check_fix_applies_every_fix(tmp_path: Path) -> None:
         '        print(substring(text: "abc", start: 0, stop: 2))\n'
         "    end if\n"
         "    print([1].length())\n"
-        "    total = total + Pt(1).x\n"
+        "    total = total + Point(1).x\n"
         "end func\n"
     )
 
@@ -462,7 +466,7 @@ end func
 
 func main() -> Unit
     let n = 3
-    let widths = 2
+    let widht = 2
     let height = 4
     let row = Row("a", 1)
     {body}
@@ -489,15 +493,15 @@ end func
         ),
         ('print(Row { name: f"{n}", n: -n })', 'print(Row(name: f"{n}", n: -n))'),
         # The label of a shorthand argument is not the misspelled name.
-        ("print(area(width:, height:))", "print(area(width: widths, height:))"),
-        ("print(area(width :, height:))", "print(area(width : widths, height:))"),
+        ("print(area(width:, height:))", "print(area(width: widht, height:))"),
+        ("print(area(width :, height:))", "print(area(width : widht, height:))"),
         (
-            'let names = "z"\n    print(Row(name:, n:))',
-            'let names = "z"\n    print(Row(name: names, n:))',
+            'let nmae = "z"\n    print(Row(name:, n:))',
+            'let nmae = "z"\n    print(Row(name: nmae, n:))',
         ),
         (
-            'let names = "z"\n    print(row with (name:))',
-            'let names = "z"\n    print(row with (name: names))',
+            'let nmae = "z"\n    print(row with (name:))',
+            'let nmae = "z"\n    print(row with (name: nmae))',
         ),
     ],
 )
@@ -537,11 +541,11 @@ def test_a_module_name_before_a_dot_is_capitalized_and_imported() -> None:
     assert result.check.ok, result.source
     assert result.source.startswith("import Math\n")
     assert "print(Math.sqrt(4.0))" in result.source
-    # `lists` is nearer, and List has no `total` to call.
+    # `lits` is nearer, and List has no `total` to call.
     diagnostic = geno.check(
-        _program("let lists = 1\n    print(list.total)")
+        _program("let lits = 1\n    print(list.total)")
     ).diagnostics[0]
-    assert [fix.title for fix in diagnostic.fixes] == ["Change 'list' to 'lists'"]
+    assert [fix.title for fix in diagnostic.fixes] == ["Change 'list' to 'lits'"]
 
 
 @pytest.mark.parametrize(

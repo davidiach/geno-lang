@@ -666,6 +666,34 @@ def _block_returns(statements: list[Statement]) -> Iterator[ReturnStatement]:
                 yield from _block_returns(arm.body)
 
 
+def _mentions(root: object, name: str) -> int:
+    """How often the code in ``root`` reads or assigns the variable ``name``."""
+    return sum(
+        node.target == name
+        if isinstance(node, AssignStatement)
+        else isinstance(node, Identifier) and node.name == name
+        for node in _walk(root)
+    )
+
+
+def _assigns(root: object, name: str) -> bool:
+    """Whether the code in ``root`` assigns the variable ``name``."""
+    return any(
+        isinstance(node, AssignStatement) and node.target == name
+        for node in _walk(root)
+    )
+
+
+def _block_holding(root: object, stmt: Statement) -> list[Statement]:
+    """The statements from ``stmt`` to the end of the block that it is in."""
+    for node in _walk(root):
+        if isinstance(node, list):
+            for index, item in enumerate(node):
+                if item is stmt:
+                    return node[index:]
+    return [stmt]
+
+
 @dataclass(frozen=True)
 class _BuiltinCheckerState:
     """Reusable builtin state for newly constructed type checkers."""
@@ -1064,7 +1092,16 @@ def _rename_fixes(
         confident = True
     else:
         best = _closest_name(name, names)
-        confident = best is not None and _likely_typo(name, best, names)
+        confident = (
+            best is not None
+            and (
+                _likely_typo(name, best, names)
+                # `Strin`: a built-in type's name has no shorter neighbor.
+                or (
+                    best in _RESERVED_TYPE_NAMES and len(name) > 2 and best[:-1] == name
+                )
+            )
+        )
     if best is None:
         return "", ()
     hint = f" Did you mean '{best}'?"
@@ -1139,19 +1176,58 @@ def _example_inputs_text(example: ExampleClause, zero_input: bool) -> str:
     return str(_render_expr(inputs))
 
 
+# The words of a name: `max_row2` and `maxRow2` are `max`, `row` and `2`.
+_NAME_WORDS = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|[0-9]+")
+
+
+def _slip_of(written: str, known: str) -> bool:
+    """Whether one word is the other with letters swapped, lost or doubled.
+
+    A changed letter (`lower`, `power`) and letters added at an end (`item`,
+    `items`; `sin`, `asin`) make another word as often as a slip, except a
+    doubled last letter (`lengthh`). In a word of three letters a lost or
+    extra one does too (`sin`, `sign`).
+    """
+    short, long = sorted((written, known), key=len)
+    if len(short) < 3 or not (short + long).isalpha():
+        return False
+    if long.startswith(short) or long.endswith(short):
+        return set(long[len(short) :]) == {short[-1]} and long.startswith(short)
+    edits = _transposition_distance(written, known)
+    if _transposition_distance(written, known, substitution=2) != edits:
+        return False
+    return len(short) > 3 or len(short) == len(long)
+
+
 def _likely_typo(name: str, best: str, candidates: set[str]) -> bool:
     """Whether ``best`` is the one candidate ``name`` is a slip of the keys for.
 
     One edit, or two for names of six letters or more, counting a swap of
-    adjacent letters as one; at most one changed letter, and none in a name of
-    four letters or fewer (`set` is not a typo of `get`, nor `is_upper` of
-    `to_upper`); and no other candidate as close.
+    adjacent letters as one, and no other candidate as close. Every word of
+    the two names must be the same or a slip of the other's (``_slip_of``), so
+    `row_a` is not a typo of `row_b`, `width2` of `width1` or `ns` of `n`.
     """
     distance = _transposition_distance(name, best)
-    if distance > (1 if len(name) < 6 else 2):
+    if distance > (1 if len(name) < 6 else 2) or min(len(name), len(best)) < 3:
         return False
-    changed = _transposition_distance(name, best, substitution=2) - distance
-    if changed > (0 if len(name) <= 4 else 1):
+    written, known = (
+        [word.lower() for word in _NAME_WORDS.findall(text)] for text in (name, best)
+    )
+    same_words = len(written) == len(known) and all(
+        a == b or _slip_of(a, b) for a, b in zip(written, known)
+    )
+    joined, known_joined = "".join(written), "".join(known)
+    # `lis1t` for `list1`: its one digit is a place away.
+    moved_digit = (
+        len(name) == len(best) >= 5
+        and sum(char.isdigit() for char in name) == 1
+        and sorted(joined) == sorted(known_joined)
+        and re.sub(r"\d", "", joined) == re.sub(r"\d", "", known_joined)
+    )
+    respaced = joined == known_joined and re.findall(r"\d+", name) == re.findall(
+        r"\d+", best
+    )
+    if not (respaced or same_words or moved_digit):
         return False
     return not any(
         other != best and _transposition_distance(name, other) <= distance
@@ -1628,6 +1704,11 @@ class TypeChecker(ExhaustivenessMixin):
         # The pipeline stage being checked: `xs.name` there is already called.
         self._stage_checked: Expression | None = None
         self._stage_receiver: Type = _ANY_TYPE  # its first argument, if piped
+
+        # The function or test block being checked, and each variable it assigns
+        # without declaring it: the error that says so and the value's type.
+        self._unit_body: list[Statement] = []
+        self._undeclared: dict[str, tuple[TypeError, Type]] = {}
 
         # Trait support
         self.trait_defs: dict[str, TraitDef] = {}
@@ -4284,6 +4365,7 @@ class TypeChecker(ExhaustivenessMixin):
 
     def _check_test_block(self, test_block: TestBlock) -> None:
         """Type check a test block's body."""
+        self._unit_body, self._undeclared = test_block.body, {}
         env = self.global_env.child()
         for stmt in test_block.body:
             self._check_statement(stmt, env)
@@ -4466,6 +4548,8 @@ class TypeChecker(ExhaustivenessMixin):
             seen_params.add(param.name)
 
         self._validate_ensures_result_binding_collisions(defn)
+
+        self._unit_body, self._undeclared = defn.body, {}
 
         # Create local environment with parameters
         local_env = self.global_env.child()
@@ -6618,15 +6702,7 @@ class TypeChecker(ExhaustivenessMixin):
         self._set_write_classification(stmt, None)
         var_type = env.lookup(stmt.target)
         if var_type is None:
-            hint, fixes = _rename_fixes(
-                stmt.target, self._env_names(env), stmt.location
-            )
-            self._error(
-                f"Undefined variable: {stmt.target}{'.' if hint else ''}{hint}",
-                stmt.location,
-                ErrorCode.TYPE_UNDEFINED_VAR,
-                fixes,
-            )
+            self._check_undeclared_assignment(stmt, env)
             return
 
         if not env.is_mutable(stmt.target):
@@ -6664,6 +6740,77 @@ class TypeChecker(ExhaustivenessMixin):
                 + self._lambda_effect_cause(var_type, value_type, stmt.value, env),
                 stmt.location,
             )
+
+    def _check_undeclared_assignment(self, stmt: AssignStatement, env: TypeEnv) -> None:
+        """`total = 0` where nothing declares `total`, as Python declares it.
+
+        Reported once per name and function: the name then has the value's
+        type. The fix writes `var`; it is left out where the declaration
+        would miss a use, which the block around it ends before.
+        """
+        name = stmt.target
+        declared = self._undeclared_type(name)
+        if declared is not None:
+            value_type = self._check_expression(stmt.value, env)
+            if not isinstance(declared, AnyType) and not (
+                self._types_strictly_compatible(declared, value_type)
+            ):
+                self._error(
+                    f"Type mismatch in assignment: {_mismatch(declared, value_type)}",
+                    stmt.location,
+                )
+            return
+        value_text = self._short_text(stmt.value)
+        declaration = f"var {name} = {value_text}"
+        block = _block_holding(self._unit_body, stmt)
+        fixes: tuple[Fix, ...] = ()
+        if _mentions(stmt.value, name):
+            message = f"Declare it with a first value before this, as in var {name} = 0"
+        elif _mentions(block, name) == _mentions(self._unit_body, name):
+            message = f"Declare it with 'var': {declaration}"
+            fixes = (insert_fix(f"Write '{declaration}'", [(stmt.location, "var ")]),)
+        else:
+            message = (
+                "Declare it with 'var' before the block that assigns it, as in "
+                f"{declaration}"
+            )
+        local_names: set[str] = set()
+        scope: TypeEnv | None = env
+        while scope is not None and scope is not self.global_env:
+            local_names.update(scope.bindings)
+            scope = scope.parent
+        near = _closest_name(name, local_names)
+        if near is not None and _likely_typo(name, near, local_names):
+            message = f"Did you mean '{near}'? If it is a new variable: {declaration}"
+            fixes = ()
+        error = self._error(
+            f"Undefined variable: {name}. {message}",
+            stmt.location,
+            ErrorCode.TYPE_UNDEFINED_VAR,
+            fixes,
+        )
+        self._undeclared[name] = (error, _ANY_TYPE)
+        value_type = self._check_expression(stmt.value, env)
+        if not self._has_type_vars(value_type):
+            self._undeclared[name] = (error, value_type)
+
+    def _undeclared_type(self, name: str) -> Type | None:
+        """The type of a variable this function assigns and never declares,
+        once that is reported."""
+        known = self._undeclared.get(name)
+        if known is None:
+            return None
+        error, type_ = known
+        # A quiet check takes back what it reports.
+        return type_ if any(error is reported for reported in self.errors) else None
+
+    @staticmethod
+    def _short_text(expr: Expression) -> str:
+        """A value as a one-line example of it shows it."""
+        from .doc_generator import _render_expr
+
+        text = _render_expr(expr)
+        return text if len(text) <= 30 and "\n" not in text else "..."
 
     def _conversion_hint(
         self,
@@ -7971,8 +8118,14 @@ class TypeChecker(ExhaustivenessMixin):
             if expr.name in self._target_rejected:
                 self._error(self._target_rejected[expr.name], expr.location)
                 return AnyType()
+            undeclared = self._undeclared_type(expr.name)
+            if undeclared is not None:
+                return undeclared
             removed = _removed_builtin_hint(expr.name)
             fixes: tuple[Fix, ...] = ()
+            assigned = expr is not self._stage_checked and _assigns(
+                self._unit_body, expr.name
+            )
             if expr.name in _NULL_NAMES:
                 message = (
                     f"Geno has no '{expr.name}': an absent value is None, "
@@ -7981,6 +8134,11 @@ class TypeChecker(ExhaustivenessMixin):
                 fixes = (replace_fix(expr.location, expr.name, "None"),)
             elif removed:
                 message = f"Undefined variable: {expr.name}.{removed}"
+            elif assigned:
+                message = (
+                    f"Undefined variable: {expr.name}. Declare it with a first "
+                    f"value before this, as in var {expr.name} = 0"
+                )
             elif expr.name == "this":
                 message = (
                     "Geno has no 'this': a method names its receiver as its first "
@@ -8020,7 +8178,11 @@ class TypeChecker(ExhaustivenessMixin):
                     for fix in fixes
                     for edit in fix.edits
                 )
-            self._error(message, expr.location, ErrorCode.TYPE_UNDEFINED_VAR, fixes)
+            error = self._error(
+                message, expr.location, ErrorCode.TYPE_UNDEFINED_VAR, fixes
+            )
+            if assigned:
+                self._undeclared[expr.name] = (error, _ANY_TYPE)
             return AnyType()
         if env is lexical_env:
             self._record_captured_binding(expr.name, env)

@@ -294,6 +294,17 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 
 ### Fixed
 
+- `geno check --fix` no longer merges two variables. An assignment to a name
+  that nothing declares (`ns = 0` beside `let n = 10`) was renamed to the
+  nearest variable, so the fixed program checked and printed the wrong number;
+  it now gets `var ns = 0`. A name that differs from a known one only by a
+  digit, an ending, a changed letter or a one- or two-letter word (`items` and
+  `item`, `width2` and `width1`, `row_b` and `row_a`, `xx` and `x`) still says
+  "Did you mean", without a fix.
+- A variable that is assigned and never declared (`total = 0`, as in Python) is
+  one error per function instead of one per use. It says to write
+  `var total = 0`, with a fix where the declaration reaches every use, and the
+  name then has the value's type.
 - A trait method runs the `impl` of the value's own type when two modules of a
   project have types or constructors of the same name. It could run the other
   type's, on every backend, so a program printed the wrong text without an
