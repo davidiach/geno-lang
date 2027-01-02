@@ -97,6 +97,33 @@ def test_a_lost_update_of_a_var_is_assigned(
     assert f"        {fixed}\n" in _fixed(source, ErrorCode.WARN_UNUSED_VALUE)
 
 
+def test_a_lost_update_in_a_callback_offers_no_assignment() -> None:
+    # `map` refuses a lambda that assigns to a captured variable.
+    source = _main(
+        "var out: List[Int] = []\n"
+        "let units = [1, 2].map(fn(x) do out.append(x) end fn)\n"
+        "print(units.length() + out.length())"
+    )
+    warning = _one(source, ErrorCode.WARN_UNUSED_VALUE)
+    assert warning.message.endswith(
+        "Write out = out.append(...), or use a for loop where the lambda may not "
+        "change 'out'"
+    )
+    assert warning.fixes == ()
+
+
+def test_a_lost_update_of_a_lambda_local_is_assigned() -> None:
+    source = _main(
+        "let sizes = [1, 2].map(fn(x) do\n"
+        "    var own: List[Int] = []\n"
+        "    own.append(x)\n"
+        "    return own.length()\n"
+        "end fn)\n"
+        "print(sizes)"
+    )
+    assert "own = own.append(x)" in _fixed(source, ErrorCode.WARN_UNUSED_VALUE)
+
+
 def test_a_lost_update_of_a_let_is_explained() -> None:
     source = _main("let xs = [2, 1]\nxs.sort()\nprint(xs)")
     warning = _one(source, ErrorCode.WARN_UNUSED_VALUE)

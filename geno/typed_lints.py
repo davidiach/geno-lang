@@ -978,6 +978,14 @@ class _Linter:
                 "as it was; the new one is not used. "
             )
             written = self._written(stmt) or _sketch(expr, place)
+            if facts.assignable and facts.captured:
+                # An assignment would give the lambda an effect, which the
+                # callback of `map` or `filter` may not have.
+                return (
+                    f"{changed}Write {place} = {written}, or use a for loop where "
+                    f"the lambda may not change '{place}'",
+                    (),
+                )
             if facts.assignable:
                 return (
                     f"{changed}Write {place} = {written}",

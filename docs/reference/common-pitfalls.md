@@ -491,9 +491,11 @@ Lists, maps, strings and records are values: `append`, `sort`, `insert`,
 `replace` and `p with (x: 1)` make a new one. `geno check` reports W304 for a
 line that only computes a value: a call of a function without effects, an
 operator (`n == 2` for `n = 2`), or a last line of a `do ... end fn` lambda that
-lacks `return`. The fix assigns the result when the line starts from a `var`. A
-call with an effect, such as `v.vec_pop()`, does not warn. A `match` arm that
-does nothing is `| _ -> ()`. To drop a value on purpose, give it a name:
+lacks `return`. The fix assigns the result when the line starts from a `var`,
+unless that is a variable from outside a lambda, as `map` and `filter` refuse a
+lambda that changes one. A call with an effect, such as `v.vec_pop()`, does not
+warn. A `match` arm that does nothing is `| _ -> ()`. To drop a value on
+purpose, give it a name:
 
 ```geno
 let _ignored = slow_check(3)

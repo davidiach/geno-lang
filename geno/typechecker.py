@@ -6198,6 +6198,7 @@ class TypeChecker(ExhaustivenessMixin):
         return UnusedValue(
             place=place,
             assignable=root is not None and env.is_mutable(root),
+            captured=scope is not None and self._capture_path(scope) is not None,
             declared_by_let=scope is not None and root in scope.let_locations,
             returnable=(
                 returned is not None

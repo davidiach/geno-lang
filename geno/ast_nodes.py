@@ -1014,6 +1014,7 @@ class UnusedValue:
     # The variable or field the value looks meant for: `xs` in `xs.append(1)`.
     place: Expression | None
     assignable: bool  # a `var`, or a field of one, so it can take the value
+    captured: bool  # by the lambda that the statement is in
     declared_by_let: bool
     returnable: bool  # the enclosing function returns this type
     propagates: bool  # `?` may pass the error of this Result on
