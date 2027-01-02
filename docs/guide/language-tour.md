@@ -913,10 +913,18 @@ modules, then the packages its `geno.toml` declares, the standard library and
 the other installed packages. Your project's modules are never among them: a
 `Math.geno` of your own does not change what `import Math` means in a package.
 
+A package can have dependencies of its own. `geno install` and `geno add`
+install those too and record them in `geno.lock`, and `geno update` updates
+them. Only the packages that declare one can import it; to import it in your
+project, add it to your own `geno.toml`. One version of a package is installed:
+if your project and a package, or two packages, ask for the same package with
+another URL, branch or tag, the command stops and names both.
+
 `branch = "..."` or `tag = "..."` picks what to install; the default is the
 `main` branch. `geno install` records the commit in `geno.lock` and installs
-that commit from then on, until `geno update`. A package that `geno.toml` no
-longer declares is removed from `geno.lock` and `geno_modules/`.
+that commit from then on, until `geno update`. A package that neither
+`geno.toml` nor another package declares any more is removed from `geno.lock`
+and `geno_modules/`.
 
 `git`, `branch` and `tag` are the only keys of a dependency; any other is an
 error. A commit cannot be pinned in `geno.toml`: name a tag, and commit

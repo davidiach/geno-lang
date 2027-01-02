@@ -73,11 +73,14 @@ def pkg_add(name: str, url: str | None = None, branch: str | None = None):
         )
 
     try:
-        add(name, url, branch=branch_ref, tag=tag)
+        installed = add(name, url, branch=branch_ref, tag=tag)
         ref = f"tag: {tag}" if tag else f"branch: {branch_ref}"
         print(f"Added {name} ({url}, {ref})")
         if can_map_to_pascal(name):
             print(f"  Import as: import {kebab_to_pascal(name)}")
+        others = [other for other in installed if other != name]
+        if others:
+            print(f"  Also installed: {', '.join(others)}")
     except _PACKAGE_COMMAND_ERRORS as e:
         _exit_with_package_error("Error", e)
 

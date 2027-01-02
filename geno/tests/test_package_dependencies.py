@@ -12,9 +12,10 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from geno.lockfile import parse_lockfile
 from geno.manifest import Dependency, parse_manifest, parse_manifest_text, tomllib
 from geno.manifest_edit import remove_dependency, set_dependency
-from geno.package_manager import add
+from geno.package_manager import add, install, update
 
 MAIN = 'func main() -> Unit\n    print("hi")\nend func\n'
 
@@ -73,6 +74,10 @@ class _Packages:
 
     def manifest(self) -> str:
         return (self.root / "geno.toml").read_text(encoding="utf-8")
+
+    def locked(self) -> dict[str, str]:
+        lockfile = parse_lockfile(self.root / "geno.lock")
+        return {name: dep.commit for name, dep in lockfile.dependencies.items()}
 
     def installed(self) -> list[str]:
         modules = self.root / "geno_modules"
@@ -402,3 +407,249 @@ class TestAddKeepsTheManifest:
         )
         assert packages.manifest() == text
         assert packages.installed() == []
+
+
+def _needs(*names: str, ref: str = "") -> str:
+    return "".join(
+        f'\n[dependencies.{name}]\ngit = "https://example.test/{name}"\n{ref}'
+        for name in names
+    )
+
+
+USE_MID = "import MidLib\nfunc main() -> Unit\n    print(to_string(midlib_value()))\nend func\n"
+
+
+class TestDependenciesOfADependency:
+    def publish_mid(self, packages, base: str = "base-lib", ref: str = "") -> None:
+        module = "".join(part.capitalize() for part in base.split("-"))
+        packages.publish(base, _library(module))
+        packages.publish(
+            "mid-lib", _library("MidLib", _needs(base, ref=ref), imports=module)
+        )
+
+    def test_add_installs_and_locks_them(self, packages):
+        self.publish_mid(packages)
+        _project(packages.root, 'entrypoint = "Main"\n', USE_MID)
+        result = _geno(packages.root, "add", "mid-lib", "https://example.test/mid-lib")
+        assert (result.returncode, result.stderr) == (0, "")
+        assert "  Also installed: base-lib\n" in result.stdout
+        assert packages.installed() == ["base-lib", "mid-lib"]
+        assert "base-lib" not in packages.manifest()
+        locked = packages.locked()
+
+        # Another commit is out. A clone of the project gets the locked ones.
+        packages.publish("base-lib", {"Later.geno": "// later\n"})
+        shutil.rmtree(packages.root / "geno_modules")
+        assert install(packages.root) == ["mid-lib", "base-lib"]
+        assert install(packages.root) == []
+        assert packages.locked() == locked
+        assert not (packages.root / "geno_modules/base-lib/Later.geno").exists()
+
+    def test_programs_use_them_through_the_package(self, packages):
+        """With a type of theirs, which the application gets without its name."""
+        packages.publish(
+            "base-lib",
+            {
+                "BaseLib.geno": "export type Shape = Circle(r: Int) | Dot\n"
+                "export func area(s: Shape) -> Int\n"
+                "    example Dot -> 0\n"
+                "    match s with\n"
+                "        | Circle(r) -> return r * 3\n"
+                "        | Dot -> return 0\n"
+                "    end match\n"
+                "end func\n",
+                "geno.toml": "",
+            },
+        )
+        packages.publish(
+            "mid-lib",
+            {
+                "MidLib.geno": "import BaseLib\n"
+                "export func circle(r: Int) -> Shape\n"
+                "    example 1 -> Circle(r: 1)\n"
+                "    return Circle(r: r)\n"
+                "end func\n"
+                "export func mid_area(s: Shape) -> Int\n"
+                "    example Dot -> 1\n"
+                "    return BaseLib.area(s) + 1\n"
+                "end func\n",
+                "geno.toml": _needs("base-lib"),
+            },
+        )
+        root = _project(
+            packages.root,
+            'entrypoint = "Main"\n' + _needs("mid-lib"),
+            "import MidLib\nfunc main() -> Unit\n    let s = circle(2)\n"
+            '    print(f"{s} {mid_area(s)}")\nend func\n',
+        )
+        install(root)
+        assert _geno(root, "check", ".").returncode == 0
+        for arguments in (["."], ["Main.geno"], ["--unsafe", "Main.geno"]):
+            result = _geno(root, "run", *arguments)
+            assert (result.stdout, result.stderr) == ("Circle(r: 2) 7\n", ""), arguments
+
+        _geno(root, "compile", ".", "-o", "app.py")
+        commands = [[sys.executable, "app.py"]]
+        if shutil.which("node"):
+            _geno(root, "compile", "Main.geno", "--target", "js", "-o", "app.js")
+            commands.append(["node", "app.js"])
+        for command in commands:
+            output = subprocess.run(
+                [*command, "--cap", "print"], cwd=root, capture_output=True, text=True
+            )
+            assert output.stdout == "Circle(r: 2) 7\n", output.stderr
+
+    def test_packages_that_need_each_other_end(self, packages):
+        packages.publish("one", _library("One", _needs("two"), imports="Two"))
+        packages.publish("two", _library("Two", _needs("one", "two")))
+        _project(packages.root, 'entrypoint = "Main"\n' + _needs("one"))
+        assert install(packages.root) == ["one", "two"]
+        assert install(packages.root) == []
+        assert _geno(packages.root, "check", ".").returncode == 0
+
+    @pytest.mark.parametrize("command", [install, update])
+    def test_two_refs_for_one_package_are_an_error(self, packages, command):
+        self.publish_mid(packages)
+        packages.publish("base-lib", {}, tag="v1")
+        packages.publish(
+            "other-lib", _library("OtherLib", _needs("base-lib", ref='tag = "v1"\n'))
+        )
+        _project(
+            packages.root, 'entrypoint = "Main"\n' + _needs("mid-lib", "other-lib")
+        )
+        with pytest.raises(ValueError) as caught:
+            command(project_root=packages.root)
+        assert str(caught.value) == (
+            "Two requests for the package 'base-lib' do not agree: package 'mid-lib' "
+            "asks for https://example.test/base-lib (branch main), and package "
+            "'other-lib' asks for https://example.test/base-lib (tag v1). Only one "
+            "version of a package can be installed, so both must ask for the same one"
+        )
+        assert packages.installed() == []
+        assert not (packages.root / "geno.lock").exists()
+
+    def test_the_project_and_a_package_must_agree_too(self, packages):
+        self.publish_mid(packages)
+        packages.publish("base-lib", {}, tag="v1")
+        manifest = 'entrypoint = "Main"\n' + _needs("mid-lib")
+        _project(packages.root, manifest)
+        install(packages.root)
+        with pytest.raises(ValueError, match=r"geno\.toml asks for .* \(tag v1\)"):
+            add(
+                "base-lib",
+                "https://example.test/base-lib",
+                tag="v1",
+                project_root=packages.root,
+            )
+        assert packages.manifest() == manifest
+        assert packages.installed() == ["base-lib", "mid-lib"]
+
+        # Another spelling of the same address is no other source.
+        add(
+            "base-lib",
+            "https://example.test/base-lib/",
+            project_root=packages.root,
+        )
+        assert sorted(packages.locked()) == ["base-lib", "mid-lib"]
+
+    def test_update_and_install_follow_what_the_packages_need(self, packages):
+        self.publish_mid(packages)
+        _project(packages.root, 'entrypoint = "Main"\n' + _needs("mid-lib"))
+        install(packages.root)
+        newer = packages.publish("base-lib", {"Later.geno": "// later\n"})
+        assert update("base-lib", packages.root) == ["base-lib"]
+        assert packages.locked()["base-lib"] == newer
+        with pytest.raises(KeyError, match="'nothing' not found"):
+            update("nothing", packages.root)
+
+        # The next version of the package needs another one instead.
+        packages.publish("new-lib", _library("NewLib"))
+        packages.publish("mid-lib", _library("MidLib", _needs("new-lib")))
+        assert update("mid-lib", packages.root) == ["mid-lib", "new-lib"]
+        assert packages.installed() == ["mid-lib", "new-lib"]
+        assert sorted(packages.locked()) == ["mid-lib", "new-lib"]
+
+    def test_a_failure_below_changes_nothing(self, packages):
+        packages.publish("mid-lib", _library("MidLib", _needs("gone")))
+        text = packages.manifest()
+        with pytest.raises(RuntimeError, match="Git command failed"):
+            add("mid-lib", "https://example.test/mid-lib", project_root=packages.root)
+        assert packages.manifest() == text
+        assert packages.installed() == []
+        assert not (packages.root / "geno.lock").exists()
+
+    def test_an_unknown_key_below_names_the_package(self, packages):
+        packages.publish(
+            "mid-lib", _library("MidLib", _needs("base-lib", ref='rev = "a1"\n'))
+        )
+        with pytest.raises(
+            ValueError,
+            match="Package 'mid-lib' cannot be used: Dependency 'base-lib' has an "
+            "unknown key 'rev'",
+        ):
+            add("mid-lib", "https://example.test/mid-lib", project_root=packages.root)
+
+    def test_the_number_of_packages_is_bounded(self, packages, monkeypatch):
+        monkeypatch.setattr("geno.package_manager._MAX_NEEDED_PACKAGES", 2)
+        for name, needs in (("a", "b"), ("b", "c"), ("c", "d")):
+            packages.publish(name, _library(name.upper(), _needs(needs)))
+        _project(packages.root, _needs("a"))
+        with pytest.raises(ValueError, match="need more than 2 packages"):
+            install(packages.root)
+
+    def test_their_names_do_not_reach_the_application(self, packages):
+        """A module of the project or the standard library keeps its own name."""
+        for module in ("Math", "Shared"):
+            packages.publish(module.lower(), _library(module))
+        packages.publish(
+            "mid-lib",
+            {
+                "MidLib.geno": "import Math\nimport Shared\n"
+                "export func both() -> Int\n    example () -> 2\n"
+                "    return math_value() + shared_value()\nend func\n",
+                "geno.toml": _needs("math", "shared"),
+            },
+        )
+        root = _project(
+            packages.root,
+            'entrypoint = "Main"\n' + _needs("mid-lib"),
+            "import MidLib\nimport Math\nimport Shared\nfunc main() -> Unit\n"
+            "    print(to_string(both()))\n"
+            "    print(to_string(Math.sqrt(9.0)))\n    print(mine())\nend func\n",
+        )
+        (root / "Shared.geno").write_text(
+            'export func mine() -> String\n    example () -> "mine"\n'
+            '    return "mine"\nend func\n'
+        )
+        install(root)
+        for target in (".", "Main.geno"):
+            result = _geno(root, "run", target)
+            assert (result.stdout, result.stderr) == ("2\n3.0\nmine\n", ""), target
+
+    @pytest.mark.parametrize("target", [".", "Main.geno"])
+    def test_the_unknown_module_error_names_the_package(self, packages, target):
+        self.publish_mid(packages)
+        root = _project(
+            packages.root, 'entrypoint = "Main"\n' + _needs("mid-lib"), USE_MID
+        )
+        install(root)
+        shutil.rmtree(root / "geno_modules" / "base-lib")
+        result = _geno(root, "run", target)
+        assert result.returncode == 1
+        assert (
+            "Package 'mid-lib' needs the package 'base-lib' "
+            "(https://example.test/base-lib), which is not installed. "
+            "Run 'geno install'\n" in result.stderr
+        )
+
+        install(root)
+        (root / "Main.geno").write_text("import BaseLib\n" + USE_MID)
+        result = _geno(root, "run", target)
+        assert result.returncode == 1
+        assert (
+            "The package 'base-lib' has it, but only the package 'mid-lib' declares "
+            "that. Run 'geno add base-lib https://example.test/base-lib' to import "
+            "it here\n" in result.stderr
+        )
+        add("base-lib", "https://example.test/base-lib", project_root=root)
+        assert _geno(root, "run", target).stdout == "2\n"

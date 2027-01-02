@@ -284,6 +284,14 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   ignored, so a commit pin such as `rev = "f19cda0"` installed the newest commit
   of `main` without a message. Geno cannot pin a commit there: name a tag, and
   commit `geno.lock`, which records the commit that was installed.
+- `geno add`, `install` and `update` install the dependencies of each package too
+  and record them in `geno.lock`, whose format is unchanged. They were neither
+  installed nor mentioned, and the project failed with `Unknown module` in a file
+  of the package. Two requests for one package with another URL, branch or tag
+  are an error that names both, also when one of them is the project's own.
+  `geno update NAME` accepts such a package. An import of a module from a package
+  that is not installed, or that only another package declares, says which
+  package it is and what to run.
 
 ### Deprecated
 

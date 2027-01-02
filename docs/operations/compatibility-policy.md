@@ -507,6 +507,20 @@ did not get the code it asked for. Remove the key, or replace a commit pin with
 version control. Unknown keys and sections elsewhere in `geno.toml` are still
 ignored, now with a warning on standard error.
 
+### After 0.7.0: the dependencies of a package are installed
+
+0.7.0 installed only what the project's own `geno.toml` declares, and a package
+with dependencies worked only if the project declared those as well. `geno
+install`, `geno add` and `geno update` now install the whole tree. `geno.lock`
+keeps its format; 0.7.0 reads a lock with the additional entries, and its `geno
+install` removes them. A project that installed on 0.7.0 is refused when
+
+- it declares a package itself with another URL, branch or tag than one of its
+  packages does: 0.7.0 silently gave that package the project's choice. Ask for
+  the same one in both;
+- a package declares a dependency that cannot be fetched, which 0.7.0 never
+  tried. Its `geno.toml` has to be corrected.
+
 ### After 0.7.0: programs the 0.7 specification already excluded
 
 0.7.0 accepted some programs that its own specification does not allow. The
