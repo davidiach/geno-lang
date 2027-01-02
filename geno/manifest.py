@@ -506,8 +506,10 @@ def _unknown_keys(table: object, known: set[str]) -> list[str]:
     ]
 
 
-def atomic_write_text(path: Path, text: str) -> None:
+def atomic_write_text(path: Path, text: str, *, newline: str | None = None) -> None:
     """Write ``text`` to ``path`` atomically.
+
+    ``newline`` is that of ``open``: ``""`` writes the line endings of ``text``.
 
     Writes a sibling temp file, flushes and fsyncs it, then ``os.replace``s it
     over the target — an atomic rename on the same filesystem. A crash or Ctrl-C
@@ -528,7 +530,7 @@ def atomic_write_text(path: Path, text: str) -> None:
         dir=directory, prefix=f".{path.name}.", suffix=".tmp"
     )
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as handle:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())

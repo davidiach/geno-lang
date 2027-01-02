@@ -990,9 +990,12 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   `geno.check_path` and `geno.run_path`. Both used to print a traceback.
 - `geno fmt --diff` and `geno migrate --diff` print patches that apply when the
   file has CRLF line endings, no final newline, or a form feed.
-- `geno add` keeps `geno.toml` readable when a string contains a control
-  character, and keeps keys that Geno does not read in `[exports]` and
-  `[dependencies.<name>]`. It still drops comments.
+- `geno add` changes only the text of the dependency in `geno.toml`. It wrote
+  the whole file anew, which dropped every comment, changed the order and
+  spacing, and could make a file with a control character in a string
+  unreadable. A file whose dependencies are one inline table
+  (`dependencies = { ... }`) is left as it is, with an error that says what to
+  write.
 - `geno init` escapes the folder name in `geno.toml`, so a name with a quote
   gives a project that checks, and rejects an empty name, which wrote the
   template into the current directory.

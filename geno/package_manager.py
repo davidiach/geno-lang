@@ -23,6 +23,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Callable, Iterator, Mapping, NoReturn, cast
@@ -41,10 +42,11 @@ from .manifest import (
     Manifest,
     atomic_write_text,
     parse_manifest,
+    parse_manifest_text,
     read_manifest_bytes,
-    save_manifest,
     validate_dependency_name,
 )
+from .manifest_edit import set_dependency
 from .workspace_boundary import project_ancestors
 
 
@@ -383,12 +385,17 @@ class _PreparedCheckout:
 class _ManifestChange:
     """The geno.toml a transaction publishes together with its checkouts.
 
-    ``original`` is the file's bytes when ``manifest`` was derived from it.
+    ``original`` is the file's bytes when ``text`` was derived from it, and
+    ``manifest`` is what ``text`` says.
     """
 
-    manifest: Manifest
+    text: str
     path: Path
     original: bytes
+
+    @cached_property
+    def manifest(self) -> Manifest:
+        return parse_manifest_text(self.text.removeprefix("\ufeff"))
 
 
 def _remove_checkout_tree(path: Path) -> None:
@@ -582,8 +589,7 @@ def _stage_manifest_change(
     # manifest is not, plus owner write, so both can always be replaced and
     # removed. Publication gives geno.toml back its exact permissions.
     mode = stat.S_IMODE(change.path.stat().st_mode) | stat.S_IWUSR
-    _write_file_durably(staged, b"", mode)
-    save_manifest(change.manifest, staged)
+    _write_file_durably(staged, change.text.encode("utf-8"), mode)
     # A copy, not a rename: geno.toml stays in place for readers until the
     # staged manifest replaces it in one step.
     _write_file_durably(backup, change.original, mode)
@@ -1293,7 +1299,7 @@ def _install_locked(
             # lock entry and checkout, so one atomic write is the whole change.
             if not _manifest_is_unchanged(manifest_change):
                 raise _manifest_changed_error(manifest_change)
-            save_manifest(manifest_change.manifest, manifest_change.path)
+            atomic_write_text(manifest_change.path, manifest_change.text, newline="")
         save_lockfile(lockfile, root / "geno.lock")
     else:
         _publish_transaction(
@@ -1333,18 +1339,16 @@ def _add_locked(
     # Read the bytes first: if the file changes before it is parsed, the check
     # at publication sees the difference and refuses, instead of overwriting it.
     original = read_manifest_bytes(manifest_path)
-    manifest = parse_manifest(manifest_path)
-    manifest.dependencies[name] = Dependency(
-        name=name,
-        git=git_url,
-        branch=branch,
-        tag=tag,
+    parse_manifest(manifest_path)
+    text = set_dependency(
+        original.decode("utf-8"),
+        Dependency(name=name, git=git_url, branch=branch, tag=tag),
     )
     # geno.toml is not written here. The install transaction publishes it after
     # the journal that can restore it is durable, so neither a failure nor a
     # killed process leaves it declaring a dependency that was rolled back
     # (M-16, #251).
-    _install_locked(root, _ManifestChange(manifest, manifest_path, original))
+    _install_locked(root, _ManifestChange(text, manifest_path, original))
 
 
 def update(name: str | None = None, project_root: Path | None = None) -> list[str]:
