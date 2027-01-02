@@ -486,6 +486,17 @@ that limit's error.
 4. no frozen case is affected, because none imports a module; and
 5. the release owner records it in release evidence.
 
+### After 0.7.0: a test filter that selects nothing fails
+
+`geno test --filter` with a pattern that matches no example, test block or, with
+`--properties`, property check now exits 1 and says so. 0.7.0 printed
+`0 passed, 0 failed` and exited 0, so a typo or a renamed function turned a CI
+step into one that tests nothing. With `--json` the report has `"success":
+false` and an `error` key. A project whose files do not load reports that
+instead, as before. This is a defect fix, so it has no proposal of its own.
+Correct the pattern, or remove the step; a job that runs one pattern over many
+projects has to skip the projects that do not use it.
+
 ### After 0.7.0: an unclear entry module is deprecated
 
 A later release will start the only module of a project that can start, or

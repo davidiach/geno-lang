@@ -197,6 +197,8 @@ def _print_test_results(suite_result, elapsed: float, verbose: bool = False):
     else:
         _print_suite(suite_result, elapsed, verbose=verbose)
     sys.stdout.flush()
+    if suite_result.unmatched_filter is not None:
+        print(f"Error: {suite_result.unmatched_filter}", file=sys.stderr)
     print_skipped_files(suite_result.skipped, "tested")
 
 

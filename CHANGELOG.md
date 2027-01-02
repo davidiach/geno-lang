@@ -279,6 +279,11 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 - `geno run`, the embedding API and `geno serve` now verify the examples of
   `impl` methods, as `geno test` already did. A program with a false one stops
   with E409 before `main` runs.
+- `geno test --filter` exits 1 when the pattern matches no example, test block
+  or property check, and says so, also in `--json` under `error`. It printed
+  `0 passed, 0 failed` and exited 0, so a misspelled filter in CI passed without
+  running anything. Correct the pattern; to match a part of a name, write
+  `'*part*'`.
 
 ### Deprecated
 

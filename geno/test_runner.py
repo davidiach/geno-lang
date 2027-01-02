@@ -445,6 +445,27 @@ class SuiteResult:
     backend: str = INTERPRETER_BACKEND
     # Files of a tested project directory that are not part of the project
     skipped: SkippedFiles = field(default_factory=SkippedFiles)
+    filter_pattern: str | None = None
+
+    @property
+    def unmatched_filter(self) -> str | None:
+        """The message for a ``--filter`` that selected nothing, if it did not.
+
+        A file that did not load may hold what the filter names."""
+        if not self.filter_pattern or self.errors or self.total:
+            return None
+        if self.property_results:
+            return None
+        what = "example or test block"
+        if self.property_config is not None:
+            what = "example, test block or property check"
+        message = f"No {what} matches the filter {self.filter_pattern!r}"
+        if not set(self.filter_pattern) & set("*?["):
+            message += (
+                ". It is compared with whole names; for a part of a name, write "
+                f"'*{self.filter_pattern}*'"
+            )
+        return message
 
     @property
     def property_results(self) -> list[PropertyResult]:
@@ -510,7 +531,12 @@ class SuiteResult:
 
     @property
     def success(self) -> bool:
-        return self.failed == 0 and self.errors == 0 and self.property_failures == 0
+        return (
+            self.failed == 0
+            and self.errors == 0
+            and self.property_failures == 0
+            and self.unmatched_filter is None
+        )
 
     def to_dict(self, *, name_backend: bool | None = None) -> dict:
         """The ``geno test --json`` payload.
@@ -519,7 +545,8 @@ class SuiteResult:
         checks, and ``backend`` (on the payload and on each file) only for a
         compiled backend or inside a ``--backend all`` report (proposal
         0024), so the payload of a plain run is unchanged. ``skipped_files``
-        appears only when the project leaves files out.
+        appears only when the project leaves files out, and ``error`` only when
+        ``--filter`` selected nothing.
         """
         if name_backend is None:
             name_backend = self.backend != INTERPRETER_BACKEND
@@ -555,6 +582,8 @@ class SuiteResult:
             "untested": self.untested,
             "success": self.success,
         }
+        if self.unmatched_filter is not None:
+            payload["error"] = self.unmatched_filter
         if self.skipped.paths:
             payload["skipped_files"] = [str(path) for path in self.skipped.paths]
         report = self.property_report()
@@ -676,6 +705,11 @@ class BackendComparison:
         """Every backend tests the same project."""
         return next((s.skipped for s in self.suites.values()), SkippedFiles())
 
+    @property
+    def unmatched_filter(self) -> str | None:
+        messages = [suite.unmatched_filter for suite in self.suites.values()]
+        return messages[0] if messages and None not in messages else None
+
     def _sum(self, name: str) -> int:
         return sum(getattr(suite, name) for suite in self.suites.values())
 
@@ -721,6 +755,8 @@ class BackendComparison:
             "untested": self.untested,
             "success": self.success,
         }
+        if self.unmatched_filter is not None:
+            payload["error"] = self.unmatched_filter
         if self.skipped.paths:
             payload["skipped_files"] = [str(path) for path in self.skipped.paths]
         return payload
@@ -835,7 +871,9 @@ def run_test_suite(
     compiled code instead (``geno.compiled_tests``).
     """
     property_config = _suite_property_config(properties, filter_pattern)
-    suite = SuiteResult(property_config=property_config, backend=backend)
+    suite = SuiteResult(
+        property_config=property_config, backend=backend, filter_pattern=filter_pattern
+    )
     sandbox_config = sandbox_config or default_test_sandbox_config()
     if backend != INTERPRETER_BACKEND:
         from .compiled_tests import run_compiled_project
@@ -911,6 +949,7 @@ def run_project_test_suite(
         return SuiteResult(
             backend=backend,
             skipped=skipped,
+            filter_pattern=filter_pattern,
             file_results=run_compiled_project(
                 project_path,
                 backend,
@@ -1010,7 +1049,9 @@ def run_project_test_suite(
     # Load all contexts before testing, as before: exhaustion during a test
     # should fail subsequent tests rather than turn module loading into a
     # project error that discards the results already collected.
-    suite = SuiteResult(property_config=property_config, skipped=skipped)
+    suite = SuiteResult(
+        property_config=property_config, skipped=skipped, filter_pattern=filter_pattern
+    )
     for mod_name, program, interp in all_programs:
         resolved_file = dg.file_map.get(mod_name)
         file_path = str(resolved_file.path) if resolved_file else mod_name

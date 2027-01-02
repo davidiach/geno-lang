@@ -172,3 +172,53 @@ class TestSkippedFiles:
         result = geno("test", "app")
         assert result.status == 1
         assert "AppTest.geno" in result.out
+
+
+class TestFilterThatMatchesNothing:
+    """`geno test --filter` with a typo must not pass."""
+
+    BACKENDS = ["interpreter", "python", pytest.param("all", marks=needs_node)]
+
+    @pytest.mark.parametrize("backend", BACKENDS)
+    @pytest.mark.parametrize("manifest", [None, 'entrypoint = "Main"\n'])
+    def test_it_is_an_error(self, geno, tmp_path, backend, manifest):
+        (tmp_path / "Main.geno").write_text(MAIN)
+        if manifest is not None:
+            (tmp_path / "geno.toml").write_text(manifest)
+        args = ("test", ".", "--backend", backend, "--filter")
+        result = geno(*args, "gret")
+        assert result.status == 1
+        assert result.err == (
+            "Error: No example or test block matches the filter 'gret'. It is "
+            "compared with whole names; for a part of a name, write '*gret*'\n"
+        )
+        result = geno(*args, "x*", "--json")
+        payload = json.loads(result.out)
+        assert (result.status, payload["success"]) == (1, False)
+        assert payload["error"] == "No example or test block matches the filter 'x*'"
+        for pattern in ("greet", "gr*", ""):
+            assert geno(*args, pattern).status == 0
+        assert "error" not in json.loads(geno(*args, "greet", "--json").out)
+
+    def test_a_test_block_or_property_is_a_match(self, geno, tmp_path):
+        (tmp_path / "a.geno").write_text(
+            "func half(n: Int) -> Int\n"
+            "    return n / 2\n"
+            "end func\n"
+            'test "block"\n'
+            "    assert half(4) == 2\n"
+            "end test\n"
+        )
+        assert geno("test", "a.geno", "--filter", "block").status == 0
+        # The function has no example, so only a property check selects it.
+        assert geno("test", "a.geno", "--filter", "half").status == 1
+        assert geno("test", "a.geno", "--filter", "half", "--properties").status == 0
+        result = geno("test", "a.geno", "--filter", "hlf", "--properties")
+        assert result.status == 1
+        assert "No example, test block or property check matches" in result.err
+
+    def test_a_file_that_does_not_load_is_the_error(self, geno, tmp_path):
+        (tmp_path / "a.geno").write_text("func\n")
+        result = geno("test", ".", "--filter", "nope")
+        assert result.status == 1
+        assert "matches the filter" not in result.err
