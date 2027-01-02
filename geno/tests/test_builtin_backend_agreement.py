@@ -242,7 +242,7 @@ end func
         ("deep(6000) == deep(6000)", "true"),
         ("deep(6000) != deep(6000)", "false"),
         ("length(set_from_list([deep(6000), deep(6000)]))", "1"),
-        ('f"{deep(2000)}".length()', "34897"),
+        ('f"{deep(20000)}".length()', "368898"),
     ],
 )
 def test_a_deeply_nested_value_needs_no_recursion_depth(
