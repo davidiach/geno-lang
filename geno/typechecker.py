@@ -103,6 +103,8 @@ from .ast_nodes import (  # Types; Expressions; Patterns; Statements; Definition
     TypedHole,
     TypeIdentifier,
     UnaryOp,
+    UnreachableArm,
+    UnusedValue,
     VariablePattern,
     VarStatement,
     WhileStatement,
@@ -6377,6 +6379,8 @@ class TypeChecker(ExhaustivenessMixin):
             expression_type = self._check_expression(expr_stmt.expression, env)
             expr_stmt._diverges = isinstance(expression_type, NeverType)
             self._statement_types[id(stmt)] = expression_type
+            if not self._effect_inference_depth:
+                expr_stmt._unused = self._unused_value(expr_stmt, expression_type, env)
         elif stmt_type is AssertStatement:
             assert_stmt = cast(AssertStatement, stmt)
             expr_type = self._check_expression(assert_stmt.expression, env)
@@ -6387,6 +6391,44 @@ class TypeChecker(ExhaustivenessMixin):
                     f"Assert expression must be Bool, got {expr_type}",
                     stmt.location,
                 )
+
+    def _unused_value(
+        self, stmt: ExpressionStatement, value_type: Type, env: TypeEnv
+    ) -> UnusedValue | None:
+        """What the warning about a dropped value asks of this scope."""
+        if isinstance(value_type, (UnitType, NeverType, AnyType, TypeVar)):
+            return None
+        from .typed_lints import place_root, updated_place
+
+        place, new_type = updated_place(stmt.expression, value_type)
+        root = None if place is None else place_root(place)
+        if (
+            place is None
+            or root is None
+            or not isinstance(place._resolved_type, Type)
+            or not self._types_strictly_compatible(place._resolved_type, new_type)
+        ):
+            place = None
+        scope = None if root is None else env.binding_scope(root)
+        returned = self.current_return_type
+        return UnusedValue(
+            place=place,
+            assignable=root is not None and env.is_mutable(root),
+            captured=scope is not None and self._capture_path(scope) is not None,
+            declared_by_let=scope is not None and root in scope.let_locations,
+            returnable=(
+                returned is not None
+                and not isinstance(returned, UnitType)
+                and self._types_strictly_compatible(returned, value_type)
+            ),
+            propagates=(
+                isinstance(returned, ResultType)
+                and isinstance(value_type, ResultType)
+                and self._types_strictly_compatible(
+                    returned.err_type, value_type.err_type
+                )
+            ),
+        )
 
     def _report_missing_return(self, defn: FunctionDef) -> None:
         """A function body that can end without returning its value.
@@ -7381,6 +7423,97 @@ class TypeChecker(ExhaustivenessMixin):
 
         if not self._pattern_mismatch_since(errors_before):
             self._check_pattern_exhaustiveness(scrutinee_type, stmt)
+            self._note_unreachable_arms(stmt, scrutinee_type, env)
+
+    def _note_unreachable_arms(
+        self, node: MatchStatement | MatchExpr, scrutinee_type: Type, env: TypeEnv
+    ) -> None:
+        """Keep what the warning about an arm that never runs has to say."""
+        if self._effect_inference_depth or isinstance(
+            scrutinee_type, (AnyType, NeverType, TypeVar)
+        ):
+            return
+        arms = node.arms
+        found = list(self._find_unreachable_arms(scrutinee_type, arms))
+        node._unreachable_arms = ()
+        if not found:
+            return
+        unreachable = {index for index, _cover in found}
+        scrutinee = node.scrutinee
+        ignored = {scrutinee.name} if isinstance(scrutinee, Identifier) else set()
+        notes: list[UnreachableArm] = []
+
+        def misread_in(arm: MatchArm) -> Iterator[tuple[VariablePattern, str | None]]:
+            return self._misread_names(arm.pattern, scrutinee_type, ignored, env)
+
+        for index, cover in found:
+            arm = arms[index]
+            # An or-pattern is one arm per alternative, all at its location.
+            alternatives = [
+                other
+                for other in range(len(arms))
+                if arms[other].location is arm.location
+            ]
+            whole = all(other in unreachable for other in alternatives)
+            if whole and index != alternatives[0]:
+                continue
+            covering = None if cover is None else arms[cover]
+            misread: list[tuple[VariablePattern, str | None]] = []
+            if covering is not None:
+                misread += misread_in(covering)
+                if misread and misread[0][1] is not None:
+                    # The same slip in the other arms, for a fix that settles all.
+                    misread += (
+                        name
+                        for other in arms
+                        if other is not covering
+                        for name in misread_in(other)
+                        if name[1] is not None
+                    )
+            notes.append(
+                UnreachableArm(
+                    location=arm.location if whole else arm.pattern.location,
+                    alternative=not whole,
+                    covered_by=covering,
+                    misread=tuple(misread),
+                )
+            )
+        node._unreachable_arms = tuple(notes)
+
+    def _misread_names(
+        self, pattern: Pattern, type_: Type, ignored: set[str], env: TypeEnv
+    ) -> Iterator[tuple[VariablePattern, str | None]]:
+        """The variables of *pattern* that read as something else: a constructor
+        in another case (``red``), which comes along, or a variable in scope.
+        """
+        cases = self._constructor_cases_for_type(type_) or []
+        if isinstance(pattern, VariablePattern):
+            wanted = pattern.name.replace("_", "").lower()
+            for constructor, fields in cases if len(cases) > 1 else ():
+                if constructor.replace("_", "").lower() == wanted:
+                    yield pattern, f"{constructor}(...)" if fields else constructor
+                    return
+            bound = None if pattern.name in ignored else env.lookup(pattern.name)
+            if (
+                bound is not None
+                and not isinstance(bound, (FuncType, ModuleType))
+                and (
+                    self._types_compatible(bound, type_)
+                    or self._types_compatible(type_, bound)
+                )
+            ):
+                yield pattern, None
+            return
+        parts: list[tuple[Pattern, Type]] = []
+        if isinstance(pattern, TuplePattern) and isinstance(type_, TupleType):
+            parts = list(zip(pattern.elements, type_.element_types))
+        elif isinstance(pattern, ListPattern) and isinstance(type_, ListType):
+            parts = [(element, type_.element_type) for element in pattern.elements]
+        elif isinstance(pattern, ConstructorPattern):
+            name = pattern._resolved_constructor or pattern.constructor
+            parts = list(zip(pattern.subpatterns, dict(cases).get(name, ())))
+        for part, part_type in parts:
+            yield from self._misread_names(part, part_type, ignored, env)
 
     def _check_scrutinee(self, match: MatchStatement | MatchExpr, env: TypeEnv) -> Type:
         """The type that the patterns of ``match`` are for."""
@@ -11861,6 +11994,8 @@ class TypeChecker(ExhaustivenessMixin):
 
         if not self._pattern_mismatch_since(errors_before):
             self._check_pattern_exhaustiveness(scrutinee_type, expr)
+            if not expr.from_if:
+                self._note_unreachable_arms(expr, scrutinee_type, env)
 
         if result_type is not None:
             # An arm merged by widening (`Ok(1)` beside `Ok(2.5)`) must build

@@ -50,7 +50,7 @@ func validate_field(field: FieldDef, value: FieldValue) -> List[FieldError]
             if field.max_value > 0 and n > field.max_value then
                 errors = append(errors, FieldError(field.name, field.label + " must be at most " + to_string(field.max_value)))
             end if
-        | _ -> errors
+        | _ -> ()
     end match
 
     return errors

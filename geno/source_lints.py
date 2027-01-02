@@ -504,9 +504,15 @@ def _computes_on_line(program: Program) -> Callable[[int], bool]:
 
 
 def source_lint_warnings(program: Program, source: str | None) -> list[Diagnostic]:
-    """W301, W303 and, when the source text is known, W302 for one module."""
+    """Every warning but W300 for one checked module.
+
+    W302, and the fixes that need an operator's position, need the source text.
+    """
+    from .typed_lints import typed_lint_warnings
+
     found = find_missing_fstring_prefixes(program, source)
     found.extend(find_unreachable_statements(program))
+    found.extend(typed_lint_warnings(program, source))
     if source is not None:
         filename = program.location.filename if program.location else "<unknown>"
         divisions = find_division_comments(source, filename)

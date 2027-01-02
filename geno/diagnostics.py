@@ -91,6 +91,13 @@ class ErrorCode(Enum):
     WARN_STRING_NOT_FSTRING = "W301"  # "{name}" without f interpolates nothing
     WARN_DIVISION_COMMENT = "W302"  # a // b: // starts a comment in Geno
     WARN_UNREACHABLE = "W303"  # a statement after return/break/continue
+    WARN_UNUSED_VALUE = "W304"  # a line that computes a value and drops it
+    WARN_UNUSED_RESULT = "W305"  # a Result nobody looks at, with its error
+    WARN_NOT_AWAITED = "W306"  # an async call that nothing awaits
+    WARN_INT_DIVISION = "W307"  # Int / Int drops a fraction a Float would hold
+    WARN_UNREACHABLE_ARM = "W308"  # earlier arms of the match take every value
+    WARN_REFUSED_PATTERN = "W309"  # a literal regex the runtime always refuses
+    WARN_UNFILLED_HOLE = "W310"  # ?name: Type stops the program that reaches it
 
     # Runtime errors (4xx)
     RUNTIME_DIVISION_BY_ZERO = "E400"

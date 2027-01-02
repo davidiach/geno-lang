@@ -59,6 +59,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - W303 warns about a statement after `return`, `break` or `continue` in the
   same block, which never runs. Comparing an Option or a Result with a plain
   value (`o == 5`) suggests `Some(5)` or `Ok(5)`.
+- W304 warns about a line that computes a value, does nothing else and drops
+  it: `xs.append(4)`, `xs.sort()`, `m.insert(k, v)`, `p with (x: 1)`,
+  `n == 2`, or the last line of a `do ... end fn` lambda without `return`. The
+  fix assigns the result when the line starts from a `var` (`xs =
+  xs.append(4)`), or writes `return`, `assert` or `=`. A call with an effect
+  does not warn, and `let _ignored = ...` drops a value on purpose.
+- W305 warns about a call whose `Result` nobody looks at, so that an error
+  such as a failed `fs_write_text` goes unnoticed. In a function that returns a
+  `Result` with the same error type the fix writes `?`. W306 warns about an
+  async call that nothing awaits, also when it is bound to a name that nothing
+  reads, and its fix writes `await`. `let _ignored = ...` leaves either alone.
+- W307 warns about `Int / Int` whose result is then used as a Float, which has
+  lost its fraction by then: `return xs.sum() / xs.length()` from a function
+  that returns a Float, `let half: Float = 1 / 2`, `(a / b).to_float()` and
+  `f"{a / b:.1f}"`. The fix makes one side a Float. Division that stays an Int,
+  `floor(a / b)`, `n / 10 * 10` and a quotient that is named first do not warn.
+- W308 warns about a `match` arm that never runs because the arms before it
+  take every value it matches: an arm after `| _ ->`, `| Some(3) ->` after
+  `| Some(n) ->`, and the arms after `| red ->`, where `red` is a new variable
+  and not the constructor `Red`. The fix writes the constructors, or
+  `| value when value == limit ->` where the name is a constant or a local.
+  `if let n = option then`, which is always true, warns too. A last `| _ ->`
+  beside arms that name every case does not.
+- W309 warns about a regular expression written in the source that the runtime
+  always refuses (`"\\d+"`, `"[0-9]+-[0-9]+"`, `"x$"`), with the reason the
+  program would stop with, also when a `let` or a constant holds it. W310 warns
+  about a typed hole (`?todo: Int`) that is not filled in.
 - Other languages' type names name the Geno type. `Integer`, `Long`,
   `Boolean`, `Double`, `Char`, `Str`, `Void`, `Dict`, `HashMap`, `HashSet`,
   `Vector`, `ArrayList` and `Maybe` carry a fix to `Int`, `Bool`, `Float`,
