@@ -191,6 +191,34 @@ def test_the_shared_constants_agree() -> None:
     assert parser_base.CLAUSE_TEXT_LIMIT is runtime_report.CLAUSE_TEXT_LIMIT
 
 
+_ASSERTIONS: list[tuple[str | None, list[str]]] = [
+    ("is_empty(xs)", []),
+    ('s == "a"', ['"b"', '"a"']),
+    (None, ["1", "2"]),
+    (None, []),
+]
+
+
+def test_the_python_prelude_words_a_failed_assert_as_the_reference() -> None:
+    for text, operands in _ASSERTIONS:
+        values = [json.loads(operand) for operand in operands]
+        error = python_prelude._geno_assertion_error(text, 10, *values)
+        assert str(error) == runtime_report.assertion_message(text, operands)
+
+
+@needs_node
+def test_the_javascript_prelude_words_a_failed_assert_as_the_reference() -> None:
+    messages = _run_js(
+        f"const cases = {json.dumps(_ASSERTIONS)};\n"
+        "console.log(JSON.stringify(cases.map(([text, operands]) =>\n"
+        "    _genoAssertionError(text, 10, ...operands.map(o => [JSON.parse(o)])).message)));\n"
+    )
+    assert messages == [
+        runtime_report.assertion_message(text, operands)
+        for text, operands in _ASSERTIONS
+    ]
+
+
 def test_every_host_traceback_header_is_the_same_text() -> None:
     from pathlib import Path
 

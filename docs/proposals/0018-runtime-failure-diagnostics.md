@@ -1133,9 +1133,9 @@ these ways:
   an un-awaited `Async` that fails (Geno report, status 1).
 - **The message** follows the Python worker's rule: a plain `Error` or a
   `_GenoContractViolation` shows its message; any other error type is named
-  before it (`RangeError: Maximum call stack size exceeded` for a host stack
-  overflow); a thrown non-`Error` value shows `String(value)`. The label is
-  always `Runtime Error`.
+  before it (a host stack overflow has Geno's own wording after 0.7.0); a
+  thrown non-`Error` value shows `String(value)`. The label is always
+  `Runtime Error`.
 
 **Mapping** reads structured V8 call sites. It temporarily installs
 `Error.prepareStackTrace = (_, sites) => sites`, reads `e.stack` and restores
@@ -1293,9 +1293,8 @@ Three differences are documented rather than removed:
 
 A host stack overflow's depth differs by host (interpreter
 `max_recursion_depth`, Python's recursion limit, V8's stack), so its
-`omitted` count and its message (`RangeError: Maximum call stack size
-exceeded` on Node) are host-specific. So is its innermost frame: it is where
-the host ran out of stack. The interpreter's limit stops the recursive call
+`omitted` count is host-specific (its message was too, up to 0.7.0). So is its
+innermost frame: it is where the host ran out of stack. The interpreter's limit stops the recursive call
 itself, and so does a CPython from 3.11 on (the frame is positioned at the
 call, section 8 step 4); CPython 3.10 overflows inside the callee's first
 operation, and V8 when the callee is entered, so their innermost frame is

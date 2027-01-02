@@ -144,7 +144,11 @@ MIXED_FAILURES = [
     ("example", "third", "Runtime error: Index 2 out of bounds"),
     ("example", "third", "expected 3, got 9"),
     ("example", "describe", 'expected [None], got [Some(value: "circle")]'),
-    ("test", "fails", "Runtime Error: Assertion failed"),
+    (
+        "test",
+        "fails",
+        "Runtime Error: Assertion failed: third([1, 2, 4]) == 3 (left was 4, right was 3)",
+    ),
 ]
 
 
@@ -244,8 +248,8 @@ end test
     harness = _suite(path, backend).file_results[0].harness_result
     assert [outcome.passed for outcome in harness.outcomes] == [True, False, False]
     assert [(v.message, v.location.line) for v in harness.violations] == [
-        ("Runtime Error: Assertion failed", 18),
-        ("Runtime Error: Assertion failed", 24),
+        ("Runtime Error: Assertion failed: x > 0 (left was -2, right was 0)", 18),
+        ("Runtime Error: Assertion failed: x > 5 (left was 5, right was 5)", 24),
     ]
 
 
@@ -1216,6 +1220,7 @@ def test_an_ordinary_build_carries_no_test_harness():
     assert "_geno_tests" not in python.split("# Generated Code Follows")[-1]
     assert "_geno_tests" not in javascript
     assert "Assertion failed" not in python.split("# Generated Code Follows")[-1]
+    assert "Assertion failed" not in javascript
     assert _compiled_python_output(WITH_TEST_BLOCK) == "1\n"
 
 

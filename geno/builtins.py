@@ -15,7 +15,8 @@ import time
 from functools import partial
 from typing import Any, Callable, Iterator
 
-from .json_encoding import safe_repr
+from .json_encoding import safe_repr, write_json
+from .nested_walk import unwind
 from .runtime_report import truncate_display
 from .value_copy import copy_value
 from .values import (
@@ -914,67 +915,109 @@ def builtin_array_to_list(arr: ArrayValue) -> list[Any]:
     return list(arr._elements)
 
 
-def _geno_sort_key(value: Any, _seen: set[int] | None = None) -> tuple[Any, ...]:
-    if _seen is None:
-        _seen = set()
+# Ends the items of a container in a sort key: below every kind, so that a
+# container sorts before a longer one that starts with the same items.
+_KEY_END = -1
 
-    if isinstance(
-        value, (list, dict, tuple, ArrayValue, MutableMapValue, SetValue, VecValue)
-    ):
-        obj_id = id(value)
-        if obj_id in _seen:
-            return (98, "cycle")
-        _seen = _seen | {obj_id}
+# The kinds of value that hold other values.
+_CONTAINERS: tuple[Any, ...] = (
+    list,
+    dict,
+    tuple,
+    ConstructorValue,
+    ArrayValue,
+    MutableMapValue,
+    SetValue,
+    VecValue,
+)
 
+
+def _geno_sort_key(value: Any) -> tuple[Any, ...]:
+    """A key that orders values by kind and then by content.
+
+    The key is flat: what a container holds follows it, up to ``_KEY_END``.
+    So comparing two keys does not recurse in the host.
+    """
+    key: list[Any] = []
+    if not _leaf_key(value, key):
+        unwind(_container_key(value, key, set()))
+    return tuple(key)
+
+
+def _leaf_key(value: Any, key: list[Any]) -> bool:
+    """Add the key of a value that holds no other; False for a container."""
+    if isinstance(value, _CONTAINERS):
+        return False
     if value is None:
-        return (0,)
-    if isinstance(value, bool):
-        return (1, value)
-    if isinstance(value, (int, float)):
+        key.append(0)
+    elif isinstance(value, bool):
+        key += [1, value]
+    elif isinstance(value, (int, float)):
         # nan sorts after every other number: nothing compares less or greater.
-        return (2, value) if value == value else (3,)
-    if isinstance(value, str):
-        return (4, value)
-    if isinstance(value, bytes):
-        return (13, tuple(value))
-    if isinstance(value, tuple):
-        return (5, tuple(_geno_sort_key(item, _seen) for item in value))
+        key += [2, value] if value == value else [3]
+    elif isinstance(value, str):
+        key += [4, value]
+    elif isinstance(value, bytes):
+        key += [13, tuple(value)]
+    else:
+        key += [99, type(value).__name__, repr(value)]
+    return True
+
+
+def _container_key(value: Any, key: list[Any], active: set[int]) -> Any:
+    """Add the key of a container, as a walk for ``unwind``."""
     if isinstance(value, ConstructorValue):
-        fields = tuple(
-            (field_name, _geno_sort_key(field_value, _seen))
-            for field_name, field_value in value.fields.items()
-        )
-        return (6, value.constructor, fields)
-    if isinstance(value, list):
-        return (7, tuple(_geno_sort_key(item, _seen) for item in value))
-    if isinstance(value, ArrayValue):
-        return (8, tuple(_geno_sort_key(item, _seen) for item in value._elements))
-    if isinstance(value, MutableMapValue):
-        entries = sorted(
-            (
-                (_geno_sort_key(key, _seen), _geno_sort_key(item, _seen))
-                for key, item in value._data.items()
-            ),
-            key=lambda entry: entry[0],
-        )
-        return (9, tuple(entries))
-    if isinstance(value, dict):
-        entries = sorted(
-            (
-                (_geno_sort_key(key, _seen), _geno_sort_key(item, _seen))
-                for key, item in value.items()
-            ),
-            key=lambda entry: entry[0],
-        )
-        return (10, tuple(entries))
-    if isinstance(value, SetValue):
-        return (
-            11,
-            tuple(sorted(_geno_sort_key(item, _seen) for item in value._data)),
-        )
-    if isinstance(value, VecValue):
-        return (12, tuple(_geno_sort_key(item, _seen) for item in value._elements))
-    return (99, type(value).__name__, repr(value))
+        key += [6, value.constructor]
+        for item in value.fields.values():
+            if not _leaf_key(item, key):
+                yield _container_key(item, key, active)
+        key.append(_KEY_END)
+        return
+    if id(value) in active:
+        key += [98, "cycle"]
+        return
+    active.add(id(value))
+    if isinstance(value, (list, tuple, ArrayValue, VecValue)):
+        items: Any = value
+        if isinstance(value, tuple):
+            key.append(5)
+        elif isinstance(value, list):
+            key.append(7)
+        else:
+            key.append(8 if isinstance(value, ArrayValue) else 12)
+            items = value._elements
+        for item in items:
+            if not _leaf_key(item, key):
+                yield _container_key(item, key, active)
+    else:
+        # Each entry of a map or set sorts by a key of its own first.
+        if isinstance(value, SetValue):
+            key.append(11)
+            entries: list[Any] = [(item,) for item in value._data]
+        elif isinstance(value, MutableMapValue):
+            key.append(9)
+            entries = list(value._data.items())
+        else:
+            key.append(10)
+            entries = list(value.items())
+        ordered = []
+        for entry in entries:
+            parts = []
+            for item in entry:
+                # The key of an only entry needs no buffer, which would be
+                # copied once for each container around it.
+                part = key if len(entries) == 1 else []
+                if not _leaf_key(item, part):
+                    yield _container_key(item, part, active)
+                parts.append(part)
+            ordered.append(parts)
+        if len(ordered) > 1:
+            ordered.sort(key=lambda parts: parts[0])
+            for parts in ordered:
+                for part in parts:
+                    key += part
+    key.append(_KEY_END)
+    active.remove(id(value))
 
 
 def _format_string_literal(value: str) -> str:
@@ -1002,98 +1045,159 @@ def _format_string_literal(value: str) -> str:
     return "".join(parts)
 
 
-def format_value(value: Any, _seen: set[int] | None = None) -> str:
-    """Format a value for display.
+class _ValueText:
+    """Collects the text of values, piece by piece."""
 
-    Uses a *_seen* set (of ``id``s) to detect cycles in nested structures.
-    """
-    if _seen is None:
-        _seen = set()
+    def __init__(self) -> None:
+        self.parts: list[str] = []
 
-    obj_id = id(value)
-    if isinstance(
-        value, (list, dict, tuple, ArrayValue, MutableMapValue, SetValue, VecValue)
-    ):
-        if obj_id in _seen:
-            if isinstance(value, ArrayValue):
-                return "Array([...])"
-            if isinstance(value, MutableMapValue):
-                return "MutableMap({...})"
-            if isinstance(value, SetValue):
-                return "Set({...})"
-            if isinstance(value, VecValue):
-                return "Vec([...])"
-            return "[...]" if isinstance(value, list) else "{...}"
-        _seen = _seen | {obj_id}
+    # Takes the next piece. A writer with a limit has a method for it.
+    append: Callable[[str], None]
 
-    if isinstance(value, SetValue):
-        elements = ", ".join(
-            format_value(e, _seen) for e in sorted(value._data, key=_geno_sort_key)
-        )
-        return f"Set({{{elements}}})"
-    if isinstance(value, ArrayValue):
-        elements = ", ".join(format_value(e, _seen) for e in value._elements)
-        return f"Array([{elements}])"
-    if isinstance(value, MutableMapValue):
-        items = ", ".join(
-            f"{format_value(k, _seen)}: {format_value(v, _seen)}"
-            for k, v in value._data.items()
-        )
-        return f"MutableMap({{{items}}})"
-    if isinstance(value, VecValue):
-        elements = ", ".join(format_value(e, _seen) for e in value._elements)
-        return f"Vec([{elements}])"
-    if isinstance(value, list):
-        elements = ", ".join(format_value(e, _seen) for e in value)
-        return f"[{elements}]"
-    if isinstance(value, tuple):
-        elements = ", ".join(format_value(e, _seen) for e in value)
-        suffix = "," if len(value) == 1 else ""
-        return f"({elements}{suffix})"
-    if isinstance(value, dict):
-        items = ", ".join(
-            f"{format_value(k, _seen)}: {format_value(v, _seen)}"
-            for k, v in value.items()
-        )
-        return f"{{{items}}}"
-    if isinstance(value, ConstructorValue):
-        if not value.fields:
-            return str(value.constructor)
-        field_strs = ", ".join(
-            f"{key}: {format_value(field_value, _seen)}"
-            for key, field_value in value.fields.items()
-        )
-        return f"{value.constructor}({field_strs})"
-    if isinstance(value, _FUNCTION_VALUES) or callable(value):
-        return "<function>"
-    if isinstance(value, str):
-        return _format_string_literal(value)
-    if isinstance(value, bytes):
-        return f"Bytes({value.hex()})"
-    if value is None:
-        return "()"
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    return _scalar_text(value)
+    def append_value(self, value: Any, *, top_level: bool = False) -> None:
+        """Write *value*; a String at the top level is not quoted."""
+        if not self._append_leaf(value, top_level):
+            unwind(self._append_container(value, set()))
+
+    def _append_literal(self, value: str) -> None:
+        self.append(_format_string_literal(value))
+
+    def _append_bytes(self, value: bytes) -> None:
+        self.append(f"Bytes({value.hex()})")
+
+    def _sorted_items(self, data: Any) -> list[Any]:
+        return sorted(data, key=_geno_sort_key)
+
+    def _append_leaf(self, value: Any, top_level: bool = False) -> bool:
+        """Write a value that holds no other; False for a container."""
+        if isinstance(value, _CONTAINERS):
+            if not isinstance(value, ConstructorValue) or value.fields:
+                return False
+            self.append(value.constructor)
+        elif isinstance(value, str):
+            if top_level:
+                self.append(value)
+            else:
+                self._append_literal(value)
+        elif isinstance(value, bytes):
+            self._append_bytes(value)
+        elif value is None:
+            self.append("()")
+        elif isinstance(value, bool):
+            self.append("true" if value else "false")
+        elif isinstance(value, _FUNCTION_VALUES) or callable(value):
+            self.append("<function>")
+        else:
+            self.append(_scalar_text(value))
+        return True
+
+    def _append_container(self, value: Any, active: set[int]) -> Any:
+        """Write a container, as a walk for ``unwind``."""
+        if isinstance(value, ConstructorValue):
+            self.append(value.constructor)
+            self.append("(")
+            separator = ""
+            for name, item in value.fields.items():
+                self.append(f"{separator}{name}: ")
+                separator = ", "
+                if not self._append_leaf(item):
+                    yield self._append_container(item, active)
+            self.append(")")
+            return
+
+        entries: Any = None
+        items: Any = value
+        if isinstance(value, list):
+            opening, closing = "[", "]"
+        elif isinstance(value, tuple):
+            opening, closing = "(", ")"
+        elif isinstance(value, dict):
+            opening, closing, entries = "{", "}", value
+        elif isinstance(value, MutableMapValue):
+            opening, closing, entries = "MutableMap({", "})", value._data
+        elif isinstance(value, SetValue):
+            opening, closing, items = "Set({", "})", None
+        else:
+            opening = "Array([" if isinstance(value, ArrayValue) else "Vec(["
+            closing, items = "])", value._elements
+        if id(value) in active:
+            self.append(opening + "..." + closing)
+            return
+        active.add(id(value))
+
+        self.append(opening)
+        first = True
+        if entries is not None:
+            for key, item in entries.items():
+                if not first:
+                    self.append(", ")
+                first = False
+                if not self._append_leaf(key):
+                    yield self._append_container(key, active)
+                self.append(": ")
+                if not self._append_leaf(item):
+                    yield self._append_container(item, active)
+        else:
+            for item in self._sorted_items(value._data) if items is None else items:
+                if not first:
+                    self.append(", ")
+                first = False
+                if not self._append_leaf(item):
+                    yield self._append_container(item, active)
+        if isinstance(value, tuple) and len(value) == 1:
+            self.append(",")
+        self.append(closing)
+        active.remove(id(value))
+
+
+def format_value(value: Any) -> str:
+    """Format a value for display, with a String in quotes."""
+    writer = _ValueText()
+    writer.append = writer.parts.append
+    writer.append_value(value)
+    return "".join(writer.parts)
 
 
 class _DisplayLimitReached(Exception):
     """The bounded renderer has more than its limit: stop walking the value."""
 
 
-class _BoundedDisplayWriter:
-    __slots__ = ("display_limit", "parts", "size")
-
+class _BoundedDisplayWriter(_ValueText):
     def __init__(self, limit: int) -> None:
+        super().__init__()
         self.display_limit = limit
         self.size = 0
-        self.parts: list[str] = []
 
     def append(self, text: str) -> None:
         self.parts.append(text)
         self.size += len(text)
         if self.size > self.display_limit:
             raise _DisplayLimitReached
+
+    def _append_literal(self, value: str) -> None:
+        # Escaping is per character, so the escaped head of the string is the
+        # head of its full rendering; never escape more than can be shown.
+        head = value[: self.display_limit + 1]
+        quoted = _format_string_literal(head)
+        self.append(quoted if len(head) == len(value) else quoted[:-1])
+        if len(head) != len(value):
+            raise _DisplayLimitReached
+
+    def _append_bytes(self, value: bytes) -> None:
+        self.append("Bytes(")
+        head = value[: (self.display_limit // 2) + 2]
+        self.append(head.hex())
+        if len(head) != len(value):
+            raise _DisplayLimitReached
+        self.append(")")
+
+    def _sorted_items(self, data: Any) -> list[Any]:
+        # Enough elements for any limit: each renders to at least one code
+        # point. heapq.nsmallest is documented equal to sorted(...)[:n].
+        wanted = self.display_limit + 1
+        if len(data) <= wanted:
+            return super()._sorted_items(data)
+        return heapq.nsmallest(wanted, data, key=_geno_sort_key)
 
 
 def format_value_bounded(value: Any, limit: int) -> str:
@@ -1108,145 +1212,36 @@ def format_value_bounded(value: Any, limit: int) -> str:
     """
     writer = _BoundedDisplayWriter(limit)
     try:
-        _write_display_value(value, writer, frozenset())
+        writer.append_value(value)
     except _DisplayLimitReached:
         pass
     return truncate_display("".join(writer.parts), limit)
 
 
-def _write_display_value(
-    value: Any, writer: _BoundedDisplayWriter, seen: frozenset[int]
-) -> None:
-    """Write ``format_value(value)`` piece by piece (see format_value_bounded)."""
-    append = writer.append
-    if isinstance(
-        value, (list, dict, tuple, ArrayValue, MutableMapValue, SetValue, VecValue)
-    ):
-        if id(value) in seen:
-            if isinstance(value, ArrayValue):
-                append("Array([...])")
-            elif isinstance(value, MutableMapValue):
-                append("MutableMap({...})")
-            elif isinstance(value, SetValue):
-                append("Set({...})")
-            elif isinstance(value, VecValue):
-                append("Vec([...])")
-            else:
-                append("[...]" if isinstance(value, list) else "{...}")
-            return
-        seen = seen | {id(value)}
-
-    if isinstance(value, SetValue):
-        data = value._data
-        # Enough elements for any limit: each renders to at least one code
-        # point. heapq.nsmallest is documented equal to sorted(...)[:n].
-        wanted = writer.display_limit + 1
-        ordered = (
-            sorted(data, key=_geno_sort_key)
-            if len(data) <= wanted
-            else heapq.nsmallest(wanted, data, key=_geno_sort_key)
-        )
-        _write_display_items("Set({", ordered, "})", writer, seen)
-    elif isinstance(value, ArrayValue):
-        _write_display_items("Array([", value._elements, "])", writer, seen)
-    elif isinstance(value, MutableMapValue):
-        _write_display_entries("MutableMap({", value._data, "})", writer, seen)
-    elif isinstance(value, VecValue):
-        _write_display_items("Vec([", value._elements, "])", writer, seen)
-    elif isinstance(value, list):
-        _write_display_items("[", value, "]", writer, seen)
-    elif isinstance(value, tuple):
-        _write_display_items("(", value, ",)" if len(value) == 1 else ")", writer, seen)
-    elif isinstance(value, dict):
-        _write_display_entries("{", value, "}", writer, seen)
-    elif isinstance(value, ConstructorValue):
-        if not value.fields:
-            append(str(value.constructor))
-            return
-        append(f"{value.constructor}(")
-        for index, (key, field_value) in enumerate(value.fields.items()):
-            append(f"{', ' if index else ''}{key}: ")
-            _write_display_value(field_value, writer, seen)
-        append(")")
-    elif isinstance(value, _FUNCTION_VALUES) or callable(value):
-        append("<function>")
-    elif isinstance(value, str):
-        # Escaping is per character, so the escaped head of the string is the
-        # head of its full rendering; never escape more than can be shown.
-        head = value[: writer.display_limit + 1]
-        quoted = _format_string_literal(head)
-        append(quoted if len(head) == len(value) else quoted[:-1])
-        if len(head) != len(value):
-            raise _DisplayLimitReached
-    elif isinstance(value, bytes):
-        append("Bytes(")
-        head_bytes = value[: (writer.display_limit // 2) + 2]
-        append(head_bytes.hex())
-        if len(head_bytes) == len(value):
-            append(")")
-        else:
-            raise _DisplayLimitReached
-    else:
-        append(format_value(value))
-
-
-def _write_display_items(
-    opening: str,
-    items: Any,
-    closing: str,
-    writer: _BoundedDisplayWriter,
-    seen: frozenset[int],
-) -> None:
-    writer.append(opening)
-    for index, item in enumerate(items):
-        if index:
-            writer.append(", ")
-        _write_display_value(item, writer, seen)
-    writer.append(closing)
-
-
-def _write_display_entries(
-    opening: str,
-    entries: Any,
-    closing: str,
-    writer: _BoundedDisplayWriter,
-    seen: frozenset[int],
-) -> None:
-    writer.append(opening)
-    for index, (key, item) in enumerate(entries.items()):
-        if index:
-            writer.append(", ")
-        _write_display_value(key, writer, seen)
-        writer.append(": ")
-        _write_display_value(item, writer, seen)
-    writer.append(closing)
-
-
-def stringify_value(value: Any, _seen: set[int] | None = None) -> str:
+def stringify_value(value: Any) -> str:
     """Format a value for direct callers using the legacy process-wide cap."""
     writer = _StringifyWriter("to_string", _MAX_COLLECTION_SIZE)
-    _write_stringify_value(value, writer, _seen or set(), top_level=True)
+    writer.append_value(value, top_level=True)
     return writer.result()
 
 
 def _bounded_stringify_value(
     value: Any,
-    _seen: set[int] | None = None,
     *,
     max_collection_size: int = DEFAULT_MAX_COLLECTION_SIZE,
 ) -> str:
     """Format an installed to_string value with an explicit collection cap."""
     writer = _StringifyWriter("to_string", max_collection_size)
-    _write_stringify_value(value, writer, _seen or set(), top_level=True)
+    writer.append_value(value, top_level=True)
     return writer.result()
 
 
-class _StringifyWriter:
+class _StringifyWriter(_ValueText):
     def __init__(self, func_name: str, limit: int):
+        super().__init__()
         self.func_name = func_name
         self.limit = limit
         self.size = 0
-        self.parts: list[str] = []
 
     def append(self, text: str) -> None:
         next_size = self.size + len(text)
@@ -1261,137 +1256,6 @@ class _StringifyWriter:
 
     def result(self) -> str:
         return "".join(self.parts)
-
-
-def _write_stringify_value(
-    value: Any,
-    writer: _StringifyWriter,
-    _seen: set[int],
-    *,
-    top_level: bool = False,
-) -> None:
-    seen = _seen
-
-    obj_id = id(value)
-    if isinstance(value, (list, dict, tuple, ArrayValue, SetValue, VecValue)):
-        if obj_id in seen:
-            if isinstance(value, ArrayValue):
-                writer.append("Array([...])")
-                return
-            if isinstance(value, SetValue):
-                writer.append("Set({...})")
-                return
-            if isinstance(value, VecValue):
-                writer.append("Vec([...])")
-                return
-            if isinstance(value, dict):
-                writer.append("{...}")
-                return
-            writer.append("[...]" if isinstance(value, list) else "(...)")
-            return
-        seen = seen | {obj_id}
-
-    if isinstance(value, str):
-        writer.append(value if top_level else _format_string_literal(value))
-        return
-    if isinstance(value, bytes):
-        needed = writer.size + 7 + len(value) * 2
-        if needed > writer.limit:
-            raise RuntimeLimitError(
-                f"{writer.func_name}: String size exceeds limit "
-                f"({needed} > {writer.limit})",
-                limit="collection size",
-            )
-        writer.append(f"Bytes({value.hex()})")
-        return
-    if value is None:
-        writer.append("()")
-        return
-    if isinstance(value, bool):
-        writer.append("true" if value else "false")
-        return
-    if isinstance(value, SetValue):
-        writer.append("Set({")
-        for index, element in enumerate(sorted(value._data, key=_geno_sort_key)):
-            if index:
-                writer.append(", ")
-            _write_stringify_value(element, writer, seen)
-        writer.append("})")
-        return
-    if isinstance(value, ArrayValue):
-        writer.append("Array([")
-        for index, element in enumerate(value._elements):
-            if index:
-                writer.append(", ")
-            _write_stringify_value(element, writer, seen)
-        writer.append("])")
-        return
-    if isinstance(value, VecValue):
-        writer.append("Vec([")
-        for index, element in enumerate(value._elements):
-            if index:
-                writer.append(", ")
-            _write_stringify_value(element, writer, seen)
-        writer.append("])")
-        return
-    if isinstance(value, list):
-        writer.append("[")
-        for index, element in enumerate(value):
-            if index:
-                writer.append(", ")
-            _write_stringify_value(element, writer, seen)
-        writer.append("]")
-        return
-    if isinstance(value, tuple):
-        if not value:
-            writer.append("()")
-            return
-        writer.append("(")
-        for index, element in enumerate(value):
-            if index:
-                writer.append(", ")
-            _write_stringify_value(element, writer, seen)
-        if len(value) == 1:
-            writer.append(",")
-        writer.append(")")
-        return
-    if isinstance(value, MutableMapValue):
-        writer.append("MutableMap({")
-        for index, (key, item) in enumerate(value._data.items()):
-            if index:
-                writer.append(", ")
-            _write_stringify_value(key, writer, seen)
-            writer.append(": ")
-            _write_stringify_value(item, writer, seen)
-        writer.append("})")
-        return
-    if isinstance(value, dict):
-        writer.append("{")
-        for index, (key, item) in enumerate(value.items()):
-            if index:
-                writer.append(", ")
-            _write_stringify_value(key, writer, seen)
-            writer.append(": ")
-            _write_stringify_value(item, writer, seen)
-        writer.append("}")
-        return
-    if isinstance(value, ConstructorValue):
-        if not value.fields:
-            writer.append(value.constructor)
-            return
-        writer.append(value.constructor)
-        writer.append("(")
-        for index, (key, field_value) in enumerate(value.fields.items()):
-            if index:
-                writer.append(", ")
-            writer.append(f"{key}: ")
-            _write_stringify_value(field_value, writer, seen)
-        writer.append(")")
-        return
-    if isinstance(value, _FUNCTION_VALUES) or callable(value):
-        writer.append("<function>")
-        return
-    writer.append(_scalar_text(value))
 
 
 # =============================================================================
@@ -2617,19 +2481,19 @@ def _python_to_json_value_entry(
 
 
 def _json_value_to_python(
-    value: Any,
-    limit: int | None = None,
-    memo: dict[int, tuple[Any, Any]] | None = None,
-    *,
-    keep_last: bool = False,
+    value: Any, limit: int | None = None, *, keep_last: bool = False
 ) -> Any:
     """Convert a Geno JsonValue back to a Python object for json.dumps.
 
     A subtree shared by reference converts once and stays shared in the result,
     so the work tracks the value's memory rather than its serialized size.
     """
-    if memo is None:
-        memo = {}
+    return unwind(_json_value_walk(value, limit, {}, keep_last))
+
+
+def _json_value_walk(
+    value: Any, limit: int | None, memo: dict[int, tuple[Any, Any]], keep_last: bool
+) -> Any:
     if not isinstance(value, ConstructorValue):
         raise RuntimeError(
             f"json_stringify: expected JsonValue, got {type(value).__name__}"
@@ -2658,10 +2522,9 @@ def _json_value_to_python(
         items = value.fields["items"]
         if limit is not None:
             _check_collection_size("List", len(items), limit)
-        converted = [
-            _json_value_to_python(item, limit, memo, keep_last=keep_last)
-            for item in items
-        ]
+        converted = []
+        for item in items:
+            converted.append((yield _json_value_walk(item, limit, memo, keep_last)))
         memo[id(value)] = (value, converted)
         return converted
     if tag == "JsonObject":
@@ -2674,7 +2537,7 @@ def _json_value_to_python(
             key, val = entry
             if limit is not None and isinstance(key, str):
                 _check_collection_size("String", len(key), limit)
-            result[key] = _json_value_to_python(val, limit, memo, keep_last=keep_last)
+            result[key] = yield _json_value_walk(val, limit, memo, keep_last)
         memo[id(value)] = (value, result)
         return result
     raise RuntimeError(f"json_stringify: unknown JsonValue constructor: {tag}")
@@ -2686,14 +2549,18 @@ _JSON_MAX_INDENT = 10
 # Size bound for anything the bounds do not model (including types json.dumps
 # rejects); it forces the exact streaming path, which raises json's own error.
 _JSON_SIZE_UNKNOWN = 1 << 62
+# The json module recurses in the host: a value nested deeper is written by
+# ``write_json``.
+_JSON_HOST_DEPTH = 200
 
 
 def _json_size_bounds(
     obj: Any, pretty: bool, ensure_ascii: bool
-) -> tuple[int, int, int, int]:
+) -> tuple[int, int, int, int, int]:
     """Bound the length of ``obj``'s JSON encoding without building it.
 
-    Returns ``(min_chars, max_chars, lines, indent_units)``. At nesting depth
+    Returns ``(min_chars, max_chars, lines, indent_units, depth)``, the last one
+    being how deep lists and dicts nest in ``obj``. At nesting depth
     ``d`` with indent width ``w`` the encoding is at least
     ``min_chars + w * (indent_units + d * lines)`` characters and at most the
     same with ``max_chars``. Only scalar text is inexact (string escapes and
@@ -2703,31 +2570,40 @@ def _json_size_bounds(
     # becomes a 12-character surrogate pair.
     escape_width = 12 if ensure_ascii else 6
     if isinstance(obj, (list, dict)):
-        return _json_container_bounds(obj, pretty, escape_width, {})
+        bounds: tuple[int, int, int, int, int] = unwind(
+            _json_container_bounds(obj, pretty, escape_width, {})
+        )
+        return bounds
     # A scalar encodes the same at the top level as inside a compact list.
-    min_chars, max_chars, _, _ = _json_container_bounds([obj], False, escape_width, {})
-    return min_chars - 2, max_chars - 2, 0, 0
+    min_chars, max_chars, *_ = unwind(
+        _json_container_bounds([obj], False, escape_width, {})
+    )
+    return min_chars - 2, max_chars - 2, 0, 0, 0
 
 
 def _json_container_bounds(
     obj: list[Any] | dict[Any, Any],
     pretty: bool,
     escape_width: int,
-    memo: dict[int, tuple[Any, tuple[int, int, int, int]]],
-) -> tuple[int, int, int, int]:
-    """``_json_size_bounds`` for a list or dict; shared subtrees measure once."""
+    memo: dict[int, tuple[Any, tuple[int, int, int, int, int]]],
+) -> Any:
+    """``_json_size_bounds`` for a list or dict, as a walk for ``unwind``.
+
+    Shared subtrees measure once.
+    """
     cached = memo.get(id(obj))
     if cached is not None:
         return cached[1]
     count = len(obj)
     if count == 0:
-        bounds = (2, 2, 0, 0)
+        bounds = (2, 2, 0, 0, 1)
         memo[id(obj)] = (obj, bounds)
         return bounds
     # Brackets and commas, plus a newline before each item and the close.
     min_chars = max_chars = 2 + (count - 1) + (count + 1 if pretty else 0)
     lines = count + 1 if pretty else 0
     indent_units = count if pretty else 0
+    depth = 0
     children: Any = obj
     if isinstance(obj, dict):
         children = obj.values()
@@ -2756,17 +2632,18 @@ def _json_container_bounds(
             min_chars += 4
             max_chars += 5
         elif kind is list or kind is dict:
-            child_min, child_max, child_lines, child_units = _json_container_bounds(
-                child, pretty, escape_width, memo
-            )
+            nested = yield _json_container_bounds(child, pretty, escape_width, memo)
+            child_min, child_max, child_lines, child_units, child_depth = nested
             min_chars += child_min
             max_chars += child_max
             # Children sit one level deeper than this container.
             lines += child_lines
             indent_units += child_units + child_lines
+            if child_depth > depth:
+                depth = child_depth
         else:
             max_chars += _JSON_SIZE_UNKNOWN
-    bounds = (min_chars, max_chars, lines, indent_units)
+    bounds = (min_chars, max_chars, lines, indent_units, depth + 1)
     memo[id(obj)] = (obj, bounds)
     return bounds
 
@@ -2870,10 +2747,17 @@ def _json_dumps_with(
 
     limit = _effective_max_collection_size(max_collection_size)
     separators = (",", ":") if indent is None else (",", ": ")
-    min_chars, max_chars, _, indent_units = _json_size_bounds(
+    min_chars, max_chars, _, indent_units, depth = _json_size_bounds(
         obj, indent is not None, ensure_ascii
     )
     indentation = (indent or 0) * indent_units
+    if depth > _JSON_HOST_DEPTH:
+        _check_result_string_size(
+            func_name, min_chars + indentation, max_collection_size
+        )
+        deep_writer = _StringifyWriter(func_name, limit)
+        write_json(obj, deep_writer.append, indent=indent, ensure_ascii=ensure_ascii)
+        return deep_writer.result()
     if max_chars + indentation <= limit:
         return json.dumps(
             obj,
@@ -3011,23 +2895,27 @@ def builtin_json_stringify_pretty(
     )
 
 
-def _geno_value_to_python(
-    value: Any,
-    limit: int | None = None,
-    memo: dict[int, tuple[Any, Any]] | None = None,
-) -> Any:
+def _geno_value_to_python(value: Any, limit: int | None = None) -> Any:
     """Convert any Geno value to a Python object for JSON serialization.
 
     Like ``_json_value_to_python``, shared subtrees convert once.
     """
-    if memo is None:
-        memo = {}
+    return unwind(_geno_json_value_walk(value, limit, {}))
+
+
+_JSON_CONTAINERS = (ConstructorValue, dict, list, tuple)
+
+
+def _geno_json_value_walk(
+    value: Any, limit: int | None, memo: dict[int, tuple[Any, Any]]
+) -> Any:
+    if not isinstance(value, _JSON_CONTAINERS):
+        return _json_leaf(value, limit)
     cached = memo.get(id(value))
     if cached is not None:
         return cached[1]
-    converted = _convert_geno_value_for_json(value, limit, memo)
-    if isinstance(value, (ConstructorValue, dict, list, tuple)):
-        memo[id(value)] = (value, converted)
+    converted = yield _convert_geno_value_for_json(value, limit, memo)
+    memo[id(value)] = (value, converted)
     return converted
 
 
@@ -3053,43 +2941,59 @@ def _convert_geno_value_for_json(
             "JsonArray",
             "JsonObject",
         ):
-            return _json_value_to_python(value, limit, memo)
+            return (yield _json_value_walk(value, limit, memo, False))
         # Option
         if tag == "None":
             return None
         if tag == "Some":
-            return _geno_value_to_python(value.fields["value"], limit, memo)
+            return (yield _geno_json_value_walk(value.fields["value"], limit, memo))
         # Ok/Err
         if tag == "Ok":
-            return _geno_value_to_python(value.fields["value"], limit, memo)
+            return (yield _geno_json_value_walk(value.fields["value"], limit, memo))
         if tag == "Err":
-            return {"error": _geno_value_to_python(value.fields["error"], limit, memo)}
+            error = yield _geno_json_value_walk(value.fields["error"], limit, memo)
+            return {"error": error}
         # Generic ADT: serialize as {"_tag": ..., ...fields}
         result = {"_tag": tag}
-        for k, v in value.fields.items():
-            result[k] = _geno_value_to_python(v, limit, memo)
+        for name, item in value.fields.items():
+            result[name] = (
+                (yield _geno_json_value_walk(item, limit, memo))
+                if isinstance(item, _JSON_CONTAINERS)
+                else _json_leaf(item, limit)
+            )
         if limit is not None:
             _check_collection_size("Map", len(result), limit)
         return result
-    if isinstance(value, (ArrayValue, MutableMapValue, VecValue, SetValue, bytes)):
-        return format_value(value)
     if isinstance(value, dict):
         if limit is not None:
             _check_collection_size("Map", len(value), limit)
-        return {
-            _json_key_text(k): _geno_value_to_python(v, limit, memo)
-            for k, v in value.items()
-        }
+        entries = {}
+        for key, item in value.items():
+            # The key is written first, whatever its value does.
+            text = _json_key_text(key)
+            entries[text] = (
+                (yield _geno_json_value_walk(item, limit, memo))
+                if isinstance(item, _JSON_CONTAINERS)
+                else _json_leaf(item, limit)
+            )
+        return entries
     if value == ():  # Unit
         return None
-    if isinstance(value, (list, tuple)):
-        if limit is not None:
-            kind = "Tuple" if isinstance(value, tuple) else "List"
-            _check_collection_size(kind, len(value), limit)
-        return [_geno_value_to_python(item, limit, memo) for item in value]
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, int):
+    if limit is not None:
+        kind = "Tuple" if isinstance(value, tuple) else "List"
+        _check_collection_size(kind, len(value), limit)
+    items = []
+    for item in value:
+        items.append(
+            (yield _geno_json_value_walk(item, limit, memo))
+            if isinstance(item, _JSON_CONTAINERS)
+            else _json_leaf(item, limit)
+        )
+    return items
+
+
+def _json_leaf(value: Any, limit: int | None) -> Any:
+    if isinstance(value, (bool, int)) or value is None:
         return value
     if isinstance(value, float):
         if not math.isfinite(value):
@@ -3099,8 +3003,6 @@ def _convert_geno_value_for_json(
         if limit is not None:
             _check_collection_size("String", len(value), limit)
         return value
-    if value is None:
-        return None
     return format_value(value)
 
 

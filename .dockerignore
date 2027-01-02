@@ -91,6 +91,7 @@
 !geno/module_resolver.py
 !geno/monitoring.py
 !geno/mutation_ownership.py
+!geno/nested_walk.py
 !geno/package_index.py
 !geno/package_manager.py
 !geno/packages.json

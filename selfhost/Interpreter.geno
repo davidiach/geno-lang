@@ -1847,7 +1847,7 @@ func eval_expr(st: InterpState, expr: Expr, env: Env) -> Value
         | MatchE(scrutinee, arms) -> return eval_match_expr(st: st, scrutinee: scrutinee, arms: arms, env: env)
         | ConstructorE(name, ctor_args) -> return eval_ctor_call(st: st, name: name, ctor_args: ctor_args, env: env)
         | TupleE(elems) -> return eval_tuple(st: st, elems: elems, env: env)
-        | TypedHoleE(name, hole_type, constraint) -> return rt_error(st, "Encountered unfilled hole: ?" + name)
+        | TypedHoleE(name, hole_type, constraint) -> return rt_error(st, "Typed hole '?" + name + "' has not been filled")
         | WithE(target, updates) -> return eval_with(st: st, target: target, updates: updates, env: env)
     end match
 end func eval_expr

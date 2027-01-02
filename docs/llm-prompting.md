@@ -746,7 +746,9 @@ Read it bottom-up for the cause and top-down for the path:
 - The last line is the message: a panic's own text, a runtime error, a
   capability denial, or a contract failure naming the function, the argument
   values of the failing call and the clause as written. An `ensures` failure
-  adds `(result was ...)`.
+  adds `(result was ...)`. A failed `assert` in a `test` block quotes its
+  condition and, for a comparison, both sides:
+  `Assertion failed: f(2) == 5 (left was 4, right was 5)`.
 - Each frame is `file:line:col in function`, outermost first. The last frame
   is where the failure happened: the `panic` call, the failing index or
   division, or the failed clause. Every frame above it is positioned at the

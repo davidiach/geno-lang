@@ -233,15 +233,44 @@ def _identity_store(
     table[key] = [*table.get(key, ()), (value, data)]
 
 
-def _geno_seen_contains(seen: tuple[Any, ...], value: Any) -> bool:
-    """Identity membership test over the containers enclosing ``value``.
+def _geno_enter(active: dict[int, list[tuple[Any, Any]]], value: Any) -> bool:
+    """Mark *value* as being walked; False when it already is, in a cycle.
 
-    Used for cycle detection instead of a set of ``id()`` values: ``id`` is
+    *active* holds the containers around the one being walked. ``id`` is
     deliberately absent from the sandbox because it discloses memory
-    addresses.  ``seen`` holds only the current path's ancestors, so it is as
-    long as the nesting depth rather than the size of the data.
+    addresses, so this is an identity table rather than a set of ids.
     """
-    return any(candidate is value for candidate in seen)
+    if _identity_find(active, value) is not None:
+        return False
+    _identity_store(active, value)
+    return True
+
+
+def _geno_leave(active: dict[int, list[tuple[Any, Any]]], value: Any) -> None:
+    """Undo ``_geno_enter``, innermost container first."""
+    active[_object_identity_hash(value)].pop()
+
+
+def _geno_unwind(walk: Any) -> Any:
+    """Run *walk*, a generator that yields a generator for each nested value.
+
+    The ``yield`` gives what the nested generator returns. The generators that
+    wait are kept in a list, so the walk of a linked value a hundred thousand
+    nodes deep needs no more host stack than that of a flat one.
+    """
+    waiting: list[Any] = []
+    result: Any = None
+    while True:
+        try:
+            nested = walk.send(result)
+        except StopIteration as done:
+            result = done.value
+            if not waiting:
+                return result
+            walk = waiting.pop()
+        else:
+            waiting.append(walk)
+            walk, result = nested, None
 
 
 # =============================================================================
@@ -249,70 +278,98 @@ def _geno_seen_contains(seen: tuple[Any, ...], value: Any) -> bool:
 # =============================================================================
 
 
-def _geno_sort_key(value: Any, _seen: tuple[Any, ...] | None = None) -> tuple[Any, ...]:
-    if _seen is None:
-        _seen = ()
+# Ends the items of a container in a sort key: below every kind, so that a
+# container sorts before a longer one that starts with the same items.
+_GENO_KEY_END = -1
 
-    if isinstance(
-        value,
-        (list, dict, tuple, _GenoArray, _GenoMutableMap, _GenoVec, _GenoSet),
-    ):
-        if _geno_seen_contains(_seen, value):
-            return (98, "cycle")
-        _seen = _seen + (value,)
 
+def _geno_sort_key(value: Any) -> tuple[Any, ...]:
+    """A key that orders values by kind and then by content.
+
+    The key is flat: what a container holds follows it, up to
+    ``_GENO_KEY_END``. So comparing two keys does not recurse in the host.
+    """
+    key: list[Any] = []
+    if not _geno_leaf_key(value, key):
+        _geno_unwind(_geno_container_key(value, key, {}))
+    return tuple(key)
+
+
+def _geno_leaf_key(value: Any, key: list[Any]) -> bool:
+    """Add the key of a value that holds no other; False for a container."""
+    if isinstance(value, _GENO_CONTAINERS):
+        return False
     if value is None:
-        return (0,)
-    if isinstance(value, bool):
-        return (1, value)
-    if isinstance(value, (int, float)):
+        key += [0]
+    elif isinstance(value, bool):
+        key += [1, value]
+    elif isinstance(value, (int, float)):
         # nan sorts after every other number: nothing compares less or greater.
-        return (2, value) if value == value else (3,)
-    if isinstance(value, str):
-        return (4, value)
-    if isinstance(value, _GenoBytes):
-        return (13, tuple(value))
-    if isinstance(value, tuple):
-        return (5, tuple(_geno_sort_key(item, _seen) for item in value))
+        key += [2, value] if value == value else [3]
+    elif isinstance(value, str):
+        key += [4, value]
+    elif isinstance(value, _GenoBytes):
+        key += [13, tuple(value)]
+    else:
+        key += [99, type(value).__name__, repr(value)]
+    return True
+
+
+def _geno_container_key(value: Any, key: list[Any], active: Any) -> Any:
+    """Add the key of a container, as a walk for ``_geno_unwind``."""
     if isinstance(value, Constructor):
         constructor_name = type(value).__name__
-        if constructor_name == "_None":
-            constructor_name = "None"
-        fields = tuple(
-            (field.name, _geno_sort_key(_object_getattribute(value, field.name), _seen))
-            for field in _dataclasses_fields(value)
-        )
-        return (6, constructor_name, fields)
-    if isinstance(value, list):
-        return (7, tuple(_geno_sort_key(item, _seen) for item in value))
-    if isinstance(value, _GenoArray):
-        return (8, tuple(_geno_sort_key(item, _seen) for item in value._elements))
-    if isinstance(value, _GenoMutableMap):
-        entries = sorted(
-            (
-                (_geno_sort_key(key, _seen), _geno_sort_key(item, _seen))
-                for key, item in value._data.items()
-            ),
-            key=lambda entry: entry[0],
-        )
-        return (9, tuple(entries))
-    if isinstance(value, dict):
-        entries = sorted(
-            (
-                (_geno_sort_key(key, _seen), _geno_sort_key(item, _seen))
-                for key, item in value.items()
-            ),
-            key=lambda entry: entry[0],
-        )
-        return (10, tuple(entries))
-    if isinstance(value, _GenoSet):
-        return (
-            11,
-            tuple(sorted(_geno_sort_key(item, _seen) for item in value._data)),
-        )
-    if isinstance(value, _GenoVec):
-        return (12, tuple(_geno_sort_key(item, _seen) for item in value._elements))
-    return (99, type(value).__name__, repr(value))
+        key += [6, "None" if constructor_name == "_None" else constructor_name]
+        for name in value.__dataclass_fields__:
+            item = _object_getattribute(value, name)
+            if not _geno_leaf_key(item, key):
+                yield _geno_container_key(item, key, active)
+        key += [_GENO_KEY_END]
+        return
+    if not _geno_enter(active, value):
+        key += [98, "cycle"]
+        return
+    if isinstance(value, (list, tuple, _GenoArray, _GenoVec)):
+        items: Any = value
+        if isinstance(value, tuple):
+            key += [5]
+        elif isinstance(value, list):
+            key += [7]
+        else:
+            key += [8 if isinstance(value, _GenoArray) else 12]
+            items = value._elements
+        for item in items:
+            if not _geno_leaf_key(item, key):
+                yield _geno_container_key(item, key, active)
+    else:
+        # Each entry of a map or set sorts by a key of its own first.
+        if isinstance(value, _GenoSet):
+            key += [11]
+            entries: list[Any] = [(item,) for item in value._data]
+        elif isinstance(value, _GenoMutableMap):
+            key += [9]
+            entries = list(value._data.items())
+        else:
+            key += [10]
+            entries = list(value.items())
+        ordered = []
+        for entry in entries:
+            parts = []
+            for item in entry:
+                # The key of an only entry needs no buffer, which would be
+                # copied once for each container around it.
+                part = key if len(entries) == 1 else []
+                if not _geno_leaf_key(item, part):
+                    yield _geno_container_key(item, part, active)
+                parts.append(part)
+            ordered.append(parts)
+        if len(ordered) > 1:
+            ordered.sort(key=lambda parts: parts[0])
+            for parts in ordered:
+                for part in parts:
+                    key += part
+    key += [_GENO_KEY_END]
+    _geno_leave(active, value)
 
 
 def _geno_quote_string(value: str) -> str:
@@ -413,102 +470,14 @@ def _geno_is_int_digit_limit_error(error: Any) -> bool:
     return isinstance(error, ValueError) and "integer string conversion" in str(error)
 
 
-def _geno_format(
-    value: Any,
-    _seen: tuple[Any, ...] | None = None,
-    *,
-    _top_level: bool = True,
-) -> str:
-    if _seen is None:
-        _seen = ()
-
-    container_types = (list, dict, tuple)
-    runtime_container_types = (
-        _GenoArray,
-        _GenoMutableMap,
-        _GenoVec,
-        _GenoSet,
-    )
-    if isinstance(value, container_types + runtime_container_types):
-        if _geno_seen_contains(_seen, value):
-            if isinstance(value, _GenoArray):
-                return "Array([...])"
-            if isinstance(value, _GenoMutableMap):
-                return "MutableMap({...})"
-            if isinstance(value, _GenoVec):
-                return "Vec([...])"
-            if isinstance(value, _GenoSet):
-                return "Set({...})"
-            if isinstance(value, dict):
-                return "{...}"
-            return "[...]" if isinstance(value, list) else "(...)"
-        _seen = _seen + (value,)
-
-    if value is None:
-        return "()"
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, str):
-        return value if _top_level else _geno_quote_string(value)
-    if isinstance(value, _GenoBytes):
-        return f"Bytes({value.hex()})"
-    if isinstance(value, Constructor):
-        fields = _dataclasses_fields(value)
-        constructor_name = "None" if isinstance(value, _None) else type(value).__name__
-        if not fields:
-            return constructor_name
-        field_strs = ", ".join(
-            f"{field.name}: "
-            f"{_geno_format(_object_getattribute(value, field.name), _seen, _top_level=False)}"
-            for field in fields
-        )
-        return f"{constructor_name}({field_strs})"
-    if isinstance(value, _GenoArray):
-        elements = ", ".join(
-            _geno_format(item, _seen, _top_level=False) for item in value._elements
-        )
-        return f"Array([{elements}])"
-    if isinstance(value, _GenoMutableMap):
-        items = ", ".join(
-            f"{_geno_format(k, _seen, _top_level=False)}: "
-            f"{_geno_format(v, _seen, _top_level=False)}"
-            for k, v in value._data.items()
-        )
-        return f"MutableMap({{{items}}})"
-    if isinstance(value, _GenoVec):
-        elements = ", ".join(
-            _geno_format(item, _seen, _top_level=False) for item in value._elements
-        )
-        return f"Vec([{elements}])"
-    if isinstance(value, _GenoSet):
-        elements = ", ".join(
-            _geno_format(item, _seen, _top_level=False)
-            for item in sorted(value._data, key=_geno_sort_key)
-        )
-        return f"Set({{{elements}}})"
-    if isinstance(value, list):
-        elements = ", ".join(
-            _geno_format(item, _seen, _top_level=False) for item in value
-        )
-        return f"[{elements}]"
-    if isinstance(value, tuple):
-        if not value:
-            return "()"
-        elements = ", ".join(
-            _geno_format(item, _seen, _top_level=False) for item in value
-        )
-        suffix = "," if len(value) == 1 else ""
-        return f"({elements}{suffix})"
-    if isinstance(value, dict):
-        items = ", ".join(
-            f"{_geno_format(k, _seen, _top_level=False)}: "
-            f"{_geno_format(v, _seen, _top_level=False)}"
-            for k, v in value.items()
-        )
-        return f"{{{items}}}"
-    if callable(value):
-        return "<function>"
-    return _geno_scalar_text(value)
+def _geno_format(value: Any, *, _top_level: bool = True) -> str:
+    """The text ``print`` shows for *value*."""
+    if _top_level and type(value) is str:
+        return value
+    writer = _GenoText()
+    writer.append = writer.parts.append
+    writer.append_value(value, top_level=_top_level)
+    return writer.finish()
 
 
 # =============================================================================
@@ -536,70 +505,197 @@ class Constructor:
         return f"{type(self).__name__}({field_strs})"
 
 
+def _geno_nested_list(depth: int) -> list[Any]:
+    nested: list[Any] = []
+    for _ in range(depth):
+        nested = [nested]
+    return nested
+
+
+_GENO_STACK_PROBE = _geno_nested_list(200)
+
+
+def _geno_need_stack() -> None:
+    """Raise ``RecursionError`` with fewer than 200 host calls left.
+
+    Called where the limit was met, so that a caller further out goes on
+    instead. Close to its limit CPython 3.13 keeps every object that is
+    dropped until the stack unwinds, which for a long walk is all its memory.
+    """
+    repr(_GENO_STACK_PROBE)
+
+
+def _geno_deep_equal(left: Any, right: Any) -> bool:
+    """``left == right`` for a value nested past the host's recursion limit.
+
+    The generated ``__eq__`` of a constructor comes here when its own
+    comparison meets the limit. A pair of reference collections that is met
+    again is taken as equal, which ends the walk of a cycle.
+    """
+    _geno_need_stack()
+    pairs: list[tuple[Any, Any]] = [(left, right)]
+    met: dict[int, list[tuple[Any, Any]]] = {}
+    while pairs:
+        a, b = pairs.pop()
+        if a is b and type(a) is not float:
+            continue
+        if type(a) is not type(b) or not isinstance(a, _GENO_CONTAINERS):
+            if a != b:
+                return False
+        elif isinstance(a, Constructor):
+            pairs.extend(
+                (_object_getattribute(a, name), _object_getattribute(b, name))
+                for name in reversed(list(a.__dataclass_fields__))
+            )
+        elif isinstance(a, (list, tuple)):
+            if len(a) != len(b):
+                return False
+            pairs.extend(_builtin_zip(a, b))
+        elif isinstance(a, dict):
+            if len(a) != len(b):
+                return False
+            for key, item in a.items():
+                if key not in b:
+                    return False
+                pairs.append((item, b[key]))
+        elif isinstance(a, _GenoSet):
+            if a._data != b._data:
+                return False
+        else:
+            if any(
+                entry[0] is a and entry[1] is b
+                for entry in met.get(_object_identity_hash(a), ())
+            ):
+                continue
+            _identity_store(met, a, b)
+            if isinstance(a, _GenoMutableMap):
+                pairs.append((a._data, b._data))
+            else:
+                pairs.append((a._elements, b._elements))
+    return True
+
+
+class _GenoHashed:
+    """Stands in a tuple for a part whose hash is already known."""
+
+    __slots__ = ("code",)
+
+    def __init__(self, code: int) -> None:
+        self.code = code
+
+    def __hash__(self) -> int:
+        return self.code
+
+
+def _geno_deep_hash(value: Any) -> int:
+    """``hash(value)`` for a value nested past the host's recursion limit.
+
+    Equal to what the generated ``__hash__`` of a constructor gives, which
+    comes here when it meets the limit.
+    """
+    _geno_need_stack()
+    # Each part after the value that holds it, the last part first. Backwards
+    # that is every part before its holder, so the last hashes found are
+    # those of the parts of the next value.
+    order: list[Any] = []
+    pending: list[Any] = [value]
+    while pending:
+        item = pending.pop()
+        order.append(item)
+        pending.extend(
+            part
+            for part in _geno_hashed_parts(item)
+            if isinstance(part, (tuple, Constructor))
+        )
+    found: list[_GenoHashed] = []
+    while order:
+        parts = _geno_hashed_parts(order.pop())
+        for index in range(len(parts) - 1, -1, -1):
+            if isinstance(parts[index], (tuple, Constructor)):
+                parts[index] = found.pop()
+        found.append(_GenoHashed(hash(tuple(parts))))
+    return found[0].code
+
+
+def _geno_hashed_parts(value: Any) -> list[Any]:
+    if isinstance(value, tuple):
+        return list(value)
+    return [_object_getattribute(value, name) for name in value.__dataclass_fields__]
+
+
 _IMMUTABLE_COPY_TYPES = (int, float, str, bool, _GenoBytes, None.__class__)
 
 
-def _geno_deepcopy(
-    value: Any, memo: dict[int, list[tuple[Any, Any]]] | None = None
-) -> Any:
-    """Copy Geno value containers while preserving explicit reference types."""
-    if isinstance(value, _IMMUTABLE_COPY_TYPES) or isinstance(  # noqa: SIM101
-        value, (_GenoArray, _GenoVec, _GenoMutableMap, _GenoSet)
-    ):
-        return value
+def _geno_deepcopy(value: Any) -> Any:
+    """Copy Geno value containers while preserving explicit reference types.
 
-    if memo is None:
-        memo = {}
-    else:
-        found = _identity_find(memo, value)
-        if found is not None:
-            return found[1]
-
+    Containers are made empty and filled from a list of those still to fill,
+    so a value may nest deeper than the host's recursion limit.
+    """
     imm = _IMMUTABLE_COPY_TYPES
-    if isinstance(value, list):
-        copied_list: list[Any] = []
-        _identity_store(memo, value, copied_list)
-        copied_list.extend(
-            item if isinstance(item, imm) else _geno_deepcopy(item, memo)
-            for item in value
-        )
-        return copied_list
-
-    if isinstance(value, dict):
-        copied_dict: dict[Any, Any] = {}
-        _identity_store(memo, value, copied_dict)
-        for key, nested_value in value.items():
-            copied_dict[key if isinstance(key, imm) else _geno_deepcopy(key, memo)] = (
-                nested_value
-                if isinstance(nested_value, imm)
-                else _geno_deepcopy(nested_value, memo)
+    if isinstance(value, imm):
+        return value
+    memo: dict[int, list[tuple[Any, Any]]] = {}
+    unfilled: list[tuple[Any, Any]] = []
+    result = _geno_copy_shell(value, memo, unfilled)
+    while unfilled:
+        source, copied = unfilled.pop()
+        if isinstance(source, list):
+            copied.extend(
+                item
+                if isinstance(item, imm)
+                else _geno_copy_shell(item, memo, unfilled)
+                for item in source
             )
-        return copied_dict
+        elif isinstance(source, dict):
+            for key, item in source.items():
+                # A key is hashed here, so its copy is completed first.
+                copied[key if isinstance(key, imm) else _geno_deepcopy(key)] = (
+                    item
+                    if isinstance(item, imm)
+                    else _geno_copy_shell(item, memo, unfilled)
+                )
+        else:
+            for name in source.__dataclass_fields__:
+                item = _object_getattribute(source, name)
+                _object_setattr(
+                    copied,
+                    name,
+                    item
+                    if isinstance(item, imm)
+                    else _geno_copy_shell(item, memo, unfilled),
+                )
+    return result
 
+
+def _geno_copy_shell(value: Any, memo: Any, unfilled: list[tuple[Any, Any]]) -> Any:
+    """The copy of *value*, listed in *unfilled* while what it holds is missing."""
+    found = _identity_find(memo, value)
+    if found is not None:
+        return found[1]
+    copied: Any
     if isinstance(value, tuple):
-        copied_tuple = tuple(
-            item if isinstance(item, imm) else _geno_deepcopy(item, memo)
+        # Complete at once. A tuple directly in a tuple is part of its type,
+        # so this recurses no deeper than a type is written.
+        imm = _IMMUTABLE_COPY_TYPES
+        copied = tuple(
+            item if isinstance(item, imm) else _geno_copy_shell(item, memo, unfilled)
             for item in value
         )
-        _identity_store(memo, value, copied_tuple)
-        return copied_tuple
-
-    if isinstance(value, Constructor):
+        _identity_store(memo, value, copied)
+        return copied
+    if isinstance(value, list):
+        copied = []
+    elif isinstance(value, dict):
+        copied = {}
+    elif isinstance(value, Constructor):
         geno_object: Any = _GENO_OBJECT
-        copied_constructor = geno_object.__new__(type(value))
-        _identity_store(memo, value, copied_constructor)
-        for field in _dataclasses_fields(value):
-            field_val = _object_getattribute(value, field.name)
-            _object_setattr(
-                copied_constructor,
-                field.name,
-                field_val
-                if isinstance(field_val, imm)
-                else _geno_deepcopy(field_val, memo),
-            )
-        return copied_constructor
-
-    return value
+        copied = geno_object.__new__(type(value))
+    else:
+        return value
+    _identity_store(memo, value, copied)
+    unfilled.append((value, copied))
+    return copied
 
 
 def _geno_unshared_part(value: Any) -> Any:
@@ -1987,88 +2083,34 @@ def _check_collection_kind(kind: str, size: int) -> None:
         )
 
 
-class _GenoFString:
-    """Accumulate interpolation parts only while their combined size fits."""
+class _GenoText:
+    """Collects the text of values, piece by piece."""
+
+    # How much of a long Bytes value to write before the limit is sure to
+    # be met; None writes all of it.
+    budget: Any = None
 
     def __init__(self) -> None:
         self.parts: list[str] = []
-        self.size = 0
 
-    def append(self, part: str) -> None:
-        size = self.size + len(part)
-        _check_collection_kind("String", size)
-        self.size = size
-        if part:
-            self.parts.append(part)
+    # Takes the next piece. A writer with a limit has a method for it.
+    append: Callable[[str], None]
 
-    def append_value(self, value: Any) -> None:
-        """Format an interpolated value without materializing its full text."""
-        self._append_value(value, (), top_level=True)
+    def append_value(self, value: Any, *, top_level: bool = True) -> None:
+        """Write *value*; a String at the top level is not quoted."""
+        if not self._append_leaf(value, top_level):
+            _geno_unwind(self._append_container(value, {}))
 
     def _append_quoted_string(self, value: str) -> None:
-        backslash = chr(92)
-        escapes = {
-            backslash: backslash + backslash,
-            '"': backslash + '"',
-            chr(8): backslash + "b",
-            chr(12): backslash + "f",
-            chr(10): backslash + "n",
-            chr(13): backslash + "r",
-            chr(9): backslash + "t",
-        }
-        self.append('"')
-        for char in value:
-            escaped = escapes.get(char)
-            if escaped is not None:
-                self.append(escaped)
-            elif ord(char) < 0x20 or "\ud800" <= char <= "\udfff":
-                self.append(backslash + "u" + f"{ord(char):04x}")
-            else:
-                self.append(char)
-        self.append('"')
+        self.append(_geno_quote_string(value))
 
-    def _append_items(self, values: Any, seen: tuple[Any, ...]) -> None:
-        first = True
-        for item in values:
-            if not first:
-                self.append(", ")
-            first = False
-            self._append_value(item, seen, top_level=False)
-
-    def _append_mapping(self, values: dict, seen: tuple[Any, ...]) -> None:
-        first = True
-        for key, item in values.items():
-            if not first:
-                self.append(", ")
-            first = False
-            self._append_value(key, seen, top_level=False)
-            self.append(": ")
-            self._append_value(item, seen, top_level=False)
-
-    def _append_value(
-        self, value: Any, seen: tuple[Any, ...], *, top_level: bool
-    ) -> None:
-        if isinstance(
-            value,
-            (list, dict, tuple, _GenoArray, _GenoMutableMap, _GenoVec, _GenoSet),
-        ):
-            if _geno_seen_contains(seen, value):
-                if isinstance(value, _GenoArray):
-                    self.append("Array([...])")
-                elif isinstance(value, _GenoMutableMap):
-                    self.append("MutableMap({...})")
-                elif isinstance(value, _GenoVec):
-                    self.append("Vec([...])")
-                elif isinstance(value, _GenoSet):
-                    self.append("Set({...})")
-                elif isinstance(value, dict):
-                    self.append("{...}")
-                else:
-                    self.append("[...]" if isinstance(value, list) else "(...)")
-                return
-            seen = seen + (value,)
-
-        if value is None:
+    def _append_leaf(self, value: Any, top_level: bool = False) -> bool:
+        """Write a value that holds no other; False for a container."""
+        if isinstance(value, _GENO_CONTAINERS):
+            if not isinstance(value, Constructor) or value.__dataclass_fields__:
+                return False
+            self.append("None" if isinstance(value, _None) else type(value).__name__)
+        elif value is None:
             self.append("()")
         elif isinstance(value, bool):
             self.append("true" if value else "false")
@@ -2079,70 +2121,104 @@ class _GenoFString:
                 self._append_quoted_string(value)
         elif isinstance(value, _GenoBytes):
             self.append("Bytes(")
-            budget = (
-                self.limit
-                if isinstance(self, _GenoBoundedDisplay)
-                else _MAX_COLLECTION_SIZE
-            )
-            head = value[: (budget // 2) + 2]
+            head = value if self.budget is None else value[: (self.budget // 2) + 2]
             self.append(head.hex())
-            if len(head) == len(value):
-                self.append(")")
-            else:
-                self.append("0")
-        elif isinstance(value, Constructor):
-            fields = _dataclasses_fields(value)
-            self.append("None" if isinstance(value, _None) else type(value).__name__)
-            if fields:
-                self.append("(")
-                first = True
-                for field in fields:
-                    if not first:
-                        self.append(", ")
-                    first = False
-                    self.append(field.name)
-                    self.append(": ")
-                    self._append_value(
-                        _object_getattribute(value, field.name), seen, top_level=False
-                    )
-                self.append(")")
-        elif isinstance(value, _GenoArray):
-            self.append("Array([")
-            self._append_items(value._elements, seen)
-            self.append("])")
-        elif isinstance(value, _GenoMutableMap):
-            self.append("MutableMap({")
-            self._append_mapping(value._data, seen)
-            self.append("})")
-        elif isinstance(value, _GenoVec):
-            self.append("Vec([")
-            self._append_items(value._elements, seen)
-            self.append("])")
-        elif isinstance(value, _GenoSet):
-            self.append("Set({")
-            self._append_items(sorted(value._data, key=_geno_sort_key), seen)
-            self.append("})")
-        elif isinstance(value, list):
-            self.append("[")
-            self._append_items(value, seen)
-            self.append("]")
-        elif isinstance(value, tuple):
-            self.append("(")
-            self._append_items(value, seen)
-            if len(value) == 1:
-                self.append(",")
-            self.append(")")
-        elif isinstance(value, dict):
-            self.append("{")
-            self._append_mapping(value, seen)
-            self.append("}")
+            self.append(")" if len(head) == len(value) else "0")
         elif callable(value):
             self.append("<function>")
         else:
             self.append(_geno_scalar_text(value))
+        return True
+
+    def _append_container(self, value: Any, active: Any) -> Any:
+        """Write a container, as a walk for ``_geno_unwind``."""
+        if isinstance(value, Constructor):
+            self.append("None" if isinstance(value, _None) else type(value).__name__)
+            separator = "("
+            for name in value.__dataclass_fields__:
+                self.append(separator)
+                separator = ", "
+                self.append(name)
+                self.append(": ")
+                item = _object_getattribute(value, name)
+                if not self._append_leaf(item):
+                    yield self._append_container(item, active)
+            self.append(")")
+            return
+
+        entries: Any = None
+        items: Any = value
+        if isinstance(value, list):
+            opening, closing = "[", "]"
+        elif isinstance(value, tuple):
+            opening, closing = "(", ")"
+        elif isinstance(value, dict):
+            opening, closing, entries = "{", "}", value
+        elif isinstance(value, _GenoMutableMap):
+            opening, closing, entries = "MutableMap({", "})", value._data
+        elif isinstance(value, _GenoSet):
+            opening, closing, items = "Set({", "})", None
+        else:
+            opening = "Array([" if isinstance(value, _GenoArray) else "Vec(["
+            closing, items = "])", value._elements
+        if not _geno_enter(active, value):
+            self.append(opening + "..." + closing)
+            return
+
+        self.append(opening)
+        first = True
+        if entries is not None:
+            for key, item in entries.items():
+                if not first:
+                    self.append(", ")
+                first = False
+                if not self._append_leaf(key):
+                    yield self._append_container(key, active)
+                self.append(": ")
+                if not self._append_leaf(item):
+                    yield self._append_container(item, active)
+        else:
+            if items is None:
+                items = sorted(value._data, key=_geno_sort_key)
+            for item in items:
+                if not first:
+                    self.append(", ")
+                first = False
+                if not self._append_leaf(item):
+                    yield self._append_container(item, active)
+        if isinstance(value, tuple) and len(value) == 1:
+            self.append(",")
+        self.append(closing)
+        _geno_leave(active, value)
 
     def finish(self) -> str:
         return "".join(self.parts)
+
+
+class _GenoFString(_GenoText):
+    """Accumulate interpolation parts only while their combined size fits."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.size = 0
+        self.budget = _MAX_COLLECTION_SIZE
+
+    def append(self, part: str) -> None:
+        size = self.size + len(part)
+        _check_collection_kind("String", size)
+        self.size = size
+        if part:
+            self.parts.append(part)
+
+    def _append_quoted_string(self, value: str) -> None:
+        # An escape is at most 6 characters.
+        if self.size + 6 * len(value) + 2 <= self.budget:
+            self.append(_geno_quote_string(value))
+            return
+        self.append('"')
+        for char in value:
+            self.append(_geno_quote_string(char)[1:-1])
+        self.append('"')
 
     async def finish_async(self) -> str:
         return self.finish()
@@ -2170,12 +2246,12 @@ class _GenoBoundedDisplay(_GenoFString):
     """The f-string writer with a display budget instead of the size limit.
 
     It stops (raises ``_GenoDisplayLimitReached``) once more than *limit*
-    code points are written, and shows function values as ``<function>``.
+    code points are written.
     """
 
     def __init__(self, limit: int) -> None:
         super().__init__()
-        self.limit = limit
+        self.limit = self.budget = limit
 
     def append(self, part: str) -> None:
         self.size += len(part)
@@ -2183,14 +2259,6 @@ class _GenoBoundedDisplay(_GenoFString):
             self.parts += [part]
         if self.size > self.limit:
             raise _GenoDisplayLimitReached
-
-    def _append_value(
-        self, value: Any, seen: tuple[Any, ...], *, top_level: bool
-    ) -> None:
-        if callable(value):
-            self.append("<function>")
-            return
-        super()._append_value(value, seen, top_level=top_level)
 
 
 def _geno_format_bounded(value: Any, limit: int) -> str:
@@ -2204,7 +2272,7 @@ def _geno_format_bounded(value: Any, limit: int) -> str:
     """
     writer = _GenoBoundedDisplay(limit)
     try:
-        writer._append_value(value, (), top_level=False)
+        writer.append_value(value, top_level=False)
     except _GenoDisplayLimitReached:
         pass
     text = writer.finish()
@@ -2240,6 +2308,18 @@ def _geno_contract_message(
     if notes:
         message += " (" + "; ".join(notes) + ")"
     return message
+
+
+def _geno_assertion_error(text: Any, limit: int, *operands: Any) -> Any:
+    """The exception a failed ``assert`` raises (the caller raises it).
+
+    Words it as geno/runtime_report.py ``assertion_message`` (a test pins it).
+    """
+    message = "Assertion failed: " + text if text else "Assertion failed"
+    if operands:
+        left, right = (_geno_format_bounded(value, limit) for value in operands)
+        message += " (left was " + left + ", right was " + right + ")"
+    return RuntimeError(message)
 
 
 def _geno_contract_violation(
@@ -2727,6 +2807,26 @@ class _GenoAsync:
         return self._result
 
 
+# Each async function and the function that stands for it as a value.
+_ASYNC_FUNCTION_VALUES: dict[Any, Any] = {}
+
+
+def _geno_async_function(function: Any) -> Any:
+    """The value of a named *function* that gives an ``Async``.
+
+    Its calls give a `_GenoAsync`, not a coroutine. There is one value for each
+    function, so that it still equals itself.
+    """
+    value = _ASYNC_FUNCTION_VALUES.get(function)
+    if value is None:
+
+        def value(*args: Any, **kwargs: Any) -> Any:
+            return _GenoAsync(function(*args, **kwargs))
+
+        _ASYNC_FUNCTION_VALUES[function] = _ASYNC_FUNCTION_VALUES[value] = value
+    return value
+
+
 class _GenoSet:
     def __init__(self, data=None):
         self._data = data if data is not None else set()
@@ -2738,6 +2838,19 @@ class _GenoSet:
         if not isinstance(other, _GenoSet):
             return False
         return self._data == other._data
+
+
+# The kinds of value that hold other values.
+_GENO_CONTAINERS: tuple[Any, ...] = (
+    list,
+    dict,
+    tuple,
+    Constructor,
+    _GenoArray,
+    _GenoMutableMap,
+    _GenoVec,
+    _GenoSet,
+)
 
 
 def set_new():
@@ -4052,11 +4165,27 @@ class JsonArray(Constructor):
     __slots__ = ("items",)
     items: list
 
+    def __eq__(self, other: Any) -> Any:
+        if type(other) is not type(self):
+            return NotImplemented
+        try:
+            return self.items == other.items
+        except RecursionError:
+            return _geno_deep_equal(self, other)
+
 
 @dataclass(frozen=True, repr=False)
 class JsonObject(Constructor):
     __slots__ = ("entries",)
     entries: list
+
+    def __eq__(self, other: Any) -> Any:
+        if type(other) is not type(self):
+            return NotImplemented
+        try:
+            return self.entries == other.entries
+        except RecursionError:
+            return _geno_deep_equal(self, other)
 
 
 def _python_to_json_value(obj):
@@ -4090,25 +4219,29 @@ def _python_to_json_value(obj):
 
 def _json_value_to_python(value, *, keep_last: bool = False):
     """Convert a compiled JsonValue back to a Python object for json.dumps."""
+    return _geno_unwind(_json_value_walk(value, keep_last))
+
+
+def _json_value_walk(value: Any, keep_last: bool) -> Any:
     if isinstance(value, JsonNull):
         return None
-    if isinstance(value, JsonBool):
-        return value.value
-    if isinstance(value, JsonInt):
+    if isinstance(value, (JsonBool, JsonInt, JsonString)):
         return value.value
     if isinstance(value, JsonFloat):
         if not math.isfinite(value.value):
             raise RuntimeError("json_stringify: JsonFloat must be finite")
         return value.value
-    if isinstance(value, JsonString):
-        return value.value
     if isinstance(value, JsonArray):
-        return [
-            _json_value_to_python(item, keep_last=keep_last) for item in value.items
-        ]
+        items = []
+        for item in value.items:
+            items.append((yield _json_value_walk(item, keep_last)))
+        return items
     if isinstance(value, JsonObject):
         entries = dict(value.entries).items() if keep_last else value.entries
-        return {k: _json_value_to_python(v, keep_last=keep_last) for k, v in entries}
+        result = {}
+        for key, item in entries:
+            result[key] = yield _json_value_walk(item, keep_last)
+        return result
     raise RuntimeError(
         f"json_stringify: expected JsonValue, got {type(value).__name__}"
     )
@@ -4120,14 +4253,18 @@ _JSON_MAX_INDENT = 10
 # Size bound for anything the bounds do not model (including types json.dumps
 # rejects); it forces the exact streaming path, which raises json's own error.
 _JSON_SIZE_UNKNOWN = 1 << 62
+# The json module recurses in the host: a value nested deeper is written by
+# ``_geno_json_text``.
+_JSON_HOST_DEPTH = 200
 
 
 def _json_size_bounds(
     obj: Any, pretty: bool, ensure_ascii: bool
-) -> tuple[int, int, int, int]:
+) -> tuple[int, int, int, int, int]:
     """Bound the length of ``obj``'s JSON encoding without building it.
 
-    Returns ``(min_chars, max_chars, lines, indent_units)``. At nesting depth
+    Returns ``(min_chars, max_chars, lines, indent_units, depth)``, the last one
+    being how deep lists and dicts nest in ``obj``. At nesting depth
     ``d`` with indent width ``w`` the encoding is at least
     ``min_chars + w * (indent_units + d * lines)`` characters and at most the
     same with ``max_chars``. Only scalar text is inexact (string escapes and
@@ -4139,23 +4276,27 @@ def _json_size_bounds(
     # becomes a 12-character surrogate pair.
     escape_width = 12 if ensure_ascii else 6
     if isinstance(obj, (list, dict)):
-        return _json_container_bounds(obj, pretty, escape_width)
+        bounds: tuple[int, int, int, int, int] = _geno_unwind(
+            _json_container_bounds(obj, pretty, escape_width)
+        )
+        return bounds
     # A scalar encodes the same at the top level as inside a compact list.
-    min_chars, max_chars, _, _ = _json_container_bounds([obj], False, escape_width)
-    return min_chars - 2, max_chars - 2, 0, 0
+    min_chars, max_chars, *_ = _geno_unwind(
+        _json_container_bounds([obj], False, escape_width)
+    )
+    return min_chars - 2, max_chars - 2, 0, 0, 0
 
 
-def _json_container_bounds(
-    obj: Any, pretty: bool, escape_width: int
-) -> tuple[int, int, int, int]:
-    """``_json_size_bounds`` for a list or dict."""
+def _json_container_bounds(obj: Any, pretty: bool, escape_width: int) -> Any:
+    """``_json_size_bounds`` for a list or dict, as a walk for ``_geno_unwind``."""
     count = len(obj)
     if count == 0:
-        return 2, 2, 0, 0
+        return 2, 2, 0, 0, 1
     # Brackets and commas, plus a newline before each item and the close.
     min_chars = max_chars = 2 + (count - 1) + (count + 1 if pretty else 0)
     lines = count + 1 if pretty else 0
     indent_units = count if pretty else 0
+    depth = 0
     children = obj
     if isinstance(obj, dict):
         children = obj.values()
@@ -4184,17 +4325,18 @@ def _json_container_bounds(
             min_chars += 4
             max_chars += 5
         elif kind is list or kind is dict:
-            child_min, child_max, child_lines, child_units = _json_container_bounds(
-                child, pretty, escape_width
-            )
+            nested = yield _json_container_bounds(child, pretty, escape_width)
+            child_min, child_max, child_lines, child_units, child_depth = nested
             min_chars += child_min
             max_chars += child_max
             # Children sit one level deeper than this container.
             lines += child_lines
             indent_units += child_units + child_lines
+            if child_depth > depth:
+                depth = child_depth
         else:
             max_chars += _JSON_SIZE_UNKNOWN
-    return min_chars, max_chars, lines, indent_units
+    return min_chars, max_chars, lines, indent_units, depth + 1
 
 
 # A UTF-16 surrogate code point. A Python str holds an astral character as one
@@ -4245,15 +4387,7 @@ def _json_dumps_under_limit(
             raise
         # An Int with more digits than CPython writes: write the same JSON
         # with every int in pieces, leaving the process-wide limit alone.
-        text = _geno_json_join(
-            func_name,
-            _geno_json_chunks(
-                obj,
-                None if indent is None else " " * indent,
-                0,
-                ensure_ascii,
-            ),
-        )
+        text = _geno_json_text(func_name, obj, indent, ensure_ascii)
     if ensure_ascii:
         return text
     escaped = _geno_escape_lone_surrogates(text)
@@ -4262,72 +4396,73 @@ def _json_dumps_under_limit(
     return escaped
 
 
-def _geno_json_join(func_name: str, chunks: Any) -> str:
-    """Join JSON *chunks*, failing as soon as they pass the size limit."""
-    size = 0
-    parts = []
-    for chunk in chunks:
-        size += len(chunk)
-        _check_string_result_size(func_name, size)
-        parts.append(chunk)
-    return "".join(parts)
-
-
-def _geno_json_chunks(obj: Any, indent: Any, level: int, ensure_ascii: bool) -> Any:
-    """``json.dumps(obj)`` in pieces, as ``_json_dumps_bounded`` calls it, with
-    each int written by ``_geno_int_text``.
+def _geno_json_text(
+    func_name: str, obj: Any, indent: int | None, ensure_ascii: bool
+) -> str:
+    """``json.dumps(obj)`` as ``_json_dumps_bounded`` calls it, with each int
+    written by ``_geno_int_text`` and no limit to the nesting.
 
     The json module writes an int with ``int.__repr__``, which CPython
-    refuses past its digit limit and which no public hook replaces, so the
-    rare value holding such an Int is written here, the json module's way.
+    refuses past its digit limit and which no public hook replaces, and it
+    recurses in the host, so the rare value that needs this is written here,
+    the json module's way. Fails as soon as the text passes the size limit.
     """
     import json as _json
 
-    if isinstance(obj, (list, tuple)):
-        if not obj:
-            yield "[]"
-            return
-        yield "["
-        inner = None if indent is None else "\n" + indent * (level + 1)
-        for index, item in _builtin_enumerate(obj):
-            if index:
-                yield ","
-            if inner is not None:
-                yield inner
-            yield from _geno_json_chunks(item, indent, level + 1, ensure_ascii)
-        if indent is not None:
-            yield "\n" + indent * level
-        yield "]"
+    size = 0
+    parts: list[str] = []
+    encode = _json.JSONEncoder(ensure_ascii=ensure_ascii, allow_nan=False).encode
+
+    def write(part: str) -> None:
+        nonlocal size
+        size += len(part)
+        _check_string_result_size(func_name, size)
+        parts.append(part)
+
+    def write_leaf(value: Any) -> None:
+        write(_geno_int_text(value) if type(value) is int else encode(value))
+
+    if isinstance(obj, (list, tuple, dict)):
+        unit = None if indent is None else " " * indent
+        _geno_unwind(_geno_json_walk(obj, unit, 0, write, write_leaf))
+    else:
+        write_leaf(obj)
+    return "".join(parts)
+
+
+def _geno_json_walk(
+    obj: Any, indent: Any, level: int, write: Any, write_leaf: Any
+) -> Any:
+    """Write a list or dict, as a walk for ``_geno_unwind``."""
+    nesting = (list, tuple, dict)
+    is_object = isinstance(obj, dict)
+    if not obj:
+        write("{}" if is_object else "[]")
         return
-    if isinstance(obj, dict):
-        if not obj:
-            yield "{}"
-            return
-        yield "{"
-        inner = None if indent is None else "\n" + indent * (level + 1)
-        for index, (key, item) in _builtin_enumerate(obj.items()):
-            if index:
-                yield ","
-            if inner is not None:
-                yield inner
+    write("{" if is_object else "[")
+    inner = "" if indent is None else "\n" + indent * (level + 1)
+    separator = inner
+    for item in obj.items() if is_object else obj:
+        if separator:
+            write(separator)
+        separator = "," + inner
+        if is_object:
+            key, item = item
             # A key that is not a str is written as the json module writes it.
-            if isinstance(key, bool) or key is None:
-                key = _json.dumps(key)
-            elif type(key) is int:
-                key = _geno_int_text(key)
-            elif not isinstance(key, str):
-                key = _json.dumps(key, allow_nan=False)
-            yield _json.dumps(key, ensure_ascii=ensure_ascii)
-            yield ":" if indent is None else ": "
-            yield from _geno_json_chunks(item, indent, level + 1, ensure_ascii)
-        if indent is not None:
-            yield "\n" + indent * level
-        yield "}"
-        return
-    if type(obj) is int:
-        yield _geno_int_text(obj)
-        return
-    yield _json.dumps(obj, ensure_ascii=ensure_ascii, allow_nan=False)
+            if not isinstance(key, str):
+                write('"')
+                write_leaf(key)
+                write('"')
+            else:
+                write_leaf(key)
+            write(":" if indent is None else ": ")
+        if isinstance(item, nesting):
+            yield _geno_json_walk(item, indent, level + 1, write, write_leaf)
+        else:
+            write_leaf(item)
+    if indent is not None:
+        write("\n" + indent * level)
+    write("}" if is_object else "]")
 
 
 def _json_dumps_bounded(
@@ -4337,10 +4472,13 @@ def _json_dumps_bounded(
     import json as _json
 
     separators = (",", ":") if indent is None else (",", ": ")
-    min_chars, max_chars, _, indent_units = _json_size_bounds(
+    min_chars, max_chars, _, indent_units, depth = _json_size_bounds(
         obj, indent is not None, ensure_ascii
     )
     indentation = (indent or 0) * indent_units
+    if depth > _JSON_HOST_DEPTH:
+        _check_string_result_size(func_name, min_chars + indentation)
+        return _geno_json_text(func_name, obj, indent, ensure_ascii)
     if max_chars + indentation <= _MAX_COLLECTION_SIZE:
         return _json.dumps(
             obj,
@@ -5841,28 +5979,35 @@ def _geno_json_key_text(key: Any) -> str:
 
 def _geno_value_to_python(value):
     """Convert any Geno value to a Python object for JSON serialization."""
+    return _geno_unwind(_geno_json_value_walk(value))
+
+
+def _geno_json_value_walk(value: Any) -> Any:
     # JsonValue constructors
     if isinstance(
         value,
         (JsonNull, JsonBool, JsonInt, JsonFloat, JsonString, JsonArray, JsonObject),
     ):
-        return _json_value_to_python(value)
+        return (yield _json_value_walk(value, False))
     # Option: None/Some
     if isinstance(value, type(None_)):
         return None
     if isinstance(value, Some):
-        return _geno_value_to_python(value.value)
+        return (yield _geno_json_value_walk(value.value))
     # Result: Ok/Err
     if isinstance(value, Ok):
-        return _geno_value_to_python(value.value)
+        return (yield _geno_json_value_walk(value.value))
     if isinstance(value, Err):
-        return {"error": _geno_value_to_python(value.error)}
+        return {"error": (yield _geno_json_value_walk(value.error))}
     # Generic compiled ADTs are dataclasses that inherit Constructor.
     if isinstance(value, Constructor):
         result = {"_tag": type(value).__name__}
-        for field in _dataclasses_fields(value):
-            result[field.name] = _geno_value_to_python(
-                _object_getattribute(value, field.name)
+        for name in value.__dataclass_fields__:
+            field_value = _object_getattribute(value, name)
+            result[name] = (
+                field_value
+                if type(field_value) in (int, str, bool)
+                else (yield _geno_json_value_walk(field_value))
             )
         return result
     # Runtime-only containers fall back to their Geno display representation.
@@ -5871,18 +6016,32 @@ def _geno_value_to_python(value):
     # Generic ADT with _tag
     if hasattr(value, "_tag"):
         result = {"_tag": value._tag}
-        for k, v in vars(value).items():
-            if k != "_tag":
-                result[k] = _geno_value_to_python(v)
+        for name, item in vars(value).items():
+            if name != "_tag":
+                result[name] = yield _geno_json_value_walk(item)
         return result
     # Dict (Map)
     if isinstance(value, dict):
-        return {
-            _geno_json_key_text(k): _geno_value_to_python(v) for k, v in value.items()
-        }
+        entries = {}
+        for key, item in value.items():
+            # The key is written first, whatever its value does.
+            text = _geno_json_key_text(key)
+            entries[text] = (
+                item
+                if type(item) in (int, str, bool)
+                else (yield _geno_json_value_walk(item))
+            )
+        return entries
     # List/tuple
     if isinstance(value, (list, tuple)):
-        return [_geno_value_to_python(item) for item in value]
+        items = []
+        for item in value:
+            items.append(
+                item
+                if type(item) in (int, str, bool)
+                else (yield _geno_json_value_walk(item))
+            )
+        return items
     # Primitives
     if isinstance(value, float):
         if not math.isfinite(value):
@@ -6990,6 +7149,47 @@ def clamp(value, min_val, max_val):
 # =============================================================================
 
 
+# The names --cap takes (geno/capabilities.py KNOWN_CAPABILITIES; a test pins it).
+_GENO_CAPABILITY_NAMES = (
+    "clock",
+    "env",
+    "ffi",
+    "fs",
+    "http",
+    "print",
+    "process",
+    "random",
+    "regex",
+    "serve",
+    "stdin",
+)
+
+
+def _geno_read_options(argv: list[str]) -> tuple[list[str], list[str]]:
+    """The capability names a standalone program is given, and what it ignores.
+
+    Everything after the ``--`` separator is untrusted program input (it is
+    exactly what cli_args() returns), so it must never be able to grant a
+    capability to its own host.
+    """
+    names: list[str] = []
+    ignored: list[str] = []
+    i = 1
+    while i < len(argv) and argv[i] != "--":
+        value = None
+        if argv[i].startswith("--cap="):
+            value = argv[i][len("--cap=") :]
+        elif argv[i] == "--cap" and i + 1 < len(argv) and argv[i + 1] != "--":
+            i += 1
+            value = argv[i]
+        if value is None:
+            ignored.append(argv[i])
+        else:
+            names += [name.strip() for name in value.split(",") if name.strip()]
+        i += 1
+    return names, ignored
+
+
 def _geno_parse_caps():
     """Parse --cap flags from sys.argv when running as standalone compiled output.
 
@@ -7004,20 +7204,36 @@ def _geno_parse_caps():
         argv = _sys.argv
     except Exception:  # sandbox may block sys access
         return set()
-    caps: set = set()
-    i = 1
-    while i < len(argv):
-        # Stop at the program-argument separator.  Everything after `--` is
-        # untrusted program input (it is exactly what cli_args() returns), so
-        # it must never be able to grant a capability to its own host.
-        if argv[i] == "--":
-            break
-        if argv[i] == "--cap" and i + 1 < len(argv):
-            caps.update(argv[i + 1].split(","))
-            i += 2
-        else:
-            i += 1
-    return caps
+    return set(_geno_read_options(argv)[0])
+
+
+def _geno_check_arguments() -> bool:
+    """Report the arguments a standalone program cannot use, before ``main``.
+
+    False when the program must not run with them.
+    """
+    import sys
+
+    if not _GENO_CAPS_FROM_ARGV:
+        return True
+    names, ignored = _geno_read_options(sys.argv)
+    unknown = [name for name in names if name not in _GENO_CAPABILITY_NAMES]
+    message = None
+    if unknown:
+        valid = ", ".join(_GENO_CAPABILITY_NAMES)
+        message = f"Unknown capability '{unknown[0]}'. Valid capabilities: {valid}."
+    elif "--cap" in ignored:
+        message = "--cap needs a capability name, as in --cap print"
+    if message is not None:
+        sys.stderr.write(f"Error: {message}\n")
+        return False
+    if ignored:
+        shown = ", ".join(f"'{argument}'" for argument in ignored)
+        sys.stderr.write(
+            f"Warning: ignored {shown}. The program's own arguments go after '--', "
+            "and its only option is --cap NAME.\n"
+        )
+    return True
 
 
 _GENO_CAPS: frozenset[str]
@@ -9388,6 +9604,11 @@ def _geno_report_lines(frames: Any, omitted: int, location: Any) -> list[str]:
 def _geno_uncaught_message(exc: Any) -> str:
     """An uncaught failure's message: the worker's rule for compiled code."""
     detail = str(exc) or type(exc).__name__
+    if isinstance(exc, RecursionError) and detail.startswith(
+        "maximum recursion depth exceeded"
+    ):
+        # Running out of host stack has one text on every backend.
+        return "Maximum recursion depth exceeded. Check for infinite recursion."
     if not isinstance(exc, RuntimeError):
         detail = type(exc).__name__ + ": " + detail
     return detail

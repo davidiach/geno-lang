@@ -108,6 +108,7 @@ from .ast_nodes import (  # Types; Expressions; Patterns; Statements; Definition
     WhileStatement,
     WildcardPattern,
     WithExpr,
+    else_if_chain,
     slice_bounds,
 )
 from .builtin_registry import MUTATED_ARGUMENTS, VALID_EFFECTS, source_builtin_specs
@@ -679,7 +680,8 @@ def _first_effect_causes(
 def _branches(stmt: Statement) -> list[list[Statement]]:
     """The bodies of an ``if`` or ``match``, one of which runs."""
     if isinstance(stmt, IfStatement):
-        return [stmt.then_body, stmt.else_body]
+        chain = else_if_chain(stmt)
+        return [*(link.then_body for link in chain), chain[-1].else_body]
     if isinstance(stmt, MatchStatement):
         return [arm.body for arm in stmt.arms]
     return []
@@ -691,8 +693,10 @@ def _block_returns(statements: list[Statement]) -> Iterator[ReturnStatement]:
         if isinstance(stmt, ReturnStatement):
             yield stmt
         elif isinstance(stmt, IfStatement):
-            yield from _block_returns(stmt.then_body)
-            yield from _block_returns(stmt.else_body)
+            chain = else_if_chain(stmt)
+            for link in chain:
+                yield from _block_returns(link.then_body)
+            yield from _block_returns(chain[-1].else_body)
         elif isinstance(stmt, (WhileStatement, ForStatement)):
             yield from _block_returns(stmt.body)
         elif isinstance(stmt, MatchStatement):
@@ -4920,9 +4924,11 @@ class TypeChecker(ExhaustivenessMixin):
             self._validate_no_result_binding_in_expr(stmt.target)
             self._validate_no_result_binding_in_expr(stmt.value)
         elif isinstance(stmt, IfStatement):
-            self._validate_no_result_binding_in_expr(stmt.condition)
-            self._validate_no_result_binding_in_statements(stmt.then_body)
-            self._validate_no_result_binding_in_statements(stmt.else_body)
+            chain = else_if_chain(stmt)
+            for link in chain:
+                self._validate_no_result_binding_in_expr(link.condition)
+                self._validate_no_result_binding_in_statements(link.then_body)
+            self._validate_no_result_binding_in_statements(chain[-1].else_body)
         elif isinstance(stmt, WhileStatement):
             self._validate_no_result_binding_in_expr(stmt.condition)
             self._validate_no_result_binding_in_statements(stmt.body)
@@ -5623,10 +5629,11 @@ class TypeChecker(ExhaustivenessMixin):
             if stmt.value is not None:
                 effects |= self._infer_expr_effects(stmt.value, env)
         elif isinstance(stmt, IfStatement):
-            effects |= self._infer_expr_effects(stmt.condition, env)
-            effects |= self._infer_body_effects(stmt.then_body, env.child())
-            if stmt.else_body:
-                effects |= self._infer_body_effects(stmt.else_body, env.child())
+            chain = else_if_chain(stmt)
+            for link in chain:
+                effects |= self._infer_expr_effects(link.condition, env)
+                effects |= self._infer_body_effects(link.then_body, env.child())
+            effects |= self._infer_body_effects(chain[-1].else_body, env.child())
         elif isinstance(stmt, WhileStatement):
             effects |= self._infer_expr_effects(stmt.condition, env)
             effects |= self._infer_body_effects(stmt.body, env.child())
@@ -6057,10 +6064,11 @@ class TypeChecker(ExhaustivenessMixin):
             return True
 
         if isinstance(stmt, IfStatement):
-            # Both branches must definitely return
-            then_returns = self._definitely_returns(stmt.then_body)
-            else_returns = self._definitely_returns(stmt.else_body)
-            return then_returns and else_returns
+            # Every branch must definitely return
+            chain = else_if_chain(stmt)
+            return self._definitely_returns(chain[-1].else_body) and all(
+                self._definitely_returns(link.then_body) for link in chain
+            )
 
         if isinstance(stmt, MatchStatement):
             # All arms must definitely return
@@ -6459,10 +6467,14 @@ class TypeChecker(ExhaustivenessMixin):
                 if not isinstance(type_, NeverType):
                     types.append(type_)
                 continue
-            if (
-                not isinstance(statement, IfStatement | MatchStatement)
-                or statement.label is not None
-            ):
+            if not isinstance(statement, IfStatement | MatchStatement):
+                return False
+            links = (
+                else_if_chain(statement)
+                if isinstance(statement, IfStatement)
+                else [statement]
+            )
+            if any(link.label is not None for link in links):
                 return False
             for branch in _branches(statement):
                 if len(branch) != 1:
@@ -7267,22 +7279,24 @@ class TypeChecker(ExhaustivenessMixin):
         return None
 
     def _check_if_statement(self, stmt: IfStatement, env: TypeEnv) -> None:
-        """Type check an if statement."""
-        cond_type = self._check_expression(stmt.condition, env)
-        cond_type = self._await_result(stmt.condition, cond_type, alone=True)
-        if not self._usable_as(cond_type, BoolType):
-            self._error(
-                f"If condition must be Bool, got {cond_type}"
-                + _condition_hint(cond_type),
-                stmt.location,
-            )
+        """Type check an if statement and the `else if` chain it starts."""
+        chain = else_if_chain(stmt)
+        for link in chain:
+            cond_type = self._check_expression(link.condition, env)
+            cond_type = self._await_result(link.condition, cond_type, alone=True)
+            if not self._usable_as(cond_type, BoolType):
+                self._error(
+                    f"If condition must be Bool, got {cond_type}"
+                    + _condition_hint(cond_type),
+                    link.location,
+                )
 
-        then_env = env.child()
-        for s in stmt.then_body:
-            self._check_statement(s, then_env)
+            then_env = env.child()
+            for s in link.then_body:
+                self._check_statement(s, then_env)
 
         else_env = env.child()
-        for s in stmt.else_body:
+        for s in chain[-1].else_body:
             self._check_statement(s, else_env)
 
     def _check_while_statement(self, stmt: WhileStatement, env: TypeEnv) -> None:
@@ -11826,9 +11840,11 @@ class TypeChecker(ExhaustivenessMixin):
                 guard_type = self._check_expression(arm.guard, arm_env)
                 guard_type = self._await_result(arm.guard, guard_type, alone=True)
                 if not self._usable_as(guard_type, BoolType):
-                    self._error(
-                        f"Match guard must be Bool, got {guard_type}", arm.location
-                    )
+                    if expr.from_if:
+                        what, location = "If condition", arm.guard.location
+                    else:
+                        what, location = "Match guard", arm.location
+                    self._error(f"{what} must be Bool, got {guard_type}", location)
 
             # Parser-produced match expressions lower each arm expression to
             # exactly one ReturnStatement. Reject malformed constructed ASTs

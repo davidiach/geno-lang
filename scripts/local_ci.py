@@ -138,6 +138,7 @@ SUBSYSTEMS: tuple[Subsystem, ...] = (
             "geno/js_runtime_prelude.py",
             "geno/values.py",
             "geno/value_copy.py",
+            "geno/nested_walk.py",
             "geno/copy_elision.py",
             "geno/tail_calls.py",
             "geno/backend_contract.py",
