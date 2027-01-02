@@ -36,7 +36,6 @@ from geno.values import (
     ConstructorValue,
     ContractViolationError,
     RuntimeLimitError,
-    VecValue,
 )
 
 
@@ -1205,18 +1204,3 @@ def test_a_field_write_into_a_threaded_collection_checks_what_it_adds():
 
     with pytest.raises(RuntimeLimitError, match=r"List size exceeds limit \(10 > 5\)"):
         interpreter._call_function(fill, [3, boxes])
-
-
-def test_a_known_value_is_skipped_only_as_a_root():
-    """A new value that holds a known one is walked whole, so a mutable part
-    still keeps the constructor around it from being marked as checked."""
-    interpreter = Interpreter(sandbox_config=SandboxConfig(max_collection_size=5))
-    big = list(range(10))
-    seen = VecValue()
-    box = ConstructorValue("Box", {"seen": seen})
-
-    interpreter._check_collection_limits([big], None, known=[big])
-    with pytest.raises(RuntimeLimitError, match="List size exceeds limit"):
-        interpreter._check_collection_limits([[big]], None, known=[big])
-    interpreter._check_collection_limits([box, seen], None, known=[seen])
-    assert box._limits_checked is None

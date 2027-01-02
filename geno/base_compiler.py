@@ -35,6 +35,7 @@ from .ast_nodes import (
     IfStatement,
     ImplDef,
     ImportStatement,
+    IndexAccess,
     IndexAssignStatement,
     LambdaExpr,
     LetStatement,
@@ -270,6 +271,9 @@ class BaseCompiler(ABC):
         self._active_module_bindings: dict[str, str] = {}
         self._imported_func_param_names: dict[str, list[str]] = {}
         self._copy_elision_plan: CopyElisionPlan = CopyElisionPlan.conservative()
+        # The temporaries that hold the indices of the field write being
+        # compiled, by the ID of their ``IndexAccess``.
+        self._held_indices: dict[int, str] = {}
         self._in_pure_leaf_function: bool = False
         self._definition_index = DefinitionIndex(
             type_defs=self.type_defs,
@@ -333,6 +337,7 @@ class BaseCompiler(ABC):
         self._module_param_names = {}
         self._imported_func_param_names.clear()
         self._copy_elision_plan = CopyElisionPlan.conservative()
+        self._held_indices = {}
         self._in_pure_leaf_function = False
         self._constructor_to_variant.clear()
         self._reserved_temp_names.clear()
@@ -1108,6 +1113,7 @@ class BaseCompiler(ABC):
         return names, values, f"{function_name}({arguments})"
 
     _call_snapshot_helper: str
+    _deep_copy_helper: str
 
     def _compile_call_argument(self, value: Expression) -> str:
         """Compile one argument, preserving the value read at the call site."""
@@ -1125,9 +1131,39 @@ class BaseCompiler(ABC):
         # Field writes already unshare each descendant in the write path.
         # Only the root needs separating here; explicit reference types
         # retain their identity in the runtime helper.
+        if isinstance(expr, Identifier) and expr._reads_snapshot:
+            return value  # copied where it was read
         if self._needs_deep_copy(expr, mutable_binding=True):
             return f"{self._call_snapshot_helper}({value})"
         return value
+
+    def _compile_variable_read(self, expr: Identifier, name: str) -> str:
+        """Read the variable compiled as *name*, copying what it may change."""
+        if expr._reads_snapshot:
+            return f"{self._call_snapshot_helper}({name})"
+        return name
+
+    def _bound_value(
+        self,
+        value: str,
+        expr: Expression,
+        type_annot: object = None,
+        *,
+        owns: bool,
+        mutable: bool,
+    ) -> str:
+        """The value a binding takes from *expr*, compiled as *value*."""
+        return self._bound_part(
+            value,
+            self._needs_deep_copy(expr, type_annot, mutable_binding=mutable),
+            owns,
+        )
+
+    def _bound_part(self, value: str, needs_deep_copy: bool, owns: bool) -> str:
+        """A deep copy of *value*, or its own top level, or *value* itself."""
+        if needs_deep_copy:
+            return f"{self._deep_copy_helper}({value})"
+        return f"{self._call_snapshot_helper}({value})" if owns else value
 
     def _compile_field_default_call(
         self, scope: str, constructor: str, field_name: str
@@ -1391,15 +1427,69 @@ class BaseCompiler(ABC):
 
     def _compile_field_assign_statement(self, stmt: FieldAssignStatement) -> None:
         """Compile ``target.field = value``."""
-        target = self._compile_expr(stmt.target)
-        value = self._snapshot_value(self._compile_expr(stmt.value), stmt.value)
-        self._writeln(
-            f"{target}.{stmt.field_name} = {value}{self._statement_terminator()}"
-        )
+        raise NotImplementedError
+
+    def _hold_value(self, value: str) -> str:
+        """Evaluate *value* now, into a temporary whose name is returned."""
+        raise NotImplementedError
+
+    def _compiled_identifier_name(self, name: str) -> str:
+        """Resolve the variable *name* in the scope being compiled."""
+        raise NotImplementedError
+
+    def _compile_growth(self, stmt: AssignStatement) -> bool:
+        """Compile ``xs = xs + more`` in place where only ``xs`` holds its value."""
+        growth = self._copy_elision_plan.in_place_growth(stmt)
+        if growth is None:
+            return False
+        # Evaluate each operand exactly once, even when the collection is full.
+        added = [
+            self._hold_value(self._compile_call_argument(operand))
+            for operand in growth.operands
+        ]
+        name = self._compiled_identifier_name(stmt.target)
+        self._write_growth(growth.operation, name, added, stmt.value.location)
+        return True
+
+    def _write_growth(
+        self,
+        operation: str,
+        name: str,
+        added: list[str],
+        location: SourceLocation | None,
+    ) -> None:
+        """Check the new size of the collection *name*, then add to it."""
+        raise NotImplementedError
+
+    def _hold_path_indices(self, stmt: FieldAssignStatement) -> None:
+        """Evaluate the path of a write whose value is evaluated first.
+
+        The write replaces each part on its path by a copy and changes that
+        copy. A value evaluated in between could keep the copy, as in
+        ``t.root.left = Some(t.root)``, and change with it. The path's indices
+        still come first, and one that names no element still fails first.
+        """
+        path: list[IndexAccess] = []
+        node = stmt.target
+        while isinstance(node, (FieldAccess, IndexAccess)):
+            if isinstance(node, IndexAccess):
+                path.append(node)
+            node = node.target
+        for step in reversed(path):
+            self._held_indices[id(step)] = self._hold_value(
+                self._compile_expr(step.index)
+            )
+            self._writeln(f"{self._compile_expr(step)}{self._statement_terminator()}")
+
+    def _compile_index(self, expr: IndexAccess) -> str:
+        """Compile the index of *expr*, or name it if it was evaluated already."""
+        return self._held_indices.get(id(expr)) or self._compile_expr(expr.index)
 
     def _snapshot_value(self, value: str, expr: Expression | None = None) -> str:
         """Apply the target's value-transfer helper; reference types stay shared."""
-        raise NotImplementedError
+        if self._needs_deep_copy(expr, None, mutable_binding=True):
+            return f"{self._deep_copy_helper}({value})"
+        return value
 
     def _compile_tuple_destructure(self, stmt: TupleDestructureStatement) -> None:
         """Compile ``let/var (a, b, ...) = value``.

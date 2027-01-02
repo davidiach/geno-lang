@@ -250,7 +250,7 @@ class TestOwnedListAppend:
         """
         _assert_three_backend_parity(source, "[4]:[4, 1]")
 
-    def test_append_still_snapshots_mutable_records(self) -> None:
+    def test_appended_record_is_copied_but_the_list_still_grows(self) -> None:
         source = """
         type Point = Point(x: Int)
         func main() -> String
@@ -262,8 +262,10 @@ class TestOwnedListAppend:
         end func
         """
         py, js = _assert_three_backend_parity(source, "1")
-        assert "xs.append(" not in _py_function_body(py, "main")
-        assert "xs.push(" not in _js_function_body(js, "main")
+        assert "xs.append(" in _py_function_body(py, "main")
+        assert "xs.push(" in _js_function_body(js, "main")
+        assert "= _geno_unshared_part(p)" in _py_function_body(py, "main")
+        assert "= _genoUnsharedPart(p)" in _js_function_body(js, "main")
 
     def test_unchecked_append_stays_conservative(self) -> None:
         program = parse("""
@@ -273,7 +275,7 @@ class TestOwnedListAppend:
             return xs
         end func
         """)
-        assert not CopyElisionPlan.analyze([program]).owned_appends
+        assert not CopyElisionPlan.analyze([program]).owned_growth
 
     @pytest.mark.parametrize(
         ("item", "message"),
@@ -341,16 +343,16 @@ class TestTypeScopedElision:
         # Unrelated Config, scalars, Bytes, List[Int], Map[String, Int] elide copies.
         assert "_geno_deepcopy(" not in _py_function_body(py_code, "read_config")
         assert "_deepCopy(" not in _js_function_body(js_code, "read_config")
-        # Mutated Point keeps its alias snapshot in main, while fresh Point(1, 2) and
-        # scalar 10 in p.x = 10 elide copies.
+        # Reading the written variable keeps one record, so it copies that one,
+        # while fresh Point(1, 2) and scalar 10 in p.x = 10 elide copies.
         py_main = _py_function_body(py_code, "main")
         js_main = _js_function_body(js_code, "main")
-        assert "snap: 'Point' = _geno_deepcopy(p)" in py_main
+        assert "snap: 'Point' = _geno_unshared_part(p)" in py_main
         assert "_object_setattr(p, 'x', 10)" in py_main
-        assert "const snap = _deepCopy(p);" in js_main
+        assert "const snap = _genoUnsharedPart(p);" in js_main
         assert "p.x = _checkCollectionSize(10);" in js_main
 
-    def test_fresh_nested_constructor_elides_but_aliased_arg_copies(self) -> None:
+    def test_a_write_below_the_variable_needs_no_copy_of_an_argument(self) -> None:
         source = """
         type Point = Point(x: Int, y: Int)
         type Wrap = Wrap(p: Point)
@@ -377,8 +379,9 @@ class TestTypeScopedElision:
         py_code, js_code = _assert_three_backend_parity(source, "10,1")
         assert "_geno_deepcopy(" not in _py_function_body(py_code, "fresh_wrap")
         assert "_deepCopy(" not in _js_function_body(js_code, "fresh_wrap")
-        assert "_geno_deepcopy(" in _py_function_body(py_code, "aliased_wrap")
-        assert "_deepCopy(" in _js_function_body(js_code, "aliased_wrap")
+        # The write copies `w.p` before it changes it, so `p` can be shared.
+        assert "= Wrap(p)" in _py_function_body(py_code, "aliased_wrap")
+        assert "= Wrap(p)" in _js_function_body(js_code, "aliased_wrap")
 
     def test_type_alias_and_containers_reaching_mutated_type_keep_copies(self) -> None:
         source = """
@@ -433,7 +436,7 @@ class TestTypeScopedElision:
 class TestDestructuringAndLeafElision:
     """Per-field destructuring and pure non-escaping leaf functions."""
 
-    def test_tuple_and_record_destructure_elide_scalar_fields_only(self) -> None:
+    def test_destructured_parts_are_shared(self) -> None:
         source = """
         type Point = Point(x: Int, y: Int)
         type T = T(n: Int)
@@ -470,18 +473,18 @@ class TestDestructuringAndLeafElision:
         py_code, js_code = _assert_three_backend_parity(source, "7,1,8,42,3,99,0")
         py_main = _py_function_body(py_code, "main")
         js_main = _js_function_body(js_code, "main")
-        # Scalar fields in Entry and Tuple destructuring do not call deepcopy.
+        # No part is written through its name: a write through `e` copies it.
         assert "id_g = get_field(" in py_main
-        assert "payload = _geno_deepcopy(get_field(" in py_main
+        assert "payload = get_field(" in py_main
         assert "val2 = get_field(" in py_main
         assert "n = _temp_" in py_main
-        assert "p_copy = _geno_deepcopy(_temp_" in py_main
+        assert "p_copy = _temp_" in py_main
         assert "const id = get_field(" in js_main
-        assert "const payload = _deepCopy(get_field(" in js_main
+        assert "const payload = get_field(" in js_main
         assert "const val2 = get_field(" in js_main
-        assert "const p_copy = _deepCopy(_temp_" in js_main
+        assert "const p_copy = _temp_" in js_main
 
-    def test_pure_leaf_function_elides_immutable_let_copy(self) -> None:
+    def test_a_function_that_writes_nothing_copies_nothing(self) -> None:
         source = """
         type Point = Point(x: Int, y: Int)
 
@@ -506,12 +509,13 @@ class TestDestructuringAndLeafElision:
         end func
         """
         py_code, js_code = _assert_three_backend_parity(source, "5,2,50")
-        # sum_point is a pure leaf returning Int -> elides copy of `let alias = p`.
-        assert "_geno_deepcopy(" not in _py_function_body(py_code, "sum_point")
-        assert "_deepCopy(" not in _js_function_body(js_code, "sum_point")
-        # clone_point returns Point (mutated type) -> keeps defensive copy.
-        assert "_geno_deepcopy(" in _py_function_body(py_code, "clone_point")
-        assert "_deepCopy(" in _js_function_body(js_code, "clone_point")
+        # Neither writes a field, though the record's type is written in main,
+        # where the calls copy the one record they pass.
+        for name in ("sum_point", "clone_point"):
+            assert "alias: 'Point' = p\n" in _py_function_body(py_code, name)
+            assert "const alias = p;" in _js_function_body(js_code, name)
+        assert "clone_point(_geno_unshared_part(p))" in py_code
+        assert "clone_point(_genoUnsharedPart(p))" in js_code
 
 
 class TestMultiModuleAndConservativeGuards:
@@ -618,8 +622,8 @@ class TestMultiModuleAndConservativeGuards:
 
         py_code = Compiler().compile(program)
         js_code = JSCompiler().compile(program)
-        assert "_geno_deepcopy(p)" in _py_function_body(py_code, "main")
-        assert "_deepCopy(p)" in _js_function_body(js_code, "main")
+        assert "= _geno_unshared_part(p)" in _py_function_body(py_code, "main")
+        assert "= _genoUnsharedPart(p)" in _js_function_body(js_code, "main")
 
     def test_extern_function_disables_zero_write_elision(self) -> None:
         source = """
@@ -778,7 +782,7 @@ class TestDiamondMemoizationAndASTNodeAbstractness:
             type_aliases=plan.type_aliases,
             aliased_import_names=plan.aliased_import_names,
             pure_leaf_functions=plan.pure_leaf_functions,
-            owned_appends=plan.owned_appends,
+            owned_growth=plan.owned_growth,
         )
         assert mut_plan.type_may_reach_mutation(UserType("T20")) is False
 
@@ -791,7 +795,7 @@ class TestDiamondMemoizationAndASTNodeAbstractness:
             type_aliases=plan.type_aliases,
             aliased_import_names=plan.aliased_import_names,
             pure_leaf_functions=plan.pure_leaf_functions,
-            owned_appends=plan.owned_appends,
+            owned_growth=plan.owned_growth,
         )
         assert mut_leaf_plan.type_may_reach_mutation(UserType("T20")) is True
 
