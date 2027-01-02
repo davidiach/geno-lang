@@ -351,6 +351,10 @@ class AwaitExpr(Expression):
     """await expr — await an async value"""
 
     expr: Expression
+    # Where ``expr`` starts, which the location of an operator may not be.
+    _operand_start: SourceLocation | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_await_expr(self)
@@ -439,6 +443,13 @@ class FunctionCall(Expression):
     # Set when the typechecker rewrote `receiver.name(args)` into this call:
     # the method name as written, for diagnostics.
     _method_call: str | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    # Where the text of the call starts and ends.
+    _start: SourceLocation | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _end: SourceLocation | None = field(
         default=None, init=False, repr=False, compare=False
     )
     # Set by the typechecker on a call of `json_decode`, `json_encode` or

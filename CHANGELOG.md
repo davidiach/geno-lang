@@ -83,6 +83,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fits it. A `match` with missing cases offers the arms, each with the body
   `panic("todo")`: editors and `geno.check` list that fix, whose `placeholder`
   is true, and `geno check --fix` does not apply it.
+- A missing or misplaced `await` is named, with a fix. `let n: Int = f(1)`,
+  `f(1) + 1`, `f(1).unwrap_or(0)`, a loop over `f(1)` and the like said that the
+  value has type `Async[Int]`; they now say to write `await f(1)` or
+  `(await f(1))`. `await f(1)?` and `await f(1).unwrap_or(0)` apply `await` to
+  all that follows it and get the parentheses.
 - The error for a function without an example shows one with the function's
   parameters, and names `@untested("reason")` for a function that can have
   none. `@untested` without a reason, `@untested` or `@no_example` inside the

@@ -1690,6 +1690,11 @@ class TypeChecker(ExhaustivenessMixin):
         self.current_return_type: Type | None = None
         self._in_async_function: bool = False
         self._in_main_function: bool = False
+        # Each `await` of the program, by where its operand starts.
+        self._awaits: dict[tuple[int, int], SourceLocation] = {}
+        # Whether the code checked is in a part of a comprehension that runs
+        # once for each element, where `await` cannot stand.
+        self._in_comprehension = False
         self._lambda_return_types: list[Type] | None = None
         self._lambda_propagations: list[tuple[PropagateExpr, Type]] | None = None
         self._lambda_capture_env: TypeEnv | None = None
@@ -2496,6 +2501,7 @@ class TypeChecker(ExhaustivenessMixin):
         self._import_summaries = {}
         self._lost_names.clear()
         self._rejected_impls.clear()
+        self._awaits.clear()
 
         # Resolve imports: load type defs and function sigs from modules
         import_summaries: dict[str, _ModuleImportSummary] = {}
@@ -6541,7 +6547,9 @@ class TypeChecker(ExhaustivenessMixin):
             declared_type = self._resolve_type(stmt.type_annotation)
             stmt._expected_runtime_type = declared_type
             self._record_expected_runtime_type(stmt.value, declared_type)
-            if not self._types_strictly_compatible(declared_type, actual_type):
+            if not self._types_strictly_compatible(
+                declared_type, actual_type
+            ) and not self._misses_await(stmt.value, declared_type, actual_type):
                 self._error(
                     f"Type mismatch in 'let {stmt.name}': {_mismatch(declared_type, actual_type, _DECLARED)}"
                     + self._lambda_effect_cause(
@@ -6632,7 +6640,9 @@ class TypeChecker(ExhaustivenessMixin):
             declared_type = self._resolve_type(stmt.type_annotation)
             stmt._expected_runtime_type = declared_type
             self._record_expected_runtime_type(stmt.value, declared_type)
-            if not self._types_strictly_compatible(declared_type, actual_type):
+            if not self._types_strictly_compatible(
+                declared_type, actual_type
+            ) and not self._misses_await(stmt.value, declared_type, actual_type):
                 self._error(
                     f"Type mismatch in 'var {stmt.name}': {_mismatch(declared_type, actual_type, _DECLARED)}"
                     + self._lambda_effect_cause(
@@ -6895,7 +6905,9 @@ class TypeChecker(ExhaustivenessMixin):
         value_type = self._check_expression(stmt.value, env)
         stmt._expected_runtime_type = var_type
         self._record_expected_runtime_type(stmt.value, var_type)
-        if not self._types_strictly_compatible(var_type, value_type):
+        if not self._types_strictly_compatible(
+            var_type, value_type
+        ) and not self._misses_await(stmt.value, var_type, value_type):
             self._error(
                 f"Type mismatch in assignment: {_mismatch(var_type, value_type)}"
                 + self._lambda_effect_cause(var_type, value_type, stmt.value, env),
@@ -7232,6 +7244,7 @@ class TypeChecker(ExhaustivenessMixin):
     def _check_if_statement(self, stmt: IfStatement, env: TypeEnv) -> None:
         """Type check an if statement."""
         cond_type = self._check_expression(stmt.condition, env)
+        cond_type = self._await_result(stmt.condition, cond_type, alone=True)
         if not self._usable_as(cond_type, BoolType):
             self._error(
                 f"If condition must be Bool, got {cond_type}"
@@ -7250,6 +7263,7 @@ class TypeChecker(ExhaustivenessMixin):
     def _check_while_statement(self, stmt: WhileStatement, env: TypeEnv) -> None:
         """Type check a while statement."""
         cond_type = self._check_expression(stmt.condition, env)
+        cond_type = self._await_result(stmt.condition, cond_type, alone=True)
         if not self._usable_as(cond_type, BoolType):
             self._error(
                 f"While condition must be Bool, got {cond_type}"
@@ -7266,6 +7280,7 @@ class TypeChecker(ExhaustivenessMixin):
     def _check_for_statement(self, stmt: ForStatement, env: TypeEnv) -> None:
         """Type check a for statement."""
         iterable_type = self._check_expression(stmt.iterable, env)
+        iterable_type = self._await_result(stmt.iterable, iterable_type, alone=True)
 
         if not isinstance(iterable_type, (ListType, ArrayType)):
             if not self._already_reported(iterable_type):
@@ -7321,7 +7336,7 @@ class TypeChecker(ExhaustivenessMixin):
 
     def _check_match_statement(self, stmt: MatchStatement, env: TypeEnv) -> None:
         """Type check a match statement."""
-        scrutinee_type = self._check_expression(stmt.scrutinee, env)
+        scrutinee_type = self._check_scrutinee(stmt, env)
         errors_before = len(self.errors)
 
         for arm in stmt.arms:
@@ -7330,6 +7345,7 @@ class TypeChecker(ExhaustivenessMixin):
 
             if arm.guard is not None:
                 guard_type = self._check_expression(arm.guard, arm_env)
+                guard_type = self._await_result(arm.guard, guard_type, alone=True)
                 if not self._usable_as(guard_type, BoolType):
                     self._error(
                         f"Match guard must be Bool, got {guard_type}", arm.location
@@ -7340,6 +7356,16 @@ class TypeChecker(ExhaustivenessMixin):
 
         if not self._pattern_mismatch_since(errors_before):
             self._check_pattern_exhaustiveness(scrutinee_type, stmt)
+
+    def _check_scrutinee(self, match: MatchStatement | MatchExpr, env: TypeEnv) -> Type:
+        """The type that the patterns of ``match`` are for."""
+        type_ = self._check_expression(match.scrutinee, env)
+        if all(
+            isinstance(arm.pattern, (WildcardPattern, VariablePattern))
+            for arm in match.arms
+        ):
+            return type_
+        return self._await_result(match.scrutinee, type_, alone=True)
 
     def _pattern_mismatch_since(self, errors_before: int) -> bool:
         """Whether a pattern failed to type-check after ``errors_before`` errors.
@@ -7421,7 +7447,9 @@ class TypeChecker(ExhaustivenessMixin):
 
         stmt._expected_runtime_type = self.current_return_type
         self._record_expected_runtime_type(stmt.value, self.current_return_type)
-        if not self._types_strictly_compatible(self.current_return_type, value_type):
+        if not self._types_strictly_compatible(
+            self.current_return_type, value_type
+        ) and not self._misses_await(stmt.value, self.current_return_type, value_type):
             hint = self._mismatch_hint(self.current_return_type, value_type)
             if not hint and isinstance(self.current_return_type, UnitType):
                 hint = (
@@ -9043,6 +9071,11 @@ class TypeChecker(ExhaustivenessMixin):
             return self._check_format_spec(expr, env)
         left_type = self._check_expression(expr.left, env)
         right_type = self._check_expression(expr.right, env)
+        if isinstance(left_type, AsyncType) != isinstance(right_type, AsyncType) or (
+            isinstance(left_type, AsyncType) and expr.operator not in ("==", "!=")
+        ):
+            left_type = self._await_result(expr.left, left_type)
+            right_type = self._await_result(expr.right, right_type)
 
         if expr.operator == "in":
             return self._check_membership(expr, left_type, right_type)
@@ -9250,6 +9283,7 @@ class TypeChecker(ExhaustivenessMixin):
     def _check_unary_op(self, expr: UnaryOp, env: TypeEnv) -> Type:
         """Type check a unary operation."""
         operand_type = self._check_expression(expr.operand, env)
+        operand_type = self._await_result(expr.operand, operand_type)
 
         if expr.operator == "-":
             if isinstance(operand_type, IntType):
@@ -9355,6 +9389,7 @@ class TypeChecker(ExhaustivenessMixin):
                 )
             for arg in arguments:
                 arg_type = self._check_expression(arg.value, env)
+                arg_type = self._await_result(arg.value, arg_type, alone=True)
                 if not self._usable_as(arg_type, IntType):
                     self._error(
                         f"range expects Int arguments, got {arg_type}",
@@ -9367,6 +9402,7 @@ class TypeChecker(ExhaustivenessMixin):
                 arguments, ["list"], expr.location
             )
             arg_type = self._check_expression(arguments[0].value, env)
+            arg_type = self._await_result(arguments[0].value, arg_type, alone=True)
             if not isinstance(
                 arg_type, (ListType, StringType, BytesType, ArrayType, NeverType)
             ):
@@ -9387,6 +9423,7 @@ class TypeChecker(ExhaustivenessMixin):
                 arguments, ["list"], expr.location
             )
             arg_type = self._check_expression(arguments[0].value, env)
+            arg_type = self._await_result(arguments[0].value, arg_type, alone=True)
             if isinstance(arg_type, (ListType, NeverType)):
                 return arg_type
             target = self._overload_target(expr, arg_type, env)
@@ -9724,12 +9761,17 @@ class TypeChecker(ExhaustivenessMixin):
                     target = self._overload_target(expr, arg_type, env)
                     if target is not None:
                         return self._check_overloaded_call(expr, target, env)
-                if not accepted:
-                    resolved = (
-                        self._apply_substitutions(expected_type, subs)
-                        if use_subs
-                        else expected_type
-                    )
+                resolved = (
+                    self._apply_substitutions(expected_type, subs)
+                    if use_subs and not accepted
+                    else expected_type
+                )
+                if not accepted and not self._misses_await(
+                    arg.value,
+                    resolved,
+                    arg_type,
+                    alone=expr._method_call is None or i > 0,
+                ):
                     self._error(
                         f"{label} type mismatch: {_mismatch(resolved, arg_type)}"
                         + self._lambda_effect_cause(resolved, arg_type, arg.value, env)
@@ -9946,6 +9988,13 @@ class TypeChecker(ExhaustivenessMixin):
 
         method_name = callee.field_name
         chosen = self._method_target(method_name, receiver_type)
+        if chosen is None and isinstance(receiver_type, AsyncType):
+            # Reported again only where the call is checked again.
+            self._await_result(target, receiver_type)
+            for arg in expr.arguments:
+                if not self._needs_context(arg.value):
+                    self._check_expression(arg.value, env)
+            return _ANY_TYPE
         if (
             chosen == _CallTarget("map_get", True)
             and len(expr.arguments) == 2
@@ -10378,6 +10427,9 @@ class TypeChecker(ExhaustivenessMixin):
         elif self._already_reported(target_type):
             return target_type
         else:
+            if isinstance(target_type, AsyncType):
+                self._await_result(expr.target, target_type)
+                return _ANY_TYPE
             self._error(
                 f"Cannot index into {target_type}"
                 + _index_read_hint(
@@ -10651,6 +10703,10 @@ class TypeChecker(ExhaustivenessMixin):
         elif self._already_reported(operand_type):
             return operand_type
 
+        elif isinstance(operand_type, AsyncType):
+            self._await_result(expr.operand, operand_type)
+            return _ANY_TYPE
+
         else:
             self._error(
                 f"'?' operator requires Option or Result type, got {operand_type}",
@@ -10745,6 +10801,7 @@ class TypeChecker(ExhaustivenessMixin):
     def _check_list_comprehension(self, expr: ListComprehension, env: TypeEnv) -> Type:
         """Type check a list comprehension: [expr for var: Type in iterable if cond]."""
         iterable_type = self._check_expression(expr.iterable, env)
+        iterable_type = self._await_result(expr.iterable, iterable_type, alone=True)
         if not isinstance(iterable_type, ListType):
             if not self._already_reported(iterable_type):
                 self._error(
@@ -10773,9 +10830,11 @@ class TypeChecker(ExhaustivenessMixin):
         comp_env.bind(expr.variable, var_type)
         self._record_binding(expr.variable, var_type, expr.location, comp_env)
 
+        outer, self._in_comprehension = self._in_comprehension, True
         # Check condition if present
         if expr.condition is not None:
             cond_type = self._check_expression(expr.condition, comp_env)
+            cond_type = self._await_result(expr.condition, cond_type, alone=True)
             if not self._usable_as(cond_type, BoolType):
                 self._error(
                     f"Comprehension condition must be Bool, got {cond_type}",
@@ -10784,6 +10843,7 @@ class TypeChecker(ExhaustivenessMixin):
 
         # Check element expression
         result_type = self._check_expression(expr.element_expr, comp_env)
+        self._in_comprehension = outer
         return ListType(result_type)
 
     def _check_await_expr(self, expr: AwaitExpr, env: TypeEnv) -> Type:
@@ -10793,9 +10853,15 @@ class TypeChecker(ExhaustivenessMixin):
                 "'await' can only be used inside an async function or main",
                 expr.location,
             )
+        start = expr._operand_start
+        if start is not None:
+            self._awaits[start.line, start.column] = expr.location
+        errors_before = len(self.errors)
         inner_type = self._check_expression(expr.expr, env)
         if isinstance(inner_type, AsyncType):
             return inner_type.result_type
+        if len(self.errors) > errors_before:
+            return inner_type  # Such as `await f(1) + 1`, which misplaces it.
         # Permit TypeVar (unresolved at this stage) and AnyType (already in
         # an error state) so we don't stack cascading errors on top of a
         # prior one.
@@ -10806,6 +10872,60 @@ class TypeChecker(ExhaustivenessMixin):
             expr.location,
         )
         return AnyType()
+
+    def _misses_await(
+        self, value: Expression, wanted: Type, type_: Type, *, alone: bool = True
+    ) -> bool:
+        """Report a ``value`` whose awaited result is what a slot ``wanted``."""
+        if not (
+            isinstance(type_, AsyncType)
+            and self._types_compatible(wanted, type_.result_type)
+        ):
+            return False
+        self._await_result(value, type_, alone=alone)
+        return True
+
+    def _await_result(
+        self, value: Expression, type_: Type, *, alone: bool = False
+    ) -> Type:
+        """The type of ``value`` once it is awaited.
+
+        Reports that it is not, if its type is Async. ``alone`` tells that
+        nothing follows ``value`` that the `await` would also take.
+        """
+        if not isinstance(type_, AsyncType):
+            return type_
+        start = end = None
+        name, call, what = None, "the value", "This value is"
+        if isinstance(value, FunctionCall):
+            start, end = value._start, value._end
+            if isinstance(value.function, Identifier):
+                name = value._method_call or value.function.name
+            call = f"{name}(...)" if name else "the call"
+            what = f"{call} gives" if name else "This call gives"
+        elif isinstance(value, Identifier):
+            call, what = value.name, f"'{value.name}' is"
+        awaited_at = self._awaits.get((start.line, start.column)) if start else None
+        form = f"await {call}" if alone and awaited_at is None else f"(await {call})"
+        result = type_.result_type
+        fixes: tuple[Fix, ...] = ()
+        if not (self._in_async_function or self._in_main_function):
+            advice = "Only an async function or main can wait for it with 'await'"
+        elif self._in_comprehension:
+            advice = f"Write {form} in a for loop: a comprehension cannot wait"
+        else:
+            advice = f"Write {form} to get the {result}"
+            if awaited_at is not None:
+                advice += ": 'await' takes all that follows it"
+            if start is not None and end is not None:
+                edits = [(awaited_at or start, "(" if awaited_at else "(await ")]
+                if alone and awaited_at is None:
+                    edits = [(start, "await ")]
+                else:
+                    edits.append((end, ")"))
+                fixes = (insert_fix(f"Write {form}", edits),)
+        self._error(f"{what} {type_}. {advice}", value.location, fixes=fixes)
+        return result
 
     def _check_pipeline(self, expr: Pipeline, env: TypeEnv) -> Type:
         """Type check a pipeline expression."""
@@ -10951,6 +11071,10 @@ class TypeChecker(ExhaustivenessMixin):
                 if as_call is not None:
                     return as_call
                 resolved = self._apply_substitutions(expected_piped_type, subs)
+                if piped_value is not None and self._misses_await(
+                    piped_value, resolved, current_type, alone=False
+                ):
+                    return _ANY_TYPE
                 self._error(
                     f"Pipeline type mismatch: function {_mismatch(resolved, current_type, 'expects {}, got {}')}"
                     + self._lambda_effect_cause(
@@ -11531,7 +11655,7 @@ class TypeChecker(ExhaustivenessMixin):
 
     def _check_match_expr(self, expr: MatchExpr, env: TypeEnv) -> Type:
         """Type check a match expression."""
-        scrutinee_type = self._check_expression(expr.scrutinee, env)
+        scrutinee_type = self._check_scrutinee(expr, env)
         if expr.from_if and not isinstance(scrutinee_type, (BoolType, AnyType)):
             if not isinstance(scrutinee_type, NeverType):
                 self._error(
@@ -11548,6 +11672,7 @@ class TypeChecker(ExhaustivenessMixin):
 
             if arm.guard is not None:
                 guard_type = self._check_expression(arm.guard, arm_env)
+                guard_type = self._await_result(arm.guard, guard_type, alone=True)
                 if not self._usable_as(guard_type, BoolType):
                     self._error(
                         f"Match guard must be Bool, got {guard_type}", arm.location

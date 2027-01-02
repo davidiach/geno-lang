@@ -413,6 +413,7 @@ class ExpressionParserMixin(ParserBase):
 
     def _parse_call(self) -> Expression:
         """Parse function calls and index access: f(x), arr[i]"""
+        start = self.pos
         expr = self._parse_primary()
         current_type = self._current_type
         tokens = self.tokens
@@ -431,7 +432,7 @@ class ExpressionParserMixin(ParserBase):
                 return expr
             return self._parse_with_expr(expr)
 
-        expr = self._parse_postfix_chain(expr)
+        expr = self._parse_postfix_chain(expr, start)
         current_type = self._current_type
 
         # Check for `with` expression: expr with (field: val, ...)
@@ -443,12 +444,20 @@ class ExpressionParserMixin(ParserBase):
 
         return expr
 
-    def _parse_postfix_chain(self, expr: Expression) -> Expression:
-        """Apply call, index, field and `?` postfixes to ``expr``."""
+    def _parse_postfix_chain(
+        self, expr: Expression, start: int | None = None
+    ) -> Expression:
+        """Apply call, index, field and `?` postfixes to ``expr``.
+
+        ``start`` is the position of its first token.
+        """
         while True:
             current_type = self._current_type
             if current_type is TokenType.LPAREN:
                 expr = self._parse_function_call(expr)
+                if start is not None:
+                    expr._start = self.tokens[start].location
+                    expr._end = self._token_end(self.tokens[self.pos - 1])
             elif current_type is TokenType.LBRACKET:
                 bracket = self._advance()
                 if (
@@ -1004,8 +1013,10 @@ class ExpressionParserMixin(ParserBase):
         # await expression
         if current_type is TokenType.AWAIT:
             self._advance()
-            expr = self._parse_expression()
-            return AwaitExpr(location=location, expr=expr)
+            operand_start = self._current().location
+            await_expr = AwaitExpr(location=location, expr=self._parse_expression())
+            await_expr._operand_start = operand_start
+            return await_expr
 
         # List literal or list comprehension
         if current_type is TokenType.LBRACE:
