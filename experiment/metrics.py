@@ -8,7 +8,11 @@ Defines metrics for analyzing benchmark results.
 import math
 from dataclasses import dataclass, field
 
-from analysis.statistics import mcnemar_statistic_pvalue, relative_change
+from analysis.statistics import (
+    mcnemar_statistic_pvalue,
+    paired_problem_outcomes,
+    relative_change,
+)
 from benchmark.runner import ErrorCategory, EvaluationResult
 
 
@@ -133,7 +137,11 @@ class ComparisonMetrics:
     pass_rate_diff: float = 0.0  # A - B
     relative_improvement: float | None = 0.0  # (A - B) / B; None if only B is 0
 
-    # Paired statistics
+    # Sample size
+    n_problems: int = 0
+    n_trials: int = 0  # Paired trials of all problems
+
+    # Paired statistics: problems, each passed if most of its trials pass
     n_both_pass: int = 0
     n_a_only: int = 0
     n_b_only: int = 0
@@ -156,6 +164,8 @@ class ComparisonMetrics:
             "pass_rate_b": self.pass_rate_b,
             "pass_rate_diff": self.pass_rate_diff,
             "relative_improvement": self.relative_improvement,
+            "n_problems": self.n_problems,
+            "n_trials": self.n_trials,
             "contingency": {
                 "both_pass": self.n_both_pass,
                 "a_only": self.n_a_only,
@@ -181,7 +191,9 @@ def compare_results(
     """
     Compare two sets of results (paired by problem).
 
-    Assumes results_a and results_b are aligned by problem ID.
+    Assumes results_a and results_b are aligned by problem ID. A problem may
+    occur several times, once per trial. The pass rates are means over all
+    trials; the contingency table and McNemar's test count each problem once.
     """
     if len(results_a) != len(results_b):
         raise ValueError("Result lists must be same length")
@@ -208,25 +220,20 @@ def compare_results(
     )
 
     # Contingency table for McNemar's test
-    for ra, rb in zip(results_a, results_b):
-        a_pass = ra.all_passed
-        b_pass = rb.all_passed
-
-        if a_pass and b_pass:
-            comparison.n_both_pass += 1
-        elif a_pass and not b_pass:
-            comparison.n_a_only += 1
-        elif not a_pass and b_pass:
-            comparison.n_b_only += 1
-        else:
-            comparison.n_both_fail += 1
+    table = paired_problem_outcomes(
+        (ra.problem_id, ra.all_passed, rb.all_passed)
+        for ra, rb in zip(results_a, results_b)
+    )
+    comparison.n_problems = table.problems
+    comparison.n_trials = n
+    comparison.n_both_pass = table.both_pass
+    comparison.n_a_only = table.a_only
+    comparison.n_b_only = table.b_only
+    comparison.n_both_fail = table.both_fail
 
     # McNemar's test (with continuity correction)
-    b = comparison.n_a_only  # A succeeds, B fails
-    c = comparison.n_b_only  # B succeeds, A fails
-
     comparison.mcnemar_statistic, comparison.mcnemar_pvalue = mcnemar_statistic_pvalue(
-        b, c
+        table.a_only, table.b_only
     )
 
     # Error reduction analysis
@@ -257,6 +264,7 @@ class DifficultyBreakdown:
 
     difficulty: str = ""
     n_problems: int = 0
+    n_evaluations: int = 0  # Trials of all its problems
     pass_rate: float = 0.0
     mean_visible_rate: float = 0.0
     mean_hidden_rate: float = 0.0
@@ -283,7 +291,8 @@ def compute_difficulty_breakdown(
         diff_results = by_difficulty[diff]
         breakdown = DifficultyBreakdown()
         breakdown.difficulty = diff
-        breakdown.n_problems = len(diff_results)
+        breakdown.n_problems = len({r.problem_id for r in diff_results})
+        breakdown.n_evaluations = len(diff_results)
 
         # Pass rate
         passed = sum(1 for r in diff_results if r.all_passed)
@@ -341,7 +350,7 @@ def format_metrics_report(
             f" {geno_rate - python_rate:>+10.1%}"
         )
 
-    lines.append("\n## Contingency Table (Paired Results)\n")
+    lines.append("\n## Contingency Table (Problems)\n")
     lines.append(f"{'':20} {'Python Pass':>15} {'Python Fail':>15}")
     lines.append(
         f"{'Geno Pass':<20} {comparison.n_both_pass:>15} {comparison.n_a_only:>15}"
@@ -350,7 +359,10 @@ def format_metrics_report(
         f"{'Geno Fail':<20} {comparison.n_b_only:>15} {comparison.n_both_fail:>15}"
     )
 
-    lines.append(f"\nMcNemar's χ² statistic: {comparison.mcnemar_statistic:.3f}")
+    lines.append(
+        f"\nMcNemar's χ² statistic: {comparison.mcnemar_statistic:.3f}"
+        f" (p={comparison.mcnemar_pvalue:.4f}, {comparison.n_problems} problems)"
+    )
 
     lines.append("\n## Error Distribution\n")
     lines.append(f"{'Error Type':<20} {'Geno':>15} {'Python':>15} {'Reduction':>15}")

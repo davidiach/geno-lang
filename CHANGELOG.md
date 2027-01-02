@@ -1785,6 +1785,26 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   function as `incomplete`, as it does for Python. Before, it looked the name
   up among the builtins too, so an empty answer passed a problem such as `add`,
   and any other one failed with a different error.
+- The Geno-vs-Python experiment runs ordinary Python. A correct Python answer
+  that imported `math` or `collections`, defined a class, called `print`, `pow`
+  or `"{}".format`, or used a private attribute was scored as a runtime error,
+  which favoured Geno. Python answers now run in their separate process with the
+  builtins and 30 pure standard modules. The process refuses files, other
+  processes and the network, and the limits that remain are stated in the Python
+  prompt and in the
+  [methodology](docs/benchmark/llm-correctness-methodology.md). Nothing was
+  published with the old scoring.
+- The experiment resolves Geno's standard modules as `geno.check` does, so an
+  answer with `import String` is no longer rejected, and an import of a module
+  that does not exist is an error. A Geno answer may recurse as deep as under
+  `geno run`; about 250 calls used to end in a runtime error.
+- The experiment's significance tests count each problem once. Repeated trials
+  of a problem counted as independent problems, so the same 6 problems that
+  only Geno solved gave p = 0.041 with one trial and p = 0.0000001 with five;
+  both are 0.041 now. A problem passes when more than half of its trials pass.
+  The contingency table, the chi-square test, the confidence intervals and
+  `n_problems` by difficulty use distinct problems too, as the
+  [methodology](docs/benchmark/llm-correctness-methodology.md) describes.
 - The chi-square test in benchmark reports covers every error category and
   ignores categories that no answer fell into. Before, timeouts and incomplete
   answers were left out and empty categories counted as degrees of freedom, so

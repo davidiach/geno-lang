@@ -26,7 +26,9 @@ results (k successful generations out of n trials).
 Statistical analysis uses McNemar's test (paired binary outcomes),
 chi-square tests (error category independence), and Cohen's g (effect
 size). All statistical tests are implemented in pure Python with no
-scipy dependency.
+scipy dependency. Their sample size is the number of distinct problems: repeated
+trials of a problem count once (see the
+[methodology](../docs/benchmark/llm-correctness-methodology.md)).
 
 ## Prerequisites
 
@@ -203,6 +205,11 @@ examples. Two repair conditions are reported beside pass@1:
 
 `scripts/seeded_mistakes.py` measures the autofix path without a model: see
 `docs/benchmark/seeded-mistakes.md`.
+
+The Python prompt carries the limits that a Python solution runs under, and the
+Geno prompt the language rules. The
+[methodology](../docs/benchmark/llm-correctness-methodology.md) describes how
+both are evaluated.
 
 ## How Model/Version/Date Are Captured
 

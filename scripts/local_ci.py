@@ -360,6 +360,7 @@ SUBSYSTEMS: tuple[Subsystem, ...] = (
         ),
         tests=(
             "geno/tests/test_llm_benchmark.py",
+            "geno/tests/test_benchmark_python_solutions.py",
             "geno/tests/test_analysis_statistics.py",
             "geno/tests/test_run_experiment_script.py",
             "geno/tests/test_perf_ratchets_script.py",
