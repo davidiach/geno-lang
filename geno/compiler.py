@@ -4335,7 +4335,7 @@ class Compiler(BaseCompiler, ASTVisitor):
                 for name in sorted(self._pattern_bound_names(arm.pattern))
             }
             with self._expression_scope(bound_names):
-                body_expr = self._compile_expr(return_stmt.value)
+                body_expr = self._compile_stored_value(return_stmt.value)
             awaits_body = awaits_arms and _awaits_directly(arm.body)
             for var_name, var_expr in reversed(bindings):
                 body_expr = self._bind_match_value(
@@ -4367,10 +4367,7 @@ class Compiler(BaseCompiler, ASTVisitor):
         for cond, body in reversed(result_parts):
             result = f"({body} if {cond} else {result})"
 
-        match_result = self._bind_match_value(match_var, scrutinee, result, awaits_arms)
-        return self._promote_expr_to_expected_float(
-            match_result, getattr(expr, "_resolved_type", None)
-        )
+        return self._bind_match_value(match_var, scrutinee, result, awaits_arms)
 
     @staticmethod
     def _bind_match_value(name: str, value: str, body: str, awaits: bool) -> str:

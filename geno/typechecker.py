@@ -1676,7 +1676,7 @@ class TypeChecker(ExhaustivenessMixin):
         # Whether the code checked is in a part of a comprehension that runs
         # once for each element, where `await` cannot stand.
         self._in_comprehension = False
-        self._lambda_return_types: list[Type] | None = None
+        self._lambda_return_types: list[tuple[Expression, Type]] | None = None
         self._lambda_propagations: list[tuple[PropagateExpr, Type]] | None = None
         self._lambda_capture_env: TypeEnv | None = None
         # Proposal 0019. The names the unit whose effects are being inferred
@@ -4782,7 +4782,7 @@ class TypeChecker(ExhaustivenessMixin):
         if inferring_return:
             assert isinstance(defn.return_type, InferredType)
             defn.return_type._inferred = self._inferred_function_return_type(
-                self._lambda_return_types or []
+                [type_ for _, type_ in self._lambda_return_types or []]
             )
             self._lambda_return_types = None
         # Check return-path coverage for non-Unit functions
@@ -4906,7 +4906,7 @@ class TypeChecker(ExhaustivenessMixin):
             return None
         result = known[0]
         for return_type in known[1:]:
-            merged = self._merge_match_expr_result_types(result, return_type)
+            merged = self._merged_type(result, return_type)
             if merged is None:
                 return None
             result = merged
@@ -7539,7 +7539,7 @@ class TypeChecker(ExhaustivenessMixin):
         value_type = self._check_expression(stmt.value, env)
         if self._lambda_return_types is not None:
             # Collecting return types for block lambda inference
-            self._lambda_return_types.append(value_type)
+            self._lambda_return_types.append((stmt.value, value_type))
             return
 
         stmt._expected_runtime_type = self.current_return_type
@@ -7863,6 +7863,111 @@ class TypeChecker(ExhaustivenessMixin):
         if info is None:
             return None
         return info, dict(zip(info.type_params, cast(UserType, type_).type_args))
+
+    def _fits(self, expr: Expression, expected: Type) -> bool:
+        """Whether *expr*, which has been checked, can have the type *expected*.
+
+        What it makes a value from can settle on another type than it has
+        alone: `Box(1)` is a `Box[Int]`, and can be a `Box[Float]`. A
+        variable that holds a `Box[Int]` cannot.
+        """
+        type_ = expr._resolved_type
+        if not isinstance(type_, Type) or self._types_strictly_compatible(
+            expected, type_
+        ):
+            return True
+        if self._has_type_vars(expected):
+            return self._types_compatible(expected, type_)
+        if isinstance(expr, LambdaExpr) and (
+            expr._propagates
+            or not isinstance(type_, FuncType)
+            or not isinstance(expected, FuncType)
+            or not self._types_strictly_compatible(
+                expected, replace(type_, return_type=expected.return_type)
+            )
+        ):
+            return False
+        return self._makes(expr, expected)
+
+    def _makes(self, expr: Expression, expected: Type) -> bool:
+        """Whether the parts of *expr* make a value of type *expected*."""
+        parts = list(self._parts(expr, expected))
+        return bool(parts) and all(self._fits(part, type_) for part, type_ in parts)
+
+    def _retype(self, expr: Expression, expected: Type) -> None:
+        """Give *expr* the type *expected*, which it ``_fits``."""
+        type_ = expr._resolved_type
+        if not isinstance(type_, Type) or self._types_compatible(expected, type_):
+            return
+        # A later check of this expression alone finds the same type.
+        expr._context_type = expr._resolved_type = expected
+        if isinstance(expr, LambdaExpr):
+            expr._resolved_type = replace(
+                cast(FuncType, type_), return_type=cast(FuncType, expected).return_type
+            )
+        for part, part_type in self._parts(expr, expected):
+            self._retype(part, part_type)
+
+    def _joined(self, left: Type, right: Type, *, widest: bool = True) -> Type | None:
+        """The type that a value of either type has: Int and Float give Float.
+
+        It is found part by part, so `(Int, Float)` and `(Float, Int)` give
+        `(Float, Float)`. A parameter of a function goes the other way
+        (*widest* is false): what both functions take. Where values are held
+        in place, as in an `Array[Int]`, the result is only a candidate, which
+        a value made for it can have (``_fits``).
+        """
+        if _is_fresh_placeholder(left):
+            return right
+        if _is_fresh_placeholder(right):
+            return left
+        if self._types_strictly_compatible(left, right):
+            return left if widest else right
+        if self._types_strictly_compatible(right, left):
+            return right if widest else left
+        if type(left) is not type(right):
+            return None
+        if isinstance(left, FuncType) and isinstance(right, FuncType):
+            one_has_all = left.effects <= right.effects or right.effects <= left.effects
+            if len(left.param_types) != len(right.param_types) or not one_has_all:
+                return None
+            taken = [
+                self._joined(one, other, widest=not widest)
+                for one, other in zip(left.param_types, right.param_types)
+            ]
+            result = self._joined(left.return_type, right.return_type, widest=widest)
+            if result is None or None in taken:
+                return None
+            return replace(
+                left,
+                param_types=tuple(cast("list[Type]", taken)),
+                return_type=result,
+                effects=(
+                    left.effects | right.effects
+                    if widest
+                    else left.effects & right.effects
+                ),
+            )
+        children, others = type_children(left), type_children(right)
+        if (
+            children is None
+            or others is None
+            or len(children[0]) != len(others[0])
+            or (
+                isinstance(left, UserType)
+                and isinstance(right, UserType)
+                and (left.name, left.definition_scope)
+                != (right.name, right.definition_scope)
+            )
+        ):
+            return None
+        joined = [
+            self._joined(one, other, widest=widest)
+            for one, other in zip(children[0], others[0])
+        ]
+        if None in joined:
+            return None
+        return children[1](tuple(cast("list[Type]", joined)))
 
     def _generic_target(
         self, expr: Expression, env: TypeEnv
@@ -8997,10 +9102,10 @@ class TypeChecker(ExhaustivenessMixin):
         # rejected with "expected Int, got Float", even under an explicit
         # `List[Float]` annotation, because the error was raised during
         # inference before the annotation was consulted.
-        elem_type = self._join_literal_types(elem_types)
+        elem_type = self._join_literal_types(expr.elements, elem_types)
 
         for i, t in enumerate(elem_types):
-            if not self._types_compatible(elem_type, t):
+            if not self._fits_literal(expr.elements[i], elem_type):
                 self._error(
                     f"List element type mismatch: {_mismatch(elem_type, t)}"
                     + self._lambda_effect_cause(elem_type, t, expr.elements[i], env),
@@ -9021,8 +9126,14 @@ class TypeChecker(ExhaustivenessMixin):
 
         return ListType(elem_type)
 
-    def _join_literal_types(self, types: list[Type]) -> Type:
-        """The one type every element (or key, or value) of a literal has.
+    def _fits_literal(self, value: Expression, type_: Type) -> bool:
+        """Whether *value* can be an element, a key or a value of type *type_*."""
+        return self._types_compatible(type_, cast(Type, value._resolved_type))
+
+    def _join_literal_types(
+        self, values: Sequence[Expression], types: list[Type]
+    ) -> Type:
+        """The one type that *values*, which have *types*, have in a literal.
 
         The type every other element is compatible with wins, so Int widens
         to Float in any order. An element whose type still has an inference
@@ -9034,7 +9145,25 @@ class TypeChecker(ExhaustivenessMixin):
         ``List[Tree[Int]]`` annotation would accept. A type without type
         variables also wins over one that has some: ``[same, half]`` holds
         what ``half`` is, whichever comes first.
+
+        Where no element's type is the common one, the types are joined part
+        by part, as those of branches are: ``[(0, 0.5), (1.5, 2)]`` is a
+        ``List[(Float, Float)]``.
         """
+        chosen = self._literal_type_of(types)
+        if all(self._types_compatible(chosen, type_) for type_ in types):
+            return chosen
+        joined: Type | None = types[0]
+        for type_ in types[1:]:
+            joined = joined and self._joined(joined, type_)
+        if joined is None or not all(self._fits(value, joined) for value in values):
+            return chosen
+        for value in values:
+            self._retype(value, joined)
+        return joined
+
+    def _literal_type_of(self, types: list[Type]) -> Type:
+        """The one of *types* that the others are compatible with, if any is."""
         chosen = types[0]
         for candidate in types[1:]:
             narrows = self._has_type_vars(chosen) and not self._has_type_vars(candidate)
@@ -9070,16 +9199,18 @@ class TypeChecker(ExhaustivenessMixin):
 
         # As for list elements: widen Int to Float in any order, and fill
         # inference placeholders from the other entries.
-        key_type = self._join_literal_types(key_types)
-        value_type = self._join_literal_types(value_types)
+        keys = [entry.key for entry in expr.entries]
+        values = [entry.value for entry in expr.entries]
+        key_type = self._join_literal_types(keys, key_types)
+        value_type = self._join_literal_types(values, value_types)
         seen_keys: set[object] = set()
         for entry, k_type, v_type in zip(expr.entries, key_types, value_types):
-            if not self._types_compatible(key_type, k_type):
+            if not self._fits_literal(entry.key, key_type):
                 self._error(
                     f"Map key type mismatch: {_mismatch(key_type, k_type)}",
                     entry.key.location,
                 )
-            if not self._types_compatible(value_type, v_type):
+            if not self._fits_literal(entry.value, value_type):
                 self._error(
                     f"Map value type mismatch: {_mismatch(value_type, v_type)}"
                     + self._lambda_effect_cause(value_type, v_type, entry.value, env),
@@ -11634,14 +11765,16 @@ class TypeChecker(ExhaustivenessMixin):
                     # Unit, which leaves nothing to infer.
                     return_type = expected.return_type
             else:
-                return_type = return_types[0]
-                for rt in return_types[1:]:
+                return_type = return_types[0][1]
+                for count, (_, rt) in enumerate(return_types[1:], start=2):
                     if isinstance(return_type, NeverType):
                         return_type = rt
                         continue
                     if isinstance(rt, NeverType):
                         continue
-                    merged_type = self._merge_match_expr_result_types(return_type, rt)
+                    merged_type = self._merge_branch(
+                        return_type, rt, [value for value, _ in return_types[:count]]
+                    )
                     if merged_type is None:
                         self._error(
                             _mismatch(
@@ -11653,6 +11786,9 @@ class TypeChecker(ExhaustivenessMixin):
                         )
                     else:
                         return_type = merged_type
+                for value, _ in return_types:
+                    if self._fits(value, return_type):
+                        self._retype(value, return_type)
                 if completes and isinstance(return_type, (UnitType, NeverType)):
                     return_type = UnitType()
                 elif completes:
@@ -12119,6 +12255,7 @@ class TypeChecker(ExhaustivenessMixin):
 
         errors_before = len(self.errors)
         result_type: Type | None = None
+        values: list[Expression] = []
         for arm in expr.arms:
             arm_env = env.child()
             if not self._reject_duplicate_bindings(arm.pattern, arm_env):
@@ -12144,12 +12281,13 @@ class TypeChecker(ExhaustivenessMixin):
 
             return_stmt = arm.body[0]
             arm_type = self._check_expression(return_stmt.value, arm_env)
+            values.append(return_stmt.value)
             if result_type is None or isinstance(result_type, NeverType):
                 result_type = arm_type
             elif isinstance(arm_type, NeverType):
                 continue
             else:
-                merged_type = self._merge_match_expr_result_types(result_type, arm_type)
+                merged_type = self._merge_branch(result_type, arm_type, values)
                 if merged_type is None:
                     what = (
                         "If branch" if expr.from_if or expr.from_if_let else "Match arm"
@@ -12167,27 +12305,43 @@ class TypeChecker(ExhaustivenessMixin):
         if result_type is not None:
             # An arm merged by widening (`Ok(1)` beside `Ok(2.5)`) must build
             # the merged type at runtime too, or Python keeps the Int (#134).
+            for value in values:
+                if self._fits(value, result_type):
+                    self._retype(value, result_type)
             self._record_expected_runtime_type(expr, result_type)
 
         return result_type if result_type else AnyType()
 
-    def _merge_match_expr_result_types(self, left: Type, right: Type) -> Type | None:
-        """Return an order-independent result type for compatible match arms."""
+    def _merge_branch(
+        self, result: Type, type_: Type, values: Sequence[Expression]
+    ) -> Type | None:
+        """The type of a value that *values*, of *result* and *type_*, give.
+
+        The last of *values* has *type_*. None if one of them cannot have the
+        common type: a variable that holds an `Array[Int]` is no `Array[Float]`.
+        """
+        merged = self._merged_type(result, type_)
+        if merged is None or not self._fits(values[-1], merged):
+            return None
+        if merged is not result and not all(
+            self._fits(value, merged) for value in values
+        ):
+            return None
+        return merged
+
+    def _merged_type(self, left: Type, right: Type) -> Type | None:
+        """The order-independent type of a value that is *left* or *right*.
+
+        Arms that build different variants of one generic type each leave the
+        other parameter as an inference placeholder: `Err("zero")` is
+        `Result[_, String]` and `Ok(n)` is `Result[Int, _]`. Each placeholder
+        is filled from the other arm, as in a list literal (#134).
+        """
         if self._types_strictly_compatible(left, right):
             return left
         if self._types_strictly_compatible(right, left):
             return right
-        instantiated = self._instantiated_beside(left, right)
-        if instantiated is not None:
-            return instantiated
-        # Arms that build different variants of one generic type each leave
-        # the other parameter as an inference placeholder: `Err("zero")` is
-        # `Result[_, String]` and `Ok(n)` is `Result[Int, _]`.  Fill each
-        # placeholder from the other arm, as a list literal does (#134).
-        # Parts that are both concrete still merge by compatibility, so
-        # `Ok(1)`, `Err("x")`, `Ok(2.5)` gives `Result[Float, String]` in any
-        # arm order.
-        return _fill_fresh_placeholders(left, right, self._common_arm_type)
+        return self._instantiated_beside(left, right) or self._joined(left, right)
 
     def _instantiated_beside(self, left: Type, right: Type) -> Type | None:
         """The type of a generic function value beside a function value.

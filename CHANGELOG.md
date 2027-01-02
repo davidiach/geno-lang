@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The elements of a list literal, and the keys and values of a map literal, are
+  joined part by part, as the branches of an `if` are: `[(0, 0.5), (1.5, 2)]`
+  is a `List[(Float, Float)]` and prints `[(0.0, 0.5), (1.5, 2.0)]`. It was a
+  "List element type mismatch", with and without an annotation. Options,
+  results, nested lists, function types and records that the literal makes
+  (`[Box(1), Box(2.5)]`) join too.
 - A lambda without parameter types works wherever its type is known. That was
   the case only for the value itself of an annotated `let`, a `return` or a
   call. The expected type now reaches lambdas inside list, map, tuple and
@@ -481,6 +487,14 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 
 #### Language and type checker
 
+- `if` and `match` branches, and the `return` values of a block lambda, no
+  longer take a type that one of them does not have. With `a: Array[Int]` and
+  `b: Array[Float]`, `if c then a else b end if` was an `Array[Float]`, through
+  which a program stored `9.5` in `a`; it is now a mismatch, as in a list. Two
+  functions of an Int and of a Float joined to one that takes a Float, which
+  ran the first with a Float and divided differently on each backend; the
+  result now takes an Int. Compiled Python widens the Int that such a function
+  returns, as the other backends do.
 - A name bound twice in one pattern is an error (E309) in every pattern, as it
   was in `let Point(x, x) = p`. In `match`, `if let`, `let (a, a) = ...`,
   `for (a, a) in ...` and comprehensions the last part won, so `| (a, a)`
