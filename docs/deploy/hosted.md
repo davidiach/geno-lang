@@ -404,7 +404,8 @@ server reads these operator knobs (all optional; defaults in parentheses):
 | `GENO_MAX_REQUEST_HEADER_BYTES` | Aggregate request-line and header size cap before request dispatch (64 KiB) |
 | `GENO_MAX_RESPONSE_BODY_BYTES` | Maximum serialized JSON response body (8 MiB); oversized results receive a fixed `413` response |
 | `GENO_MAX_JSON_NESTING_DEPTH` | Maximum object/array nesting depth accepted in JSON request bodies (128) |
-| `GENO_REQUEST_TIMEOUT_SECONDS` | Per-request wall-clock ceiling |
+| `GENO_REQUEST_TIMEOUT_SECONDS` | Time a client has to send the whole request body (30 seconds) |
+| `GENO_MAX_CONNECTIONS` | Connections open at once (64); at most half of them may be sending a request body |
 | `GENO_SHUTDOWN_GRACE_SECONDS` | Time allowed for active requests to finish before forced cleanup (5 seconds) |
 | `GENO_DEFAULT_MAX_STEPS` / `GENO_MAX_STEPS` | Default and hard cap for interpreter steps; the default is lowered to the cap when only the cap is set |
 | `GENO_MAX_RECURSION_DEPTH` | Geno call depth for hosted runs (default 500; local lanes default to 10,000) |
@@ -432,7 +433,16 @@ The repeatable `--allow-capability` CLI flag controls which capabilities
   and translated VM maps without architecture or kernel-version assumptions.
   Any stricter inherited hard limit remains authoritative.
 - **Bounded concurrency**: Limits simultaneous executions via
-  `GENO_MAX_CONCURRENT_REQUESTS` (default: 16)
+  `GENO_MAX_CONCURRENT_REQUESTS` (default: 16). A request counts once its body
+  has arrived and is valid, so clients that stall while sending take no
+  execution slot. They can hold at most half of `GENO_MAX_CONNECTIONS`; a
+  further request then takes the place of the one that has been sending the
+  longest, which is answered with HTTP 503.
+- **Departed clients**: When a client closes its connection, or only its sending
+  side, before the result is ready, the server stops the worker and frees the
+  slot. `/metrics` counts the request with the outcome `client_gone`. This does
+  not apply where the server itself was given TLS connections by an embedding
+  application.
 
 Hosted `/run` clients may set only these resource controls:
 

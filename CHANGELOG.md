@@ -1590,6 +1590,41 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 
 #### Sandbox and servers
 
+- The file callback in `SECURITY.md` cannot be escaped with `..` or a link. The
+  sample compared the start of the path's text, so
+  `/allowed/../secret` passed. Applications that copied it should take the new
+  one. The policy also lists the 0.6 series, and says for each way to start a
+  program where its files, network access and imports come from: "never from the
+  filesystem" was true of `geno.run()` only.
+- `geno run --unsafe --timeout` also ends HTTP requests and file access. A
+  server that kept sending a few bytes held the run for as long as it liked
+  (21 s with `--timeout 3`), and reading or writing a FIFO that has no other end
+  never returned. A FIFO with another end works as before. The limits of
+  `geno test --cap` and `geno repl --cap` hold in the same way.
+- `print` under `geno run --unsafe` and in the embedding API stops at the output
+  limit and at the timeout. It built the whole text first, and a value that
+  holds the same part many times has a huge one: 23 steps of `t = N(t, t)` took
+  17 s with `--timeout 2`, now 0.3 s. The value that `main` returns is displayed
+  and converted to JSON within the same timeout. Under `--unsafe` its text may
+  have `--max-output-length` characters, as in the default lane; see the
+  [compatibility policy](docs/operations/compatibility-policy.md). `geno repl`
+  shows a value of at most 100000 characters.
+- A `geno run` that reaches a limit names the flag that raises it: "Hint: the
+  limit is 100000 characters; raise it with --max-output-length N.", and
+  `--max-memory-bytes N` when the memory ran out. Running out of memory could
+  also show as "Sandbox worker was killed by signal 11"; with a memory limit
+  that is now reported as a probable memory limit.
+- `geno run --max-output-length 0` is a usage error; the default lane answered
+  "Execution failed". A limit of a few characters no longer cuts the text of an
+  error to those.
+- `geno serve` no longer spends an execution slot on a request that is still
+  being sent. With `GENO_MAX_CONCURRENT_REQUESTS=3`, three clients that sent
+  the first byte of a body and stopped had every other request answered with
+  503 for 30 seconds. Connections that are sending a body have a limit of their
+  own, half of `GENO_MAX_CONNECTIONS`, at which a new one replaces the oldest.
+  A malformed request is now answered with 400 also when all slots are busy.
+- `geno serve` stops the worker of a client that has closed its connection. It
+  used to run to its end or its timeout and keep the slot.
 - Ending `geno run` with SIGTERM, SIGHUP or SIGKILL left its sandbox worker
   running, past `--timeout` and without limit for a program that loops. The
   worker now ends with the command, and by its own timer two seconds after the

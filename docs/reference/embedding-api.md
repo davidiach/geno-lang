@@ -185,6 +185,11 @@ execute returns `ok=False` with `entrypoint_kind` and `value_raw` both `None`,
 so a host that reads the classification alone would report success for a program
 that never produced a result.
 
+Converting the result to `value` counts towards `timeout`. A part that the
+result holds in several places is repeated in each, so a small value can have a
+huge JSON form; a run whose result repeats its parts more than 1,000,000 times
+fails.
+
 `value` and `value_raw` stay the raw result whatever the classification says:
 `258` is `258` here even where a process would exit `2`. Acting on the derived
 status is the host's decision, and `geno.run()` never takes it.
@@ -299,7 +304,9 @@ result = geno.run(
 The same explicit-callback rule applies to `fs_metadata`,
 `fs_symlink_metadata`, and `fs_canonicalize`; granting `fs` never installs
 ambient filesystem access in `geno.run()`, so embedders retain full control over
-path policy and reported metadata.
+path policy and reported metadata. The callback gets the path as the program wrote
+it; [the Security Policy](../../SECURITY.md#host-callback-trust-model) has a
+reader that stays inside one directory.
 
 ### What a callback returns
 

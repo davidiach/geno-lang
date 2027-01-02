@@ -9,6 +9,7 @@ Extracted from ``__main__.py`` to keep the CLI module focused on
 argument parsing and dispatch.
 """
 
+import io
 import logging
 import os
 import re
@@ -22,6 +23,121 @@ logger = logging.getLogger(__name__)
 def _checked_callback_result(interpreter, value: Any) -> Any:
     interpreter._check_collection_limits([value], None)
     return value
+
+
+def _time_left(interpreter: Any, longest: float) -> float:
+    """How long a host call may block: *longest*, or less near the run's deadline.
+
+    Raises the run's own timeout error once the deadline has passed.
+    """
+    import time
+
+    interpreter._check_timeout()
+    deadline = interpreter._deadline
+    if deadline is None:
+        return longest
+    # A socket takes 0 for "do not block".
+    return max(min(longest, deadline - time.perf_counter()), 0.001)
+
+
+def _call_within_deadline(interpreter: Any, call: Callable[[], Any]) -> Any:
+    """*call*'s result, waiting for it no longer than the run may take.
+
+    *call* runs in a thread of its own, which is left behind at the deadline:
+    nothing can interrupt the open of a FIFO that has no other end.
+    """
+    import queue
+    import threading
+
+    outcomes: queue.SimpleQueue[tuple[Any, Exception | None]] = queue.SimpleQueue()
+
+    def _work() -> None:
+        try:
+            outcomes.put((call(), None))
+        except (OSError, ValueError) as error:
+            outcomes.put((None, error))
+
+    threading.Thread(target=_work, daemon=True).start()
+    while True:
+        try:
+            value, error = outcomes.get(timeout=_time_left(interpreter, 60.0))
+        except queue.Empty:
+            continue
+        if error is not None:
+            raise error
+        return value
+
+
+class _DeadlineFile(io.RawIOBase):
+    """An open FIFO or device whose reads and writes end with the run's deadline."""
+
+    def __init__(self, interpreter: Any, raw: Any) -> None:
+        self._interpreter = interpreter
+        self._raw = raw
+
+    def readable(self) -> bool:
+        return bool(self._raw.readable())
+
+    def writable(self) -> bool:
+        return bool(self._raw.writable())
+
+    def readinto(self, buffer: Any) -> int:
+        size = len(buffer)
+        data = _call_within_deadline(self._interpreter, lambda: self._raw.read(size))
+        buffer[: len(data)] = data
+        return len(data)
+
+    def write(self, data: Any) -> int:
+        content = bytes(data)
+        return cast(
+            int,
+            _call_within_deadline(self._interpreter, lambda: self._raw.write(content)),
+        )
+
+    def close(self) -> None:
+        self._raw.close()
+        super().close()
+
+
+def _open_within_deadline(interpreter: Any, path: str, mode: str) -> Any:
+    """``open(path, mode)`` for a binary *mode*, bounded by the run's deadline.
+
+    Opening, reading and writing a FIFO or a device can wait without end.
+    """
+    import os
+    import stat
+
+    try:
+        regular = stat.S_ISREG(os.stat(path).st_mode)
+    except OSError:
+        regular = True  # Missing, so a write creates it and a read reports it.
+    if regular or interpreter._deadline is None:
+        return open(path, mode)
+    raw = _call_within_deadline(interpreter, lambda: io.FileIO(path, mode))
+    handle: Any = _DeadlineFile(interpreter, raw)
+    if "r" in mode:
+        return io.BufferedReader(handle)
+    return io.BufferedWriter(handle)
+
+
+class _DeadlineSocketReader(io.RawIOBase):
+    """A response's socket stream; *timeout* gives the limit of its next read."""
+
+    def __init__(self, raw: Any, sock: Any, timeout: Callable[[], float]) -> None:
+        self._raw = raw
+        self._sock = sock
+        self._timeout = timeout
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> Any:
+        self._sock.settimeout(self._timeout())
+        return self._raw.readinto(buffer)
+
+    def close(self) -> None:
+        self._raw.close()
+        super().close()
 
 
 def _env_truthy(name: str) -> bool:
@@ -139,6 +255,7 @@ def _read_limited_utf8_stream(interpreter, reader, fn_name: str) -> str:
     parts: list[str] = []
     total = 0
     while True:
+        interpreter._check_timeout()
         chunk = reader.read(8192)
         if not chunk:
             break
@@ -160,6 +277,7 @@ def _read_limited_text_stream(interpreter, reader, fn_name: str) -> str:
     parts: list[str] = []
     total = 0
     while True:
+        interpreter._check_timeout()
         text = reader.read(8192)
         if not text:
             break
@@ -173,6 +291,7 @@ def _read_limited_bytes_stream(interpreter: Any, reader: Any, fn_name: str) -> b
     parts: list[bytes] = []
     total = 0
     while True:
+        interpreter._check_timeout()
         chunk = reader.read(8192)
         if not chunk:
             break
@@ -463,7 +582,7 @@ def _resolve_validated_http_addresses(
 def _create_validated_http_connection(
     hostname: str,
     port: int,
-    timeout: Any,
+    timeout: Callable[[], Any],
     source_address: Any,
     fn_name: str,
     *,
@@ -478,12 +597,10 @@ def _create_validated_http_connection(
         allow_private_networks=allow_private_networks,
     )
     last_error = None
-    global_default_timeout = getattr(socket, "_GLOBAL_DEFAULT_TIMEOUT", object())
     for family, socktype, proto, _canonname, sockaddr in infos:
         sock = socket.socket(family, socktype, proto)
         try:
-            if timeout is not global_default_timeout:
-                sock.settimeout(timeout)
+            sock.settimeout(timeout())
             if source_address:
                 sock.bind(source_address)
             sock.connect(sockaddr)
@@ -676,7 +793,9 @@ def install_fs_callbacks(
             path = _resolve_scoped_path(
                 path, "fs_read_text", fs_roots, allow_absolute_paths=absolute_ok
             )
-            with open(path, encoding="utf-8") as f:
+            with io.TextIOWrapper(
+                _open_within_deadline(interpreter, path, "rb"), encoding="utf-8"
+            ) as f:
                 result = _read_limited_text_stream(interpreter, f, "fs_read_text")
         except (OSError, RuntimeError, ValueError) as e:
             return ConstructorValue("Err", {"error": str(e)})
@@ -693,7 +812,7 @@ def install_fs_callbacks(
             )
             # Opening the file truncates it, so text UTF-8 cannot encode fails first.
             data = content.replace("\n", os.linesep).encode("utf-8")
-            with open(path, "wb") as f:
+            with _open_within_deadline(interpreter, path, "wb") as f:
                 f.write(data)
         except (OSError, RuntimeError, ValueError) as e:
             return ConstructorValue("Err", {"error": str(e)})
@@ -704,7 +823,7 @@ def install_fs_callbacks(
             resolved = _resolve_scoped_path(
                 path, "fs_read_bytes", fs_roots, allow_absolute_paths=absolute_ok
             )
-            with open(resolved, "rb") as f:
+            with _open_within_deadline(interpreter, resolved, "rb") as f:
                 result = _read_limited_bytes_stream(interpreter, f, "fs_read_bytes")
         except (OSError, RuntimeError, ValueError) as e:
             return ConstructorValue("Err", {"error": str(e)})
@@ -723,7 +842,7 @@ def install_fs_callbacks(
             resolved = _resolve_scoped_path(
                 path, "fs_write_bytes", fs_roots, allow_absolute_paths=absolute_ok
             )
-            with open(resolved, "wb") as f:
+            with _open_within_deadline(interpreter, resolved, "wb") as f:
                 f.write(content)
         except (OSError, RuntimeError, ValueError) as e:
             return ConstructorValue("Err", {"error": str(e)})
@@ -737,7 +856,9 @@ def install_fs_callbacks(
         except (OSError, RuntimeError, ValueError) as e:
             return ConstructorValue("Err", {"error": str(e)})
         try:
-            with open(resolved, encoding="utf-8") as handle:
+            with io.TextIOWrapper(
+                _open_within_deadline(interpreter, resolved, "rb"), encoding="utf-8"
+            ) as handle:
                 return _stream_limited_text_lines(
                     interpreter, handle, callback, "fs_each_line"
                 )
@@ -761,7 +882,7 @@ def install_fs_callbacks(
         except (OSError, RuntimeError, ValueError) as e:
             return ConstructorValue("Err", {"error": str(e)})
         try:
-            with open(resolved, "rb") as handle:
+            with _open_within_deadline(interpreter, resolved, "rb") as handle:
                 return _stream_limited_bytes_chunks(
                     interpreter, handle, chunk_size, callback, "fs_each_chunk"
                 )
@@ -1027,6 +1148,7 @@ def _open_validated_http_request(
     *,
     allow_private_networks: bool,
     timeout: Callable[[], float] = _default_http_timeout,
+    read_timeout: Callable[[], float] | None = None,
 ) -> Any:
     """Open *req* through the validated client and return the response.
 
@@ -1038,7 +1160,9 @@ def _open_validated_http_request(
     proxy variables from routing a request anywhere else, and TLS keeps its
     certificate and hostname checks. *timeout* returns the longest the next
     connection attempt may take; it is called again for every hop, so a
-    caller can bound each hop by the time it has left. ``HTTPError`` (a
+    caller can bound each hop by the time it has left. *read_timeout*, when
+    given, is called again for every read and write, so a server that keeps
+    sending a few bytes cannot outlast that time either. ``HTTPError`` (a
     response with an error status) propagates to the caller.
     """
     import http.client
@@ -1065,6 +1189,11 @@ def _open_validated_http_request(
         def __init__(self, sock: Any, *args: Any, **kwargs: Any) -> None:
             super().__init__(sock, *args, **kwargs)
             self._interim_seconds = sock.gettimeout()
+            if read_timeout is not None:
+                stream = cast(Any, self.fp).detach()
+                self.fp = io.BufferedReader(
+                    cast(Any, _DeadlineSocketReader(stream, sock, read_timeout))
+                )
 
         def _read_status(self) -> Any:
             started = time.monotonic()
@@ -1123,12 +1252,20 @@ def _open_validated_http_request(
         ) -> None:
             _write_http_request(self, method, url, self._header_pairs, body)
 
+        def send(self, data: Any) -> None:
+            if read_timeout is not None:
+                connection = cast(Any, self)
+                if connection.sock is None:
+                    connection.connect()
+                connection.sock.settimeout(read_timeout())
+            cast(Any, super()).send(data)
+
     class _ValidatedHTTPConnection(_ExactRequest, http.client.HTTPConnection):
         def connect(self) -> None:
             self.sock = _create_validated_http_connection(
                 self.host,
                 self.port,
-                _connection_timeout(self.timeout),
+                lambda: _connection_timeout(self.timeout),
                 getattr(self, "source_address", None),
                 fn_name,
                 allow_private_networks=allow_private_networks,
@@ -1139,11 +1276,13 @@ def _open_validated_http_request(
             self.sock = _create_validated_http_connection(
                 self.host,
                 self.port,
-                _connection_timeout(self.timeout),
+                lambda: _connection_timeout(self.timeout),
                 getattr(self, "source_address", None),
                 fn_name,
                 allow_private_networks=allow_private_networks,
             )
+            if read_timeout is not None:
+                self.sock.settimeout(read_timeout())
             server_hostname = self.host
             context = getattr(self, "_context", None) or ssl.create_default_context()
             self.sock = context.wrap_socket(
@@ -1274,6 +1413,7 @@ def _send_http_request(
     *,
     allow_private_networks: bool,
     timeout: Callable[[], float] = _default_http_timeout,
+    read_timeout: Callable[[], float] | None = None,
 ) -> Any:
     """Send one request through the validated client; return its response.
 
@@ -1293,6 +1433,7 @@ def _send_http_request(
             fn_name,
             allow_private_networks=allow_private_networks,
             timeout=timeout,
+            read_timeout=read_timeout,
         )
     except HTTPError as http_error:
         response = http_error
@@ -1312,8 +1453,9 @@ def install_http_callbacks(
 
     *allow_private_networks* defaults to ``GENO_HTTP_ALLOW_PRIVATE``.
     *timeout* bounds each connection attempt (see
-    ``_open_validated_http_request``); it defaults to
-    ``HTTP_REQUEST_TIMEOUT_SECONDS``.
+    ``_open_validated_http_request``). By default the limit is
+    ``HTTP_REQUEST_TIMEOUT_SECONDS`` or the time the run has left, for each
+    connection attempt and for each read.
     """
     from .values import BuiltinFunction, ConstructorValue
 
@@ -1322,7 +1464,18 @@ def install_http_callbacks(
         if allow_private_networks is None
         else allow_private_networks
     )
-    request_timeout = _default_http_timeout if timeout is None else timeout
+
+    def _request_time_left() -> float:
+        return _time_left(interpreter, HTTP_REQUEST_TIMEOUT_SECONDS)
+
+    request_timeout = _request_time_left if timeout is None else timeout
+    read_timeout = _request_time_left if timeout is None else None
+
+    def _http_error(error: Exception) -> ConstructorValue:
+        if timeout is None:
+            # A request that the run's deadline cut off ends the run.
+            interpreter._check_timeout()
+        return ConstructorValue("Err", {"error": str(error)})
 
     def _check_scheme(url, fn_name):
         _validate_http_target(url, fn_name, allow_private_networks=private_networks_ok)
@@ -1339,11 +1492,12 @@ def install_http_callbacks(
                 fn_name,
                 allow_private_networks=private_networks_ok,
                 timeout=request_timeout,
+                read_timeout=read_timeout,
             )
             with response_handle as resp:
                 result = _read_limited_utf8_stream(interpreter, resp, fn_name)
         except (OSError, ValueError, TypeError, RuntimeError) as e:
-            return ConstructorValue("Err", {"error": str(e)})
+            return _http_error(e)
         return _checked_callback_result(
             interpreter, ConstructorValue("Ok", {"value": result})
         )
@@ -1362,13 +1516,14 @@ def install_http_callbacks(
                 "http_fetch_bytes",
                 allow_private_networks=private_networks_ok,
                 timeout=request_timeout,
+                read_timeout=read_timeout,
             )
             with response_handle as resp:
                 result = _read_limited_bytes_stream(
                     interpreter, resp, "http_fetch_bytes"
                 )
         except (OSError, ValueError, TypeError, RuntimeError) as e:
-            return ConstructorValue("Err", {"error": str(e)})
+            return _http_error(e)
         return _checked_callback_result(
             interpreter, ConstructorValue("Ok", {"value": result})
         )
@@ -1392,6 +1547,7 @@ def install_http_callbacks(
                 "http_request",
                 allow_private_networks=private_networks_ok,
                 timeout=request_timeout,
+                read_timeout=read_timeout,
             )
             with response_handle as resp:
                 resp_headers = [(k, v) for k, v in resp.getheaders()]
@@ -1411,7 +1567,7 @@ def install_http_callbacks(
                 )
                 return _checked_callback_result(interpreter, result)
         except (OSError, ValueError, TypeError, RuntimeError) as e:
-            return ConstructorValue("Err", {"error": str(e)})
+            return _http_error(e)
 
     interpreter.global_env.bind(
         "http_fetch", BuiltinFunction("http_fetch", _http_fetch, 1, ["url"])

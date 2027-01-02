@@ -122,7 +122,7 @@ class HostGrant:
     ) -> Interpreter:
         """An interpreter with this grant that checks no examples by itself."""
         return build_example_interpreter(
-            self.policy, sandbox_config, host_table, check_examples=False
+            self.policy, sandbox_config, host_table, in_worker=False
         )
 
     def compiled_host_request(

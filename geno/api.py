@@ -76,7 +76,7 @@ if TYPE_CHECKING:
     from .ast_nodes import Program
     from .constraints import AllowedNext
     from .interpreter import Interpreter
-from .values import value_to_json
+from .values import RuntimeLimitError, value_to_json
 
 logger = logging.getLogger(__name__)
 
@@ -1133,10 +1133,11 @@ def run(
         # check another program, which has a deadline of its own or none.
         interp._deadline = deadline
         entry = _entry or "main"
-        with front_end_deadline(None):
+        with front_end_deadline(None), interp.run_deadline():
             result_raw = interp.run(
                 program, modules=parsed_modules, dependencies=_dependencies, entry=entry
             )
+            result_value = _result_to_json(result_raw, interp)
         output = interp.get_output()
         steps = interp.steps
 
@@ -1147,7 +1148,7 @@ def run(
             cfg,
             RunResult(
                 ok=True,
-                value=value_to_json(result_raw),
+                value=result_value,
                 value_raw=result_raw,
                 output=output,
                 diagnostics=diagnostics,
@@ -1268,6 +1269,50 @@ def run(
                 steps_used=interp.steps if interp is not None else 0,
             ),
         )
+
+
+# How often a result may repeat parts it holds in several places: a few hundred
+# megabytes of JSON values.
+_MAX_REPEATED_RESULT_PARTS = 1_000_000
+
+
+class _ConvertedParts(set[int]):
+    """The ids of the containers that the conversion of one result is inside.
+
+    ``value_to_json`` adds each container it enters. A part that the value
+    holds in many places is written out in each of them, so the repeats are
+    limited and the run's deadline is checked on the way.
+    """
+
+    def __init__(self, interp: Interpreter) -> None:
+        super().__init__()
+        self._interp = interp
+        self._known: set[int] = set()
+        self._repeats = 0
+
+    def add(self, part: int) -> None:
+        super().add(part)
+        if part not in self._known:
+            self._known.add(part)
+        else:
+            self._repeats += 1
+            if self._repeats > _MAX_REPEATED_RESULT_PARTS:
+                raise RuntimeLimitError(
+                    "The returned value is too large to convert: it repeats the "
+                    "same parts more than "
+                    f"{_MAX_REPEATED_RESULT_PARTS} times",
+                    limit="output",
+                )
+        if (len(self._known) + self._repeats) % 256 == 0:
+            self._interp._check_timeout()
+
+
+def _result_to_json(value: Any, interp: Interpreter) -> Any:
+    """``value_to_json(value)`` within the limits of the run that returned it."""
+    try:
+        return value_to_json(value, _ConvertedParts(interp))
+    except MemoryError:
+        raise interp._memory_limit_error() from None
 
 
 def _partial_output(interp: Interpreter | None) -> str:

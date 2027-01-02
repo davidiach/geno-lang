@@ -9,7 +9,7 @@ This document defines the supported production execution surface for Geno.
 - If `RunConfig.capabilities` is omitted, capability gating fails closed.
 - Every gated builtin is denied unless its capability is present.
 - Interpreter filesystem builtins and HTTP client builtins require both the matching capability and an explicit host callback.
-- Module imports resolve from `RunConfig(modules=...)`, not from the filesystem.
+- Module imports of `geno.run()` and `geno.check()` resolve from `RunConfig(modules=...)` and the bundled standard library, not from other files.
 
 ## Pure Builtins
 
@@ -93,10 +93,16 @@ Additional constraints:
 
 ## Supported Module Model
 
-- imports are satisfied from the in-memory `modules` dictionary
+For `geno.run()` and `geno.check()`:
+
+- imports are satisfied from the in-memory `modules` dictionary and the bundled standard library
 - transitive modules must also be present in that dictionary
 - circular imports are rejected
-- Geno does not read module source from disk during execution
+- Geno reads no other module source from disk
+
+The command line, `geno.run_path()` and `geno.check_path()` read the modules of
+the project from disk. See
+[Host Access by Surface](../../SECURITY.md#host-access-by-surface).
 
 ## Benchmark Python Import Allowlist
 

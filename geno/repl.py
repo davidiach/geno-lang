@@ -708,7 +708,7 @@ class REPL:
                         print(f"Passed: {definition.name}")
                 self._flush_output()
                 if not _is_unit_result(result):
-                    print(f"=> {self.interpreter.format_display_value(result)}")
+                    self._show_result(result)
                 elif all(isinstance(d, ImportStatement) for d in program.definitions):
                     print("Imported.")
                 else:
@@ -721,7 +721,7 @@ class REPL:
                     result, defined = self._eval_expression(parsed), False
                 self._flush_output()
                 if not _is_unit_result(result):
-                    print(f"=> {self.interpreter.format_display_value(result)}")
+                    self._show_result(result)
                 elif defined:
                     print("Defined.")
 
@@ -754,6 +754,10 @@ class REPL:
             print(f"Error: {e}")
             if "--debug" in sys.argv:
                 traceback.print_exc()
+
+    def _show_result(self, result: Any) -> None:
+        with self.interpreter.run_deadline():
+            print(f"=> {self.interpreter.format_result(result)}")
 
     def _flush_output(self) -> None:
         """Show what the last input printed; the interpreter only buffers it."""
@@ -890,7 +894,7 @@ class REPL:
 
             print(f"Loaded {definitions} definitions.")
             if not _is_unit_result(result):
-                print(f"=> {self.interpreter.format_display_value(result)}")
+                self._show_result(result)
 
         except FileNotFoundError:
             print(f"File not found: {filename}")

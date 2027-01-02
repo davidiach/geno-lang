@@ -318,9 +318,12 @@ def build_parser() -> _ArgumentParser:
     )
     run_parser.add_argument(
         "--max-output-length",
-        type=_non_negative_int_arg,
+        type=_positive_int_arg,
         default=100_000,
-        help="Maximum captured output characters (default: 100000)",
+        help=(
+            "Maximum output characters (default: 100000); always limited, so give "
+            "a larger number for more"
+        ),
     )
     run_parser.add_argument(
         "--max-collection-size",

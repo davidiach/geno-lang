@@ -486,6 +486,22 @@ that limit's error.
 4. no frozen case is affected, because none imports a module; and
 5. the release owner records it in release evidence.
 
+### After 0.7.0: the result of `main` has a limit under `--unsafe`
+
+`geno run --unsafe` stops with "Output limit exceeded" when the value that
+`main` returns takes more than `--max-output-length` characters (100,000) to
+display. The default lane has always refused it. 0.7.0 displayed it, which for a
+value that holds itself many times could take far longer than `--timeout`. Print
+the parts that matter, or raise the limit. For the same reason `geno.run()` and
+`geno run --json` refuse a result that repeats its parts more than 1,000,000
+times. This is a defect fix, so it has no proposal of its own.
+
+### After 0.7.0: `geno run --max-output-length 0` is a usage error
+
+0.7.0 accepted 0 and ran a program that printed nothing; any output ended the
+run, in the default lane with only "Execution failed". The option now takes a
+positive integer. Leave it out for a program without output.
+
 ### After 0.7.0: a test filter that selects nothing fails
 
 `geno test --filter` with a pattern that matches no example, test block or, with

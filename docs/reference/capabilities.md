@@ -44,8 +44,9 @@ Capability gating behaves differently depending on how you run your program.
 
 In the default compiled mode, `geno run` compiles your program to Python and
 executes it inside a process sandbox: a worker process with a hard wall-clock
-kill at `--timeout` and memory, CPU, file-size and process limits. Without
-`--cap`, `print`, `clock`, `random` and the always-available builtins (pure
+kill at `--timeout` and memory, CPU, file-size and process limits. Output is
+limited to 100,000 characters (`--max-output-length`) and memory to 256 MiB, or
+512 MiB on macOS (`--max-memory-bytes`). Without `--cap`, `print`, `clock`, `random` and the always-available builtins (pure
 computation) work, and **all other gated builtins are denied**.
 
 ```bash
@@ -327,6 +328,12 @@ below, but those checks do not sandbox the artifact. See
   allow 30 seconds for each connection attempt and each wait for more data,
   Node 30 seconds for the whole request, so a long download that keeps
   arriving can succeed on the first and time out on the second.
+  A request that is still running at the end of `--timeout` ends the run
+  instead, also under `--unsafe`, where the same applies to waiting for a FIFO
+  or a device in the `fs` builtins. Both also hold for the time limit of a test
+  in `geno test --cap` and of an input in `geno repl --cap`. Under `--unsafe`
+  and there, a host name lookup is not interrupted; nor is a read of standard
+  input under `--unsafe`.
 - `process` callbacks require absolute executable paths by default and run
   with a minimal environment unless `env` is also granted. Set
   `GENO_PROCESS_EXECUTABLES` to an `os.pathsep`-separated executable allowlist
