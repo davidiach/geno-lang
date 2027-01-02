@@ -47,6 +47,7 @@ from .ast_nodes import (
     VariablePattern,
     VarStatement,
     WhileStatement,
+    else_if_chain,
 )
 from .entrypoint import is_async_execution_form
 from .types import UnitType
@@ -160,8 +161,10 @@ class _Finder:
             if isinstance(stmt, ReturnStatement):
                 self.expression(stmt.value, not in_loop)
             elif isinstance(stmt, IfStatement):
-                self.returns(stmt.then_body, in_loop)
-                self.returns(stmt.else_body, in_loop)
+                chain = else_if_chain(stmt)
+                for link in chain:
+                    self.returns(link.then_body, in_loop)
+                self.returns(chain[-1].else_body, in_loop)
             elif isinstance(stmt, MatchStatement):
                 for arm in stmt.arms:
                     self.returns(arm.body, in_loop)
@@ -179,8 +182,10 @@ class _Finder:
             if isinstance(last.expression, MatchExpr) and len(self.calls) > before:
                 self.implicit_conditionals.append(last.expression)
         elif isinstance(last, IfStatement):
-            self.last_statement(last.then_body)
-            self.last_statement(last.else_body)
+            chain = else_if_chain(last)
+            for link in chain:
+                self.last_statement(link.then_body)
+            self.last_statement(chain[-1].else_body)
         elif isinstance(last, MatchStatement):
             for arm in last.arms:
                 self.last_statement(arm.body)

@@ -380,6 +380,7 @@ SLICE_OPERATOR = "[:]"
 # The operator of an f-string interpolation with a format spec, `{x:.2f}`:
 # the value on the left, the spec's text as a string literal on the right.
 FORMAT_OPERATOR = "{:}"
+_COMPARISONS = frozenset({"==", "!=", "<", ">", "<=", ">=", "in"})
 
 
 def slice_bounds(expr: "BinaryOp") -> tuple["Expression | None", "Expression | None"]:
@@ -995,6 +996,20 @@ class IfStatement(Statement):
         return visitor.visit_if_statement(self)
 
 
+def else_if_chain(stmt: IfStatement) -> list[IfStatement]:
+    """*stmt* and the ``else if`` statements after it, in order.
+
+    The last one holds the final ``else`` body. Each pass walks a chain in a
+    loop, so that its length costs no call depth; an ``else`` that holds only
+    an ``if`` binds no name, so the whole chain can share one scope.
+    """
+    chain = [stmt]
+    while len(stmt.else_body) == 1 and isinstance(stmt.else_body[0], IfStatement):
+        stmt = stmt.else_body[0]
+        chain.append(stmt)
+    return chain
+
+
 @dataclass
 class WhileStatement(Statement):
     """While loop: while cond do ... end while"""
@@ -1111,9 +1126,22 @@ class ExpressionStatement(Statement):
 
 @dataclass
 class AssertStatement(Statement):
-    """Assert statement inside test blocks: assert expr, assert a == b"""
+    """Assert statement inside test blocks: assert expr, assert a == b
+
+    ``source_text`` is as for ``RequiresClause``.
+    """
 
     expression: Expression
+    source_text: str | None = field(default=None, repr=False, compare=False)
+
+    def comparison(self) -> tuple[BinaryOp | None, bool]:
+        """The comparison this asserts, if it is one, and whether it is negated."""
+        asserted, negated = self.expression, False
+        while isinstance(asserted, UnaryOp) and asserted.operator == "not":
+            asserted, negated = asserted.operand, not negated
+        if isinstance(asserted, BinaryOp) and asserted.operator in _COMPARISONS:
+            return asserted, negated
+        return None, False
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_assert_statement(self)

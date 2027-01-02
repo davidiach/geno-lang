@@ -1220,6 +1220,56 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   `[object Promise]`, `inf`, `()` or `{}` in compiled JavaScript, a Python
   object with its address in compiled Python and `geno run`, and `<async NAME>`
   with `--unsafe`.
+- A typed hole stops compiled JavaScript where it is evaluated, as spec 7.17
+  says and the other backends do. `let x: Int = ?todo: Int` was `null` there and
+  the program went on. The message is the same on every backend, `Typed hole
+  '?todo' has not been filled`, and the report points at the hole.
+- An `async` function used by name as a value gives `Async` values that can be
+  awaited more than once in `geno run` and compiled Python, as a direct call
+  does: `let rs = [1].map(load)` failed at the second `await rs[0]` with "cannot
+  reuse already awaited coroutine", and `print(rs)` showed a Python coroutine
+  instead of `<async>`. The same holds for a function that is stored, returned,
+  imported or re-exported, and for an `Async` passed on inside a pipeline.
+- Long `if` and `match` expressions run in `geno run` and compiled Python. Over
+  65 `else if` branches or about 195 `match` alternatives passed `geno check`
+  and then stopped with Python's "too many nested parentheses". Compiled
+  JavaScript no longer fails to load a `match` expression with thousands of
+  arms either.
+- The number of `else if` branches is no longer limited, in statements and
+  expressions: every pass walks the chain in a loop. A chain of 200 statements
+  or 125 expressions was "expression nesting is too deep to process".
+- **A deeply nested value no longer runs out of stack.** Writing (`print`,
+  `to_string`, an f-string), comparing, sorting, hashing (a `Map` key, a
+  `Set`), copying and JSON-encoding a linked value recursed once or more per
+  node, so a chain of a few thousand nodes failed with the host's recursion
+  error, on a different size on each backend. These now work at 100,000 nodes
+  on the interpreter, compiled Python and JavaScript, as does returning such
+  a value from `main` and `geno run --json`. The limits on collection, text
+  and output size and the nesting limit of `json_encode` are unchanged. `==`
+  on a collection that contains itself ends, and the interpreter writes a
+  `MutableMap` that contains itself as the compiled backends do.
+- **Endless recursion has one message in compiled programs.** Compiled Python,
+  `geno run` and Node report `Maximum recursion depth exceeded. Check for
+  infinite recursion.` where they showed the host's text (`maximum recursion
+  depth exceeded`, `RangeError: Maximum call stack size exceeded`); `geno test
+  --backend python` and `--backend js` do too.
+- **Compiled programs read their command line with more care.** `--cap=print`
+  and blanks in a list (`--cap 'clock, print'`) work in compiled Python as in
+  `geno run`, and in compiled JavaScript too. An unknown capability name or a
+  `--cap` without one stops the program with status 2; it was ignored, and the
+  program failed later at the builtin that needed it
+  ([compatibility](docs/operations/compatibility-policy.md)). An unknown option,
+  or an argument given without the `--` that comes before the program's own, is
+  still ignored, but a warning on stderr names it. `--cap -- --cap fs` no longer
+  reads a grant from the program's arguments.
+- Compiled JavaScript computes `**` on Floats (and on an Int with a negative
+  exponent) itself and rounds once, so `10.0 ** -4` prints `0.0001`, as in
+  Python, and not `0.00009999999999999999`. The engine's own `**` gave another
+  last digit than Python for about one power in sixteen; about one in 1,500 is
+  left, where the C library that Python uses does not return the nearest Float.
+  Only a program that raises Floats to a power carries the code.
+- When a limit on the size of text stops `to_string` in compiled JavaScript, the
+  message starts with `to_string: `, as on the other backends.
 
 #### Examples, tests and documentation
 
@@ -1262,6 +1312,12 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   can hold up the others for 30 seconds.
 - The `api` template of `geno init` says what it is: request handling that
   prints one response. Its README promised a server.
+- **A failed `assert` says what was compared.** It reported only `Assertion
+  failed`, in text and in `--json`. It now quotes the condition and, for a
+  comparison, the value of each side: `Assertion failed: f(2) == 5 (left was
+  4, right was 5)`, in the same words on the interpreter and with `--backend
+  python` and `--backend js`. A long condition or value is cut to 200
+  characters.
 
 #### Command line, projects and packages
 

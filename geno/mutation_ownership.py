@@ -133,6 +133,7 @@ from .ast_nodes import (
     WhileStatement,
     WildcardPattern,
     WithExpr,
+    else_if_chain,
 )
 from .builtin_registry import (
     BORROWED_ARGUMENT_NAMES,
@@ -508,9 +509,11 @@ class _OwnershipWalker:
         self._value(stmt.value)
 
     def _if_statement(self, stmt: IfStatement, returned: bool) -> None:
-        self._value(stmt.condition)
-        self.block(stmt.then_body, returned)
-        self.block(stmt.else_body, returned)
+        chain = else_if_chain(stmt)
+        for link in chain:
+            self._value(link.condition)
+            self.block(link.then_body, returned)
+        self.block(chain[-1].else_body, returned)
 
     def _while_statement(self, stmt: WhileStatement, returned: bool) -> None:
         self._value(stmt.condition)

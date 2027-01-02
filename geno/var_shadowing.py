@@ -50,6 +50,7 @@ from .ast_nodes import (
     VarStatement,
     WhileStatement,
     _public_ast_field_names,
+    else_if_chain,
 )
 from .diagnostics import Diagnostic, ErrorCode, Severity
 from .tokens import SourceLocation
@@ -190,10 +191,11 @@ class _Finder:
             self.expression(stmt.value, scope)
             self._declare_pattern(stmt.pattern, stmt.mutable, scope)
         elif isinstance(stmt, IfStatement):
-            self.expression(stmt.condition, scope)
-            self.block(stmt.then_body, scope.child())
-            if stmt.else_body:
-                self.block(stmt.else_body, scope.child())
+            chain = else_if_chain(stmt)
+            for link in chain:
+                self.expression(link.condition, scope)
+                self.block(link.then_body, scope.child())
+            self.block(chain[-1].else_body, scope.child())
         elif isinstance(stmt, WhileStatement):
             self.expression(stmt.condition, scope)
             self.block(stmt.body, scope.child())

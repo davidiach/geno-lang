@@ -123,7 +123,10 @@ def test_geno_run_runs_ordinary_recursion(tmp_path: Path, lane: list[str]) -> No
         # the deep middle omitted, and the failing line.
         assert completed.returncode == 1, completed.stderr
         lines = completed.stderr.strip().splitlines()
-        assert lines[-1] == "Runtime Error: maximum recursion depth exceeded"
+        assert lines[-1] == (
+            "Runtime Error: Maximum recursion depth exceeded. "
+            "Check for infinite recursion."
+        )
         assert lines[0] == "Stack trace (most recent call last):"
         assert any(" frames omitted ..." in line for line in lines), lines
         assert len(lines) < 60, lines

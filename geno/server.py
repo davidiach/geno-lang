@@ -45,7 +45,7 @@ from .capabilities import (
 )
 from .diagnostics import Diagnostic, ErrorCode, Severity
 from .execution_limits import DEFAULT_PROCESS_MAX_MEMORY_BYTES
-from .json_encoding import GenoJSONEncoder, int_to_decimal
+from .json_encoding import GenoJSONEncoder, int_to_decimal, write_json
 from .monitoring import HealthCheck, RunMetrics, RunOutcome, RuntimeMetricsCollector
 from .version_support import is_supported_python, unsupported_python_message
 
@@ -1163,11 +1163,20 @@ def _bounded_json_response_body(payload: Any) -> bytes:
     _validate_json_response_prefix(payload)
     encoder = _BoundedJSONEncoder(separators=(",", ":"), allow_nan=False)
     body = bytearray()
-    for chunk in encoder.iterencode(payload):
+
+    def write(chunk: str) -> None:
         encoded = chunk.encode("utf-8")
         if len(body) + len(encoded) > MAX_RESPONSE_BODY_BYTES:
             raise ResponseTooLarge("JSON response body exceeds configured limit")
         body.extend(encoded)
+
+    try:
+        for chunk in encoder.iterencode(payload):
+            write(chunk)
+    except RecursionError:
+        # A result nested too deeply for the json module.
+        body.clear()
+        write_json(payload, write)
     return bytes(body)
 
 

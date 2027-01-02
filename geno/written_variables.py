@@ -49,6 +49,7 @@ from .ast_nodes import (
     FStringExpr,
     FunctionCall,
     Identifier,
+    IfStatement,
     IndexAccess,
     IndexAssignStatement,
     LambdaExpr,
@@ -70,6 +71,7 @@ from .ast_nodes import (
     VarStatement,
     WithExpr,
     _public_ast_field_names,
+    else_if_chain,
 )
 from .mutation_ownership import (
     _SCALAR_TYPES,
@@ -264,6 +266,13 @@ class _ReadMarker:
         for child in _children(node):
             self.visit(child, borrowed=child is node.iterable and borrowed)
 
+    def _if(self, node: IfStatement, _borrowed: bool) -> None:
+        chain = else_if_chain(node)
+        for link in chain:
+            self.visit(link.condition)
+            self.visit(link.then_body)
+        self.visit(chain[-1].else_body)
+
     def _with(self, node: WithExpr, _borrowed: bool) -> None:
         self.visit(node.target, borrowed=self._keeps(node.target, node.updates))
         self.visit(node.updates)
@@ -409,6 +418,7 @@ _HANDLERS: dict[type, Any] = {
     FStringExpr: _ReadMarker._looked_at,
     FunctionCall: _ReadMarker._call,
     Identifier: _ReadMarker._identifier,
+    IfStatement: _ReadMarker._if,
     IndexAccess: _ReadMarker._looked_at,
     IndexAssignStatement: _ReadMarker._index_assign,
     LetStatement: _ReadMarker._binding,

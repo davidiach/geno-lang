@@ -184,15 +184,20 @@ capabilities that need `--unsafe`.
 
 ### Standalone compiled output (`geno compile`)
 
-When you compile to a standalone Python file, the compiled output parses
-`--cap` flags from its own `sys.argv`:
+A compiled Python program, and a compiled Node one, reads `--cap` from its
+own command line:
 
 ```bash
 geno compile myfile.geno -o out.py
-python out.py --cap fs --cap http
+python out.py --cap fs,http
+python out.py --cap=env -- input.csv   # cli_args() is ["input.csv"]
 ```
 
-Without `--cap`, all gated builtins are denied (fail-closed).
+Without `--cap`, all gated builtins are denied (fail-closed). A name that is no
+capability stops the program with status 2 before `main` runs, as does a `--cap`
+without a name. `--cap` is the only option, and the program's own arguments go
+after `--`: anything else before it is ignored, with a warning on stderr. A host
+that imports the compiled file gets no such check of its own arguments.
 
 Standalone Node.js output follows the same fail-closed capability model. Its
 synchronous HTTP helpers use an internal bridge gated by `--cap http`; the

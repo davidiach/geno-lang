@@ -749,6 +749,18 @@ def _run_cases(
     return results
 
 
+def _reported_error(record: dict[str, Any]) -> dict[str, Any]:
+    """The error of *record*; a full host stack reads as it does in Geno."""
+    error = record.get("error") or {}
+    kind, message = error.get("type"), str(error.get("message", ""))
+    if (kind == "RecursionError" and message.startswith("maximum recursion")) or (
+        kind == "RangeError" and "call stack" in message
+    ):
+        message = "Maximum recursion depth exceeded. Check for infinite recursion."
+        return {**error, "type": "RecursionError", "message": message}
+    return error
+
+
 # Node's RangeErrors for a value too large to allocate.
 _JS_MEMORY_ERRORS = (
     "Invalid string length",
@@ -773,9 +785,7 @@ def _classify(backend: str, error: dict[str, Any]) -> CallFailure | None:
     """
     message = str(error.get("message", ""))
     kind = error.get("type")
-    if kind in ("RecursionError", "RangeError") and (
-        kind == "RecursionError" or "call stack" in message
-    ):
+    if kind == "RecursionError":
         return CallFailure("limit", message, "host recursion limit")
     if kind == "MemoryError" or (
         kind == "RangeError" and message.startswith(_JS_MEMORY_ERRORS)
@@ -900,7 +910,7 @@ def _judge(
 
     passed = (None, CaseOutcome(case.kind, case.function, ordinal, True))
     outcome = record.get("outcome")
-    error = record.get("error") or {}
+    error = _reported_error(record)
     trace_location, trace_stack = _trace_from_error(case, record, error)
 
     if outcome == "crashed":

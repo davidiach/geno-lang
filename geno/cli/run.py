@@ -199,7 +199,7 @@ def _format_json_run_output(result: Any) -> str:
     """Serialize embedding API run output for ``geno run --json``."""
     import json as json_mod
 
-    from ..json_encoding import GenoJSONEncoder
+    from ..json_encoding import GenoJSONEncoder, write_json
 
     output = {
         "ok": result.ok,
@@ -215,7 +215,14 @@ def _format_json_run_output(result: Any) -> str:
         },
         "steps_used": result.steps_used,
     }
-    return json_mod.dumps(output, cls=GenoJSONEncoder, indent=2, allow_nan=False)
+    try:
+        return json_mod.dumps(output, cls=GenoJSONEncoder, indent=2, allow_nan=False)
+    except RecursionError:
+        # A result nested too deeply for the json module. It is not indented:
+        # the blanks would take far more room than the value.
+        parts: list[str] = []
+        write_json(output, parts.append)
+        return "".join(parts)
 
 
 def _is_unit_main_result(value: Any) -> bool:

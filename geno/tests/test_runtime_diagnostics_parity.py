@@ -1330,7 +1330,8 @@ end func
         assert result.returncode == 1
         report = _parse(result.stderr)
         assert report.message == (
-            "Runtime Error: RangeError: Maximum call stack size exceeded"
+            "Runtime Error: Maximum recursion depth exceeded. "
+            "Check for infinite recursion."
         )
         # The depth is the host's (documented), the head and tail are not.
         assert report.omitted > 0

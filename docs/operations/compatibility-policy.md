@@ -527,6 +527,15 @@ start if it is a browser app or has a `main` without parameters.
 `entrypoint` warns when it picks another module than that rule would. To choose,
 set `entrypoint` in `geno.toml` or pass the file.
 
+### After 0.7.0: compiled programs check their `--cap` names
+
+A compiled Python or Node program stops with status 2 before `main` runs when
+`--cap` names something that is no capability (`--cap pritn`) or names nothing
+(`--cap` at the end, or before `--`). 0.7.0 ignored the name, so the program ran
+until a builtin needed the grant that was misspelled. `geno run` has always
+refused such a name. This is a defect fix, so it has no proposal of its own.
+Correct the name, or leave it out: it granted nothing.
+
 ### After 0.7.0: programs the 0.7 specification already excluded
 
 0.7.0 accepted some programs that its own specification does not allow. The
@@ -594,6 +603,10 @@ Scripts and hosts may notice these results:
   malformed header line, a control character in a header line or a head that is
   cut off is `Err` in the interpreter and in compiled Python;
 - an `Async` value is written `<async>` on every backend;
+- the last digit of a Float power (`**`) in compiled JavaScript can differ from
+  before: it is now the one Python prints, save in about one power in 1,500;
+- the message of a failed `assert` goes on after `Assertion failed` with the
+  condition and the two values of a comparison;
 - `m.length()` on a map calls the program's own function `length` when that
   accepts the map, as the specification says; the same holds for other methods;
 - in a project without `entrypoint`, `geno.check_path`, `geno.run_path` and the

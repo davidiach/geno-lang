@@ -76,7 +76,7 @@ def deep_nesting_message(filename: str) -> str:
         f"expression nesting is too deep to process in {source_label(filename)} "
         "(exceeded the interpreter's recursion limit). Simplify deeply nested "
         "expressions such as very long operator chains, and very long "
-        "`else if` chains."
+        "`else if let` chains."
     )
 
 
