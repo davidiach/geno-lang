@@ -390,6 +390,15 @@ def _expose_await(comprehension: str) -> str:
     return f"(await _awaited({comprehension}))"
 
 
+def _is_scalar_type(annotation: TypeAnnotation) -> bool:
+    """Whether a value of this written type holds no other value."""
+    return (
+        isinstance(annotation, SimpleType)
+        and not annotation.type_params
+        and annotation.name in ("Int", "Float", "Bool", "String", "Bytes", "Unit")
+    )
+
+
 def is_python_dunder_name(name: str) -> bool:
     """Report whether *name* has the ``__x__`` form Python keeps for itself.
 
@@ -1532,6 +1541,8 @@ class Compiler(BaseCompiler, ASTVisitor):
                 # Quote annotations to support recursive/self-referential ADTs.
                 # @dataclass only reads field names from __annotations__, not types.
                 self._writeln(f"{field_name}: '{py_type}'")
+            if any(not _is_scalar_type(annot) for _name, annot in variant.fields):
+                self._compile_nested_comparison(variant)
         else:
             self._writeln("__slots__ = ()")
             self._writeln("pass")
@@ -1542,6 +1553,40 @@ class Compiler(BaseCompiler, ASTVisitor):
             # print and match by their Geno name.
             self._writeln(f"_geno_named_constructor({class_name}, {variant.name!r})")
         self._writeln()
+
+    def _compile_nested_comparison(self, variant: TypeVariant) -> None:
+        """Emit the ``==`` and ``hash`` of a constructor that holds other values.
+
+        They are what ``@dataclass`` generates, and go on without recursion
+        where a long linked value meets the host's recursion limit.
+        """
+
+        def fields_of(target: str) -> list[str]:
+            return [
+                # The sandbox refuses an attribute that starts with ``_``.
+                f"get_field({target}, {name!r})"
+                if name.startswith("_")
+                else f"{target}.{name}"
+                for name, _annot in variant.fields
+            ]
+
+        mine, theirs = fields_of("self"), fields_of("other")
+        equal = " and ".join(f"{a} == {b}" for a, b in zip(mine, theirs))
+        for line in (
+            "def __eq__(self, other):",
+            "    if type(other) is not type(self):",
+            "        return NotImplemented",
+            "    try:",
+            f"        return {equal}",
+            "    except RecursionError:",
+            "        return _geno_deep_equal(self, other)",
+            "def __hash__(self):",
+            "    try:",
+            f"        return hash(({', '.join(mine)},))",
+            "    except RecursionError:",
+            "        return _geno_deep_hash(self)",
+        ):
+            self._writeln(line)
 
     def _compile_type_annotation(self, type_annot: TypeAnnotation) -> str:
         """Compile a type annotation to Python type hint."""

@@ -242,13 +242,8 @@ class TestRunErrors:
         assert run(source, RunConfig(check_examples=False)).value_raw == 4
 
     def test_a_program_nested_too_deeply_gets_a_diagnostic(self, tmp_path):
-        chain = "".join(
-            f"  else if x == {i} then\n    return {i}\n" for i in range(1, 2000)
-        )
-        source = (
-            '@untested("x")\nfunc f(x: Int) -> Int\n  if x == 0 then\n    return 0\n'
-            f"{chain}  else\n    return -1\n  end if\nend func\n"
-        )
+        chain = " + ".join(["x"] * 2000)
+        source = f'@untested("x")\nfunc f(x: Int) -> Int\n  return {chain}\nend func\n'
         program = tmp_path / "Main.geno"
         program.write_text(source, encoding="utf-8")
         importer = "import Big\nfunc main() -> Int\n  return 1\nend func\n"

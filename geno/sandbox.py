@@ -4018,6 +4018,13 @@ def main():
         sys.exit(1)
     except Exception as e:
         detail = str(e) or type(e).__name__
+        if (
+            _is_geno_cli
+            and isinstance(e, RecursionError)
+            and detail.startswith("maximum recursion depth exceeded")
+        ):
+            # As geno/_runtime_support.py _geno_uncaught_message says it.
+            detail = "Maximum recursion depth exceeded. Check for infinite recursion."
         # Compiled Geno programs raise only sanctioned RuntimeError-style
         # errors. Any other type reaching here is an internal codegen/toolchain
         # defect, not a user-program error; tag it with the exception type so

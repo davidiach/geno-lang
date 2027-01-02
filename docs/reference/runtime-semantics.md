@@ -198,6 +198,11 @@ change the separate JSON serialization rules for non-finite numbers.
 A function value is written `<function>`, and an `Async` value `<async>`, before
 and after it is awaited.
 
+A value may be nested to any depth, as a linked list of a hundred thousand
+nodes is: writing, comparing and sorting it, using it as a `Map` key or in a
+`Set`, and turning it into JSON need no recursion. The limits on the size of
+the text still apply, as does the nesting limit of `json_encode`.
+
 `json_to_string` writes a `Map` key that is not a `String`, `Bool`, `Int` or
 `Float` as the text `to_string` returns for it: `{(1, "a"): 2}` becomes
 `{"(1, \"a\")":2}`.
@@ -299,8 +304,9 @@ function or builtin by name next to a call through a function value that
 could hold it (`check(1) + f(9)`). A parameter or local that shadows a
 function or builtin name, such as a callback parameter called `format`,
 counts as a function value. A host stack overflow's
-depth, message and innermost frame are the host's: that frame is where the
-host ran out of stack, at the recursive call or inside the callee's first
+depth and innermost frame are the host's, and its message is `Maximum
+recursion depth exceeded. Check for infinite recursion.`: that frame is where
+the host ran out of stack, at the recursive call or inside the callee's first
 operation, and every other kept frame is the same on every backend. Compiled index and division messages keep their shorter 0.6
 wording. A Node entry build exits with status 1 as soon as the report is
 printed, for an async `main` too, so pending async work does not run after

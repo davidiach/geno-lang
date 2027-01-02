@@ -939,6 +939,21 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 - The number of `else if` branches is no longer limited, in statements and
   expressions: every pass walks the chain in a loop. A chain of 200 statements
   or 125 expressions was "expression nesting is too deep to process".
+- **A deeply nested value no longer runs out of stack.** Writing (`print`,
+  `to_string`, an f-string), comparing, sorting, hashing (a `Map` key, a
+  `Set`), copying and JSON-encoding a linked value recursed once or more per
+  node, so a chain of a few thousand nodes failed with the host's recursion
+  error, on a different size on each backend. These now work at 100,000 nodes
+  on the interpreter, compiled Python and JavaScript, as does returning such
+  a value from `main` and `geno run --json`. The limits on collection, text
+  and output size and the nesting limit of `json_encode` are unchanged. `==`
+  on a collection that contains itself ends, and the interpreter writes a
+  `MutableMap` that contains itself as the compiled backends do.
+- **Endless recursion has one message in compiled programs.** Compiled Python,
+  `geno run` and Node report `Maximum recursion depth exceeded. Check for
+  infinite recursion.` where they showed the host's text (`maximum recursion
+  depth exceeded`, `RangeError: Maximum call stack size exceeded`); `geno test
+  --backend python` and `--backend js` do too.
 
 #### Examples, tests and documentation
 

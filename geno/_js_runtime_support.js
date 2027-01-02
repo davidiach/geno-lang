@@ -243,11 +243,167 @@ function _checkCollectionKind(kind, size) {
     }
 }
 
-class _GenoFString {
+// Collects the text of values, piece by piece. A shape describes a static type
+// as _compile_display_shape writes it: a number alone does not say that it is
+// a Float, nor an array that it is a tuple.
+class _GenoText {
     constructor() {
-        this.parts = [];
+        this.text = "";
+    }
+
+    append(part) {
+        this.text += part;
+    }
+
+    finish() {
+        return this.text;
+    }
+
+    appendQuoted(value) {
+        this.append(_reprString(value));
+    }
+
+    appendBytes(value) {
+        this.append(_formatBytes(value));
+    }
+
+    // Write a value that holds no other; false for a container.
+    appendLeaf(value, shape, topLevel) {
+        // An Async value may have been settled already.
+        if (shape === "async") this.append("<async>");
+        else if (typeof value === "string") {
+            if (topLevel) this.append(value);
+            else this.appendQuoted(value);
+        } else if (typeof value === "number") {
+            this.append(shape === "float" || !_GENO_NUMBER.isFinite(value)
+                ? _formatFloat(value) : _GENO_STRING(value));
+        } else if (shape === "unit" || value === null || value === undefined) this.append("()");
+        else if (typeof value === "function") this.append("<function>");
+        else if (typeof value !== "object") this.append(_GENO_STRING(value));
+        else if (value instanceof globalThis.Promise) this.append("<async>");
+        else if (value instanceof globalThis.Uint8Array) this.appendBytes(value);
+        else return false;
+        return true;
+    }
+
+    // The containers being written wait in a list, so a linked value may nest
+    // deeper than the host's stack.
+    appendValue(value, shape = null, topLevel = true) {
+        if (this.appendLeaf(value, shape, topLevel)) return;
+        const active = new _GENO_SET();
+        const waiting = [];
+        let current = this.openContainer(value, shape, active);
+        while (current !== null) {
+            let item;
+            let itemShape = null;
+            if (current.hasEntry) {
+                // The value of the map entry whose key was written last.
+                current.hasEntry = false;
+                this.append(": ");
+                item = current.entryValue;
+                if (current.shape !== null) itemShape = current.shape[2];
+            } else {
+                const index = current.index;
+                const next = current.entries === null ? null : current.entries.next();
+                if (next === null ? index === current.items.length : next.done) {
+                    this.append(current.closing);
+                    active.delete(current.value);
+                    current = waiting.length > 0 ? waiting.pop() : null;
+                    continue;
+                }
+                current.index = index + 1;
+                if (index > 0) this.append(", ");
+                if (next !== null) {
+                    item = next.value[0];
+                    current.entryValue = next.value[1];
+                    current.hasEntry = true;
+                    if (current.shape !== null) itemShape = current.shape[1];
+                } else if (current.isRecord) {
+                    const field = current.items[index];
+                    this.append(field[0]);
+                    this.append(": ");
+                    item = current.value[field[0]];
+                    itemShape = field[1];
+                } else {
+                    item = current.items[index];
+                    if (current.shape !== null) {
+                        itemShape = current.isTuple ? current.shape[index] : current.shape;
+                    }
+                }
+            }
+            if (this.appendLeaf(item, itemShape, false)) continue;
+            const nested = this.openContainer(item, itemShape, active);
+            if (nested !== null) {
+                waiting.push(current);
+                current = nested;
+            }
+        }
+    }
+
+    // Write how a container begins; null when that is all there is to it.
+    openContainer(value, shape, active) {
+        const kind = shape === null ? null : shape[0];
+        let isRecord = false;
+        let isTuple = false;
+        let items = null;
+        let entries = null;
+        let opening;
+        let closing = "])";
+        if (Array.isArray(value)) {
+            isTuple = kind === "tuple";
+            items = value;
+            opening = isTuple ? "(" : "[";
+            closing = isTuple ? ")" : "]";
+        } else if (value instanceof GenoArray) {
+            items = value._elements;
+            opening = "Array([";
+        } else if (value instanceof GenoVec) {
+            items = value._elements;
+            opening = "Vec([";
+        } else if (value instanceof GenoSet) {
+            opening = "Set({";
+            closing = "})";
+        } else if (value instanceof GenoMutableMap) {
+            entries = value._data.entries();
+            opening = "MutableMap({";
+            closing = "})";
+        } else if (value instanceof _GENO_MAP) {
+            entries = value.entries();
+            opening = "{";
+            closing = "}";
+        } else if (isConstructor(value)) {
+            isRecord = true;
+            items = _recordFields(value, shape);
+            this.append(value._tag);
+            if (items.length === 0) return null;
+            opening = "(";
+            closing = ")";
+        } else {
+            this.append(_GENO_STRING(value));
+            return null;
+        }
+        if (active.has(value)) {
+            this.append(opening + "..." + closing);
+            return null;
+        }
+        active.add(value);
+        this.append(opening);
+        if (isTuple && value.length === 1) closing = ",)";
+        if (opening === "Set({") items = [...value._data.values()].sort(_compareGenoValues);
+        // A map's shape names two: the keys' and the values'.
+        const itemShape = isTuple || kind === "sequence" ? shape[1]
+            : kind === "map" ? shape : null;
+        return {
+            value, isRecord, isTuple, items, entries, shape: itemShape, closing,
+            index: 0, hasEntry: false, entryValue: undefined,
+        };
+    }
+}
+
+class _GenoFString extends _GenoText {
+    constructor() {
+        super();
         this.size = 0;
-        this.active = new _GENO_SET();
     }
 
     append(part) {
@@ -258,11 +414,7 @@ class _GenoFString {
             _checkCollectionKind("String", size);
         }
         this.size = size;
-        if (part) this.parts.push(part);
-    }
-
-    finish() {
-        return this.parts.join("");
+        this.text += part;
     }
 
     appendQuoted(value) {
@@ -275,135 +427,28 @@ class _GenoFString {
         this.append('"');
     }
 
-    appendSequence(items, opening, closing, shape = null, tuple = false) {
-        this.append(opening);
-        let index = 0;
-        for (const item of items) {
-            if (index > 0) this.append(", ");
-            this.appendValue(item, tuple ? shape[index] : shape, false);
-            index += 1;
+    appendBytes(value) {
+        this.append("Bytes(");
+        for (let i = 0; i < value.length; i++) {
+            this.append(value[i].toString(16).padStart(2, "0"));
         }
-        this.append(closing);
-    }
-
-    appendMapping(entries, opening, closing, shape) {
-        this.append(opening);
-        let first = true;
-        for (const [key, value] of entries) {
-            if (!first) this.append(", ");
-            first = false;
-            this.appendValue(key, shape ? shape[1] : null, false);
-            this.append(": ");
-            this.appendValue(value, shape ? shape[2] : null, false);
-        }
-        this.append(closing);
-    }
-
-    appendValue(value, shape = null, topLevel = true) {
-        if (shape === "async") {
-            this.append("<async>");
-            return;
-        }
-        if (shape === "unit" || value === null || value === undefined) {
-            this.append("()");
-            return;
-        }
-        if (typeof value === "string") {
-            if (topLevel) this.append(value);
-            else this.appendQuoted(value);
-            return;
-        }
-        if (typeof value === "number") {
-            this.append(shape === "float" || !_GENO_NUMBER.isFinite(value)
-                ? _formatFloat(value) : _GENO_STRING(value));
-            return;
-        }
-        if (typeof value !== "object") {
-            this.append(typeof value === "function" ? "<function>" : _GENO_STRING(value));
-            return;
-        }
-        if (value instanceof globalThis.Promise) {
-            this.append("<async>");
-            return;
-        }
-        if (value instanceof globalThis.Uint8Array) {
-            this.append("Bytes(");
-            for (let i = 0; i < value.length; i++) {
-                this.append(value[i].toString(16).padStart(2, "0"));
-            }
-            this.append(")");
-            return;
-        }
-        if (this.active.has(value)) {
-            if (value instanceof GenoArray) this.append("Array([...])");
-            else if (value instanceof GenoMutableMap) this.append("MutableMap({...})");
-            else if (value instanceof GenoVec) this.append("Vec([...])");
-            else if (value instanceof GenoSet) this.append("Set({...})");
-            else if (value instanceof _GENO_MAP) this.append("{...}");
-            else if (Array.isArray(value)) this.append(shape && shape[0] === "tuple" ? "(...)" : "[...]");
-            else if (isConstructor(value)) {
-                this.append(value._tag);
-                this.append("(...)");
-            } else this.append(_GENO_STRING(value));
-            return;
-        }
-
-        let fields = null;
-        if (isConstructor(value)) {
-            fields = shape && shape[0] === "record" ? shape[1][value._tag] : null;
-            if (!fields) {
-                const formatter = value[_GENO_FORMATTER];
-                if (typeof formatter === "function") {
-                    // Compiled formatters have a bounded writer branch, which
-                    // preserves field types even through recursive/Any values.
-                    formatter(value, undefined, topLevel, this);
-                    return;
-                }
-                fields = _GENO_FSTRING_BUILTIN_FIELDS[value._tag] || null;
-            }
-        }
-
-        this.active.add(value);
-        try {
-            const itemShape = shape && shape[0] === "sequence" ? shape[1] : null;
-            if (value instanceof GenoArray) {
-                this.appendSequence(value._elements, "Array([", "])", itemShape);
-            } else if (value instanceof GenoVec) {
-                this.appendSequence(value._elements, "Vec([", "])", itemShape);
-            } else if (value instanceof GenoSet) {
-                this.appendSequence([...value._data.values()].sort(_compareGenoValues), "Set({", "})", itemShape);
-            } else if (value instanceof GenoMutableMap) {
-                this.appendMapping(value._data.entries(), "MutableMap({", "})", shape);
-            } else if (value instanceof _GENO_MAP) {
-                this.appendMapping(value.entries(), "{", "}", shape);
-            } else if (Array.isArray(value)) {
-                const tuple = shape && shape[0] === "tuple";
-                this.appendSequence(value, tuple ? "(" : "[", tuple ? (value.length === 1 ? ",)" : ")") : "]", tuple ? shape[1] : itemShape, tuple);
-            } else if (isConstructor(value)) {
-                this.append(value._tag);
-                fields = fields || Object.keys(value).filter(key => key !== "_tag").map(key => [key, null]);
-                if (fields.length > 0) {
-                    this.append("(");
-                    let first = true;
-                    for (const [name, fieldShape] of fields) {
-                        if (!first) this.append(", ");
-                        first = false;
-                        this.append(name);
-                        this.append(": ");
-                        this.appendValue(value[name], fieldShape, false);
-                    }
-                    this.append(")");
-                }
-            } else this.append(_GENO_STRING(value));
-        } finally {
-            this.active.delete(value);
-        }
+        this.append(")");
     }
 }
 
-// Dynamic built-in values need the same Float/tuple distinctions as the
-// ordinary _BUILTIN_TAG_FORMATTERS path. User-defined values carry a formatter.
-const _GENO_FSTRING_BUILTIN_FIELDS = Object.freeze(Object.assign(Object.create(null), {
+// A record's [name, shape] fields: from its own shape, or else from its
+// constructor, which knows the types its declaration gives.
+function _recordFields(value, shape) {
+    const tag = value._tag;
+    const own = value[_GENO_FORMATTER];
+    return (shape && shape[0] === "record" && shape[1][tag])
+        || (own && own[1][tag])
+        || _GENO_BUILTIN_FIELDS[tag]
+        || Object.keys(value).filter((key) => key !== "_tag").map((key) => [key, null]);
+}
+
+// The same for the built-in constructors, which carry no shape of their own.
+const _GENO_BUILTIN_FIELDS = Object.freeze(Object.assign(Object.create(null), {
     JsonFloat: [["value", "float"]],
     JsonArray: [["items", ["sequence", null]]],
     JsonObject: [["entries", ["sequence", ["tuple", [null, null]]]]],
@@ -465,6 +510,11 @@ function _replacePython(text, oldStr, newStr) {
         return chars.length === 0 ? newStr : newStr + chars.join(newStr) + newStr;
     }
     return text.split(oldStr).join(newStr);
+}
+
+// Whether `error` is the host's own for running out of stack.
+function _isStackOverflow(error) {
+    return error instanceof Error && /call stack|too much recursion/.test(error.message);
 }
 
 function _safeIntRangeError(context) {
@@ -670,20 +720,49 @@ function _holdsNan(value) {
 // `nanFree` tells that the static type has no Float, so that one shared part is
 // equal without a look inside.
 function _valuesEqual(a, b, nanFree = false) {
-    if (a === b) return nanFree || a === None_ || typeof a !== 'object' || !_holdsNan(a);
+    if (a === b || a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
+        return _leavesEqual(a, b, nanFree);
+    }
+    // The pairs of containers still to compare, so a linked value may nest
+    // deeper than the host's stack.
+    const walk = { nanFree, pairs: [a, b], met: null };
+    while (walk.pairs.length > 0) {
+        const right = walk.pairs.pop();
+        const left = walk.pairs.pop();
+        if (!_containersEqual(left, right, walk)) return false;
+    }
+    return true;
+}
+
+// Whether `a` equals `b`, where they are one value or one holds no other.
+function _leavesEqual(a, b, nanFree) {
+    if (a === b) return nanFree || a === null || typeof a !== 'object' || a === None_ || !_holdsNan(a);
     // Unit is `null`, but a function that ends without a `return` yields
     // `undefined`: both are the one Unit value.
-    if (a === undefined) a = null;
-    if (b === undefined) b = null;
-    if (a === null || b === null) return a === b;
-    if (typeof a !== typeof b) return false;
-    if (a instanceof GenoArray && b instanceof GenoArray) {
-        if (a.length !== b.length) return false;
-        for (let i = 0; i < a.length; i++) {
-            if (!_valuesEqual(a._elements[i], b._elements[i], nanFree)) return false;
+    return (a === null || a === undefined) && (b === null || b === undefined);
+}
+
+// Compare two parts of containers, leaving those that hold others for later.
+function _partsEqual(a, b, walk) {
+    if (a === b || a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
+        return _leavesEqual(a, b, walk.nanFree);
+    }
+    walk.pairs.push(a, b);
+    return true;
+}
+
+function _containersEqual(a, b, walk) {
+    if (isConstructor(a) && isConstructor(b)) {
+        if (a._tag !== b._tag) return false;
+        const keys = Object.keys(a);
+        if (keys.length !== Object.keys(b).length) return false;
+        for (const key of keys) {
+            if (!_partsEqual(a[key], b[key], walk)) return false;
         }
         return true;
     }
+    if (Array.isArray(a) && Array.isArray(b)) return _itemsEqual(a, b, walk);
+    if (a instanceof _GENO_MAP && b instanceof _GENO_MAP) return _entriesEqual(a, b, walk);
     if (a instanceof globalThis.Uint8Array && b instanceof globalThis.Uint8Array) {
         if (a.length !== b.length) return false;
         for (let i = 0; i < a.length; i++) {
@@ -691,42 +770,34 @@ function _valuesEqual(a, b, nanFree = false) {
         }
         return true;
     }
-    if (Array.isArray(a) && Array.isArray(b)) {
-        if (a.length !== b.length) return false;
-        for (let i = 0; i < a.length; i++) {
-            if (!_valuesEqual(a[i], b[i], nanFree)) return false;
-        }
-        return true;
+    // A pair of reference collections that is met again is a cycle, equal as
+    // far as it goes.
+    const met = walk.met === null ? undefined : walk.met.get(a);
+    if (met !== undefined && met.includes(b)) return true;
+    const before = walk.pairs.length;
+    if (!_collectionsEqual(a, b, walk)) return false;
+    if (walk.pairs.length > before) {
+        if (walk.met === null) walk.met = new _GENO_MAP();
+        if (met === undefined) walk.met.set(a, [b]);
+        else met.push(b);
     }
-    if (a instanceof _GENO_MAP && b instanceof _GENO_MAP) {
-        if (a.size !== b.size) return false;
-        for (const [k, v] of a) {
-            const other = _mapGetValue(b, k);
-            if (other === _MAP_MISSING || (!nanFree && _holdsNan(k)) || !_valuesEqual(v, other, nanFree)) return false;
-        }
-        return true;
+    return true;
+}
+
+// _containersEqual for the reference collections.
+function _collectionsEqual(a, b, walk) {
+    if ((a instanceof GenoArray && b instanceof GenoArray) || (a instanceof GenoVec && b instanceof GenoVec)) {
+        return _itemsEqual(a._elements, b._elements, walk);
     }
     if (a instanceof GenoMutableMap && b instanceof GenoMutableMap) {
-        if (a._data.size !== b._data.size) return false;
-        for (const [k, v] of a._data) {
-            const other = _mapGetValue(b._data, k);
-            if (other === _MAP_MISSING || (!nanFree && _holdsNan(k)) || !_valuesEqual(v, other, nanFree)) return false;
-        }
-        return true;
-    }
-    if (a instanceof GenoVec && b instanceof GenoVec) {
-        if (a._elements.length !== b._elements.length) return false;
-        for (let i = 0; i < a._elements.length; i++) {
-            if (!_valuesEqual(a._elements[i], b._elements[i], nanFree)) return false;
-        }
-        return true;
+        return _entriesEqual(a._data, b._data, walk);
     }
     if (a instanceof GenoSet && b instanceof GenoSet) {
         if (a._data.size !== b._data.size) return false;
         for (const left of a._data.values()) {
             let matched = false;
             for (const right of b._data.values()) {
-                if (_valuesEqual(left, right, nanFree)) {
+                if (_valuesEqual(left, right, walk.nanFree)) {
                     matched = true;
                     break;
                 }
@@ -735,17 +806,24 @@ function _valuesEqual(a, b, nanFree = false) {
         }
         return true;
     }
-    if (isConstructor(a) && isConstructor(b)) {
-        if (a._tag !== b._tag) return false;
-        const keysA = Object.keys(a).filter(k => k !== '_tag');
-        const keysB = Object.keys(b).filter(k => k !== '_tag');
-        if (keysA.length !== keysB.length) return false;
-        for (const key of keysA) {
-            if (!_valuesEqual(a[key], b[key], nanFree)) return false;
-        }
-        return true;
-    }
     return false;
+}
+
+function _itemsEqual(a, b, walk) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+        if (!_partsEqual(a[i], b[i], walk)) return false;
+    }
+    return true;
+}
+
+function _entriesEqual(a, b, walk) {
+    if (a.size !== b.size) return false;
+    for (const [k, v] of a) {
+        const other = _mapGetValue(b, k);
+        if (other === _MAP_MISSING || (!walk.nanFree && _holdsNan(k)) || !_partsEqual(v, other, walk)) return false;
+    }
+    return true;
 }
 
 const _MAP_MISSING = {};
@@ -795,61 +873,98 @@ function _comparePythonStrings(left, right) {
     return leftChars.length - rightChars.length;
 }
 
-function _genoSortKey(value, seen) {
-    if (value !== null && typeof value === 'object') {
-        const active = seen || new _GENO_SET();
-        if (active.has(value)) return [98, "cycle"];
-        seen = new _GENO_SET(active);
-        seen.add(value);
-    }
+// Ends the items of a container in a sort key: below every kind, so that a
+// container sorts before a longer one that starts with the same items.
+const _GENO_KEY_END = -1;
 
-    if (value === null || value === undefined) return [0];
-    if (typeof value === 'boolean') return [1, value];
-    // nan sorts after every other number: nothing compares less or greater.
-    if (typeof value === 'number') return _GENO_NUMBER.isNaN(value) ? [3] : [2, value];
-    if (typeof value === 'string') return [4, value];
-    if (Array.isArray(value)) {
-        return [5, value.map(item => _genoSortKey(item, seen))];
+// A key that orders values by kind and then by content. It is flat: what a
+// container holds follows it, up to _GENO_KEY_END, so comparing two keys does
+// not recurse in the host.
+function _genoSortKey(value) {
+    const sortKey = [];
+    if (_leafSortKey(value, sortKey)) return sortKey;
+    const active = new _GENO_SET();
+    // What is still to be added to the key, the next part last: a value with
+    // the key to add it to, or a function that ends a container.
+    const pending = [[value, sortKey]];
+    while (pending.length > 0) {
+        const next = pending.pop();
+        if (typeof next === 'function') {
+            next();
+            continue;
+        }
+        const [item, key] = next;
+        if (_leafSortKey(item, key)) continue;
+        if (active.has(item)) {
+            key.push(98, "cycle");
+            continue;
+        }
+        active.add(item);
+        let parts;
+        let sorted = null;
+        if (Array.isArray(item)) {
+            key.push(5);
+            parts = item;
+        } else if (isConstructor(item)) {
+            key.push(6, item._tag);
+            parts = [];
+            for (const name of Object.keys(item)) if (name !== '_tag') parts.push(item[name]);
+        } else if (item instanceof GenoArray || item instanceof GenoVec) {
+            key.push(item instanceof GenoArray ? 8 : 12);
+            parts = item._elements;
+        } else {
+            // Each entry of a map or set sorts by a key of its own first.
+            let entries;
+            if (item instanceof GenoSet) {
+                key.push(11);
+                entries = [...item._data.values()].map((element) => [element]);
+            } else {
+                key.push(item instanceof GenoMutableMap ? 9 : 10);
+                entries = [...(item instanceof GenoMutableMap ? item._data : item)];
+            }
+            if (entries.length > 1) sorted = entries.map((entry) => entry.map((part) => [part, []]));
+            parts = sorted === null ? entries.flat(1) : [];
+        }
+        pending.push(() => {
+            if (sorted !== null) {
+                sorted.sort((left, right) => _compareGenoSortKeys(left[0][1], right[0][1]));
+                for (const entry of sorted) {
+                    for (const [_part, partKey] of entry) for (const element of partKey) key.push(element);
+                }
+            }
+            key.push(_GENO_KEY_END);
+            active.delete(item);
+        });
+        if (sorted !== null) {
+            for (const entry of sorted) pending.push(...entry);
+        } else {
+            for (let index = parts.length - 1; index >= 0; index -= 1) pending.push([parts[index], key]);
+        }
     }
-    if (isConstructor(value)) {
-        const fields = Object.keys(value).filter(k => k !== '_tag');
-        return [
-            6,
-            value._tag,
-            fields.map(k => [k, _genoSortKey(value[k], seen)]),
-        ];
-    }
-    if (value instanceof GenoArray) {
-        return [8, value._elements.map(item => _genoSortKey(item, seen))];
-    }
-    if (value instanceof GenoMutableMap) {
-        const entries = [...value._data.entries()].map(([k, v]) => [
-            _genoSortKey(k, seen),
-            _genoSortKey(v, seen),
-        ]);
-        entries.sort((a, b) => _compareGenoSortKeys(a[0], b[0]));
-        return [9, entries];
-    }
-    if (value instanceof _GENO_MAP) {
-        const entries = [...value.entries()].map(([k, v]) => [
-            _genoSortKey(k, seen),
-            _genoSortKey(v, seen),
-        ]);
-        entries.sort((a, b) => _compareGenoSortKeys(a[0], b[0]));
-        return [10, entries];
-    }
-    if (value instanceof GenoSet) {
-        const values = [...value._data.values()].map(item => _genoSortKey(item, seen));
-        values.sort(_compareGenoSortKeys);
-        return [11, values];
-    }
-    if (value instanceof GenoVec) {
-        return [12, value._elements.map(item => _genoSortKey(item, seen))];
-    }
-    if (value instanceof globalThis.Uint8Array) {
-        return [13, Array.from(value)];
-    }
-    return [99, typeof value, _GENO_STRING(value)];
+    return sortKey;
+}
+
+// Add the key of a value that holds no other; false for a container.
+function _leafSortKey(value, key) {
+    if (value === null || value === undefined) key.push(0);
+    else if (typeof value === 'boolean') key.push(1, value);
+    else if (typeof value === 'number') {
+        // nan sorts after every other number: nothing compares less or greater.
+        if (_GENO_NUMBER.isNaN(value)) key.push(3);
+        else key.push(2, value);
+    } else if (typeof value === 'string') key.push(4, value);
+    else if (value instanceof globalThis.Uint8Array) key.push(13, value);
+    else if (
+        Array.isArray(value)
+        || isConstructor(value)
+        || value instanceof GenoArray
+        || value instanceof GenoMutableMap
+        || value instanceof _GENO_MAP
+        || value instanceof GenoSet
+        || value instanceof GenoVec
+    ) return false;
+    else key.push(99, typeof value, _GENO_STRING(value));
+    return true;
 }
 
 function _compareGenoSortKeys(left, right) {
@@ -923,49 +1038,16 @@ function _compareOrderedValues(left, right) {
 // Value Formatting
 // =============================================================================
 
+// Where a constructor's value keeps the display shape of its type: its fields
+// with a Float or a tuple print as what they are (#141).
 const _GENO_FORMATTER = Symbol("geno.formatter");
 
-function _withGenoFormatter(value, formatter) {
+function _withGenoFormatter(value, shape) {
     Object.defineProperty(value, _GENO_FORMATTER, {
-        value: formatter,
+        value: shape,
         enumerable: false,
     });
     return value;
-}
-
-// Built-in constructors carry no compiled formatter, and the parts the
-// generic fallback can't render (Float fields, tuples) need their static
-// types (#141).
-function _formatHeaderPairs(pairs, seen) {
-    return "[" + pairs.map(pair => (
-        "(" + _stringifyValue(pair[0], seen, false) + ", " + _stringifyValue(pair[1], seen, false) + ")"
-    )).join(", ") + "]";
-}
-
-const _BUILTIN_TAG_FORMATTERS = Object.freeze(Object.assign(Object.create(null), {
-    JsonFloat: (value) => "JsonFloat(value: " + _formatFloat(value.value) + ")",
-    JsonArray: (value, seen) => (
-        "JsonArray(items: [" + value.items.map(item => _stringifyValue(item, seen, false)).join(", ") + "])"
-    ),
-    JsonObject: (value, seen) => "JsonObject(entries: " + _formatHeaderPairs(value.entries, seen) + ")",
-    HttpRequest: (value, seen) => (
-        "HttpRequest(method: " + _reprString(value.method)
-        + ", path: " + _reprString(value.path)
-        + ", query: " + _reprString(value.query)
-        + ", headers: " + _formatHeaderPairs(value.headers, seen)
-        + ", body: " + _reprString(value.body) + ")"
-    ),
-    HttpResponse: (value, seen) => (
-        "HttpResponse(status: " + _GENO_STRING(value.status)
-        + ", body: " + _reprString(value.body)
-        + ", headers: " + _formatHeaderPairs(value.headers, seen) + ")"
-    ),
-}));
-
-function _constructorFormatter(value) {
-    const formatter = value[_GENO_FORMATTER];
-    if (typeof formatter === "function") return formatter;
-    return _BUILTIN_TAG_FORMATTERS[value._tag];
 }
 
 function _formatBytes(value) {
@@ -976,43 +1058,12 @@ function _formatBytes(value) {
     return "Bytes(" + hex + ")";
 }
 
-function _formatValue(value) {
-    if (value === null || value === undefined) return '()';
-    if (typeof value === 'boolean') return _GENO_STRING(value);
-    if (typeof value === 'function') return "<function>";
-    if (value instanceof globalThis.Promise) return "<async>";
-    if (typeof value === 'string') return _reprString(value);
-    if (typeof value === 'number') {
-        return _GENO_NUMBER.isFinite(value) ? _GENO_STRING(value) : _formatFloat(value);
-    }
-    if (value instanceof globalThis.Uint8Array) {
-        _checkCollectionKind("String", 7 + value.length * 2);
-        return _formatBytes(value);
-    }
-    if (value instanceof GenoArray) return 'Array([' + value._elements.map(_formatValue).join(', ') + '])';
-    if (Array.isArray(value)) return '[' + value.map(_formatValue).join(', ') + ']';
-    if (value instanceof _GENO_MAP) {
-        const entries = [...value.entries()].map(([k, v]) => _formatValue(k) + ': ' + _formatValue(v));
-        return '{' + entries.join(', ') + '}';
-    }
-    if (value instanceof GenoMutableMap) {
-        const entries = [...value._data.entries()].map(([k, v]) => _formatValue(k) + ': ' + _formatValue(v));
-        return 'MutableMap({' + entries.join(', ') + '})';
-    }
-    if (value instanceof GenoSet) {
-        const values = [...value._data.values()].sort(_compareGenoValues).map(_formatValue);
-        return 'Set({' + values.join(', ') + '})';
-    }
-    if (value instanceof GenoVec) return 'Vec([' + value._elements.map(_formatValue).join(', ') + '])';
-    if (isConstructor(value)) {
-        const formatter = _constructorFormatter(value);
-        if (typeof formatter === "function") return formatter(value, undefined, false);
-        const fields = Object.keys(value).filter(k => k !== '_tag');
-        if (fields.length === 0) return value._tag;
-        const fieldStrs = fields.map(k => `${k}: ${_formatValue(value[k])}`);
-        return value._tag + '(' + fieldStrs.join(', ') + ')';
-    }
-    return _GENO_STRING(value);
+// The text `print` shows for `value`, of the static type `shape`.
+function _formatValue(value, shape = null, topLevel = false) {
+    if (topLevel && typeof value === "string") return value;
+    const writer = new _GenoText();
+    writer.appendValue(value, shape, topLevel);
+    return writer.finish();
 }
 
 // Reject text that has no UTF-8 encoding: the host would write U+FFFD for it.
@@ -1029,72 +1080,6 @@ function _requireUtf8Text(funcName, text) {
 
 function _reprString(value) {
     return _GENO_JSON.stringify(value);
-}
-
-function _stringifyValue(value, seen, topLevel = true) {
-    const active = seen || new _GENO_SET();
-    if (value !== null && typeof value === 'object') {
-        if (active.has(value)) {
-            if (value instanceof GenoArray) return "Array([...])";
-            if (value instanceof GenoMutableMap) return "MutableMap({...})";
-            if (value instanceof GenoVec) return "Vec([...])";
-            if (value instanceof GenoSet) return "Set({...})";
-            if (value instanceof _GENO_MAP) return "{...}";
-            if (Array.isArray(value)) return "[...]";
-            return isConstructor(value) ? value._tag + "(...)" : _GENO_STRING(value);
-        }
-        seen = new _GENO_SET(active);
-        seen.add(value);
-    }
-
-    if (value === null || value === undefined) return "()";
-    if (typeof value === 'string') return topLevel ? value : _reprString(value);
-    if (typeof value === 'boolean') return _GENO_STRING(value);
-    if (typeof value === 'function') return "<function>";
-    if (value instanceof globalThis.Promise) return "<async>";
-    if (typeof value === 'number') {
-        return _GENO_NUMBER.isFinite(value) ? _GENO_STRING(value) : _formatFloat(value);
-    }
-    if (value instanceof globalThis.Uint8Array) {
-        _checkCollectionKind("String", 7 + value.length * 2);
-        return _formatBytes(value);
-    }
-    if (value instanceof GenoArray) {
-        return "Array([" + value._elements.map(item => _stringifyValue(item, seen, false)).join(", ") + "])";
-    }
-    if (value instanceof GenoMutableMap) {
-        const entries = [...value._data.entries()].map(([k, v]) => (
-            _stringifyValue(k, seen, false) + ": " + _stringifyValue(v, seen, false)
-        ));
-        return "MutableMap({" + entries.join(", ") + "})";
-    }
-    if (value instanceof GenoVec) {
-        return "Vec([" + value._elements.map(item => _stringifyValue(item, seen, false)).join(", ") + "])";
-    }
-    if (value instanceof GenoSet) {
-        const values = [...value._data.values()]
-            .sort(_compareGenoValues)
-            .map(item => _stringifyValue(item, seen, false));
-        return "Set({" + values.join(", ") + "})";
-    }
-    if (Array.isArray(value)) {
-        return "[" + value.map(item => _stringifyValue(item, seen, false)).join(", ") + "]";
-    }
-    if (value instanceof _GENO_MAP) {
-        const entries = [...value.entries()].map(([k, v]) => (
-            _stringifyValue(k, seen, false) + ": " + _stringifyValue(v, seen, false)
-        ));
-        return "{" + entries.join(", ") + "}";
-    }
-    if (isConstructor(value)) {
-        const formatter = _constructorFormatter(value);
-        if (typeof formatter === "function") return formatter(value, seen, topLevel);
-        const fields = Object.keys(value).filter(k => k !== "_tag");
-        if (fields.length === 0) return value._tag;
-        const fieldStrs = fields.map(k => `${k}: ${_stringifyValue(value[k], seen, false)}`);
-        return value._tag + "(" + fieldStrs.join(", ") + ")";
-    }
-    return _GENO_STRING(value);
 }
 
 function _formatFloat(value) {
@@ -1115,27 +1100,47 @@ function _formatFloat(value) {
 // =============================================================================
 
 function _deepCopy(val) {
-    if (val === null || val === undefined) return val;
-    if (typeof val !== 'object') return val;
-    if (val instanceof GenoArray) return val;
-    if (Array.isArray(val)) return val.map(_deepCopy);
-    if (val instanceof _GENO_MAP) {
-        const result = new _GENO_MAP();
-        for (const [k, v] of val) result.set(_deepCopy(k), _deepCopy(v));
-        return result;
-    }
-    if ('_tag' in val) {
-        const copy = {};
-        for (const key of Object.keys(val)) {
-            copy[key] = _deepCopy(val[key]);
+    if (val === null || typeof val !== 'object') return val;
+    // Containers are made empty and filled from a list of those still to fill,
+    // so a linked value may nest deeper than the host's stack.
+    const unfilled = [];
+    const result = _copyShell(val, unfilled);
+    while (unfilled.length > 0) {
+        const copy = unfilled.pop();
+        const source = unfilled.pop();
+        if (Array.isArray(source)) {
+            for (let i = 0; i < copy.length; i++) {
+                const item = copy[i];
+                if (item !== null && typeof item === 'object') copy[i] = _copyShell(item, unfilled);
+            }
+        } else if (source instanceof _GENO_MAP) {
+            for (const [k, v] of source) copy.set(_deepCopy(k), _copyShell(v, unfilled));
+        } else {
+            for (const key of Object.keys(source)) {
+                const item = source[key];
+                copy[key] = item === null || typeof item !== 'object' ? item : _copyShell(item, unfilled);
+            }
+            // The formatter is a non-enumerable symbol, so Object.keys skips it;
+            // without it a copied Float field prints as an Int (#141).
+            const formatter = source[_GENO_FORMATTER];
+            if (formatter !== undefined) _withGenoFormatter(copy, formatter);
+            if (Object.isFrozen(source)) Object.freeze(copy);
         }
-        // The formatter is a non-enumerable symbol, so Object.keys skips it;
-        // without it a copied Float field prints as an Int (#141).
-        const formatter = val[_GENO_FORMATTER];
-        if (typeof formatter === "function") _withGenoFormatter(copy, formatter);
-        return Object.isFrozen(val) ? Object.freeze(copy) : copy;
     }
-    return val;
+    return result;
+}
+
+// The copy of `val`, listed in `unfilled` while what it holds is missing. A
+// reference collection, a scalar and a function are their own copy.
+function _copyShell(val, unfilled) {
+    if (val === null || typeof val !== 'object') return val;
+    let copy;
+    if (Array.isArray(val)) copy = val.slice();
+    else if (val instanceof _GENO_MAP) copy = new _GENO_MAP();
+    else if (!(val instanceof GenoArray) && '_tag' in val) copy = {};
+    else return val;
+    unfilled.push(val, copy);
+    return copy;
 }
 
 // Copy one level of a value-type container that is about to be written.
@@ -1148,7 +1153,7 @@ function _genoUnsharedPart(val) {
     const copy = {};
     for (const key of Object.keys(val)) copy[key] = val[key];
     const formatter = val[_GENO_FORMATTER];
-    if (typeof formatter === "function") _withGenoFormatter(copy, formatter);
+    if (formatter !== undefined) _withGenoFormatter(copy, formatter);
     return copy;
 }
 
@@ -1363,9 +1368,8 @@ function _safe_neg(a) {
     return -a;
 }
 
-// `showKey` formats a Map key by its static type: a number alone does not say
-// that it is a Float.
-function _safe_index(target, index, showKey = _stringifyValue) {
+// `keyShape` is the static type of a Map's keys, to show a missing one.
+function _safe_index(target, index, keyShape = null) {
     // An out-of-bounds message names the index as written, as the other
     // backends do: `xs[-5]` is "Index -5", not the position it counted to.
     if (Array.isArray(target)) {
@@ -1395,7 +1399,7 @@ function _safe_index(target, index, showKey = _stringifyValue) {
     }
     if (target instanceof _GENO_MAP) {
         const value = _mapGetValue(target, index);
-        if (value === _MAP_MISSING) throw new Error("Key not found: " + showKey(index));
+        if (value === _MAP_MISSING) throw new Error("Key not found: " + _formatValue(index, keyShape, true));
         return value;
     }
     throw new Error("Cannot index into " + typeof target);
@@ -1923,8 +1927,8 @@ function parse_float(s) {
     return Some(n);
 }
 
-function to_string(x) {
-    const result = _stringifyValue(x);
+function to_string(x, shape = null) {
+    const result = _formatValue(x, shape, true);
     _checkStringResultSize("to_string", _stringLength(result));
     return result;
 }
@@ -2029,7 +2033,7 @@ class _GenoDisplayLimitReached {}
 
 // The f-string writer with a display budget instead of the collection
 // limit: it stops (throws _GenoDisplayLimitReached) once more than its
-// limit of code points is written, and shows functions as "<function>".
+// limit of code points is written.
 class _GenoBoundedDisplay extends _GenoFString {
     constructor(displayLimit) {
         super();
@@ -2038,16 +2042,8 @@ class _GenoBoundedDisplay extends _GenoFString {
 
     append(part) {
         for (const _character of part) this.size += 1;
-        if (part) this.parts.push(part);
+        this.text += part;
         if (this.size > this.displayLimit) throw new _GenoDisplayLimitReached();
-    }
-
-    appendValue(value, shape = null, topLevel = true) {
-        if (typeof value === "function") {
-            this.append("<function>");
-            return;
-        }
-        super.appendValue(value, shape, topLevel);
     }
 }
 
@@ -2476,8 +2472,10 @@ function _genoReportLines(frames, omitted, location) {
 
 // An uncaught failure's message: the Python worker's rule for compiled code
 // (a plain Error, or a contract violation, shows its message; any other
-// error type is named before it).
+// error type is named before it). Running out of host stack has one text on
+// every backend.
 function _genoUncaughtMessage(error) {
+    if (_isStackOverflow(error)) return "Maximum recursion depth exceeded. Check for infinite recursion.";
     if (error instanceof Error) {
         const _grDetail = _GENO_STRING(error.message) || error.name;
         if (error.name === "Error" || error.name === "_GenoContractViolation") return _grDetail;
@@ -2641,9 +2639,9 @@ function _genoWriteOutput(text) {
     }
 }
 
-function print_(value) {
+function print_(value, shape = null) {
     _requireCap("print", "print");
-    const text = typeof value === 'string' ? value : _formatValue(value);
+    const text = _formatValue(value, shape, true);
     _requireUtf8Text("print", text);
     _genoWriteOutput(text);
 }
@@ -3039,17 +3037,53 @@ class GenoSet {
     get size() { return this._data.size; }
 }
 
+// The text that two values share exactly when they are equal.
 function _setKey(item) {
+    try {
+        return _GENO_JSON.stringify(item, (_key, value) => _setKeyPart(value));
+    } catch (error) {
+        if (!_isStackOverflow(error)) throw error;
+        return _deepSetKey(item);
+    }
+}
+
+function _setKeyPart(value) {
     // Unit is `null`, but a function that ends without a `return` yields
     // `undefined`: normalize both to `null` so Set matches `_valuesEqual`.
     // JSON writes inf, -inf and nan as null too: wrap their names.
-    return _GENO_JSON.stringify(item, (_key, value) => {
-        if (value === undefined) return null;
-        if (typeof value === "number" && !_GENO_NUMBER.isFinite(value)) {
-            return { float: _GENO_STRING(value) };
+    if (value === undefined) return null;
+    if (typeof value === "number" && !_GENO_NUMBER.isFinite(value)) {
+        return { float: _GENO_STRING(value) };
+    }
+    return value;
+}
+
+// What JSON.stringify writes in _setKey, for a value nested deeper than it goes.
+function _deepSetKey(item) {
+    let text = "";
+    const pending = [["", item]];
+    while (pending.length > 0) {
+        const [before, raw] = pending.pop();
+        text += before;
+        if (raw === _MAP_MISSING) continue;
+        const value = _setKeyPart(raw);
+        if (value === null || typeof value !== "object") {
+            text += typeof value === "function" ? "null" : _GENO_JSON.stringify(value);
+            continue;
         }
-        return value;
-    });
+        const isList = Array.isArray(value);
+        text += isList ? "[" : "{";
+        const parts = [];
+        for (const name of Object.keys(value)) {
+            // JSON leaves a function out of an object.
+            if (!isList && typeof value[name] === "function") continue;
+            const label = isList ? "" : _GENO_JSON.stringify(name) + ":";
+            parts.push([(parts.length === 0 ? "" : ",") + label, value[name]]);
+        }
+        pending.push([isList ? "]" : "}", _MAP_MISSING]);
+        while (parts.length > 0) pending.push(parts.pop());
+    }
+    return text;
 }
 
 function set_new() {
@@ -5578,34 +5612,68 @@ function _genoJsonRejectWideInts(node) {
 }
 
 function _jsonValueToString(value, context) {
-    if (!value || !value._tag) {
-        throw new Error(`${context}: expected JsonValue`);
+    let text = "";
+    // What is still to be written, the next part last: text or a JsonValue.
+    const pending = [value];
+    while (pending.length > 0) {
+        const next = pending.pop();
+        if (typeof next === "string") {
+            text += next;
+            continue;
+        }
+        if (!next || !next._tag) {
+            throw new Error(`${context}: expected JsonValue`);
+        }
+        switch (next._tag) {
+            case "JsonNull":
+                text += "null";
+                break;
+            case "JsonBool":
+                text += next.value ? "true" : "false";
+                break;
+            case "JsonInt":
+                text += _GENO_STRING(_requireSafeJsInt(next.value, `${context} JsonInt`));
+                break;
+            case "JsonFloat":
+                text += _jsonFloatToString(
+                    next.value,
+                    `${context}: JsonFloat must be finite`,
+                );
+                break;
+            case "JsonString":
+                text += _jsonStringLiteral(next.value);
+                break;
+            case "JsonArray":
+                text += "[";
+                pending.push("]");
+                for (let index = next.items.length - 1; index >= 0; index -= 1) {
+                    pending.push(next.items[index]);
+                    if (index > 0) pending.push(",");
+                }
+                break;
+            case "JsonObject": {
+                // The last duplicate key wins, at its first position, as in the
+                // Python serializer.
+                const entries = new _GENO_MAP();
+                for (const [key, entry] of next.entries) {
+                    // One that is replaced must still be a value JSON can hold.
+                    if (entries.has(key)) _jsonValueToString(entries.get(key), context);
+                    entries.set(key, entry);
+                }
+                text += "{";
+                const parts = [];
+                for (const [key, entry] of entries) {
+                    parts.push((parts.length === 0 ? "" : ",") + _jsonStringLiteral(key) + ":", entry);
+                }
+                pending.push("}");
+                while (parts.length > 0) pending.push(parts.pop());
+                break;
+            }
+            default:
+                throw new Error(`${context}: unknown JsonValue constructor: ${next._tag}`);
+        }
     }
-    switch (value._tag) {
-        case "JsonNull":
-            return "null";
-        case "JsonBool":
-            return value.value ? "true" : "false";
-        case "JsonInt":
-            return _GENO_STRING(_requireSafeJsInt(value.value, `${context} JsonInt`));
-        case "JsonFloat":
-            return _jsonFloatToString(
-                value.value,
-                `${context}: JsonFloat must be finite`,
-            );
-        case "JsonString":
-            return _jsonStringLiteral(value.value);
-        case "JsonArray":
-            return "[" + value.items.map((item) => _jsonValueToString(item, context)).join(",") + "]";
-        case "JsonObject":
-            // The last duplicate key wins, at its first position, as in the
-            // Python serializer.
-            return "{" + [...new _GENO_MAP(value.entries.map((entry) => (
-                [entry[0], _jsonValueToString(entry[1], context)]
-            )))].map(([key, text]) => _jsonStringLiteral(key) + ":" + text).join(",") + "}";
-        default:
-            throw new Error(`${context}: unknown JsonValue constructor: ${value._tag}`);
-    }
+    return text;
 }
 
 function _escapeJsonAscii(text) {
@@ -6585,25 +6653,10 @@ async function _genoExternCallAsync(name, binding, args, params, result, types =
     }
 }
 
-// Shapes describe static types as _compile_fstring_shape writes them: a number
-// alone does not say that it is a Float, nor an array that it is a tuple.
 function _displayShaped(value, shape) {
     const writer = new _GenoFString();
     writer.appendValue(value, shape, false);
     return writer.finish();
-}
-
-// A record's [name, shape] fields: from its own shape, or else from its
-// constructor, which knows the types its declaration gives.
-function _recordFields(value, shape) {
-    let fields = shape && shape[0] === "record" ? shape[1][value._tag] : null;
-    const formatter = value[_GENO_FORMATTER];
-    if (!fields && typeof formatter === "function") {
-        formatter(value, undefined, false, {
-            appendValue(_value, own) { fields = own[1][value._tag]; },
-        });
-    }
-    return fields || Object.keys(value).filter((key) => key !== "_tag").map((key) => [key, null]);
 }
 
 function _jsonObjectKey(key, shape) {
@@ -6616,7 +6669,8 @@ const _JSON_VALUE_TAGS = new _GENO_SET([
     "JsonNull", "JsonBool", "JsonInt", "JsonFloat", "JsonString", "JsonArray", "JsonObject",
 ]);
 
-function _genoValueToJsonString(value, shape = null) {
+// The JSON text of a value that holds no other, or null for a container.
+function _genoLeafToJsonString(value, shape) {
     if (shape === "async" || value instanceof globalThis.Promise) {
         return _jsonStringLiteral("<async>");
     }
@@ -6630,7 +6684,8 @@ function _genoValueToJsonString(value, shape = null) {
     if (typeof value === "boolean") return value ? "true" : "false";
     if (typeof value === "string") return _jsonStringLiteral(value);
     if (
-        value instanceof GenoArray
+        typeof value !== "object"
+        || value instanceof GenoArray
         || value instanceof GenoMutableMap
         || value instanceof GenoVec
         || value instanceof GenoSet
@@ -6638,47 +6693,69 @@ function _genoValueToJsonString(value, shape = null) {
     ) {
         return _jsonStringLiteral(_displayShaped(value, shape));
     }
-    const kind = shape ? shape[0] : null;
-    if (Array.isArray(value)) {
-        return "[" + value.map((item, index) => _genoValueToJsonString(
-            item, kind === "tuple" ? shape[1][index] : kind === "sequence" ? shape[1] : null,
-        )).join(",") + "]";
+    return null;
+}
+
+function _genoValueToJsonString(value, shape = null) {
+    let text = "";
+    // What is still to be written, the next part last: text, or a value with
+    // its shape. A linked value may nest deeper than the host's stack.
+    const pending = [[value, shape]];
+    while (pending.length > 0) {
+        const next = pending.pop();
+        if (typeof next === "string") {
+            text += next;
+            continue;
+        }
+        const [item, itemShape] = next;
+        const leaf = _genoLeafToJsonString(item, itemShape);
+        if (leaf !== null) {
+            text += leaf;
+            continue;
+        }
+        const kind = itemShape ? itemShape[0] : null;
+        const parts = [];
+        let closing = "}";
+        if (Array.isArray(item)) {
+            text += "[";
+            closing = "]";
+            for (let index = 0; index < item.length; index += 1) {
+                parts.push(index === 0 ? "" : ",", [
+                    item[index], kind === "tuple" ? itemShape[1][index] : kind === "sequence" ? itemShape[1] : null,
+                ]);
+            }
+        } else if (item._tag !== undefined) {
+            if (_JSON_VALUE_TAGS.has(item._tag)) {
+                text += _jsonValueToString(item, "json_to_string");
+                continue;
+            }
+            if (item._tag === "None") {
+                text += "null";
+                continue;
+            }
+            const fields = _recordFields(item, itemShape);
+            if (item._tag === "Some" || item._tag === "Ok") {
+                pending.push([item.value, fields[0][1]]);
+                continue;
+            }
+            // Constructor and field names are ASCII identifiers: nothing to escape.
+            const isErr = item._tag === "Err";
+            text += isErr ? "{" : `{"_tag":"${item._tag}"`;
+            for (const [name, fieldShape] of fields) {
+                parts.push(isErr ? `"${name}":` : `,"${name}":`, [item[name], fieldShape]);
+            }
+        } else {
+            text += "{";
+            const [keyShape, valueShape] = kind === "map" ? itemShape.slice(1) : [null, null];
+            for (const [key, entry] of item instanceof _GENO_MAP ? item : Object.entries(item)) {
+                const name = _jsonStringLiteral(_jsonObjectKey(key, keyShape)) + ":";
+                parts.push((parts.length === 0 ? "" : ",") + name, [entry, valueShape]);
+            }
+        }
+        pending.push(closing);
+        while (parts.length > 0) pending.push(parts.pop());
     }
-    if (value && typeof value === "object" && value._tag !== undefined) {
-        if (_JSON_VALUE_TAGS.has(value._tag)) {
-            return _jsonValueToString(value, "json_to_string");
-        }
-        if (value._tag === "None") return "null";
-        const fields = _recordFields(value, shape);
-        if (value._tag === "Some" || value._tag === "Ok") {
-            return _genoValueToJsonString(value.value, fields[0][1]);
-        }
-        // Constructor and field names are ASCII identifiers: nothing to escape.
-        let result = value._tag === "Err" ? "{" : `{"_tag":"${value._tag}"`;
-        for (const [name, fieldShape] of fields) {
-            if (result.length > 1) result += ",";
-            result += `"${name}":` + _genoValueToJsonString(value[name], fieldShape);
-        }
-        return result + "}";
-    }
-    if (value instanceof _GENO_MAP) {
-        const [keyShape, valueShape] = kind === "map" ? shape.slice(1) : [null, null];
-        const entries = [];
-        for (const [k, v] of value.entries()) {
-            entries.push(
-                _jsonStringLiteral(_jsonObjectKey(k, keyShape)) + ":" + _genoValueToJsonString(v, valueShape),
-            );
-        }
-        return "{" + entries.join(",") + "}";
-    }
-    if (typeof value === "object") {
-        const entries = [];
-        for (const [k, v] of Object.entries(value)) {
-            entries.push(_jsonStringLiteral(k) + ":" + _genoValueToJsonString(v));
-        }
-        return "{" + entries.join(",") + "}";
-    }
-    return _jsonStringLiteral(_displayShaped(value, null));
+    return text;
 }
 
 function json_to_string(value, shape = null) {
@@ -7179,15 +7256,15 @@ function result_unwrap_or(result, defaultVal) {
     return defaultVal;
 }
 
-// `showError` formats the payload by its static type, as in _safe_index.
-function result_unwrap(result, showError = _stringifyValue) {
+// `errorShape` is the static type of the payload.
+function result_unwrap(result, errorShape = null) {
     if (result._tag === 'Ok') return result.value;
-    throw new Error("unwrap called on Err: " + showError(result.error));
+    throw new Error("unwrap called on Err: " + _formatValue(result.error, errorShape, true));
 }
 
-function result_expect(result, message, showError = _stringifyValue) {
+function result_expect(result, message, errorShape = null) {
     if (result._tag === 'Ok') return result.value;
-    throw _genoPanicError(message + ": " + showError(result.error));
+    throw _genoPanicError(message + ": " + _formatValue(result.error, errorShape, true));
 }
 
 function result_is_ok(result) {

@@ -240,7 +240,6 @@ _CORE_NAMES = (
             "_formatFloat",
             "_roundNearest",
             "_reprString",
-            "_stringifyValue",
             "_withGenoFormatter",
             "_GENO_FORMATTER",
             "_deepCopy",
@@ -599,7 +598,6 @@ _JS_LOCAL_RESERVED_NAMES = (
             "_formatFloat",
             "_roundNearest",
             "_reprString",
-            "_stringifyValue",
             "_withGenoFormatter",
             "_GENO_FORMATTER",
             "GenoArray",
@@ -804,12 +802,7 @@ class JSCompiler(BaseCompiler):
         self.trace_absolute_paths: bool = False
         # Hoisted UserType display shapes emitted once per compiled unit so
         # recursive or diamond ADTs do not expand exponentially inline.
-        self._shared_fstring_shapes: (
-            dict[tuple[str | None, UserType], tuple[str, str]] | None
-        ) = None
-        # Hoisted UserType stringify functions emitted once per compiled unit
-        # so nested/mutually recursive ADTs do not inline exponentially.
-        self._shared_formatters: (
+        self._shared_display_shapes: (
             dict[tuple[str | None, UserType], tuple[str, str]] | None
         ) = None
 
@@ -1031,9 +1024,7 @@ class JSCompiler(BaseCompiler):
         self._writeln('if (_main_result._tag === "Err") {')
         self._indent()
         self._writeln("const _main_error = _main_result.error;")
-        rendered_error = self._compile_formatted_value(
-            "_main_error", err_type, mode="display", top_level=True
-        )
+        rendered_error = self._display_text("_main_error", err_type)
         self._writeln(f'console.error("Error: " + {rendered_error});')
         if node_host:
             self._writeln("process.exitCode = 1;")
@@ -1066,12 +1057,7 @@ class JSCompiler(BaseCompiler):
             # expression is inlined here as it is in the Python backend.
             self._writeln(f"process.exitCode = (({name} % 256) + 256) % 256;")
             return
-        rendered_main = self._compile_formatted_value(
-            name,
-            value_type,
-            mode="display",
-            top_level=True,
-        )
+        rendered_main = self._display_text(name, value_type)
         self._writeln(f"if ({name} !== null && {name} !== undefined) {{")
         self._indent()
         self._writeln(f"_genoWriteOutput({rendered_main});")
@@ -1242,8 +1228,7 @@ class JSCompiler(BaseCompiler):
         self.output = StringIO()
         self.indent_level = 0
         self._reset_definition_state()
-        self._shared_fstring_shapes = {}
-        self._shared_formatters = {}
+        self._shared_display_shapes = {}
         self._shadow_runtime_names(program)
         self._active_module_bindings = {}
         self._reserve_user_temp_names(program)
@@ -1363,13 +1348,10 @@ class JSCompiler(BaseCompiler):
         marked_code = str(self.output.getvalue())
         user_code = self._finish_trace(marked_code, anchor_at)
 
-        shared_formatters = self._render_shared_formatters()
         # Prepend the prelude (tree-shaken or full). The shaker reads the
         # code without the trace table, whose text names host functions.
         if tree_shake:
             shake_input = TRACE_ANY_MARKER.sub("", marked_code)
-            if shared_formatters:
-                shake_input = shake_input + "\n" + shared_formatters
             prelude = _tree_shake_prelude(shake_input)
         else:
             prelude = JS_RUNTIME_PRELUDE
@@ -1379,11 +1361,9 @@ class JSCompiler(BaseCompiler):
         self._out_line = 0
         self._write(prelude)
         self._write("\n")
-        shared_shapes = self._render_shared_fstring_shapes()
+        shared_shapes = self._render_shared_display_shapes()
         if shared_shapes:
             self._write(shared_shapes)
-        if shared_formatters:
-            self._write(shared_formatters)
         self._write(_JS_GENERATED_CODE_MARKER)
 
         # Offset all recorded source mappings by the prelude line count
@@ -1413,8 +1393,7 @@ class JSCompiler(BaseCompiler):
         self.output = StringIO()
         self.indent_level = 0
         self._reset_definition_state()
-        self._shared_fstring_shapes = {}
-        self._shared_formatters = {}
+        self._shared_display_shapes = {}
         self._active_module_bindings = {}
         for program in dep_graph.parsed.values():
             self._shadow_runtime_names(program)
@@ -1604,12 +1583,9 @@ class JSCompiler(BaseCompiler):
         marked_code = str(self.output.getvalue())
         user_code = self._finish_trace(marked_code, anchor_at)
 
-        shared_formatters = self._render_shared_formatters()
         # The shaker reads the code without the trace table (see compile).
         if tree_shake:
             shake_input = TRACE_ANY_MARKER.sub("", marked_code)
-            if shared_formatters:
-                shake_input = shake_input + "\n" + shared_formatters
             prelude = _tree_shake_prelude(shake_input)
         else:
             prelude = JS_RUNTIME_PRELUDE
@@ -1618,11 +1594,9 @@ class JSCompiler(BaseCompiler):
         self._out_line = 0
         self._write(prelude)
         self._write("\n")
-        shared_shapes = self._render_shared_fstring_shapes()
+        shared_shapes = self._render_shared_display_shapes()
         if shared_shapes:
             self._write(shared_shapes)
-        if shared_formatters:
-            self._write(shared_formatters)
         self._write(_JS_GENERATED_CODE_MARKER)
 
         if self._track_source_map:
@@ -1882,11 +1856,9 @@ class JSCompiler(BaseCompiler):
         self._writeln()
         self._record_mapping(defn.location)
         self._writeln(f"// Type: {defn.name}")
-        formatter_names = {
-            variant.name: self._fresh_temp() for variant in defn.variants
-        }
+        own_shape = self._type_display_shape(defn)
         for variant in defn.variants:
-            self._compile_variant(defn.name, variant, formatter_names[variant.name])
+            self._compile_variant(defn.name, variant, own_shape)
         scope = defn._json_constructor_scope or f".{defn.name}"
         if self._registers_json_constructors:
             for variant in defn.variants:
@@ -1895,12 +1867,10 @@ class JSCompiler(BaseCompiler):
                     f"{self._mangle_name(variant.name)});"
                 )
         if self._shared_impl_table is not None:
-            # A value carries its type's formatter (``_withGenoFormatter``).
-            for formatter_name in formatter_names.values():
-                self._writeln(
-                    f"{self._shared_impl_table}.set({formatter_name}, "
-                    f"{_json.dumps(scope)});"
-                )
+            # A value carries its type's shape (``_withGenoFormatter``).
+            self._writeln(
+                f"{self._shared_impl_table}.set({own_shape}, {_json.dumps(scope)});"
+            )
         for variant in defn.variants:
             if not variant.field_defaults:
                 continue
@@ -1917,14 +1887,10 @@ class JSCompiler(BaseCompiler):
                     f"{_json.dumps(scope + '.' + variant.name + '.' + field_name)}, "
                     f"{helper});"
                 )
-        for variant in defn.variants:
-            self._compile_variant_formatter(
-                defn, variant, formatter_names[variant.name]
-            )
         self._writeln()
 
     def _compile_variant(
-        self, type_name: str, variant: TypeVariant, formatter_name: str
+        self, type_name: str, variant: TypeVariant, own_shape: str
     ) -> None:
         for index, (field_name, _) in enumerate(variant.fields):
             problem = _js_record_field_problem(field_name)
@@ -1941,7 +1907,7 @@ class JSCompiler(BaseCompiler):
             self._indent()
             self._writeln(
                 f"return _withGenoFormatter("
-                f"{{ _tag: '{variant.name}', {params} }}, {formatter_name});"
+                f"{{ _tag: '{variant.name}', {params} }}, {own_shape});"
             )
             self._dedent()
             self._writeln("}")
@@ -1949,73 +1915,38 @@ class JSCompiler(BaseCompiler):
             self._writeln(
                 f"function {function_name}() {{ "
                 f"return _withGenoFormatter("
-                f"{{ _tag: '{variant.name}' }}, {formatter_name}); "
+                f"{{ _tag: '{variant.name}' }}, {own_shape}); "
                 "}"
             )
 
-    def _compile_variant_formatter(
-        self, defn: TypeDef, variant: TypeVariant, formatter_name: str
-    ) -> None:
-        self._writeln(
-            f"function {formatter_name}(value, seen, topLevel, writer = null) {{"
-        )
-        self._indent()
-        bindings: dict[str, Type] = {name: TypeVar(name) for name in defn.type_params}
-        active_type = UserType(
+    def _type_display_shape(self, defn: TypeDef) -> str:
+        """The display shape a value of *defn* carries, as a name to refer to.
+
+        It knows the types the declaration gives; a type parameter's fields
+        show as their own values do.
+        """
+        own_type = UserType(
             defn.name,
             tuple(TypeVar(name) for name in defn.type_params),
             defn._json_constructor_scope,
         )
-        fields = self._variant_fields(variant, bindings)
-        field_shapes = ", ".join(
-            "["
-            + self._js_string_literal(name)
-            + ", "
-            + self._compile_fstring_shape(
-                field_type, active_user_types=frozenset({active_type})
+        shapes = self._shared_display_shapes
+        assert shapes is not None
+        key = (self._current_module, own_type)
+        if key not in shapes:
+            shapes[key] = (self._fresh_temp(), "")
+            bindings: dict[str, Type] = {
+                name: TypeVar(name) for name in defn.type_params
+            }
+            variants = {
+                variant.name: self._variant_fields(variant, bindings)
+                for variant in defn.variants
+            }
+            shapes[key] = (
+                shapes[key][0],
+                self._record_shape(variants, frozenset({own_type})),
             )
-            + "]"
-            for name, field_type in fields
-        )
-        shape = (
-            '["record", {'
-            + self._js_string_literal(variant.name)
-            + f": [{field_shapes}]}}]"
-        )
-        self._writeln(
-            f"if (writer !== null) {{ writer.appendValue(value, {shape}, topLevel); return; }}"
-        )
-        if not variant.fields:
-            self._writeln(f"return {self._js_string_literal(variant.name)};")
-            self._dedent()
-            self._writeln("}")
-            return
-
-        field_parts: list[str] = []
-        for field_name, field_type in fields:
-            field_value = self._compile_formatted_value(
-                f"value.{field_name}",
-                field_type,
-                mode="stringify",
-                top_level=False,
-                active_user_types=frozenset({active_type}),
-                seen_ref="seen",
-            )
-            field_parts.append(
-                f"{self._js_string_literal(field_name + ': ')} + {field_value}"
-            )
-
-        joined_fields = (
-            f" + {self._js_string_literal(', ')} + ".join(field_parts)
-            if len(field_parts) > 1
-            else field_parts[0]
-        )
-        self._writeln(
-            f"return {self._js_string_literal(variant.name + '(')} + "
-            f"{joined_fields} + {self._js_string_literal(')')};"
-        )
-        self._dedent()
-        self._writeln("}")
+        return shapes[key][0]
 
     # =========================================================================
     # Function Definitions
@@ -2472,7 +2403,7 @@ class JSCompiler(BaseCompiler):
                 self._writeln(
                     f"if ({result_name} instanceof _GenoTailCall) return {result_name};"
                 )
-            result_shape = self._compile_fstring_shape(
+            result_shape = self._compile_display_shape(
                 self._declared_return_type(defn, type_bindings)
             )
             shown_result = (result_name, result_shape)
@@ -2720,7 +2651,7 @@ class JSCompiler(BaseCompiler):
         """
         if checked_type is None:
             checked_type = self._annotation_to_type(annotation, bindings)
-        return self._compile_fstring_shape(checked_type)
+        return self._compile_display_shape(checked_type)
 
     @staticmethod
     def _contract_values(refs: list[str], shapes: list[str]) -> str:
@@ -3059,361 +2990,37 @@ class JSCompiler(BaseCompiler):
             return _bind_type_params(checked, bindings)
         return self._annotation_to_type(defn.return_type, bindings)
 
-    def _compile_runtime_formatted_value(
-        self,
-        value_ref: str,
-        *,
-        mode: str,
-        top_level: bool,
-        seen_ref: str | None = None,
-    ) -> str:
-        if seen_ref is not None:
-            top_level_js = "true" if top_level else "false"
-            return f"_stringifyValue({value_ref}, {seen_ref}, {top_level_js})"
+    def _display_text(self, value: str, type_: Type | None) -> str:
+        """JavaScript for the text ``print`` shows for *value*, of type *type_*."""
+        type_ = self._static_type(type_)
+        if isinstance(type_, StringType):
+            return value
+        if isinstance(type_, IntType):
+            return f"_GENO_STRING({value})"
+        if isinstance(type_, FloatType):
+            return f"_formatFloat({value})"
+        return f"_formatValue({value}, {self._compile_display_shape(type_)}, true)"
 
-        if mode == "display":
-            if top_level:
-                return (
-                    f'((typeof {value_ref} === "string") ? '
-                    f"{value_ref} : _formatValue({value_ref}))"
-                )
-            return f"_formatValue({value_ref})"
-
-        if top_level:
-            return f"to_string({value_ref})"
-
-        return f"_stringifyValue({value_ref}, undefined, false)"
-
-    def _compile_variant_formatted_value(
-        self,
-        value_ref: str,
-        variants: dict[str, list[tuple[str, Type | None]]],
-        *,
-        mode: str,
-        active_user_types: frozenset[UserType],
-        seen_ref: str | None = None,
-        fallback_seen_ref: str | None = None,
-    ) -> str:
-        cases: list[str] = []
-        for variant_name, fields in variants.items():
-            if not fields:
-                rendered = f"_formatValue({value_ref})"
-            else:
-                field_parts = []
-                for field_name, field_type in fields:
-                    field_value = self._compile_formatted_value(
-                        f"{value_ref}.{field_name}",
-                        field_type,
-                        mode=mode,
-                        top_level=False,
-                        active_user_types=active_user_types,
-                        seen_ref=seen_ref,
-                    )
-                    field_parts.append(
-                        f"{self._js_string_literal(field_name + ': ')} + {field_value}"
-                    )
-                joined_fields = (
-                    f" + {self._js_string_literal(', ')} + ".join(field_parts)
-                    if len(field_parts) > 1
-                    else field_parts[0]
-                )
-                rendered = (
-                    f"{self._js_string_literal(variant_name + '(')} + "
-                    f"{joined_fields} + "
-                    f"{self._js_string_literal(')')}"
-                )
-            cases.append(
-                f"case {self._js_string_literal(variant_name)}: return {rendered};"
-            )
-
-        fallback = self._compile_runtime_formatted_value(
-            value_ref,
-            mode=mode,
-            top_level=False,
-            seen_ref=seen_ref if fallback_seen_ref is None else fallback_seen_ref,
-        )
+    def _to_string_call(self, value: str, type_: Type | None) -> str:
+        """JavaScript for ``to_string`` of *value*, of the static type *type_*."""
+        type_ = self._static_type(type_)
+        if isinstance(type_, (IntType, FloatType)):
+            return self._display_text(value, type_)
         return (
-            "(() => { "
-            f"switch ({value_ref}._tag) {{ "
-            + " ".join(cases)
-            + f" default: return {fallback}; "
-            + "} })()"
+            f"{self._builtin_reference('to_string')}"
+            f"({value}{self._shape_argument(type_)})"
         )
 
-    def _compile_formatted_value(
-        self,
-        value_ref: str,
-        resolved_type: Type | None,
-        *,
-        mode: str,
-        top_level: bool,
-        active_user_types: frozenset[UserType] = frozenset(),
-        seen_ref: str | None = None,
-    ) -> str:
-        resolved_type = self._static_type(resolved_type)
-        if resolved_type is None or isinstance(
-            resolved_type, (AnyType, TypeVar, TypeParam)
-        ):
-            return self._compile_runtime_formatted_value(
-                value_ref, mode=mode, top_level=top_level, seen_ref=seen_ref
-            )
+    def _shape_argument(self, type_: Type | None) -> str:
+        """A trailing argument with the display shape of *type_*.
 
-        if isinstance(resolved_type, AsyncType):
-            return self._js_string_literal("<async>")
-
-        if isinstance(resolved_type, UnitType):
-            return self._js_string_literal("()")
-
-        if isinstance(resolved_type, BoolType):
-            return f'({value_ref} ? "true" : "false")'
-
-        if isinstance(resolved_type, StringType):
-            if mode == "display" and top_level:
-                return value_ref
-            if mode == "stringify" and top_level:
-                return value_ref
-            if mode == "stringify":
-                return f"_reprString({value_ref})"
-            return f"_formatValue({value_ref})"
-
-        if isinstance(resolved_type, BytesType):
-            return f"_formatBytes({value_ref})"
-
-        if isinstance(resolved_type, IntType):
-            return f"_GENO_STRING({value_ref})"
-
-        if isinstance(resolved_type, FloatType):
-            return f"_formatFloat({value_ref})"
-
-        if isinstance(resolved_type, ListType):
-            item_var = self._fresh_temp()
-            item_fmt = self._compile_formatted_value(
-                item_var,
-                resolved_type.element_type,
-                mode=mode,
-                top_level=False,
-                active_user_types=active_user_types,
-                seen_ref=seen_ref,
-            )
-            return (
-                f"{self._js_string_literal('[')} + "
-                f"{value_ref}.map(({item_var}) => {item_fmt}).join("
-                f"{self._js_string_literal(', ')}) + "
-                f"{self._js_string_literal(']')}"
-            )
-
-        if isinstance(resolved_type, VecType):
-            item_var = self._fresh_temp()
-            item_fmt = self._compile_formatted_value(
-                item_var,
-                resolved_type.element_type,
-                mode=mode,
-                top_level=False,
-                active_user_types=active_user_types,
-                seen_ref=seen_ref,
-            )
-            return (
-                f"{self._js_string_literal('Vec([')} + "
-                f"{value_ref}._elements.map(({item_var}) => {item_fmt}).join("
-                f"{self._js_string_literal(', ')}) + "
-                f"{self._js_string_literal('])')}"
-            )
-
-        if isinstance(resolved_type, ArrayType):
-            item_var = self._fresh_temp()
-            item_fmt = self._compile_formatted_value(
-                item_var,
-                resolved_type.element_type,
-                mode=mode,
-                top_level=False,
-                active_user_types=active_user_types,
-                seen_ref=seen_ref,
-            )
-            return (
-                f"{self._js_string_literal('Array([')} + "
-                f"{value_ref}._elements.map(({item_var}) => {item_fmt}).join("
-                f"{self._js_string_literal(', ')}) + "
-                f"{self._js_string_literal('])')}"
-            )
-
-        if isinstance(resolved_type, SetType):
-            item_var = self._fresh_temp()
-            item_fmt = self._compile_formatted_value(
-                item_var,
-                resolved_type.element_type,
-                mode=mode,
-                top_level=False,
-                active_user_types=active_user_types,
-                seen_ref=seen_ref,
-            )
-            return (
-                f"{self._js_string_literal('Set({')} + "
-                f"[...{value_ref}._data.values()].sort(_compareGenoValues)"
-                f".map(({item_var}) => {item_fmt}).join("
-                f"{self._js_string_literal(', ')}) + "
-                f"{self._js_string_literal('})')}"
-            )
-
-        if isinstance(resolved_type, MapType):
-            entry_var = self._fresh_temp()
-            key_fmt = self._compile_formatted_value(
-                f"{entry_var}[0]",
-                resolved_type.key_type,
-                mode=mode,
-                top_level=False,
-                active_user_types=active_user_types,
-                seen_ref=seen_ref,
-            )
-            value_fmt = self._compile_formatted_value(
-                f"{entry_var}[1]",
-                resolved_type.value_type,
-                mode=mode,
-                top_level=False,
-                active_user_types=active_user_types,
-                seen_ref=seen_ref,
-            )
-            return (
-                f"{self._js_string_literal('{')} + "
-                f"[...{value_ref}.entries()].map(({entry_var}) => "
-                f"{key_fmt} + {self._js_string_literal(': ')} + {value_fmt}"
-                f").join({self._js_string_literal(', ')}) + "
-                f"{self._js_string_literal('}')}"
-            )
-
-        if isinstance(resolved_type, MutableMapType):
-            entry_var = self._fresh_temp()
-            key_fmt = self._compile_formatted_value(
-                f"{entry_var}[0]",
-                resolved_type.key_type,
-                mode=mode,
-                top_level=False,
-                active_user_types=active_user_types,
-                seen_ref=seen_ref,
-            )
-            value_fmt = self._compile_formatted_value(
-                f"{entry_var}[1]",
-                resolved_type.value_type,
-                mode=mode,
-                top_level=False,
-                active_user_types=active_user_types,
-                seen_ref=seen_ref,
-            )
-            return (
-                f"{self._js_string_literal('MutableMap({')} + "
-                f"[...{value_ref}._data.entries()].map(({entry_var}) => "
-                f"{key_fmt} + {self._js_string_literal(': ')} + {value_fmt}"
-                f").join({self._js_string_literal(', ')}) + "
-                f"{self._js_string_literal('})')}"
-            )
-
-        if isinstance(resolved_type, TupleType):
-            if not resolved_type.element_types:
-                return self._js_string_literal("()")
-            elements = [
-                self._compile_formatted_value(
-                    f"{value_ref}[{index}]",
-                    element_type,
-                    mode=mode,
-                    top_level=False,
-                    active_user_types=active_user_types,
-                    seen_ref=seen_ref,
-                )
-                for index, element_type in enumerate(resolved_type.element_types)
-            ]
-            if len(elements) == 1:
-                return (
-                    f"{self._js_string_literal('(')} + "
-                    f"{elements[0]} + "
-                    f"{self._js_string_literal(',)')}"
-                )
-            return (
-                f"{self._js_string_literal('(')} + "
-                + f" + {self._js_string_literal(', ')} + ".join(elements)
-                + f" + {self._js_string_literal(')')}"
-            )
-
-        variant_active_user_types = active_user_types
-        if isinstance(resolved_type, UserType):
-            if outgrows_instances(resolved_type, active_user_types):
-                return self._compile_runtime_formatted_value(
-                    value_ref, mode=mode, top_level=top_level, seen_ref=seen_ref
-                )
-            shared_fmt = self._shared_formatters
-            if shared_fmt is not None:
-                # One function serves both modes: they differ only at the top
-                # level of a value whose type is not a user type.
-                shared_key = (self._current_module, resolved_type)
-                existing_fmt = shared_fmt.get(shared_key)
-                if existing_fmt is not None:
-                    return f"{existing_fmt[0]}({value_ref}, {seen_ref or 'undefined'})"
-                variants = self._variant_field_types(resolved_type)
-                if variants is not None:
-                    fn_name = self._fresh_temp()
-                    v_var = self._fresh_temp()
-                    s_var = self._fresh_temp()
-                    ns_var = self._fresh_temp()
-                    # Reserve before recursing so mutually recursive types call fn_name.
-                    shared_fmt[shared_key] = (fn_name, "")
-                    body = self._compile_variant_formatted_value(
-                        v_var,
-                        variants,
-                        mode="stringify",
-                        active_user_types=active_user_types | {resolved_type},
-                        seen_ref=ns_var,
-                        fallback_seen_ref=s_var,
-                    )
-                    fn_def = (
-                        f"function {fn_name}({v_var}, {s_var}) {{ "
-                        f"let {ns_var} = {s_var}; "
-                        f"if ({v_var} !== null && typeof {v_var} === 'object') {{ "
-                        f"if ({s_var} && {s_var}.has({v_var})) "
-                        f"return _stringifyValue({v_var}, {s_var}, false); "
-                        f"{ns_var} = {s_var} ? new _GENO_SET({s_var}) : new _GENO_SET(); "
-                        f"{ns_var}.add({v_var}); }} "
-                        f"return {body}; }}"
-                    )
-                    shared_fmt[shared_key] = (fn_name, fn_def)
-                    return f"{fn_name}({value_ref}, {seen_ref or 'undefined'})"
-                return self._compile_runtime_formatted_value(
-                    value_ref, mode=mode, top_level=top_level, seen_ref=seen_ref
-                )
-            if resolved_type in active_user_types:
-                return self._compile_runtime_formatted_value(
-                    value_ref, mode=mode, top_level=top_level, seen_ref=seen_ref
-                )
-            variant_active_user_types = active_user_types | {resolved_type}
-
-        variants = self._variant_field_types(resolved_type)
-        if variants is not None:
-            return self._compile_variant_formatted_value(
-                value_ref,
-                variants,
-                mode=mode,
-                active_user_types=variant_active_user_types,
-                seen_ref=seen_ref,
-            )
-
-        return self._compile_runtime_formatted_value(
-            value_ref, mode=mode, top_level=top_level, seen_ref=seen_ref
-        )
-
-    def _formatter_argument(self, type_: Type | None) -> str:
-        """A trailing argument that formats a *type_* value in a runtime error.
-
-        Empty for a type whose values the runtime formats without help.
+        Empty for a type whose values the runtime shows without help.
         """
-        if type_ is None or isinstance(type_, (IntType, StringType, BoolType)):
-            return ""
-        if isinstance(type_, UserType) and not type_.type_args:
-            return ""  # its constructors carry their formatter
-        value = self._fresh_temp()
-        formatted = self._compile_formatted_value(
-            value, type_, mode="stringify", top_level=True
-        )
-        return f", ({value}) => {formatted}"
+        shape = self._compile_display_shape(type_)
+        return "" if shape == "null" else f", {shape}"
 
-    def _err_formatter_argument(self, callee: Expression) -> str:
-        """The `_formatter_argument` for a call that panics with an Err payload."""
+    def _err_shape_argument(self, callee: Expression) -> str:
+        """The `_shape_argument` for a call that panics with an Err payload."""
         type_ = self._static_type(callee._expected_runtime_type)
         if callee._resolved_builtin_name not in (
             "result_unwrap",
@@ -3423,21 +3030,7 @@ class JSCompiler(BaseCompiler):
         result_type = type_.param_types[0]
         if not isinstance(result_type, ResultType):
             return ""
-        return self._formatter_argument(result_type.err_type)
-
-    def _compile_formatted_expr(self, expr: Expression, *, mode: str) -> str:
-        value = self._compile_expr(expr)
-        temp = self._fresh_temp()
-        resolved_type = getattr(expr, "_resolved_type", None)
-        if not isinstance(resolved_type, Type):
-            resolved_type = None
-        formatted = self._compile_formatted_value(
-            temp,
-            resolved_type,
-            mode=mode,
-            top_level=True,
-        )
-        return f"(({temp}) => {formatted})({value})"
+        return self._shape_argument(result_type.err_type)
 
     def _compile_formatter_value(self, expr: Identifier) -> str | None:
         """`to_string`, `print` or `json_to_string` used as a function value.
@@ -3453,23 +3046,11 @@ class JSCompiler(BaseCompiler):
         ):
             return None
         param_type = type_.param_types[0]
-        shape = self._compile_fstring_shape(param_type)
+        shape = self._compile_display_shape(param_type)
         if shape == "null":
             return None
         value = self._fresh_temp()
-        if name == "json_to_string":
-            func = self._builtin_reference(name)
-            return f"(({value}) => {func}({value}, {shape}))"
-        formatted = self._compile_formatted_value(
-            value,
-            param_type,
-            mode="display" if name == "print" else "stringify",
-            top_level=True,
-        )
-        func = (
-            self._builtin_reference(name) if name == "print" else "_checkCollectionSize"
-        )
-        return f"(({value}) => {func}({formatted}))"
+        return f"(({value}) => {self._builtin_reference(name)}({value}, {shape}))"
 
     def _compile_module_constants(self, program: Program) -> None:
         """Emit module-level constants ahead of every other definition."""
@@ -3925,7 +3506,7 @@ class JSCompiler(BaseCompiler):
             self._trace_candidate("_safe_index", expr.location)
             target_type = self._expr_static_type(expr.target)
             show_key = (
-                self._formatter_argument(target_type.key_type)
+                self._shape_argument(target_type.key_type)
                 if isinstance(target_type, MapType)
                 else ""
             )
@@ -4198,7 +3779,7 @@ class JSCompiler(BaseCompiler):
         self._trace_candidate(self._trace_callee(func), expr.location)
         self._trace_indirect_call(expr.function, expr.location)
 
-        return f"{func}({args}{self._err_formatter_argument(expr.function)})"
+        return f"{func}({args}{self._err_shape_argument(expr.function)})"
 
     def _compile_builtin_fast_path(
         self, expr: FunctionCall, call_args: list[CallArg]
@@ -4209,21 +3790,18 @@ class JSCompiler(BaseCompiler):
             return None
 
         if builtin_name == "to_string" and len(call_args) == 1:
-            formatted = self._compile_formatted_expr(
-                call_args[0].value, mode="stringify"
-            )
-            return f"_checkCollectionSize({formatted})"
-
-        if builtin_name == "json_to_string" and len(call_args) == 1:
             value_expr = call_args[0].value
-            shape = self._compile_fstring_shape(value_expr._resolved_type)
-            if shape != "null":
-                func = self._builtin_reference("json_to_string")
-                return f"{func}({self._compile_expr(value_expr)}, {shape})"
+            return self._to_string_call(
+                self._compile_expr(value_expr), value_expr._resolved_type
+            )
 
-        if builtin_name == "print" and len(call_args) == 1:
-            formatted = self._compile_formatted_expr(call_args[0].value, mode="display")
-            return f"{self._builtin_reference('print')}({formatted})"
+        if builtin_name in ("json_to_string", "print") and len(call_args) == 1:
+            value_expr = call_args[0].value
+            return (
+                f"{self._builtin_reference(builtin_name)}"
+                f"({self._compile_expr(value_expr)}"
+                f"{self._shape_argument(value_expr._resolved_type)})"
+            )
 
         if builtin_name == "divide" and len(call_args) == 2:
             left_expr = call_args[0].value
@@ -4245,13 +3823,7 @@ class JSCompiler(BaseCompiler):
             if isinstance(list_type, ListType):
                 value = self._compile_expr(call_args[0].value)
                 item_var = self._fresh_temp()
-                formatted = self._compile_formatted_value(
-                    item_var,
-                    list_type.element_type,
-                    mode="stringify",
-                    top_level=True,
-                )
-                formatted = f"_checkCollectionSize({formatted})"
+                formatted = self._to_string_call(item_var, list_type.element_type)
                 return (
                     f"_checkCollectionSize(({value}).map(({item_var}) => {formatted}))"
                 )
@@ -4271,13 +3843,7 @@ class JSCompiler(BaseCompiler):
                 key_var = self._fresh_temp()
                 group_var = self._fresh_temp()
                 bucket_var = self._fresh_temp()
-                formatted_key = self._compile_formatted_value(
-                    item_var,
-                    list_type.element_type,
-                    mode="stringify",
-                    top_level=True,
-                )
-                formatted_key = f"_checkCollectionSize({formatted_key})"
+                formatted_key = self._to_string_call(item_var, list_type.element_type)
                 return (
                     f"(({items_var}) => {{ "
                     f"const {groups_var} = []; "
@@ -4309,13 +3875,9 @@ class JSCompiler(BaseCompiler):
             if isinstance(option_type, OptionType):
                 value = self._compile_expr(call_args[0].value)
                 option_var = self._fresh_temp()
-                formatted = self._compile_formatted_value(
-                    f"{option_var}.value",
-                    option_type.value_type,
-                    mode="stringify",
-                    top_level=True,
+                formatted = self._to_string_call(
+                    f"{option_var}.value", option_type.value_type
                 )
-                formatted = f"_checkCollectionSize({formatted})"
                 return (
                     f"(({option_var}) => "
                     f"({option_var}._tag === 'Some' ? "
@@ -4342,13 +3904,9 @@ class JSCompiler(BaseCompiler):
                     active_field = "error"
                     mapped_type = result_type.err_type
                     constructor = "Err"
-                formatted = self._compile_formatted_value(
-                    f"{result_var}.{active_field}",
-                    mapped_type,
-                    mode="stringify",
-                    top_level=True,
+                formatted = self._to_string_call(
+                    f"{result_var}.{active_field}", mapped_type
                 )
-                formatted = f"_checkCollectionSize({formatted})"
                 return (
                     f"(({result_var}) => "
                     f"({result_var}._tag === '{active_tag}' ? "
@@ -4368,13 +3926,7 @@ class JSCompiler(BaseCompiler):
                 result_var = self._fresh_temp()
                 key_var = self._fresh_temp()
                 value_var = self._fresh_temp()
-                formatted = self._compile_formatted_value(
-                    value_var,
-                    map_type.value_type,
-                    mode="stringify",
-                    top_level=True,
-                )
-                formatted = f"_checkCollectionSize({formatted})"
+                formatted = self._to_string_call(value_var, map_type.value_type)
                 return (
                     f"(({map_var}) => {{ "
                     f"const {result_var} = new _GENO_MAP(); "
@@ -4521,7 +4073,7 @@ class JSCompiler(BaseCompiler):
                 self._trace_callee(func), stage.location or expr.location
             )
             self._trace_indirect_call(stage.function, stage.location or expr.location)
-            arg_str += self._err_formatter_argument(stage.function)
+            arg_str += self._err_shape_argument(stage.function)
             current = self._bind_match_value(
                 current_temp,
                 current,
@@ -4622,7 +4174,7 @@ class JSCompiler(BaseCompiler):
                 compiled = self._js_string_literal(part)
                 statements.append(f"{builder}.append({compiled});")
             else:
-                shape = self._compile_fstring_shape(
+                shape = self._compile_display_shape(
                     getattr(part, "_resolved_type", None)
                 )
                 statements.append(
@@ -4634,17 +4186,17 @@ class JSCompiler(BaseCompiler):
             return f"(await (async () => {{ {body} }})())"
         return f"(() => {{ {body} }})()"
 
-    def _compile_fstring_shape(
+    def _compile_display_shape(
         self,
         resolved_type: Type | None,
         *,
         active_user_types: frozenset[UserType] = frozenset(),
         definitions: dict[UserType, tuple[str, str]] | None = None,
     ) -> str:
-        """Keep static Float/tuple/field information for bounded formatting.
+        """What the runtime needs to know of a static type to show its values.
 
-        Recursive user types use the existing constructor formatter callback,
-        whose writer branch carries that variant's field information.
+        JavaScript values do not tell a Float from an Int or a tuple from a
+        list. ``null`` where the value shows without help.
         """
         resolved_type = self._static_type(resolved_type)
         if isinstance(resolved_type, AsyncType):
@@ -4655,7 +4207,7 @@ class JSCompiler(BaseCompiler):
             return '"unit"'
 
         def nested(value: Type | None) -> str:
-            return self._compile_fstring_shape(
+            return self._compile_display_shape(
                 value, active_user_types=active_user_types, definitions=definitions
             )
 
@@ -4672,7 +4224,7 @@ class JSCompiler(BaseCompiler):
         if isinstance(resolved_type, TupleType):
             elements = ", ".join(nested(item) for item in resolved_type.element_types)
             return '["tuple", [' + elements + "]]"
-        shared = self._shared_fstring_shapes if definitions is None else None
+        shared = self._shared_display_shapes if definitions is None else None
         if isinstance(resolved_type, UserType):
             if outgrows_instances(resolved_type, active_user_types):
                 return "null"
@@ -4699,14 +4251,7 @@ class JSCompiler(BaseCompiler):
                             self._fresh_temp(),
                             "",
                         )
-                cases = []
-                for name, fields in variants.items():
-                    field_shapes = ", ".join(
-                        "[" + self._js_string_literal(field) + ", " + nested(kind) + "]"
-                        for field, kind in fields
-                    )
-                    cases.append(self._js_string_literal(name) + f": [{field_shapes}]")
-                record = '["record", {' + ", ".join(cases) + "}]"
+                record = self._record_shape(variants, active_user_types, definitions)
                 if isinstance(resolved_type, UserType):
                     if definitions is not None:
                         ref = definitions[resolved_type][0]
@@ -4720,23 +4265,36 @@ class JSCompiler(BaseCompiler):
                 return record
         return "null"
 
-    def _render_shared_fstring_shapes(self) -> str:
+    def _record_shape(
+        self,
+        variants: dict[str, list[tuple[str, Type | None]]],
+        active_user_types: frozenset[UserType],
+        definitions: dict[UserType, tuple[str, str]] | None = None,
+    ) -> str:
+        cases = []
+        for name, fields in variants.items():
+            field_shapes = ", ".join(
+                "["
+                + self._js_string_literal(field)
+                + ", "
+                + self._compile_display_shape(
+                    kind, active_user_types=active_user_types, definitions=definitions
+                )
+                + "]"
+                for field, kind in fields
+            )
+            cases.append(self._js_string_literal(name) + f": [{field_shapes}]")
+        return '["record", {' + ", ".join(cases) + "}]"
+
+    def _render_shared_display_shapes(self) -> str:
         """Render hoisted UserType display shapes once, freeing the table."""
-        shared = self._shared_fstring_shapes
-        self._shared_fstring_shapes = None
+        shared = self._shared_display_shapes
+        self._shared_display_shapes = None
         if not shared:
             return ""
         declare = " ".join(f"const {ref} = [];" for ref, _ in shared.values())
         link = " ".join(f"{ref}.push(...{record});" for ref, record in shared.values())
         return f"{declare}\n{link}\n"
-
-    def _render_shared_formatters(self) -> str:
-        """Render hoisted UserType stringify helpers once, freeing the table."""
-        shared = self._shared_formatters
-        self._shared_formatters = None
-        if not shared:
-            return ""
-        return "".join(f"{fn_def}\n" for _, fn_def in shared.values())
 
     def _compile_example_shape(self, result_type: Type | None) -> str:
         """A comparison shape retains Float fields through recursive records."""
@@ -4744,7 +4302,7 @@ class JSCompiler(BaseCompiler):
         if isinstance(result_type, AsyncType):  # The driver awaits the call.
             result_type = result_type.result_type
         definitions: dict[UserType, tuple[str, str]] = {}
-        shape = self._compile_fstring_shape(result_type, definitions=definitions)
+        shape = self._compile_display_shape(result_type, definitions=definitions)
         if not definitions:
             return shape
         # Allocate every record first, then link the fields. The driver

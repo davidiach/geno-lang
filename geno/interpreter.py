@@ -107,6 +107,7 @@ from .extern import python_binding
 from .float_promotion import float_shape
 from .format_spec import INT_TOO_LARGE_FOR_FLOAT, format_value, runtime_kind
 from .harness import example_call_args, example_numbers_match
+from .nested_walk import unwind
 from .panic_outcome import evaluate_panics_call
 from .project_graph import module_display_name
 from .runtime_report import (
@@ -2426,25 +2427,33 @@ class Interpreter:
         self,
         a: Any,
         b: Any,
-        _visited: set | None = None,
+        _visited: set[tuple[int, int]] | None = None,
         *,
         approximate_floats: bool = False,
     ) -> bool:
         """Check if two values are equal.
 
-        Each recursive element comparison counts as a step so that large
-        structure comparisons respect the step budget and cooperative timeout.
-        A *_visited* set of ``(id(a), id(b))`` pairs prevents infinite
-        recursion on circular structures.
+        Each element comparison counts as a step so that large structure
+        comparisons respect the step budget and cooperative timeout.
+        A *_visited* set of ``(id(a), id(b))`` pairs ends the walk of
+        circular structures.
         Set *approximate_floats* for example verification, where users expect
         decimal arithmetic examples to tolerate binary floating-point noise.
         """
+        equal = self._leaves_equal(a, b, approximate_floats)
+        if equal is None:
+            visited = set() if _visited is None else _visited
+            return bool(
+                unwind(self._compare_containers(a, b, visited, approximate_floats))
+            )
+        return equal
+
+    def _leaves_equal(self, a: Any, b: Any, approximate_floats: bool) -> bool | None:
+        """Compare *a* and *b*; ``None`` when they are containers of one kind."""
         self._step()
-        # Normalise Unit representations: None and () are both Unit
-        if a is None:
-            a = ()
-        if b is None:
-            b = ()
+        # None and () are both Unit
+        if a is None or b is None:
+            return (a is None or a == ()) and (b is None or b == ())
         if type(a) in (int, float) and type(b) in (int, float):
             if approximate_floats:
                 return example_numbers_match(a, b)
@@ -2453,141 +2462,96 @@ class Interpreter:
             return bool(a == b)
         if type(a) != type(b):
             return False
-        if approximate_floats and isinstance(a, float):
-            return example_numbers_match(a, b)
+        if isinstance(a, _builtins._CONTAINERS):
+            return None
+        return bool(a == b)
 
-        # Guard against circular references
-        if isinstance(
-            a,
-            (
-                list,
-                dict,
-                ConstructorValue,
-                ArrayValue,
-                MutableMapValue,
-                SetValue,
-                VecValue,
-            ),
-        ):
+    def _compare_containers(
+        self,
+        a: Any,
+        b: Any,
+        visited: set[tuple[int, int]],
+        approximate_floats: bool,
+    ) -> Any:
+        """``_values_equal`` for two containers of one kind, as a walk for
+        ``unwind``."""
+        if not isinstance(a, tuple):
+            # Guard against circular references
             pair = (id(a), id(b))
-            if _visited is None:
-                _visited = set()
-            if pair in _visited:
+            if pair in visited:
                 return True  # assume equal for cycles
-            _visited.add(pair)
+            visited.add(pair)
 
-        if isinstance(a, ArrayValue):
+        pairs: Any
+        if isinstance(a, (list, tuple, ArrayValue, VecValue)):
             if len(a) != len(b):
                 return False
-            return all(
-                self._values_equal(
-                    a[i], b[i], _visited, approximate_floats=approximate_floats
-                )
-                for i in range(len(a))
-            )
-        if isinstance(a, VecValue):
-            if len(a) != len(b):
+            if isinstance(a, (ArrayValue, VecValue)):
+                pairs = zip(a._elements, b._elements)
+            else:
+                pairs = zip(a, b)
+        elif isinstance(a, (dict, MutableMapValue)):
+            left, right = (a, b) if isinstance(a, dict) else (a._data, b._data)
+            if left.keys() != right.keys() or _builtins.holds_nan(list(left)):
                 return False
-            return all(
-                self._values_equal(
-                    x, y, _visited, approximate_floats=approximate_floats
-                )
-                for x, y in zip(a._elements, b._elements)
-            )
-        if isinstance(a, list):
-            if len(a) != len(b):
-                return False
-            return all(
-                self._values_equal(
-                    x, y, _visited, approximate_floats=approximate_floats
-                )
-                for x, y in zip(a, b)
-            )
-        if isinstance(a, tuple):
-            if len(a) != len(b):
-                return False
-            return all(
-                self._values_equal(
-                    x, y, _visited, approximate_floats=approximate_floats
-                )
-                for x, y in zip(a, b)
-            )
-        if isinstance(a, dict):
-            if a.keys() != b.keys() or _builtins.holds_nan(list(a)):
-                return False
-            return all(
-                self._values_equal(
-                    a[k], b[k], _visited, approximate_floats=approximate_floats
-                )
-                for k in a
-            )
-        if isinstance(a, MutableMapValue):
-            if a._data.keys() != b._data.keys() or _builtins.holds_nan(list(a._data)):
-                return False
-            return all(
-                self._values_equal(
-                    a._data[k],
-                    b._data[k],
-                    _visited,
-                    approximate_floats=approximate_floats,
-                )
-                for k in a._data
-            )
-        if isinstance(a, SetValue):
-            if len(a) != len(b):
-                return False
-            if not approximate_floats:
-                return bool(a == b) and not _builtins.holds_nan(a)
-            left_items = list(a._data)
-            right_items = list(b._data)
-            edges: list[list[int]] = []
-            for item in left_items:
-                candidates = []
-                for index, candidate in enumerate(right_items):
-                    candidate_visited = set(_visited) if _visited is not None else None
-                    if self._values_equal(
-                        item,
-                        candidate,
-                        candidate_visited,
-                        approximate_floats=True,
-                    ):
-                        candidates.append(index)
-                edges.append(candidates)
-
-            matched_left_by_right: list[int | None] = [None] * len(right_items)
-
-            def find_match(left_index: int, seen: set[int]) -> bool:
-                self._step()
-                for right_index in edges[left_index]:
-                    if right_index in seen:
-                        continue
-                    seen.add(right_index)
-                    matched_left = matched_left_by_right[right_index]
-                    if matched_left is None or find_match(matched_left, seen):
-                        matched_left_by_right[right_index] = left_index
-                        return True
-                return False
-
-            for left_index in range(len(left_items)):
-                if not find_match(left_index, set()):
-                    return False
-            return True
-        if isinstance(a, ConstructorValue):
-            # Compare the fields themselves: _visited must never hold the id of
+            pairs = ((left[key], right[key]) for key in left)
+        elif isinstance(a, SetValue):
+            return self._sets_equal(a, b, visited, approximate_floats)
+        else:
+            # Compare the fields themselves: visited must never hold the id of
             # a temporary, which the next temporary may reuse.
             fields, other_fields = a.fields, b.fields
             if a.constructor != b.constructor or fields.keys() != other_fields.keys():
                 return False
-            return all(
-                self._values_equal(
-                    fields[name],
-                    other_fields[name],
-                    _visited,
-                    approximate_floats=approximate_floats,
+            pairs = ((fields[name], other_fields[name]) for name in fields)
+        for x, y in pairs:
+            equal = self._leaves_equal(x, y, approximate_floats)
+            if equal is None:
+                equal = yield self._compare_containers(
+                    x, y, visited, approximate_floats
                 )
-                for name in fields
-            )
-        return bool(a == b)
+            if not equal:
+                return False
+        return True
+
+    def _sets_equal(
+        self,
+        a: SetValue,
+        b: SetValue,
+        visited: set[tuple[int, int]],
+        approximate_floats: bool,
+    ) -> bool:
+        if len(a) != len(b):
+            return False
+        if not approximate_floats:
+            return bool(a == b) and not _builtins.holds_nan(a)
+        left_items = list(a._data)
+        right_items = list(b._data)
+        edges: list[list[int]] = []
+        for item in left_items:
+            candidates = []
+            for index, candidate in enumerate(right_items):
+                if self._values_equal(
+                    item, candidate, set(visited), approximate_floats=True
+                ):
+                    candidates.append(index)
+            edges.append(candidates)
+
+        matched_left_by_right: list[int | None] = [None] * len(right_items)
+
+        def find_match(left_index: int, seen: set[int]) -> bool:
+            self._step()
+            for right_index in edges[left_index]:
+                if right_index in seen:
+                    continue
+                seen.add(right_index)
+                matched_left = matched_left_by_right[right_index]
+                if matched_left is None or find_match(matched_left, seen):
+                    matched_left_by_right[right_index] = left_index
+                    return True
+            return False
+
+        return all(find_match(index, set()) for index in range(len(left_items)))
 
     # =========================================================================
     # Step Budget
@@ -4490,8 +4454,8 @@ class Interpreter:
             raise RuntimeError("Assertion failed", stmt.location)
 
     @staticmethod
-    def _deep_copy_value(value: Any, memo: dict[int, Any] | None = None) -> Any:
-        return copy_value(value, memo)
+    def _deep_copy_value(value: Any) -> Any:
+        return copy_value(value)
 
     def _exec_let(self, stmt: LetStatement, env: Environment) -> None:
         """Execute a let statement."""

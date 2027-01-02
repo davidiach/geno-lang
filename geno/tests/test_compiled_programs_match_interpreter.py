@@ -6,17 +6,29 @@ compiled Python and, when Node is installed, compiled JavaScript.
 
 from __future__ import annotations
 
+import json
+import runpy
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from geno.api import check
+from geno.api import RunConfig, check, run
+from geno.compiler import compile_to_python
 from geno.lexer import Lexer
 from geno.parser import Parser
+from geno.server import _bounded_json_response_body
 from geno.symbol_table import SymbolTableBuilder
-from geno.tests.test_runtime_diagnostics_parity import _geno, _lanes, _parse, _write
+from geno.tests.test_runtime_diagnostics_parity import (
+    NODE,
+    _geno,
+    _lanes,
+    _node,
+    _parse,
+    _standalone,
+    _write,
+)
 
 
 def _run_everywhere(source: str, tmp_path: Path) -> dict[str, Any]:
@@ -344,3 +356,302 @@ def test_a_long_else_if_chain_passes_every_tool(tmp_path: Path) -> None:
     table = SymbolTableBuilder().build(program)
     parameter = next(defn for defn in table.definitions if defn.name == "a")
     assert len(table.refs_for_def(parameter)) == 1500
+
+
+# ---------------------------------------------------------------------------
+# Deeply nested values
+# ---------------------------------------------------------------------------
+
+CHAIN = """type Chain = End | Link(value: Int, next: Chain)
+
+func chain(n: Int) -> Chain
+  example 0 -> End
+  example 2 -> Link(1, Link(0, End))
+  if n == 0 then
+    return End
+  end if
+  return Link(n - 1, chain(n - 1))
+end func
+
+func long_chain(n: Int) -> Chain
+  example 2 -> Link(1, Link(0, End))
+  var made = End
+  for i in range(0, n) do
+    made = Link(i, made)
+  end for
+  return made
+end func
+"""
+
+
+def _chain_text(depth: int) -> str:
+    links = "".join(f"Link(value: {i}, next: " for i in reversed(range(depth)))
+    return links + "End" + ")" * depth
+
+
+def test_a_deep_value_is_written_compared_hashed_and_encoded(tmp_path: Path) -> None:
+    depth = 3_000
+    source = (
+        CHAIN
+        + f"""
+func main() -> Chain with io
+  let a = chain({depth})
+  let b = chain({depth})
+  let longer = chain({depth + 1})
+  let text = a.to_string()
+  print(text == f"{{b}}")
+  print(a == b)
+  print(a == longer)
+  print(a != longer)
+  print({{a: 1}}.get(b))
+  print({{a: 1}}.get(longer))
+  print({{a: 1}} == {{b: 1}})
+  print(set_from_list([a, b, longer]).set_to_list().length())
+  print([longer, a].contains(b))
+  print([longer, a, b].unique().length())
+  print([longer, a].sort() == [a, longer])
+  print(json_to_string(a).length())
+  print(a)
+  return a
+end func
+"""
+    )
+    text = _chain_text(depth)
+    encoded = '{"_tag":"End"}'
+    for i in range(depth):
+        encoded = f'{{"_tag":"Link","value":{i},"next":{encoded}}}'
+    expected = [
+        *("true", "true", "false", "true", "Some(value: 1)", "None", "true", "2"),
+        *("true", "2", "true", str(len(encoded)), text),
+    ]
+    for lane, result in _run_everywhere(source, tmp_path).items():
+        assert result.returncode == 0, (lane, result.stderr[-2000:])
+        lines = result.stdout.splitlines()
+        assert lines[:-1] == expected, lane
+        assert lines[-1].removeprefix("=> ") == text, lane
+
+
+def test_a_chain_of_a_hundred_thousand_nodes_works_when_compiled(
+    tmp_path: Path,
+) -> None:
+    depth = 100_000
+    source = (
+        CHAIN
+        + f"""
+func main() -> Unit with io
+  let a = long_chain({depth})
+  let b = long_chain({depth})
+  let longer = long_chain({depth + 1})
+  print(a.to_string().length())
+  print(f"{{a}}" == b.to_string())
+  print(a == b)
+  print(a == longer)
+  print({{a: 1}}.get(b))
+  print(set_from_list([a, b, longer]).set_to_list().length())
+  print(json_to_string(a).length())
+end func
+"""
+    )
+    text = _chain_text(depth)
+    encoded = len('{"_tag":"End"}') + sum(
+        len(f'{{"_tag":"Link","value":{i},"next":}}') for i in range(depth)
+    )
+    expected = f"{len(text)}\ntrue\ntrue\nfalse\nSome(value: 1)\n2\n{encoded}\n"
+    path = _write(tmp_path, "program.geno", source)
+    caps = ("--cap", "print")
+    runs = {
+        "default": _geno("run", *caps, str(path), cwd=tmp_path),
+        "standalone": _standalone(path, tmp_path / "out", *caps),
+    }
+    if NODE is not None:
+        runs["node"] = _node(path, tmp_path / "js", *caps)
+    for lane, result in runs.items():
+        assert (result.returncode, result.stdout) == (0, expected), (
+            lane,
+            result.stderr[-2000:],
+        )
+
+
+def test_the_interpreter_needs_no_host_stack_for_a_deep_value() -> None:
+    source = (
+        CHAIN
+        + """
+func main() -> Chain
+  let a = range(0, 20000).fold(End, fn(next, i) -> Link(i, next))
+  let b = range(0, 20000).fold(End, fn(next, i) -> Link(i, next))
+  if a == b and {a: 1}.get(b) == Some(1) and a.to_string() == f"{b}" then
+    return a
+  end if
+  return End
+end func
+"""
+    )
+    result = run(source, RunConfig(timeout=60.0))
+    assert result.diagnostics == []
+    value, depth = result.value, 0
+    while value["_constructor"] == "Link":
+        value, depth = value["fields"]["next"], depth + 1
+    assert depth == 20_000
+
+
+def test_every_kind_of_container_may_nest_deeply(tmp_path: Path) -> None:
+    source = """type Tree = Leaf | Listed(kids: List[Tree]) | Maybe(kid: Option[Tree])
+  | Paired(pair: (Float, Tree)) | Mapped(entries: Map[String, Tree])
+  | Tried(result: Result[Tree, String])
+
+func tree(n: Int) -> Tree
+  example 0 -> Leaf
+  if n == 0 then
+    return Leaf
+  end if
+  let kid = tree(n - 1)
+  return match n % 5 with
+    | 0 -> Listed([kid, Leaf])
+    | 1 -> Maybe(Some(kid))
+    | 2 -> Paired((1.0, kid))
+    | 3 -> Mapped({"k": kid})
+    | _ -> Tried(Ok(kid))
+  end match
+end func
+
+func main() -> Unit with io
+  print(tree(5))
+  print(json_to_string(tree(5)))
+  let a = tree(500)
+  let b = tree(500)
+  print(a == b)
+  print(a == tree(501))
+  print([a].contains(b))
+  print(a.to_string() == f"{b}")
+  print(a.to_string().length())
+  print(json_to_string(a).length())
+end func
+"""
+    shown = (
+        'Listed(kids: [Tried(result: Ok(value: Mapped(entries: {"k": Paired(pair: '
+        "(1.0, Maybe(kid: Some(value: Leaf))))}))), Leaf])"
+    )
+    encoded = (
+        '{"_tag":"Listed","kids":[{"_tag":"Tried","result":{"_tag":"Mapped",'
+        '"entries":{"k":{"_tag":"Paired","pair":[1.0,{"_tag":"Maybe","kid":'
+        '{"_tag":"Leaf"}}]}}}},{"_tag":"Leaf"}]}'
+    )
+    rounds = 100
+    lengths = [
+        (len(text) - len(leaf)) * rounds + len(leaf)
+        for text, leaf in ((shown, "Leaf"), (encoded, '{"_tag":"Leaf"}'))
+    ]
+    expected = (
+        f"{shown}\n{encoded}\ntrue\nfalse\ntrue\ntrue\n{lengths[0]}\n{lengths[1]}\n"
+    )
+    _assert_prints(source, expected, tmp_path)
+
+
+def test_a_value_that_contains_itself_is_written_and_compared(tmp_path: Path) -> None:
+    source = """type Cell = Cell(items: Vec[Cell], name: String)
+
+@untested("returns a value that contains itself")
+func knot(name: String) -> Cell with mutation
+  let items: Vec[Cell] = vec_new()
+  let cell = Cell(items, name)
+  vec_push(items, cell)
+  return cell
+end func
+
+func main() -> Unit with io, mutation
+  let a = knot("a")
+  print(a)
+  print(f"{a.items}")
+  print(a == a)
+  print(a == knot("a"))
+  print(a == knot("b"))
+  print([a].contains(knot("a")))
+end func
+"""
+    expected = """Cell(items: Vec([Cell(items: Vec([...]), name: "a")]), name: "a")
+Vec([Cell(items: Vec([...]), name: "a")])
+true
+true
+false
+true
+"""
+    _assert_prints(source, expected, tmp_path)
+
+
+def test_a_host_stack_overflow_is_worded_alike_when_compiled(tmp_path: Path) -> None:
+    source = """func down(n: Int) -> Int
+  example 0 -> 0
+  if n == 0 then
+    return 0
+  end if
+  return 1 + down(n + 1)
+end func
+
+func main() -> Int
+  return down(1)
+end func
+"""
+    for lane, result in _run_everywhere(source, tmp_path).items():
+        message = _parse(result.stderr).message
+        assert result.returncode == 1, lane
+        if lane == "interpreter":
+            assert message.startswith(
+                "Sandbox Error: Maximum recursion depth exceeded ("
+            )
+        else:
+            assert message == (
+                "Runtime Error: Maximum recursion depth exceeded. "
+                "Check for infinite recursion."
+            ), lane
+
+
+@pytest.mark.parametrize("backend", ["interpreter", "python", "js"])
+def test_geno_test_words_a_host_stack_overflow_as_a_run_does(
+    backend: str, tmp_path: Path
+) -> None:
+    if backend == "js" and NODE is None:
+        pytest.skip("Node.js is not installed")
+    source = """func down(n: Int) -> Int
+  example 3 -> 3
+  return 1 + down(n + 1)
+end func
+"""
+    path = _write(tmp_path, "program.geno", source)
+    result = _geno("test", "--json", "--backend", backend, str(path), cwd=tmp_path)
+    [violation] = json.loads(result.stdout)["files"][0]["violations"]
+    wording = "Maximum recursion depth exceeded. Check for infinite recursion."
+    if backend == "interpreter":
+        wording = wording.replace(".", " (10000).", 1).replace(
+            "recursion.", "recursion or increase the limit."
+        )
+    assert violation["message"] == f"Runtime error: {wording}"
+
+
+def test_json_envelopes_carry_a_deep_result(tmp_path: Path) -> None:
+    depth = 2_000
+    source = (
+        CHAIN
+        + f"""
+func main() -> Set[Chain]
+  return set_from_list([chain({depth}), chain(1)])
+end func
+"""
+    )
+    path = _write(tmp_path, "program.geno", source)
+    result = _geno("run", "--json", str(path), cwd=tmp_path)
+    assert (result.returncode, result.stderr) == (0, "")
+    link = '{"_constructor":"Link","fields":{"value":%d,"next":'
+    end = '{"_constructor":"End","fields":{}}'
+    deep = "".join(link % i for i in reversed(range(depth))) + end + "}}" * depth
+    assert f'"value":{{"_set":[{link % 0}{end}}}}},{deep}]}}' in result.stdout
+    value = run(source).value
+    assert deep in _bounded_json_response_body({"value": value}).decode()
+
+
+def test_a_deep_hash_is_that_of_an_equal_value(tmp_path: Path) -> None:
+    compiled = _write(tmp_path, "program.py", compile_to_python(CHAIN))
+    module = runpy.run_path(str(compiled))
+    shallow = module["long_chain"](50)
+    assert module["_geno_deep_hash"](shallow) == hash(shallow)
+    assert module["_geno_deep_equal"](shallow, module["long_chain"](50))
+    assert not module["_geno_deep_equal"](shallow, module["long_chain"](51))

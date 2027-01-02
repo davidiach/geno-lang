@@ -14,7 +14,6 @@ import pytest
 
 from geno.api import RunConfig, run
 from geno.compiler import compile_to_python
-from geno.diagnostics import ErrorCode
 from geno.js_compiler import compile_to_js
 from geno.tests._script_runner import run_node_code, run_python_code
 from geno.tests.test_backend_parity import HAS_NODE
@@ -238,16 +237,16 @@ end func
 
 
 @pytest.mark.parametrize(
-    "expression, operation",
+    "expression, expected",
     [
-        ("deep(6000) == deep(6000)", "'=='"),
-        ("deep(6000) != deep(6000)", "'!='"),
-        ("length(set_from_list([deep(6000)]))", "set_from_list"),
-        ('f"{deep(20000)}"', "an f-string"),
+        ("deep(6000) == deep(6000)", "true"),
+        ("deep(6000) != deep(6000)", "false"),
+        ("length(set_from_list([deep(6000), deep(6000)]))", "1"),
+        ('f"{deep(2000)}".length()', "34897"),
     ],
 )
-def test_a_value_nested_too_deeply_is_a_located_limit(
-    expression: str, operation: str, caplog: pytest.LogCaptureFixture
+def test_a_deeply_nested_value_needs_no_recursion_depth(
+    expression: str, expected: str
 ) -> None:
     source = f"""
 type T = Leaf | Node(l: T, v: Int)
@@ -273,10 +272,4 @@ end func
         source,
         config=RunConfig(timeout=30.0, capabilities={"print"}, max_recursion_depth=500),
     )
-    [diagnostic] = result.diagnostics
-    assert diagnostic.code == ErrorCode.SANDBOX_RECURSION_LIMIT
-    assert diagnostic.message.startswith(
-        f"Maximum recursion depth exceeded in {operation}."
-    )
-    assert diagnostic.location is not None and diagnostic.location.line == 18
-    assert "Internal error" not in caplog.text
+    assert (result.diagnostics, result.output.strip()) == ([], expected)
