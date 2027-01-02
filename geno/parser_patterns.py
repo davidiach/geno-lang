@@ -32,7 +32,8 @@ from .ast_nodes import (
     WildcardPattern,
 )
 from .diagnostics import ErrorCode, Fix, insert_fix
-from .parser_base import ParseError, ParserBase
+from .parser_base import ParseError
+from .parser_foreign import ForeignSyntaxMixin
 from .tokens import SourceLocation, TokenType, token_type_to_str
 
 
@@ -87,7 +88,7 @@ def _binds_only(pattern: Pattern) -> bool:
     return False
 
 
-class PatternParserMixin(ParserBase):
+class PatternParserMixin(ForeignSyntaxMixin):
     """Mixin providing pattern parsing methods for the Parser."""
 
     def _parse_loop_binding(
@@ -408,6 +409,12 @@ class PatternParserMixin(ParserBase):
         # Constructor pattern: SomeConstructor or SomeConstructor(p1, p2)
         if self._check(TokenType.TYPE_IDENTIFIER):
             constructor = self._advance().value
+            if (
+                self._check(TokenType.DOT)
+                and self._peek(1).type is TokenType.TYPE_IDENTIFIER
+            ):
+                self._advance()
+                self._reject_qualified_name()
             subpatterns: list[Pattern] = []
             field_names: list[str] | None = None
             ignores_rest = False
@@ -457,6 +464,7 @@ class PatternParserMixin(ParserBase):
             value = self._advance().type == TokenType.TRUE
             return LiteralPattern(location=location, value=value)
 
+        self._reject_reserved_name()
         raise self._error(
             f"Expected match pattern (e.g., a literal, variable name, constructor, or '_' wildcard), "
             f"got {token_type_to_str(self._current().type)}"

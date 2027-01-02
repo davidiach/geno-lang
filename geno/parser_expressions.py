@@ -51,7 +51,8 @@ from .ast_nodes import (
 )
 from .diagnostics import ErrorCode, Fix, TextEdit, insert_fix, replace_fix
 from .lexer import Lexer, LexerError, string_literal_end
-from .parser_base import _STATEMENT_ENDS, REMOVED_THROW, ParseError, ParserBase
+from .parser_base import _STATEMENT_ENDS, REMOVED_THROW, ParseError
+from .parser_foreign import ForeignSyntaxMixin
 from .parser_patterns import first_await
 from .tokens import SourceLocation, Token, TokenType, token_type_to_str
 
@@ -77,6 +78,25 @@ _OPERAND_STARTS = frozenset(
         TokenType.AWAIT,
     }
 )
+
+# The keywords that no value starts with and that a name could well be.
+_NAME_LIKE_KEYWORDS = frozenset(
+    {
+        TokenType.TYPE,
+        TokenType.TEST,
+        TokenType.EXAMPLE,
+        TokenType.REF,
+        TokenType.END,
+        TokenType.WHERE,
+        TokenType.IMPORT,
+        TokenType.EXPORT,
+        TokenType.TRAIT,
+        TokenType.IMPL,
+    }
+)
+
+# What `*` repeats in Python.
+_REPEATED = (ListLiteral, StringLiteral)
 
 _OPENING_BRACKETS = frozenset({TokenType.LPAREN, TokenType.LBRACKET, TokenType.LBRACE})
 _CLOSING_BRACKETS = frozenset({TokenType.RPAREN, TokenType.RBRACKET, TokenType.RBRACE})
@@ -131,7 +151,7 @@ def _format_spec_start(expr_text: str) -> int | None:
     return None
 
 
-class ExpressionParserMixin(ParserBase):
+class ExpressionParserMixin(ForeignSyntaxMixin):
     """Mixin providing expression parsing methods for the Parser."""
 
     def _parse_expression(self) -> Expression:
@@ -142,8 +162,12 @@ class ExpressionParserMixin(ParserBase):
                 f"Expression nesting too deep (>{self.MAX_NESTING_DEPTH})",
                 self._current().location,
             )
+        start = self.pos
         try:
-            return self._parse_pipeline()
+            value = self._parse_pipeline()
+            if self._current_type is TokenType.IF:
+                self._reject_conditional_expression(start)
+            return value
         finally:
             self._nesting_depth -= 1
 
@@ -251,6 +275,7 @@ class ExpressionParserMixin(ParserBase):
 
     def _parse_infix_expr(self, min_precedence: int) -> Expression:
         """Parse infix operators using precedence climbing."""
+        start = self.pos
         left = self._parse_unary()
         precedence_map = self._INFIX_PRECEDENCE
         operator_text = self._INFIX_OPERATOR_TEXT
@@ -284,6 +309,11 @@ class ExpressionParserMixin(ParserBase):
                     ),
                 )
             if precedence is None or precedence < min_precedence:
+                if (
+                    current_type is TokenType.IDENTIFIER
+                    and self._current_token.value == "is"
+                ):
+                    self._reject_is(left, start)
                 return left
             if (
                 current_type in self._COMPOUND_ASSIGN_OPERATORS
@@ -315,10 +345,18 @@ class ExpressionParserMixin(ParserBase):
                 if current_type in right_associative_tokens
                 else precedence + 1
             )
+            operator_index = self.pos - 1
             right = self._parse_nested_infix_expr(next_precedence)
-            left = BinaryOp(
+            product = BinaryOp(
                 location=location, operator=operator, left=left, right=right
             )
+            if current_type is TokenType.STAR and (
+                isinstance(left, _REPEATED) or isinstance(right, _REPEATED)
+            ):
+                product._repetition_fix = self._repetition_fix(
+                    left, right, start, operator_index
+                )
+            left = product
 
     def _parse_nested_infix_expr(self, min_precedence: int) -> Expression:
         """Parse a recursive infix operand while enforcing expression depth."""
@@ -413,6 +451,7 @@ class ExpressionParserMixin(ParserBase):
 
     def _parse_call(self) -> Expression:
         """Parse function calls and index access: f(x), arr[i]"""
+        start = self.pos
         expr = self._parse_primary()
         current_type = self._current_type
         tokens = self.tokens
@@ -428,10 +467,11 @@ class ExpressionParserMixin(ParserBase):
                 return expr
             next_pos = self.pos + 1
             if next_pos >= tokens_len or tokens[next_pos].type is not TokenType.LPAREN:
+                self._reject_bare_update(start)
                 return expr
             return self._parse_with_expr(expr)
 
-        expr = self._parse_postfix_chain(expr)
+        expr = self._parse_postfix_chain(expr, start)
         current_type = self._current_type
 
         # Check for `with` expression: expr with (field: val, ...)
@@ -440,15 +480,27 @@ class ExpressionParserMixin(ParserBase):
             next_pos = self.pos + 1
             if next_pos < tokens_len and tokens[next_pos].type is TokenType.LPAREN:
                 return self._parse_with_expr(expr)
+            self._reject_bare_update(start)
 
         return expr
 
-    def _parse_postfix_chain(self, expr: Expression) -> Expression:
-        """Apply call, index, field and `?` postfixes to ``expr``."""
+    def _parse_postfix_chain(
+        self, expr: Expression, start: int | None = None
+    ) -> Expression:
+        """Apply call, index, field and `?` postfixes to ``expr``.
+
+        ``start`` is the position of its first token.
+        """
         while True:
             current_type = self._current_type
             if current_type is TokenType.LPAREN:
-                expr = self._parse_function_call(expr)
+                callee = expr
+                expr = self._parse_function_call(callee)
+                if start is not None:
+                    expr._start = self.tokens[start].location
+                    expr._close = self.tokens[self.pos - 1].location
+                    if type(callee) is FieldAccess and callee.field_name == "join":
+                        expr._rewrite_fix = self._joined_text_fix(callee, expr, start)
             elif current_type is TokenType.LBRACKET:
                 bracket = self._advance()
                 if (
@@ -495,6 +547,8 @@ class ExpressionParserMixin(ParserBase):
                         "Write a nested tuple field with parentheses, as in (t.0).1"
                     )
                 # Field access
+                if self._current_type is TokenType.TYPE_IDENTIFIER:
+                    self._reject_qualified_name()
                 name = self._expect(TokenType.IDENTIFIER)
                 expr = FieldAccess(
                     location=expr.location,
@@ -503,6 +557,7 @@ class ExpressionParserMixin(ParserBase):
                     name_location=name.location,
                 )
             elif current_type is TokenType.QUESTION:
+                self._reject_coalesce(start)
                 self._reject_ternary(self._advance())
                 # Propagation operator: expr?
                 expr = PropagateExpr(location=expr.location, operand=expr)
@@ -571,6 +626,10 @@ class ExpressionParserMixin(ParserBase):
                 self._advance()
                 if self._current_type is TokenType.RPAREN:
                     break
+        if self._current_type is TokenType.FOR and len(args) == 1:
+            self._reject_generator(args[0])
+        if self._current_type is TokenType.ASSIGN:
+            self._reject_assigned_name("f({}: 1)")
         self._expect(TokenType.RPAREN)
         return args
 
@@ -661,6 +720,7 @@ class ExpressionParserMixin(ParserBase):
         if not self._check(TokenType.RPAREN):
             while True:
                 field_tok = self._expect(TokenType.IDENTIFIER)
+                self._reject_assigned_name("value with ({}: 1)")
                 self._expect(TokenType.COLON)
                 if self._current_type in (TokenType.COMMA, TokenType.RPAREN):
                     value: Expression = self._shorthand_value(field_tok)
@@ -967,6 +1027,8 @@ class ExpressionParserMixin(ParserBase):
                         self._advance()
                         if self._current_type is TokenType.RPAREN:
                             break
+                if self._current_type is TokenType.ASSIGN:
+                    self._reject_assigned_name(name + "({}: 1)")
                 self._expect(TokenType.RPAREN)
                 construction = ConstructorCall(
                     location=location, constructor=name, arguments=args
@@ -1004,8 +1066,10 @@ class ExpressionParserMixin(ParserBase):
         # await expression
         if current_type is TokenType.AWAIT:
             self._advance()
-            expr = self._parse_expression()
-            return AwaitExpr(location=location, expr=expr)
+            operand_start = self._current().location
+            await_expr = AwaitExpr(location=location, expr=self._parse_expression())
+            await_expr._operand_start = operand_start
+            return await_expr
 
         # List literal or list comprehension
         if current_type is TokenType.LBRACE:
@@ -1096,6 +1160,7 @@ class ExpressionParserMixin(ParserBase):
                     TokenType.ARROW,
                     "Expected '->' or 'do' after lambda parameter list",
                 )
+                self._reject_statements_after_arrow()
                 body = self._parse_expression()
                 return LambdaExpr(
                     location=location,
@@ -1127,6 +1192,7 @@ class ExpressionParserMixin(ParserBase):
 
         # Grouping or tuple: (expr) or (expr, expr, ...)
         if current_type is TokenType.LPAREN:
+            opener = self.pos
             self._advance()
             if self._current_type is TokenType.RPAREN:
                 # Empty tuple / unit
@@ -1134,6 +1200,7 @@ class ExpressionParserMixin(ParserBase):
                 return TupleExpr(location=location, elements=[])
 
             first = self._parse_expression()
+            self._reject_typed_lambda_parameters(opener)
             if self._current_type is TokenType.COMMA:
                 self._advance()
                 # Tuple (possibly single-element via trailing comma: (x,))
@@ -1145,6 +1212,7 @@ class ExpressionParserMixin(ParserBase):
                         if self._current_type is TokenType.RPAREN:
                             break
                         elements.append(self._parse_expression())
+                self._reject_typed_lambda_parameters(opener)
                 self._expect(TokenType.RPAREN)
                 return TupleExpr(location=location, elements=elements)
             else:
@@ -1152,6 +1220,7 @@ class ExpressionParserMixin(ParserBase):
                 self._expect(TokenType.RPAREN)
                 return first
 
+        self._reject_spread()
         infix = self.pos > 0 and self._at_double(TokenType.PLUS, -1)
         if infix or self._at_double(TokenType.PLUS, 0):
             operator = self._peek(-1 if infix else 0).location
@@ -1175,6 +1244,10 @@ class ExpressionParserMixin(ParserBase):
                 operator,
                 ErrorCode.PARSE_INVALID_SYNTAX,
             )
+        if self._current_type in _NAME_LIKE_KEYWORDS:
+            self._reject_reserved_name()
+        if self._current_type is TokenType.RBRACKET:
+            self._reject_misspelled_return()
         raise self._error(
             f"Expected expression (e.g., a value, variable, or function call), "
             f"got {token_type_to_str(self._current().type)}"
@@ -1183,6 +1256,7 @@ class ExpressionParserMixin(ParserBase):
     def _parse_map_literal(self) -> MapLiteral:
         """Parse `{key: value, ...}`; `{}` is the empty map."""
         location = self._current().location
+        opening = self.pos
         self._expect(TokenType.LBRACE)
         if (
             self._check(TokenType.DOT)
@@ -1192,14 +1266,32 @@ class ExpressionParserMixin(ParserBase):
             self._reject_braced_record_update(location, spread=True)
         entries: list[MapEntry] = []
         while not self._check(TokenType.RBRACE):
-            key_start = self._token_start(self._current())
+            key_token = self._current()
+            key_start = self._token_start(key_token)
+            if (
+                key_token.type in _NAME_LIKE_KEYWORDS
+                and self._peek(1).type is TokenType.COLON
+            ):
+                # JavaScript's `{ type: 1 }`.
+                quoted = f'"{key_token.value}"'
+                self._advance()
+                raise ParseError(
+                    f"A text key of a map goes in quotes: write {quoted}",
+                    key_token.location,
+                    ErrorCode.PARSE_EXPECTED_TOKEN,
+                    (replace_fix(key_token.location, key_token.value, quoted),),
+                )
             key = self._parse_expression()
-            if not entries and self._check(TokenType.WITH):
-                self._reject_braced_record_update(location, target_start=key_start)
-            self._expect(
+            if not entries:
+                if self._check(TokenType.WITH):
+                    self._reject_braced_record_update(location, target_start=key_start)
+                self._reject_braced_comprehension(opening, None)
+            colon = self._expect(
                 TokenType.COLON, "Expected ':' between a map key and its value"
             )
             value = self._parse_expression()
+            if not entries:
+                self._reject_braced_comprehension(opening, colon)
             entries.append(MapEntry(key=key, value=value))
             if not self._match(TokenType.COMMA):
                 break
@@ -1226,6 +1318,9 @@ class ExpressionParserMixin(ParserBase):
             self._parse_expression()
             target_end = self._current().location
             self._match(TokenType.COMMA)
+            self._reject_spread_in_map(
+                open_location, self._source_between(target_start, target_end)
+            )
         else:
             target_end = self._current().location
             self._advance()  # `with`
@@ -1401,6 +1496,7 @@ class ExpressionParserMixin(ParserBase):
             if self._check(TokenType.IDENTIFIER) and self._current().value == "when":
                 self._advance()  # consume 'when'
                 guard = self._parse_expression()
+            self._reject_if_guard()
             self._expect(TokenType.ARROW)
             # For expression context, the body is a single expression
             body_expr = self._parse_expression()
@@ -1415,6 +1511,9 @@ class ExpressionParserMixin(ParserBase):
                 "Match must have at least one arm (each arm starts with '|')"
             )
 
+        next_arm = self._next_arm(arms)
         self._expect_end(TokenType.MATCH)
 
-        return MatchExpr(location=location, scrutinee=scrutinee, arms=arms)
+        expression = MatchExpr(location=location, scrutinee=scrutinee, arms=arms)
+        expression._next_arm = next_arm
+        return expression

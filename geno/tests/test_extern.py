@@ -779,9 +779,8 @@ def test_a_function_that_calls_an_extern_still_needs_examples() -> None:
         end func
         """
     )
-    assert "Function 'root' must have at least one example clause" in _messages(
-        _check(source)
-    )
+    [message] = _messages(_check(source))
+    assert message.startswith("Function 'root' must have at least one example clause")
 
 
 # ---------------------------------------------------------------------------

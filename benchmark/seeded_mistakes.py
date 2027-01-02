@@ -511,6 +511,54 @@ def _var_as_let(source: str, tokens: list[Token]) -> tuple[str, int] | None:
     return _replace(source, token, len("var"), "let"), token.location.line
 
 
+def _no_var(source: str, tokens: list[Token]) -> tuple[str, int] | None:
+    """Start the first ``var`` with a bare assignment, as Python does."""
+    found = _first(
+        tokens,
+        lambda i, t: (
+            t.type is TokenType.VAR and tokens[i + 1].type is TokenType.IDENTIFIER
+        ),
+    )
+    if found is None:
+        return None
+    index, token = found
+    name = tokens[index + 1]
+    assign = next(t for t in tokens[index:] if t.type is TokenType.ASSIGN)
+    start = _offset(source, token.location.line, token.location.column)
+    stop = _offset(source, assign.location.line, assign.location.column)
+    return f"{source[:start]}{name.value} {source[stop:]}", token.location.line
+
+
+def _equals_argument(source: str, tokens: list[Token]) -> tuple[str, int] | None:
+    """Name the first named argument of a call with ``=``."""
+    for index, _is_method in _calls(tokens):
+        name, colon = tokens[index + 2 : index + 4]
+        if name.type is TokenType.IDENTIFIER and colon.type is TokenType.COLON:
+            start = _offset(source, colon.location.line, colon.location.column)
+            rest = source[start + 1 :].removeprefix(" ")
+            return f"{source[:start]}={rest}", name.location.line
+    return None
+
+
+def _typo_in_pattern(source: str, tokens: list[Token]) -> tuple[str, int] | None:
+    """Misspell the first constructor of a match arm."""
+    for index, token in enumerate(tokens):
+        if (
+            token.type is not TokenType.WITH
+            or tokens[index + 1].type is not TokenType.BAR
+        ):
+            continue
+        constructor = tokens[index + 2]
+        name = str(constructor.value)
+        typo = _swap_last_two(name)
+        if constructor.type is TokenType.TYPE_IDENTIFIER and typo is not None:
+            return (
+                _replace(source, constructor, len(name), typo),
+                constructor.location.line,
+            )
+    return None
+
+
 def _no_examples(source: str, tokens: list[Token]) -> tuple[str, int] | None:
     lines = source.split("\n")
     examples = [
@@ -580,6 +628,21 @@ MISTAKES: tuple[Mistake, ...] = (
     Mistake("misspelled function", "a slip", "lenght(xs)", _typo_in_call),
     Mistake("misspelled variable", "a slip", "nusm[0]", _typo_in_variable),
     Mistake("misspelled type", "a slip", "Strign", _typo_in_type),
+    Mistake("misspelled pattern", "a slip", "| Soem(x) -> x", _typo_in_pattern),
+    Mistake(
+        "misspelled return",
+        "a slip",
+        "retrun total",
+        _keyword_swap(TokenType.RETURN, "return", "retrun"),
+    ),
+    Mistake(
+        "misspelled while",
+        "a slip",
+        "whlie i < n do",
+        _keyword_swap(TokenType.WHILE, "while", "whlie"),
+    ),
+    Mistake("no var", "Python", "total = 0", _no_var),
+    Mistake("= argument", "Python", "add(a=1, b=2)", _equals_argument),
     Mistake(
         "no with",
         "Rust, Python",

@@ -284,6 +284,9 @@ class Identifier(Expression):
     _trait_result_promotion: Any = field(
         default=None, init=False, repr=False, compare=False
     )
+    # Set by ``geno.written_variables``: this read keeps a value that the
+    # variable may later change in place, so it takes a copy.
+    _reads_snapshot: bool = field(default=False, init=False, repr=False, compare=False)
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_identifier(self)
@@ -351,6 +354,10 @@ class AwaitExpr(Expression):
     """await expr — await an async value"""
 
     expr: Expression
+    # Where ``expr`` starts, which the location of an operator may not be.
+    _operand_start: SourceLocation | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_await_expr(self)
@@ -388,6 +395,11 @@ class BinaryOp(Expression):
     operator: str
     left: Expression
     right: Expression
+    # Set by the parser on `"-" * 30` and `[0] * n`: the fixes for the error
+    # that the product of a literal string or list is.
+    _repetition_fix: tuple[Any, ...] = field(
+        default=(), init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_binary_op(self)
@@ -440,6 +452,18 @@ class FunctionCall(Expression):
     # the method name as written, for diagnostics.
     _method_call: str | None = field(
         default=None, init=False, repr=False, compare=False
+    )
+    # Where the text of the call starts, and its closing parenthesis.
+    _start: SourceLocation | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _close: SourceLocation | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    # Set by the parser on Python's `", ".join(xs)`: the fix for the error that
+    # it is.
+    _rewrite_fix: tuple[Any, ...] = field(
+        default=(), init=False, repr=False, compare=False
     )
     # Set by the typechecker on a call of `json_decode`, `json_encode` or
     # `json_encode_pretty`: the `JsonCodec` of the type it works on.
@@ -594,6 +618,15 @@ class LambdaExpr(Expression):
         return visitor.visit_lambda(self)
 
 
+@dataclass(frozen=True)
+class NextArm:
+    """Where a match takes another arm, and what goes around its text."""
+
+    location: SourceLocation
+    before: str
+    after: str
+
+
 @dataclass
 class MatchExpr(Expression):
     """
@@ -607,6 +640,9 @@ class MatchExpr(Expression):
     from_if: bool = field(default=False, compare=False)
     # Written as `if let PATTERN = x then a else b end if`.
     from_if_let: bool = field(default=False, compare=False)
+    _next_arm: NextArm | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_match_expr(self)
@@ -814,6 +850,9 @@ class LetStatement(Statement):
     name: str
     type_annotation: TypeAnnotation | None
     value: Expression
+    # Set by ``geno.written_variables``: the variable is written in place, so
+    # it must not share the value it is given.
+    _owns_value: bool = field(default=False, init=False, repr=False, compare=False)
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_let_statement(self)
@@ -826,6 +865,9 @@ class VarStatement(Statement):
     name: str
     type_annotation: TypeAnnotation | None
     value: Expression
+    # Set by ``geno.written_variables``: the variable is written in place, so
+    # it must not share the value it is given.
+    _owns_value: bool = field(default=False, init=False, repr=False, compare=False)
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_var_statement(self)
@@ -843,6 +885,10 @@ class TupleDestructureStatement(Statement):
     _name_locations: tuple[SourceLocation, ...] = field(
         default=(), init=False, repr=False, compare=False
     )
+    # The names that own their part, as ``VarStatement._owns_value``.
+    _owning_names: frozenset[str] = field(
+        default=frozenset(), init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_tuple_destructure(self)
@@ -856,6 +902,10 @@ class PatternDestructureStatement(Statement):
     type_annotation: TypeAnnotation
     value: Expression
     mutable: bool = False
+    # The names that own their part, as ``VarStatement._owns_value``.
+    _owning_names: frozenset[str] = field(
+        default=frozenset(), init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_pattern_destructure(self)
@@ -867,6 +917,9 @@ class AssignStatement(Statement):
 
     target: str
     value: Expression
+    # Set by ``geno.written_variables``: the variable is written in place, so
+    # it must not share the value it is given.
+    _owns_value: bool = field(default=False, init=False, repr=False, compare=False)
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_assign_statement(self)
@@ -891,6 +944,9 @@ class FieldAssignStatement(Statement):
     target: Expression
     field_name: str
     value: Expression
+    # Set by ``geno.written_variables``: the value could keep a part on the path
+    # to the field, so evaluate it before those parts are replaced by copies.
+    _value_first: bool = field(default=False, init=False, repr=False, compare=False)
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_field_assign_statement(self)
@@ -952,6 +1008,9 @@ class MatchStatement(Statement):
     scrutinee: Expression
     arms: list[MatchArm]
     label: str | None = None
+    _next_arm: NextArm | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_match_statement(self)
@@ -1209,6 +1268,7 @@ class ImportStatement(Definition):
     _source_name: str | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    _end_line: int | None = field(default=None, init=False, repr=False, compare=False)
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_import_statement(self)
