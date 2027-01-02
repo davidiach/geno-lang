@@ -117,7 +117,7 @@ func main() -> Int
     end match
 end func
 """,
-        "Cannot rebind 'x'",
+        "Duplicate binding 'x' in a pattern",
     )
 
 
