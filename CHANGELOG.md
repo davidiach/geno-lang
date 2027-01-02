@@ -921,6 +921,10 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   `[object Promise]`, `inf`, `()` or `{}` in compiled JavaScript, a Python
   object with its address in compiled Python and `geno run`, and `<async NAME>`
   with `--unsafe`.
+- A typed hole stops compiled JavaScript where it is evaluated, as spec 7.17
+  says and the other backends do. `let x: Int = ?todo: Int` was `null` there and
+  the program went on. The message is the same on every backend, `Typed hole
+  '?todo' has not been filled`, and the report points at the hole.
 
 #### Examples, tests and documentation
 

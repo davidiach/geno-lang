@@ -3947,7 +3947,8 @@ class JSCompiler(BaseCompiler):
             return self._compile_match_expr(expr)
 
         if isinstance(expr, TypedHole):
-            return f"null /* HOLE: ?{expr.name} */"
+            self._trace_candidate("_typedHole", expr.location)
+            return f"_typedHole({_json.dumps(expr.name)})"
 
         if isinstance(expr, PropagateExpr):
             operand = self._compile_expr(expr.operand)

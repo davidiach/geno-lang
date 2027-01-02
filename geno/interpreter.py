@@ -2714,7 +2714,9 @@ class Interpreter:
         return result
 
     def _eval_typed_hole(self, expr: TypedHole, env: Environment) -> Any:
-        raise RuntimeError(f"Encountered unfilled hole: ?{expr.name}", expr.location)
+        raise RuntimeError(
+            f"Typed hole '?{expr.name}' has not been filled", expr.location
+        )
 
     def _eval_identifier(self, expr: Identifier, env: Environment) -> Any:
         """Evaluate an identifier."""

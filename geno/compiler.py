@@ -3126,6 +3126,7 @@ class Compiler(BaseCompiler, ASTVisitor):
 
         if expr_type is TypedHole:
             typed_hole = cast(TypedHole, expr)
+            self._trace_candidate("_typed_hole", expr.location)
             escaped_name = typed_hole.name.replace("\\", "\\\\").replace('"', '\\"')
             return f'_typed_hole("{escaped_name}")'
 
@@ -3284,6 +3285,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             return self._compile_match_expr(expr)
 
         if isinstance(expr, TypedHole):
+            self._trace_candidate("_typed_hole", expr.location)
             escaped_name = expr.name.replace("\\", "\\\\").replace('"', '\\"')
             return f'_typed_hole("{escaped_name}")'
 
