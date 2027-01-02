@@ -222,11 +222,66 @@ class StatementParserMixin(ParserBase):
             (replace_fix(current.location, current.value, "else if"),),
         )
 
+    def _reject_annotation_in_body(self) -> None:
+        """``@untested("...")`` where an ``example`` goes, inside the function."""
+        at, name = self._current(), self._peek(1)
+        if at.type is not TokenType.AT or name.value not in ("untested", "no_example"):
+            return
+        raise ParseError(
+            f"'@{name.value}' goes before 'func', not in the function's body"
+            + (': @untested("reason")' if name.value == "untested" else ""),
+            at.location,
+            ErrorCode.PARSE_INVALID_SYNTAX,
+            self._annotation_before_func_fix(at, name),
+        )
+
+    def _annotation_before_func_fix(self, at: Token, name: Token) -> tuple[Fix, ...]:
+        """Move the annotation on a line of its own to the line above ``func``."""
+        func = self._open_declaration(TokenType.FUNC)
+        lines = self._source_lines
+        if func is None or lines is None:
+            return ()
+        if func > 0 and self.tokens[func - 1].type is TokenType.ASYNC:
+            func -= 1
+        declaration = self.tokens[func]
+        before = self.tokens[func - 1] if func > 0 else None
+        if before is not None and before.location.line == declaration.location.line:
+            if before.type is not TokenType.EXPORT:
+                return ()
+        elif declaration.location.column != 1:
+            return ()  # A method: it needs no example.
+        text = lines[at.location.line - 1].strip()
+        reason = [token.type for token in self.tokens[self.pos + 2 : self.pos + 5]]
+        if name.value == "no_example" or reason[0] is not TokenType.LPAREN:
+            length = 2
+            if name.value == "untested":
+                text = text.replace("@untested", '@untested("no example yet")', 1)
+        elif reason == [TokenType.LPAREN, TokenType.STRING, TokenType.RPAREN]:
+            length = 5
+        else:
+            return ()
+        following = self._peek(length).location
+        if self._line_start(self.pos) is not at or following.line <= at.location.line:
+            return ()
+        start = declaration.location
+        return (
+            Fix(
+                f"Move '@{name.value}' before 'func'",
+                (
+                    TextEdit(
+                        start.line, start.column, start.line, start.column, f"{text}\n"
+                    ),
+                    TextEdit(at.location.line, 1, at.location.line + 1, 1, ""),
+                ),
+            ),
+        )
+
     def _parse_statement(self) -> Statement:
         """Parse a single statement."""
         self._reject_semicolon()
         self._reject_foreign_statement_keyword()
         self._reject_elif()
+        self._reject_annotation_in_body()
         if self._check(TokenType.ASSERT):
             return self._parse_assert_statement()
         if self._check(TokenType.LET):

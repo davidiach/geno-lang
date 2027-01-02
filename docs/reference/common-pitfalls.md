@@ -81,11 +81,23 @@ end func
 
 Every function must have at least one `example` clause. Exemptions:
 `main`, app lifecycle hooks (`init`, `update`, `render`), async functions,
-functions called from `test` blocks, and functions annotated with `@untested`.
+functions called from `test` blocks, and functions annotated with
+`@untested("reason")`.
 
 Examples serve as both documentation and lightweight tests — they are
 verified at runtime. For impure functions that cannot have deterministic
-examples, use the `@untested` annotation.
+examples, write `@untested("reason")` on the line above `func`. The reason is
+required, and an exported function takes it after `export`:
+
+```geno
+@untested("reads a file")
+func first_line(path: String) -> String with fs
+    return match fs_read_text(path) with
+        | Ok(text) -> text.lines().first().unwrap_or("")
+        | Err(_) -> ""
+    end match
+end func
+```
 
 ## 5. Boolean Literals Are Lowercase
 

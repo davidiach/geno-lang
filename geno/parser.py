@@ -124,6 +124,7 @@ class Parser(
         untested_reason: str | None = None
         no_example = False
         json_attrs: dict[str, str] | None = None
+        annotation = self._current()
         if self._check(TokenType.AT):
             attr_name, attr_val = self._parse_top_level_annotation()
             if attr_name == "untested":
@@ -137,7 +138,13 @@ class Parser(
         is_exported = False
         if self._check(TokenType.EXPORT):
             if untested_reason is not None:
-                raise self._error("@untested must come after 'export', not before")
+                export = self._current()
+                raise ParseError(
+                    "@untested must come after 'export', not before",
+                    export.location,
+                    ErrorCode.PARSE_INVALID_SYNTAX,
+                    self._export_first_fix(annotation, export),
+                )
             self._advance()  # consume 'export'
             is_exported = True
             if self._check(TokenType.AT):
@@ -348,12 +355,39 @@ class Parser(
         constant._name_location = name_token.location
         return constant
 
+    def _export_first_fix(self, annotation: Token, export: Token) -> tuple[Fix, ...]:
+        """Move ``export``, written after an annotation, before it."""
+        following = self._peek(1).location
+        if following.line != export.location.line:
+            return ()
+        return (
+            Fix(
+                "Write 'export' first",
+                (
+                    TextEdit(
+                        annotation.location.line,
+                        annotation.location.column,
+                        annotation.location.line,
+                        annotation.location.column,
+                        "export ",
+                    ),
+                    TextEdit(
+                        export.location.line,
+                        export.location.column,
+                        following.line,
+                        following.column,
+                        "",
+                    ),
+                ),
+            ),
+        )
+
     def _parse_top_level_annotation(self) -> tuple[str, Any]:
         """Parse a top-level annotation: ``@untested("...")``, ``@no_example``, or ``@json(...)``."""
         self._expect(TokenType.AT)
         name = self._expect(TokenType.IDENTIFIER, "Expected annotation name after '@'")
         if name.value == "untested":
-            self._expect(TokenType.LPAREN, "Expected '(' after '@untested'")
+            self._reject_untested_without_reason(name)
             reason = self._expect(
                 TokenType.STRING, "Expected reason string in @untested()"
             )
@@ -373,6 +407,44 @@ class Parser(
         raise self._error(
             f"Unknown annotation '@{name.value}', "
             "expected '@untested', '@no_example', or '@json'"
+        )
+
+    def _reject_untested_without_reason(self, name: Token) -> None:
+        """``@untested`` or ``@untested "why"``: the reason goes in parentheses."""
+        if self._match(TokenType.LPAREN):
+            return
+        end = self._token_end(name)
+        written = self._current()
+        fixes: tuple[Fix, ...] = (
+            insert_fix("Add a reason", [(end, '("no example yet")')]),
+        )
+        if written.type is TokenType.STRING and (
+            written.location.line == name.location.line
+        ):
+            start, end = written.location, self._token_source_end(written)
+            fixes = ()
+            if end is not None:
+                fixes = (
+                    Fix(
+                        "Write the reason in parentheses",
+                        (
+                            TextEdit(
+                                start.line,
+                                name.location.column + len("untested"),
+                                start.line,
+                                start.column,
+                                "(",
+                            ),
+                            TextEdit(end.line, end.column, end.line, end.column, ")"),
+                        ),
+                    ),
+                )
+        raise ParseError(
+            "Expected '(' after '@untested': it takes a reason, as in "
+            '@untested("reads a file")',
+            name.location,
+            ErrorCode.PARSE_EXPECTED_TOKEN,
+            fixes,
         )
 
     def _parse_type_json_options(self) -> dict[str, str]:

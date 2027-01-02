@@ -76,6 +76,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `return` alone or declare one. An `if` or `while` condition that is an
   Option, a number or a collection names the test to write (`is_some()`,
   `if let Some(v) = value`, `!= 0`, `is_empty()`).
+- The error for a function without an example shows one with the function's
+  parameters, and names `@untested("reason")` for a function that can have
+  none. `@untested` without a reason, `@untested` or `@no_example` inside the
+  body, and `@untested` before `export` say where the annotation goes and carry
+  a fix.
 - A non-exhaustive match names an arm to add (`| Tri(_) -> ...`) or the
   catch-all; a field assignment on a `let` or parameter suggests a `with`
   copy (`p with (x: ...)`); a function that may not return names what to

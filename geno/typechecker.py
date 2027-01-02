@@ -4550,8 +4550,11 @@ class TypeChecker(ExhaustivenessMixin):
             and not defn.no_example
             and defn.name not in tested_by_block
         ):
+            inputs = ", ".join(param.name for param in defn.params) or "()"
             self._error(
-                f"Function '{defn.name}' must have at least one example clause",
+                f"Function '{defn.name}' must have at least one example clause, as "
+                f"in 'example {inputs} -> result'. Where it can have none, such as "
+                "for reading a file, write @untested(\"reason\") before 'func'",
                 defn.location,
             )
 

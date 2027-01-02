@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+import geno
 from geno.api import RunConfig, run
 from geno.lexer import Lexer
 from geno.parser import ParseError, ParseErrors, Parser
@@ -185,3 +186,74 @@ end func on_click
         assert result.error is None
         assert result.harness_result is not None
         assert len(result.harness_result.untested) == 2
+
+
+def _first(source: str) -> geno.Diagnostic:
+    return geno.check(source).diagnostics[0]
+
+
+def test_a_missing_example_names_both_ways_out() -> None:
+    message = _first(
+        "func add(a: Int, b: Int) -> Int\n    return a + b\nend func\n"
+    ).message
+    assert "as in 'example a, b -> result'" in message
+    assert """write @untested("reason") before 'func'""" in message
+
+
+@pytest.mark.parametrize(
+    ("written", "fixed"),
+    [
+        (
+            '{head}\n    @untested("io")\n    return 1\nend func\n',
+            '@untested("io")\n{head}\n    return 1\nend func\n',
+        ),
+        (
+            '{head}\n    @untested("a // b")  // why\n    return 1\nend func\n',
+            '@untested("a // b")  // why\n{head}\n    return 1\nend func\n',
+        ),
+        (
+            "{head}\n    @untested\n    return 1\nend func\n",
+            '@untested("no example yet")\n{head}\n    return 1\nend func\n',
+        ),
+        (
+            "{head}\n    @no_example\n    return 1\nend func\n",
+            "@no_example\n{head}\n    return 1\nend func\n",
+        ),
+        (
+            'export {head}\n    @untested("io")\n    return 1\nend func\n',
+            'export @untested("io")\n{head}\n    return 1\nend func\n',
+        ),
+        (
+            "@untested\n{head}\n    return 1\nend func\n",
+            '@untested("no example yet")\n{head}\n    return 1\nend func\n',
+        ),
+        (
+            '@untested "io"\n{head}\n    return 1\nend func\n',
+            '@untested("io")\n{head}\n    return 1\nend func\n',
+        ),
+        (
+            '@untested("io")\nexport {head}\n    return 1\nend func\n',
+            'export @untested("io")\n{head}\n    return 1\nend func\n',
+        ),
+    ],
+)
+@pytest.mark.parametrize("head", ["func f() -> Int", "async func f() -> Int"])
+def test_a_misplaced_annotation_moves_before_func(
+    written: str, fixed: str, head: str
+) -> None:
+    source = written.replace("{head}", head)
+    assert "@untested" in _first(source).message or "@no_example" in source
+    result = geno.fix(source)
+    assert result.source == fixed.replace("{head}", head)
+    assert result.check.ok, [d.message for d in result.check.diagnostics]
+
+
+def test_a_method_annotation_is_explained_without_a_fix() -> None:
+    source = (
+        "trait Show\n    func show(self) -> String\nend trait\n\n"
+        "impl Show for Int\n    func show(self) -> String\n"
+        '        @untested("x")\n        return "a"\n    end func\nend impl\n'
+    )
+    diagnostic = _first(source)
+    assert "goes before 'func'" in diagnostic.message
+    assert diagnostic.fixes == ()

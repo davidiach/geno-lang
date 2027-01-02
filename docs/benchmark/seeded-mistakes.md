@@ -69,4 +69,4 @@ it was seeded in, and the first error of the first such mutant.
 
 | Mistake | Problems | First error |
 |---|---|---|
-| no examples | all 78 | [E300] Function 'add' must have at least one example clause |
+| no examples | all 78 | [E300] Function 'add' must have at least one example clause, as in 'example a, b -> result'. Where it can have none, such as for reading a file, write @untested("reason") before 'func' |
