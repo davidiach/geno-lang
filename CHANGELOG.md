@@ -1211,6 +1211,12 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 
 #### Sandbox and servers
 
+- The file callback in `SECURITY.md` cannot be escaped with `..` or a link. The
+  sample compared the start of the path's text, so
+  `/allowed/../secret` passed. Applications that copied it should take the new
+  one. The policy also lists the 0.6 series, and says for each way to start a
+  program where its files, network access and imports come from: "never from the
+  filesystem" was true of `geno.run()` only.
 - Ending `geno run` with SIGTERM, SIGHUP or SIGKILL left its sandbox worker
   running, past `--timeout` and without limit for a program that loops. The
   worker now ends with the command, and by its own timer two seconds after the

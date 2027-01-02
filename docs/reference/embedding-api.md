@@ -289,7 +289,9 @@ result = geno.run(
 The same explicit-callback rule applies to `fs_metadata`,
 `fs_symlink_metadata`, and `fs_canonicalize`; granting `fs` never installs
 ambient filesystem access in `geno.run()`, so embedders retain full control over
-path policy and reported metadata.
+path policy and reported metadata. The callback gets the path as the program wrote
+it; [the Security Policy](../../SECURITY.md#host-callback-trust-model) has a
+reader that stays inside one directory.
 
 ### What a callback returns
 
