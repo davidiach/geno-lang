@@ -73,7 +73,9 @@ unit-local by its own scope chain.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
-from typing import Any
+from dataclasses import dataclass
+from functools import cache
+from typing import Any, Literal
 
 from .ast_nodes import (
     AssertStatement,
@@ -135,25 +137,41 @@ from .ast_nodes import (
 from .builtin_registry import (
     BORROWED_ARGUMENT_NAMES,
     BORROWED_ARGUMENT_POSITIONS,
+    BUILTIN_REGISTRY,
     FRESH_COLLECTION_BUILTINS,
     MUTATED_ARGUMENTS,
+    BuiltinSpec,
 )
 from .parser_patterns import pattern_bound_names
-from .types import ListType
+from .types import (
+    BoolType,
+    BytesType,
+    FloatType,
+    FuncType,
+    IntType,
+    ListType,
+    MapType,
+    StringType,
+    UnitType,
+)
 
 __all__ = [
+    "CollectionGrowth",
     "function_owned_names",
     "is_fresh_expression",
     "lambda_owned_names",
     "mutated_argument",
     "mutated_stage_argument",
-    "owned_list_appends",
+    "owned_growth",
     "owned_names",
 ]
 
 
 # Builtins that turn their one argument into text and keep nothing (P7).
 _RENDERING_BUILTINS = frozenset({"print", "to_string"})
+
+_SCALAR_TYPES = (IntType, FloatType, StringType, BytesType, BoolType, UnitType)
+_CONTAINER_TYPES = (ListType, MapType)
 
 
 def owned_names(
@@ -211,6 +229,53 @@ def _resolved_builtin(expr: FunctionCall) -> str | None:
     if name is None or not isinstance(callee, Identifier) or callee.name != name:
         return None
     return name
+
+
+class _BuiltinUse:
+    """What a builtin does with its arguments, read from its signature.
+
+    No builtin keeps a List or Map it is given, or returns it: it may return
+    or store their elements, or a new collection of them. A mutating builtin
+    copies what it stores, so one that returns a scalar keeps nothing at all.
+    """
+
+    def __init__(self, spec: BuiltinSpec, signature: FuncType) -> None:
+        returned = signature.return_type
+        self.makes_new = isinstance(returned, _CONTAINER_TYPES)
+        self.calls_back = signature.effect_polymorphic or any(
+            isinstance(param, FuncType) for param in signature.param_types
+        )
+        # The parameters declared as a List or Map.
+        self.collections = frozenset(
+            index
+            for index, param in enumerate(signature.param_types)
+            if isinstance(param, _CONTAINER_TYPES)
+        )
+        self.borrowed = (
+            frozenset(range(len(signature.param_types)))
+            if isinstance(returned, _SCALAR_TYPES)
+            else self.collections
+        )
+        self._param_names = tuple(spec.source_param_names)
+
+    def names(self, positions: frozenset[int]) -> frozenset[str]:
+        """The names of the parameters at *positions*."""
+        return frozenset(
+            name for index, name in enumerate(self._param_names) if index in positions
+        )
+
+
+@cache
+def _builtin_uses() -> dict[str, _BuiltinUse]:
+    return {
+        spec.source_name: _BuiltinUse(spec, spec.signature)
+        for spec in BUILTIN_REGISTRY.values()
+        if spec.signature is not None
+    }
+
+
+def _builtin_use(name: str | None) -> _BuiltinUse | None:
+    return None if name is None else _builtin_uses().get(name)
 
 
 def mutated_argument(call: FunctionCall) -> Expression | None:
@@ -527,8 +592,7 @@ class _OwnershipWalker:
             for arg in expr.arguments:
                 self._rendered(arg.value)
             return
-        borrowed_names = BORROWED_ARGUMENT_NAMES.get(builtin or "", frozenset())
-        borrowed_positions = BORROWED_ARGUMENT_POSITIONS.get(builtin or "", frozenset())
+        borrowed_names, borrowed_positions = self._borrowed_parameters(builtin or "")
         named_seen = False
         for index, arg in enumerate(expr.arguments):
             if arg.name is not None:
@@ -543,6 +607,15 @@ class _OwnershipWalker:
                 self._permitted(arg.value)
             else:
                 self._value(arg.value)
+
+    def _borrowed_parameters(
+        self, builtin: str
+    ) -> tuple[frozenset[str], frozenset[int]]:
+        """The names and positions of the parameters *builtin* borrows (P3)."""
+        return (
+            BORROWED_ARGUMENT_NAMES.get(builtin, frozenset()),
+            BORROWED_ARGUMENT_POSITIONS.get(builtin, frozenset()),
+        )
 
     def _index_access(self, expr: IndexAccess, _returned: bool) -> None:
         self._permitted(expr.target)
@@ -637,25 +710,41 @@ class _OwnershipWalker:
             self.pattern(element)
 
 
-def owned_list_appends(defn: FunctionDef) -> dict[int, Expression]:
-    """Map assignment IDs to items that can be appended to a private list.
+_GrowthOperation = Literal["append", "extend", "insert"]
 
-    Unlike effect inference, this proof is about a particular statement, not
-    the whole lifetime of a name. A list can be handed off after building it.
-    No List becomes mutable in the language or in the effect checker.
+
+@dataclass(frozen=True)
+class CollectionGrowth:
+    """An assignment that adds to a List or Map only its variable holds.
+
+    ``append`` adds one element, ``extend`` the elements of a list, and
+    ``insert`` a key with its value.
     """
-    walker = _ListAppendWalker()
+
+    operation: _GrowthOperation
+    operands: tuple[Expression, ...]
+
+
+def owned_growth(defn: FunctionDef) -> dict[int, CollectionGrowth]:
+    """Map the assignments that can change a private collection in place.
+
+    The keys are assignment IDs. Unlike effect inference, this proof is about
+    a particular statement, not the whole lifetime of a name. A collection can
+    be handed off after building it. No List or Map becomes mutable in the
+    language or in the effect checker.
+    """
+    walker = _GrowthWalker()
     for param in defn.params:
         walker.disqualify(param.name)
-    walker.block(defn.body, returned=False)
+    walker.block(defn.body, returned=True)
     return {} if walker._incomplete else walker.sites
 
 
-class _ListAppendWalker(_OwnershipWalker):
-    """Track fresh list literals until their first possible escape.
+class _GrowthWalker(_OwnershipWalker):
+    """Track fresh list and map literals until their first possible escape.
 
     Disqualification is permanent across branches, including shadowing.
-    An escape later in a loop can expose the list to the next iteration,
+    An escape later in a loop can expose the collection to the next iteration,
     so defer each site until the outermost loop *inside* its declaration
     has been checked. A literal declared inside a loop starts fresh each
     iteration, even if its completed value escapes at the end of the body.
@@ -663,15 +752,15 @@ class _ListAppendWalker(_OwnershipWalker):
 
     def __init__(self) -> None:
         super().__init__()
-        self.sites: dict[int, Expression] = {}
+        self.sites: dict[int, CollectionGrowth] = {}
         self._depth: dict[str, int] = {}
-        self._loops: list[list[tuple[AssignStatement, Expression]]] = []
+        self._loops: list[list[tuple[AssignStatement, CollectionGrowth]]] = []
 
     def _declare_var(self, name: str, value: Expression) -> None:
         if (
             self._lambda_depth
             or name in self._depth
-            or not isinstance(value, ListLiteral)
+            or not isinstance(value, (ListLiteral, MapLiteral))
         ):
             self.disqualify(name)
         else:
@@ -679,9 +768,6 @@ class _ListAppendWalker(_OwnershipWalker):
 
     def _declare_let(self, name: str, value: Expression) -> None:
         self.disqualify(name)
-
-    def _rendered(self, expr: Expression) -> None:
-        self._value(expr)
 
     def block(self, statements: Sequence[Statement], returned: bool) -> None:
         super().block(statements, returned)
@@ -691,51 +777,81 @@ class _ListAppendWalker(_OwnershipWalker):
 
     def statement(self, stmt: Statement, returned: bool) -> None:
         if isinstance(stmt, (WhileStatement, ForStatement)):
-            # A for iterator retains the original list throughout the loop.
+            # A for iterator retains the original collection throughout the loop.
             if isinstance(stmt, ForStatement) and isinstance(stmt.iterable, Identifier):
                 self.disqualify(stmt.iterable.name)
             self._loops.append([])
             super().statement(stmt, returned)
-            for assignment, pending_item in self._loops.pop():
+            for assignment, pending in self._loops.pop():
                 if assignment.target not in self._disqualified:
-                    self.sites[id(assignment)] = pending_item
+                    self.sites[id(assignment)] = pending
             return
         if isinstance(stmt, AssignStatement):
             name = stmt.target
-            item = self._append_item(stmt)
-            if item is not None and not self._lambda_depth and name in self._depth:
-                # The item itself can leak the list, e.g. via a callback.
-                self._value(item)
+            growth = _growth(stmt)
+            if growth is not None and not self._lambda_depth and name in self._depth:
+                # An operand can leak the collection, e.g. via a callback.
+                for operand in growth.operands:
+                    self._value(operand)
                 if name not in self._disqualified:
                     depth = self._depth[name]
                     if depth == len(self._loops):
-                        self.sites[id(stmt)] = item
+                        self.sites[id(stmt)] = growth
                     else:
-                        self._loops[depth].append((stmt, item))
+                        self._loops[depth].append((stmt, growth))
                 return
             self.disqualify(name)
         super().statement(stmt, returned)
 
-    @staticmethod
-    def _append_item(stmt: AssignStatement) -> Expression | None:
-        call = stmt.value
-        if (
-            not isinstance(call, FunctionCall)
-            or _resolved_builtin(call) != "append"
-            or len(call.arguments) != 2
-            or call._float_promotion is not None
+    def _borrowed_parameters(
+        self, builtin: str
+    ) -> tuple[frozenset[str], frozenset[int]]:
+        """Every builtin also borrows what it takes as a List or Map."""
+        names, positions = super()._borrowed_parameters(builtin)
+        use = _builtin_use(builtin)
+        if use is None:
+            return names, positions
+        return names | use.names(use.collections), positions | use.collections
+
+
+# The builtins that return their first argument with something added to it.
+_GROWTH_BUILTINS: dict[str, _GrowthOperation] = {
+    "append": "append",
+    "concat": "extend",
+    "map_insert": "insert",
+}
+
+
+def _growth(stmt: AssignStatement) -> CollectionGrowth | None:
+    """What *stmt* adds to its own target, as ``xs = xs + more`` does."""
+    value = stmt.value
+    if value._float_promotion is not None:
+        return None  # unchecked, or widened as a whole
+    if isinstance(value, BinaryOp) and value.operator == "+":
+        builtin = value._resolved_builtin_name
+        arguments = [value.left, value.right]
+    elif isinstance(value, FunctionCall):
+        builtin = _resolved_builtin(value)
+        params = BUILTIN_REGISTRY[builtin].source_param_names if builtin else ()
+        if len(params) != len(value.arguments) or any(
+            argument.name not in (None, param)
+            for argument, param in zip(value.arguments, params)
         ):
             return None
-        first, second = call.arguments
-        if (
-            first.name not in (None, "list")
-            or second.name not in (None, "element")
-            or not isinstance(first.value, Identifier)
-            or first.value.name != stmt.target
-            or not isinstance(first.value._resolved_type, ListType)
-        ):
-            return None
-        return second.value
+        arguments = [argument.value for argument in value.arguments]
+    else:
+        return None
+    operation = _GROWTH_BUILTINS.get(builtin or "")
+    if operation is None:
+        return None
+    collection, *operands = arguments
+    if (
+        not isinstance(collection, Identifier)
+        or collection.name != stmt.target
+        or not isinstance(collection._resolved_type, _CONTAINER_TYPES)
+    ):
+        return None
+    return CollectionGrowth(operation, tuple(operands))
 
 
 _NodeHandler = Callable[[_OwnershipWalker, Any, bool], None]
