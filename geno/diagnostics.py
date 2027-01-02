@@ -225,6 +225,17 @@ def insert_fix(title: str, insertions: list[tuple[SourceLocation, str]]) -> Fix:
     )
 
 
+def fix_round_limit(source: str) -> int:
+    """How many rounds of fixes ``source`` can need, one fix in each.
+
+    The lexer and the parser report one error at a time, and the shortest text
+    that a fix changes, with what separates it from the next, is three
+    characters long (`&&a`). Every round changes the text, so this only ends a
+    run of fixes that undo each other.
+    """
+    return 10 + len(source) // 3
+
+
 def apply_fix(source: str, fix: Fix) -> str:
     """Return ``source`` with every edit of ``fix`` applied."""
     return apply_fixes(source, [fix])[0]

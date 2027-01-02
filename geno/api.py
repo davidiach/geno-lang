@@ -1541,7 +1541,7 @@ def fix(
     modules: dict[str, str] | None = None,
     target: str | None = None,
     *,
-    max_rounds: int = 10,
+    max_rounds: int | None = None,
     _check: Callable[[str], CheckResult] | None = None,
 ) -> FixResult:
     """
@@ -1551,11 +1551,11 @@ def fix(
     one that overlaps a fix already taken, and checks again: a fixed parse
     error can reveal a type error with a fix of its own. Errors in
     ``modules`` are reported in the result but not fixed: their edits are
-    positions in another text. Stops after ``max_rounds`` rounds or when a
-    round changes nothing. ``_check`` replaces ``check`` for a source that
-    belongs to a project on disk.
+    positions in another text. Stops when a round changes nothing, or after
+    ``max_rounds`` rounds if given. ``_check`` replaces ``check`` for a source
+    that belongs to a project on disk.
     """
-    from .diagnostics import apply_fixes
+    from .diagnostics import apply_fixes, fix_round_limit
 
     def check_source(text: str) -> CheckResult:
         if _check is not None:
@@ -1563,8 +1563,9 @@ def fix(
         return check(text, filename, modules, target)
 
     applied = 0
+    seen = {hash(source)}
     result = check_source(source)
-    for _round in range(max_rounds):
+    for _round in range(fix_round_limit(source) if max_rounds is None else max_rounds):
         fixes = [
             diagnostic.fixes[0]
             for diagnostic in result.diagnostics
@@ -1574,8 +1575,9 @@ def fix(
             and diagnostic.location.filename == filename
         ]
         fixed, count = apply_fixes(source, fixes)
-        if count == 0 or fixed == source:
+        if count == 0 or hash(fixed) in seen:
             break
+        seen.add(hash(fixed))
         source, applied = fixed, applied + count
         result = check_source(source)
     return FixResult(source=source, applied=applied, check=result)

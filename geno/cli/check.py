@@ -153,30 +153,29 @@ def check_file(filename: str, target: str | None = None):
         report_deep_nesting_error(filename)
 
 
-# A fix can expose the next error (a misspelled name in a call that also lacks
-# argument names); a few rounds settle any realistic file. The type checker
-# stops at the first module of a project that has errors.
-_MAX_FIX_ROUNDS = 10
-
-
 def fix_file(filename: str, target: str | None = None) -> None:
     """Apply every unambiguous fix the diagnostics of ``filename`` carry.
 
     A file is the only one edited; for a directory, the project's own files
     are. Then report what remains exactly as ``geno check`` does.
     """
-    from ..diagnostics import apply_fixes
+    from ..diagnostics import apply_fixes, fix_round_limit
     from ..source_files import rewrite_source
 
     path = Path(filename)
     editable = _project_files(path) if path.is_dir() else {path.resolve()}
     applied = 0
-    for _round in range(_MAX_FIX_ROUNDS * len(editable)):
+    # A fix can expose the next error (a misspelled name in a call that also
+    # lacks argument names), and the lexer and parser report one at a time.
+    rounds = sum(fix_round_limit(_text(file_path)) for file_path in editable)
+    seen: set[tuple[Path, int]] = set()
+    for _round in range(rounds):
         applied_before = applied
         for file_path, fixes in _available_fixes(path, editable).items():
             source = file_path.read_text(encoding="utf-8")
+            seen.add((file_path, hash(source)))
             fixed, count = apply_fixes(source, fixes)
-            if count > 0 and fixed != source:
+            if count > 0 and (file_path, hash(fixed)) not in seen:
                 rewrite_source(file_path, fixed)
                 applied += count
         if applied == applied_before:
@@ -184,6 +183,13 @@ def fix_file(filename: str, target: str | None = None) -> None:
     noun = "fix" if applied == 1 else "fixes"
     print(f"Applied {applied} {noun} to {filename}")
     check_file(filename, target=target)
+
+
+def _text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return ""  # check_file reports it
 
 
 def _project_files(directory: Path) -> set[Path]:

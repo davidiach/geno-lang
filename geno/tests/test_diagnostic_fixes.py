@@ -12,7 +12,17 @@ import pytest
 
 import geno
 from geno.cli import _util
-from geno.diagnostics import Fix, TextEdit, apply_fix, apply_fixes
+from geno.cli.check import fix_file
+from geno.diagnostics import (
+    Diagnostic,
+    ErrorCode,
+    Fix,
+    Severity,
+    TextEdit,
+    apply_fix,
+    apply_fixes,
+    replace_fix,
+)
 from geno.tokens import SourceLocation
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -559,6 +569,50 @@ def test_a_module_name_before_a_dot_is_capitalized_and_imported() -> None:
 )
 def test_a_pipeline_stage_is_not_called_twice(body: str, fixed: str) -> None:
     assert f"    {fixed}\n" in geno.fix(_program(body)).source
+
+
+def _many_errors() -> dict[str, str]:
+    """Programs whose errors are reported, and so fixed, one a round."""
+    return {
+        "lexer": _program("\n    ".join(["print(x > 1 && x < 3)"] * 40)),
+        "one line": _program("print(" + "&&".join(["true"] * 40) + ")"),
+        "parser": _program(
+            "\n    ".join(["if x == 1 {\n        print(x)\n    }"] * 14)
+        ),
+    }
+
+
+@pytest.mark.parametrize("name", list(_many_errors()))
+def test_fixes_do_not_stop_after_ten_rounds(name: str, tmp_path: Path) -> None:
+    source = _many_errors()[name]
+    result = geno.fix(source)
+    assert result.check.ok, [d.message for d in result.check.diagnostics]
+    path = tmp_path / "Main.geno"
+    path.write_text(source, encoding="utf-8")
+    fix_file(str(path))
+    assert path.read_text(encoding="utf-8") == result.source
+    assert not geno.fix(source, max_rounds=3).check.ok
+
+
+def test_fixes_that_undo_each_other_end() -> None:
+    def check(text: str) -> geno.CheckResult:
+        location = SourceLocation(1, 1, "<api>")
+        other = "b" if text[0] == "a" else "a"
+        fix = replace_fix(location, text[0], other)
+        return geno.CheckResult(
+            False,
+            [
+                Diagnostic(
+                    ErrorCode.TYPE_MISMATCH,
+                    "no",
+                    Severity.ERROR,
+                    location,
+                    fixes=(fix,),
+                )
+            ],
+        )
+
+    assert geno.fix("a" * 9000, _check=check).applied == 1
 
 
 def test_geno_fix_applies_fixes_until_none_is_left() -> None:

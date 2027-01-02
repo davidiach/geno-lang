@@ -313,6 +313,10 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   function.
 - The arguments of a call to an unknown function or constructor are checked, so
   a second error in them is reported at once.
+- `geno check --fix`, `geno.fix` and MCP's `geno_fix` apply fixes until none is
+  left, as spec 10.4 says. They stopped after ten rounds, and the lexer and
+  the parser report one error a round, so a file with fifteen `&&` still
+  failed afterwards.
 - A variable that is assigned and never declared (`total = 0`, as in Python) is
   one error per function instead of one per use. It says to write
   `var total = 0`, with a fix where the declaration reaches every use, and the

@@ -79,7 +79,6 @@ DEFAULT_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0]
 MAX_MESSAGE_BYTES = 10 * 1024 * 1024  # 10 MiB per JSON-RPC message
 DEFAULT_MCP_TEST_TIMEOUT = 5.0
 MAX_MCP_TEST_TIMEOUT = 30.0
-DEFAULT_MAX_FIX_ROUNDS = 10
 MAX_FIX_ROUNDS = 20
 
 VALID_TARGETS: tuple[str, ...] = (
@@ -229,7 +228,7 @@ _TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                     "type": "integer",
                     "minimum": 1,
                     "maximum": MAX_FIX_ROUNDS,
-                    "description": f"Maximum fix rounds (default: {DEFAULT_MAX_FIX_ROUNDS}).",
+                    "description": "Maximum fix rounds (default: until no fix is left).",
                 },
                 "write": {
                     "type": "boolean",
@@ -1048,11 +1047,9 @@ class GenoMcpServer:
         max_rounds = _optional_int(
             args,
             "max_rounds",
-            default=DEFAULT_MAX_FIX_ROUNDS,
             minimum=1,
             maximum=MAX_FIX_ROUNDS,
         )
-        assert max_rounds is not None
         write = _optional_bool(args, "write", default=False)
 
         if source is not None:
