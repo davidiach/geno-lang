@@ -486,6 +486,37 @@ that limit's error.
 4. no frozen case is affected, because none imports a module; and
 5. the release owner records it in release evidence.
 
+### After 0.7.0: a test filter that selects nothing fails
+
+`geno test --filter` with a pattern that matches no example, test block or, with
+`--properties`, property check now exits 1 and says so. 0.7.0 printed
+`0 passed, 0 failed` and exited 0, so a typo or a renamed function turned a CI
+step into one that tests nothing. With `--json` the report has `"success":
+false` and an `error` key. A project whose files do not load reports that
+instead, as before. This is a defect fix, so it has no proposal of its own.
+Correct the pattern, or remove the step; a job that runs one pattern over many
+projects has to skip the projects that do not use it.
+
+### After 0.7.0: command-line options are read as written
+
+A mistyped option could be dropped or taken for another one, so a command ran
+with other limits, or outside the sandbox, without a word. These command lines
+now end with a usage error (exit status 2):
+
+- an option written in part: `geno run --unsaf`, `geno test --filt x`. Write
+  the whole name;
+- an option of `geno run` that Geno does not have, before the file or between
+  the file and `--`. Put the program's own arguments after `--`; and
+- `geno compile --esm` or `--source-map` without `--target js`, which did
+  nothing. Remove the option or add the target.
+
+An option that Geno does not have after the file, in a command without `--`,
+still goes to the program. When it looks like one of Geno's own, `geno run` also
+prints a warning. With `geno run -- app.geno`, all that follows the file belongs
+to the program, a second `--` included. `--entry` is now one of Geno's own
+options, so a program that reads its own `--entry` needs the `--` before it. The
+other changes are defect fixes, so they have no proposal of their own.
+
 ### After 0.7.0: an unclear entry module is deprecated
 
 A later release will start the only module of a project that can start, or
@@ -522,6 +553,13 @@ an edit:
 | a function that hides the effects of a trait method that an imported generic function runs for its type | declare the effects; `geno check --fix` adds them |
 | `main` with parameters in the module that a project without `entrypoint` runs; `geno check`, `test`, `compile` and `build` accepted it, and it could not be run | another name for the function |
 | a project module with both a function named like a builtin and one with `_g` added, such as `max` and `max_g`, as single files already refuse | another name for one of them |
+| a type with more than 1,000 parts or 200 levels when written out, such as a pair doubled nine times | a user-defined type for a part of it |
+| a name bound twice in one pattern, where the last part won: `(a, a)` in a match arm, `let (a, a) = ...`, `for (a, a) in ...` | a name for each part; `(a, b) when a == b` to compare them |
+| a type parameter named twice: `type P[T, T] = (T, T)` | a name for each parameter |
+| branches that hold a mutable value of `Int` and one of `Float`, such as an `Array[Int]` and an `Array[Float]`; the result could store a `Float` in the first | one element type for both |
+| an `impl` method that the trait does not declare, which no call could run | declare it in the trait, or write a function outside the `impl` |
+| a default value of an `impl` parameter that the trait does not give it, or of a trait method's `self`; no call could use either | the default value in the trait |
+| a call with a `Float` of `if c then f else g end if`, where `f` takes an `Int` | functions that both take a `Float` |
 
 An empty `GENO_PROCESS_EXECUTABLES` now allows no program. 0.7.0 treated it as
 unset, which the documentation did not say. Unset the variable to run without an
@@ -541,6 +579,8 @@ to choose another one.
 
 Scripts and hosts may notice these results:
 
+- the `timeout` of `RunConfig`, `POST /run` and `geno run --unsafe` covers
+  parsing and checking the program, not the run alone;
 - `geno serve`, `geno watch`, `geno dev` and `geno test --watch` end with the
   status of an interrupt (130 in a shell) on Ctrl+C, not 0. SIGTERM still ends
   `geno serve` with 0. Code that calls `geno.server.serve_forever` sees

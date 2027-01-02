@@ -9,6 +9,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A builtin that means several functions works as a function value where a
+  function type is expected, and the type says which one it is:
+  `words.map(length)`, `rows.map(sort)`, `[[1.5, 2.0]].map(sum)`,
+  `words.map(reverse)`, `let size: (Map[String, Int]) -> Int = length`. Only the
+  one of lists was known, so most of these were a type mismatch.
+- The parameters of a trait method can have default values: with
+  `func show(self, by: Int = 2)` in the trait, `p.show()`, `show(p)` and
+  `p |> show` work for every type that implements it, also through a bound. The
+  default was accepted, and a call that left the argument out was refused. An
+  impl may leave the default out or repeat it; another one is an error.
+- A trait method works as a function value where a function type is expected:
+  `shapes.map(area)`, `shapes.sort_by(area)`, `let f: (Square) -> Float = area`.
+  It was "expected (Square) -> Float, got (Self) -> Float".
+- The expected type reaches the type arguments of constructors and of generic
+  functions and builtins: `let a: Array[Float] = array_new(3, 0)`,
+  `vec_from_list([1, 2])` as a `Vec[Float]`, `set_from_list`, `Box(1)` as a
+  `Box[Float]` and `Link(1, Link(2.5, End))` as a `Chain[Float]` check, in a
+  pipeline's last stage too, and hold Floats on every backend. They were
+  refused as an `Array[Int]` and so on, and had to be written with `0.0`. A
+  variable that holds a `Box[Int]` is still no `Box[Float]`.
+- The elements of a list literal, and the keys and values of a map literal, are
+  joined part by part, as the branches of an `if` are: `[(0, 0.5), (1.5, 2)]`
+  is a `List[(Float, Float)]` and prints `[(0.0, 0.5), (1.5, 2.0)]`. It was a
+  "List element type mismatch", with and without an annotation. Options,
+  results, nested lists, function types and records that the literal makes
+  (`[Box(1), Box(2.5)]`) join too.
+- A lambda without parameter types works wherever its type is known. That was
+  the case only for the value itself of an annotated `let`, a `return` or a
+  call. The expected type now reaches lambdas inside list, map, tuple and
+  constructor literals, comprehensions, `if` and `match` branches and other
+  lambdas (`let add: (Int) -> (Int) -> Int = fn(a) -> fn(b) -> a + b`), and
+  those in assignments, `with` updates, parameter defaults, arguments of trait
+  methods and `example` inputs.
+- `[]`, `{}`, `None`, `Ok(0)` and nullary constructors work as the start value
+  of a `fold` whose result has a known type: in a function that returns
+  `List[Int]`, `xs.fold([], fn(acc, x) -> acc + [x])` types `acc`. Every
+  generic call takes what its arguments leave open from the type its context
+  expects, in a pipeline's last stage too, and checks a lambda after the one
+  that decides its parameters. Without a context the error shows what is known
+  of the type (`gives only List[_]`) instead of suggesting `Int`, and
+  `[0.5].fold(0, fn(acc, x) -> acc + x)` says to write `0.0`.
 - Stdlib-only Model Context Protocol server (`geno mcp [--root DIR] [--read-only]`):
   exposes `geno_check`, `geno_fix`, `geno_test`, `geno_fmt`, `geno_constrain`,
   and `geno_doc` tools alongside `geno://targets` and `geno://stdlib` resources
@@ -59,6 +100,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - W303 warns about a statement after `return`, `break` or `continue` in the
   same block, which never runs. Comparing an Option or a Result with a plain
   value (`o == 5`) suggests `Some(5)` or `Ok(5)`.
+- W304 warns about a line that computes a value, does nothing else and drops
+  it: `xs.append(4)`, `xs.sort()`, `m.insert(k, v)`, `p with (x: 1)`,
+  `n == 2`, or the last line of a `do ... end fn` lambda without `return`. The
+  fix assigns the result when the line starts from a `var` (`xs =
+  xs.append(4)`), or writes `return`, `assert` or `=`. A call with an effect
+  does not warn, and `let _ignored = ...` drops a value on purpose.
+- W305 warns about a call whose `Result` nobody looks at, so that an error
+  such as a failed `fs_write_text` goes unnoticed. In a function that returns a
+  `Result` with the same error type the fix writes `?`. W306 warns about an
+  async call that nothing awaits, also when it is bound to a name that nothing
+  reads, and its fix writes `await`. `let _ignored = ...` leaves either alone.
+- W307 warns about `Int / Int` whose result is then used as a Float, which has
+  lost its fraction by then: `return xs.sum() / xs.length()` from a function
+  that returns a Float, `let half: Float = 1 / 2`, `(a / b).to_float()` and
+  `f"{a / b:.1f}"`. The fix makes one side a Float. Division that stays an Int,
+  `floor(a / b)`, `n / 10 * 10` and a quotient that is named first do not warn.
+- W308 warns about a `match` arm that never runs because the arms before it
+  take every value it matches: an arm after `| _ ->`, `| Some(3) ->` after
+  `| Some(n) ->`, and the arms after `| red ->`, where `red` is a new variable
+  and not the constructor `Red`. The fix writes the constructors, or
+  `| value when value == limit ->` where the name is a constant or a local.
+  `if let n = option then`, which is always true, warns too. A last `| _ ->`
+  beside arms that name every case does not.
+- W309 warns about a regular expression written in the source that the runtime
+  always refuses (`"\\d+"`, `"[0-9]+-[0-9]+"`, `"x$"`), with the reason the
+  program would stop with, also when a `let` or a constant holds it. W310 warns
+  about a typed hole (`?todo: Int`) that is not filled in.
 - Other languages' type names name the Geno type. `Integer`, `Long`,
   `Boolean`, `Double`, `Char`, `Str`, `Void`, `Dict`, `HashMap`, `HashSet`,
   `Vector`, `ArrayList` and `Maybe` carry a fix to `Int`, `Bool`, `Float`,
@@ -163,6 +231,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `xs.length` without `()`, the missing `import Math`, and JavaScript and
   Python names such as `substr`, `charAt`, `index`, `flatMap`, `every`,
   `some`, `foldLeft` and `unwrapOr` carry a fix.
+- `geno test`, `geno watch` and `geno repl` take `--cap` and `--allow-env`, with
+  the meaning they have in `geno run`: the grant is exactly the list, and
+  `env_get` reads only the named variables. In `geno test` it holds on every
+  `--backend`. Examples of a function that uses `regex`, `fs`, `env` or `http`
+  could only be marked `@untested`. Without `--cap` the grant stays `print`,
+  `clock` and `random`. `process`, `serve`, `stdin` and `ffi` are refused, as in
+  the default `geno run` ([capability
+  reference](docs/reference/capabilities.md#tests-and-the-repl-geno-test-geno-watch-geno-repl)).
+- `geno check --json` prints the result as JSON for scripts and CI: every error
+  and warning with its code, severity, message, location and fixes, in the shape
+  that `geno run --json` uses, and one entry for each path. `geno check` and
+  `geno fmt` take several paths, and `geno check` without a path checks the
+  current directory. An error that several paths reach is shown once, and
+  `--fix` goes over the paths until none of them has a fix left. `-` is a
+  program on standard input in `geno check -`, `geno run -` and `geno fmt -`
+  (which writes to standard output); its imports are resolved from the current
+  directory.
+- `geno run --entry NAME` runs another function of the entry module instead of
+  `main`, for example a `seed` beside the program it prepares data for. The
+  function takes no parameters, and its result, exit status and failures are
+  handled as those of `main`, also with `--unsafe` and `--json`. A name that
+  cannot run lists the functions that can
+  ([#80](https://github.com/davidiach/geno-lang/issues/80)).
 
 ### Changed
 
@@ -339,6 +430,21 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 - `geno run`, the embedding API and `geno serve` now verify the examples of
   `impl` methods, as `geno test` already did. A program with a false one stops
   with E409 before `main` runs.
+- `geno test --filter` exits 1 when the pattern matches no example, test block
+  or property check, and says so, also in `--json` under `error`. It printed
+  `0 passed, 0 failed` and exited 0, so a misspelled filter in CI passed without
+  running anything. Correct the pattern; to match a part of a name, write
+  `'*part*'`.
+- `geno run` no longer ignores a mistyped option. One that Geno does not have is
+  a usage error before the file, or between the file and `--`. After the file,
+  without a `--`, it still goes to the program, and one that looks like an
+  option of Geno, such as `--timout 5`, also prints a warning that names it.
+  `geno run --timout 5 app.geno` ran `5`, and the other order ran with the
+  default time limit.
+- Options have to be written in full in every command. An abbreviation was
+  accepted, so the typo `geno run --unsaf` ran the program without the sandbox.
+- `geno compile` refuses `--esm` and `--source-map` without `--target js`. It
+  ignored them.
 
 ### Deprecated
 
@@ -354,6 +460,21 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 
 ### Fixed
 
+- A few lines of nested tuples or generic calls no longer hang the checker.
+  `let b = (a, a)`, `let c = (b, b)` and so on double the type each time, so 22
+  such lines took more than 20 seconds. Checking now takes time in proportion
+  to the program, and a type with more than 1,000 parts or 200 levels when
+  written out is an error that says to name a part of it. A message shows at
+  most about 40 parts of a type.
+- The `timeout` of `RunConfig`, of `POST /run` and of `geno run --unsafe` covers
+  parsing and checking the program too, and ends them with E501. It covered
+  the run alone, so a program that was slow to check held a server's worker for
+  the full 30 seconds.
+- Checking a chain of calls takes time in proportion to its length. A chain of
+  150 `.insert` calls took 4.7 seconds and one of 100 `.map` calls 2.3; each
+  now takes about 0.05. Trait method calls nested as arguments doubled the time
+  at each level. Programs with hundreds of undefined names no longer spend
+  seconds on spelling suggestions.
 - `geno check --fix` no longer merges two variables. An assignment to a name
   that nothing declares (`ns = 0` beside `let n = 10`) was renamed to the
   nearest variable, so the fixed program checked and printed the wrong number;
@@ -451,6 +572,23 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 
 #### Language and type checker
 
+- `if` and `match` branches, and the `return` values of a block lambda, no
+  longer take a type that one of them does not have. With `a: Array[Int]` and
+  `b: Array[Float]`, `if c then a else b end if` was an `Array[Float]`, through
+  which a program stored `9.5` in `a`; it is now a mismatch, as in a list. Two
+  functions of an Int and of a Float joined to one that takes a Float, which
+  ran the first with a Float and divided differently on each backend; the
+  result now takes an Int. Compiled Python widens the Int that such a function
+  returns, as the other backends do.
+- A method in an `impl` that the trait does not declare is an error that suggests
+  the trait's nearest method: `func dispaly(self)` was accepted, and no call
+  could run it.
+- A name bound twice in one pattern is an error (E309) in every pattern, as it
+  was in `let Point(x, x) = p`. In `match`, `if let`, `let (a, a) = ...`,
+  `for (a, a) in ...` and comprehensions the last part won, so `| (a, a)`
+  looked like a comparison and matched any pair. A type parameter repeated in
+  a type or a type alias is an error too (E320); `type P[T, T] = (T, T)` used
+  the last argument for both.
 - A generic alias can be used inside its own arguments: `Pair[Pair[Int]]` was
   reported as a recursive alias.
 - A type parameter named `Num` accepts any type. It was restricted to numbers.
@@ -1244,6 +1382,22 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   as `geno check` does.
 - `geno run app.geno >&-` prints the program's own error when `main` returns
   `Err`. It ended with a Python traceback.
+- `geno test` and `geno check` on a directory name the `.geno` files of the
+  project that they leave out, because `files` in `geno.toml` does not list them
+  or because they are in a sub-folder of a project without `files`. A test
+  module missing from `files` never ran and nothing said so. The warning goes to
+  standard error, `geno test --json` and the MCP tool `geno_test` list the files
+  under `skipped_files`, and the exit status does not change. `geno init` no
+  longer writes `files`, so a new module next to `geno.toml` is picked up.
+- A `.geno` file or a `geno.toml` that starts with a UTF-8 byte order mark, as
+  some Windows editors and PowerShell write it, is read as if the mark were not
+  there. It was "Unexpected character: '\ufeff'" and "Manifest Error: Invalid
+  statement". No location counts the mark, and `geno fmt`, `geno check --fix`
+  and `geno migrate` keep it.
+- `geno init` writes a `.gitignore` for `geno_modules/` and build output, and the
+  CI workflow of its templates runs `geno install` first, so a project with a
+  package passes. `geno init .` keeps a `README.md` and a `.gitignore` that the
+  folder has already, where it refused the folder.
 
 #### Editors, REPL and MCP server
 
@@ -1369,6 +1523,14 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 - The version line of the REPL banner fits its box.
 - Renaming a function that is named like a builtin leaves calls of the builtin
   alone. The rename was refused, and find-references listed those calls.
+- The prompt of `geno repl` takes statements as the body of `main` does: a `let`
+  or `var` with any value (only a literal `let` worked), assignments, `for`,
+  `while` and `if` statements, and `await`. Names stay bound for later inputs.
+- An input of `geno repl` goes on in the next line while a bracket is open or
+  the line ends in an operator, `=`, `|` or `,`, and a `type` goes on over the
+  lines that start with `|`; an empty line, or the next input, ends it. Such a
+  type was defined with its first variant only. An input that the end of the
+  input cuts short is reported instead of dropped.
 
 #### Sandbox and servers
 

@@ -50,6 +50,7 @@ from .ast_nodes import (
     WithExpr,
 )
 from .diagnostics import ErrorCode, Fix, TextEdit, insert_fix, replace_fix
+from .execution_limits import check_front_end_deadline
 from .lexer import Lexer, LexerError, string_literal_end
 from .parser_base import _STATEMENT_ENDS, REMOVED_THROW, ParseError
 from .parser_foreign import ForeignSyntaxMixin
@@ -156,6 +157,7 @@ class ExpressionParserMixin(ForeignSyntaxMixin):
 
     def _parse_expression(self) -> Expression:
         """Parse an expression."""
+        check_front_end_deadline()
         self._nesting_depth += 1
         if self._nesting_depth > self.MAX_NESTING_DEPTH:
             raise ParseError(

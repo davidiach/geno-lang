@@ -51,6 +51,11 @@ geno test .
 geno run Main.geno
 ```
 
+`geno init .` starts a project in the current folder. It keeps a `README.md` and a
+`.gitignore` that are already there, and refuses to overwrite any other file.
+Each template has a `.gitignore` for the installed packages in `geno_modules/`
+and for build output.
+
 When you change a helper in `Main.geno`, add an `example` for the new behavior
 and repeat the last three commands. See [Common Pitfalls](../reference/common-pitfalls.md)
 for the named-argument and example rules.
@@ -69,12 +74,17 @@ and none is `Main`, it warns. A later release will stop and ask instead, or
 start the only module that can start, even if another one imports it
 ([proposal 0032](../proposals/0032-choosing-the-entry-module.md)). Set
 `entrypoint` in `geno.toml` to decide.
-Selecting another function such as `cli_main` is tracked in
-[#80](https://github.com/davidiach/geno-lang/issues/80).
+To run another function of the entry module, name it: `geno run --entry seed .`
+runs `seed` instead of `main`, with the same rules for its result and its
+failure. It must take no parameters. Only `geno run` has this option: a compiled
+program or a build runs `main`.
 A returned `String` is displayed and exits 0. A returned `Int` sets the exit
 status modulo 256.
 
 If you add `cli_args()`, use `geno run Main.geno --cap env -- input.csv`.
+Everything after `--` belongs to the program. Without it, `geno run` passes on
+the arguments after the file that it does not know, and warns about one that
+looks like a mistyped option of its own, such as `--timout`.
 This grants exactly `env` inside the process sandbox. Include `print` in
 the list if the program calls it. See [#68](https://github.com/davidiach/geno-lang/issues/68)
 and the [capability reference](../reference/capabilities.md) for supported grants.
@@ -96,11 +106,25 @@ Try evaluating expressions:
 Defined.
 >>> x * 2
 => 20
+>>> var total = 0
+Defined.
+>>> for i in [1, 2, 3] do
+...     total = total + i * x
+... end for
+>>> total
+=> 60
 >>> import Math
 Imported.
 >>> Math.sqrt(16.0)
 => 4.0
 ```
+
+The prompt takes what the body of `main` takes: a `let` or `var` with any value,
+an assignment, `for`, `while`, `if` and `match` statements, and `await`. Names
+stay bound for later inputs and functions, and can be bound again with another
+type. An input goes on in the next line while a block or a bracket is open, and
+after a line that ends in an operator, `=`, `|` or `,`. A `type` goes on while
+lines start with `|`; an empty line ends it.
 
 `import` finds a standard module, or one in the current directory.
 `:load Main.geno` loads a file with everything it imports, and `:help` lists
@@ -122,6 +146,47 @@ hello.geno` applies every such fix and then checks again. Given a directory, it
 fixes the files of that project, but not those of installed packages. Editors
 offer the fixes as quick fixes.
 
+`geno check` takes any number of files and directories, and checks the current
+directory when you name none. It exits 1 when any of them has an error. With
+`--json` it prints one object for scripts and CI:
+
+```json
+{
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "E302",
+      "message": "Undefined function: lenght. Did you mean 'length'?",
+      "severity": "error",
+      "location": {"line": 2, "column": 12, "filename": "/work/hello.geno"},
+      "fixes": [
+        {
+          "title": "Change 'lenght' to 'length'",
+          "edits": [
+            {
+              "start": {"line": 2, "column": 12},
+              "end": {"line": 2, "column": 18},
+              "text": "length"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "paths": [{"path": "hello.geno", "ok": false, "errors": 1, "warnings": 0}]
+}
+```
+
+The diagnostics have the shape that `geno run --json` gives them. `location` is
+absent when an error has no place in a file, and `fixes` when there is no
+unambiguous correction. An entry of `paths` also lists its `skipped_files`, if
+any, and with `--fix` the number of fixes `applied`.
+
+The path `-` is a program on standard input, in `geno check -`, `geno run -` and
+`geno fmt -`. Its imports are resolved from the current directory, and errors
+call it `<stdin>`. `geno fmt -` writes the formatted program to standard output.
+A program run this way finds its own standard input already read to the end.
+
 ## Formatting
 
 `geno fmt` puts every file under a path in the one canonical layout:
@@ -131,6 +196,8 @@ geno fmt .            # rewrite files in place
 geno fmt --check .    # exit 1 if any file would change (for CI)
 geno fmt --diff .     # show the changes without writing them
 ```
+
+It takes several files and directories too: `geno fmt src Main.geno`.
 
 Installed packages in `geno_modules/` are left as they are, unless the path is
 inside that directory.
@@ -208,7 +275,12 @@ Returning the integer 42 instead would exit 42 without displaying it. See
 Import resolution looks for `ModuleName.geno` in the same directory as the importing file.
 A command given the project's directory, such as `geno run .`, takes only the
 modules that `files` in `geno.toml` lists, or every `.geno` file next to
-`geno.toml` when it has no `files`.
+`geno.toml` when it has no `files`. Given a directory, `geno check` and
+`geno test` name the other `.geno` files below it that they leave out, as a
+warning that does not change the exit status; `geno test --json` lists them
+under `skipped_files`. A new project has no `files`, so a module or test module
+added next to `geno.toml` is picked up. To keep modules in sub-folders, list all
+of them: `files = ["Main", "src/Shapes"]`.
 
 ## Capabilities
 
@@ -236,6 +308,10 @@ geno run myfile.geno --cap env,print --allow-env HOME
 # Multiple capabilities (comma-separated)
 geno run myfile.geno --cap print,fs,env -- input.csv
 ```
+
+`geno test`, `geno watch` and `geno repl` take the same `--cap` and
+`--allow-env`. The examples of a function that matches a regular expression pass
+with `geno test . --cap regex`.
 
 The sandbox never grants `process` or `serve`, and does not grant `stdin` (or
 `http` on Windows) yet. For trusted code only, `geno run --unsafe --cap ...`

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import re
 from collections.abc import Collection
+from functools import lru_cache
 
 
+@lru_cache(maxsize=16384)
 def transposition_distance(a: str, b: str, substitution: int = 1) -> int:
     """Edit distance that counts swapping two adjacent letters as one edit.
 

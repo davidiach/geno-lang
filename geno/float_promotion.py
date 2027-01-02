@@ -123,6 +123,8 @@ def promotion_shape(
     the full ``float_shape``. *variants* looks up a user type's constructors;
     without it, user types have no shape.
     """
+    if expected is actual:
+        return None
     exp_cls = type(expected)
     act_cls = type(actual)
     if exp_cls is not act_cls or exp_cls is FloatType:

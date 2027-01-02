@@ -27,9 +27,30 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install geno-lang
+      - run: geno install
       - run: geno check .
       - run: geno test .
 """
+
+# ---------------------------------------------------------------------------
+# Files git leaves out (shared across all templates)
+# ---------------------------------------------------------------------------
+
+_GITIGNORE = """\
+# Packages, which `geno install` downloads
+geno_modules/
+
+# Output of `geno build` and `geno doc`
+dist/
+docs.html
+"""
+
+# `geno build --single-file` writes the page next to the manifest.
+_BROWSER_GITIGNORE = _GITIGNORE + "Main.html\n"
+
+# A folder that is a repository already may have these, and no command of Geno
+# reads them, so a project can start around them.
+_KEPT_FILES = ("README.md", ".gitignore")
 
 # ---------------------------------------------------------------------------
 # Template definitions
@@ -43,7 +64,6 @@ _TEMPLATES: Dict[str, Dict[str, str]] = {
             'version = "0.1.0"\n'
             'entrypoint = "Main"\n'
             'targets = ["python-cli"]\n'
-            'files = [\n    "Main",\n]\n'
         ),
         "Main.geno": (
             "func greet(name: String) -> String\n"
@@ -56,6 +76,7 @@ _TEMPLATES: Dict[str, Dict[str, str]] = {
             '    return greet("World")\n'
             "end func\n"
         ),
+        ".gitignore": _GITIGNORE,
     },
     # ---- cli ----
     "cli": {
@@ -64,7 +85,6 @@ _TEMPLATES: Dict[str, Dict[str, str]] = {
             'version = "0.1.0"\n'
             'entrypoint = "Main"\n'
             'targets = ["python-cli"]\n'
-            'files = [\n    "Main",\n]\n'
         ),
         "Main.geno": (
             "import String\n"
@@ -121,6 +141,7 @@ _TEMPLATES: Dict[str, Dict[str, str]] = {
             "\n"
             "Compile to Python or JS and distribute the output file.\n"
         ),
+        ".gitignore": _GITIGNORE,
     },
     # ---- web ----
     "web": {
@@ -129,7 +150,6 @@ _TEMPLATES: Dict[str, Dict[str, str]] = {
             'version = "0.1.0"\n'
             'entrypoint = "Main"\n'
             'targets = ["browser"]\n'
-            'files = [\n    "Main",\n]\n'
         ),
         "Main.geno": (
             "/// A browser app using the init/update/render lifecycle.\n"
@@ -204,6 +224,7 @@ _TEMPLATES: Dict[str, Dict[str, str]] = {
             "Upload the `dist/` directory to any static host (Netlify, Vercel,\n"
             "GitHub Pages, S3, etc.).\n"
         ),
+        ".gitignore": _BROWSER_GITIGNORE,
     },
     # ---- api ----
     "api": {
@@ -212,7 +233,6 @@ _TEMPLATES: Dict[str, Dict[str, str]] = {
             'version = "0.1.0"\n'
             'entrypoint = "Main"\n'
             'targets = ["python-cli"]\n'
-            'files = [\n    "Main",\n    "Routes",\n]\n'
         ),
         "Main.geno": (
             "/// Shows the response to one request.\n"
@@ -282,6 +302,7 @@ _TEMPLATES: Dict[str, Dict[str, str]] = {
             "`http_listen`, such as [geno-snap](https://github.com/davidiach/"
             "geno-lang/tree/main/examples/apps/geno-snap).\n"
         ),
+        ".gitignore": _GITIGNORE,
     },
     # ---- lib ----
     "lib": {
@@ -290,7 +311,6 @@ _TEMPLATES: Dict[str, Dict[str, str]] = {
             'version = "0.1.0"\n'
             'entrypoint = "Lib"\n'
             'targets = ["python-cli", "node-cli"]\n'
-            'files = [\n    "Lib",\n]\n'
             "\n"
             "[exports]\n"
             'modules = ["Lib"]\n'
@@ -350,6 +370,7 @@ _TEMPLATES: Dict[str, Dict[str, str]] = {
             "let x: Int = {module_name}.double(5)\n"
             "```\n"
         ),
+        ".gitignore": _GITIGNORE,
     },
     # ---- app (legacy, kept for backwards compatibility) ----
     "app": {
@@ -358,7 +379,6 @@ _TEMPLATES: Dict[str, Dict[str, str]] = {
             'version = "0.1.0"\n'
             'entrypoint = "Main"\n'
             'targets = ["browser"]\n'
-            'files = [\n    "Main",\n]\n'
         ),
         "Main.geno": (
             "type Model = Model(count: Int)\n"
@@ -387,12 +407,26 @@ _TEMPLATES: Dict[str, Dict[str, str]] = {
             "    return view(Model(0))\n"
             "end func\n"
         ),
+        ".gitignore": _BROWSER_GITIGNORE,
     },
 }
 
 
+def kept_files(project_path: Path, template: str) -> List[str]:
+    """The template's files that the folder already has and may keep."""
+    return [
+        name
+        for name in _KEPT_FILES
+        if name in _TEMPLATES.get(template, {}) and (project_path / name).exists()
+    ]
+
+
 def create_project(project_path: Path, template: str = "minimal") -> List[str]:
-    """Create a project directory from a template. Returns list of created file paths."""
+    """Create a project directory from a template. Returns list of created file paths.
+
+    An existing README.md or .gitignore stays as it is; any other existing file
+    of the template is an error.
+    """
     if template not in _TEMPLATES:
         available = ", ".join(sorted(k for k in _TEMPLATES if k != "app"))
         raise ValueError(f"Unknown template: {template}. Available: {available}")
@@ -400,8 +434,14 @@ def create_project(project_path: Path, template: str = "minimal") -> List[str]:
     if project_path.exists() and not project_path.is_dir():
         raise FileExistsError(f"{project_path} exists and is not a directory")
 
+    kept = kept_files(project_path, template)
+    files = {
+        name: content
+        for name, content in _TEMPLATES[template].items()
+        if name not in kept
+    }
     conflicts = []
-    for filename in _TEMPLATES[template]:
+    for filename in files:
         filepath = project_path / filename
         if filepath.exists():
             conflicts.append(str(filepath))
@@ -414,7 +454,7 @@ def create_project(project_path: Path, template: str = "minimal") -> List[str]:
     from .manifest import _toml_escape, package_import_name
 
     created = []
-    for filename, content in _TEMPLATES[template].items():
+    for filename, content in files.items():
         filepath = project_path / filename
         # Create subdirectories if needed (e.g. .github/workflows/)
         filepath.parent.mkdir(parents=True, exist_ok=True)

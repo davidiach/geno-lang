@@ -139,6 +139,23 @@ def isolated_run_refusals(
     return messages
 
 
+ALLOW_ENV_HELP = (
+    "With --cap env, let env_get/env_get_or read environment variable NAME "
+    "(exact name, repeatable; default: none)."
+)
+
+
+def isolated_cap_help(scope: str) -> str:
+    """The ``--cap`` help of a command that grants what the isolated lane does."""
+    supported = ", ".join(sorted(ISOLATED_RUN_CAPABILITIES))
+    return (
+        "Grant a capability (e.g. --cap print or --cap print,regex) "
+        f"{scope}. Repeatable and comma-separable; the grant is exactly this "
+        f"list. Possible: {supported}. Default: "
+        f"{', '.join(sorted(DEFAULT_ALLOWED_CAPABILITIES))}."
+    )
+
+
 def isolated_run_cap_help() -> str:
     """Return the ``geno run --cap`` help text, derived from the lane rules."""
     supported = ", ".join(sorted(ISOLATED_RUN_CAPABILITIES))

@@ -3,7 +3,12 @@
 import contextvars
 import sys
 import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Callable, TypeVar, cast
+
+from .stdin_source import source_label
 
 # Enough for ordinary recursive programs: walking a 10,000-element list
 # recursively, or fib(30)-sized call trees (proposal 0011). The hosted server
@@ -68,11 +73,38 @@ T = TypeVar("T")
 def deep_nesting_message(filename: str) -> str:
     """What every entry point says when the toolchain itself recursed too deep."""
     return (
-        f"expression nesting is too deep to process in {filename} "
+        f"expression nesting is too deep to process in {source_label(filename)} "
         "(exceeded the interpreter's recursion limit). Simplify deeply nested "
         "expressions such as very long operator chains, and very long "
         "`else if` chains."
     )
+
+
+class FrontEndTimeout(Exception):
+    """Parsing and checking a program took the time its run was given."""
+
+
+# When parsing and checking must be done; None outside a run with a timeout.
+_front_end_deadline: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "geno_front_end_deadline", default=None
+)
+
+
+@contextmanager
+def front_end_deadline(deadline: float | None) -> Iterator[None]:
+    """Stop the parser and the checker at *deadline*, a ``time.perf_counter()``."""
+    token = _front_end_deadline.set(deadline)
+    try:
+        yield
+    finally:
+        _front_end_deadline.reset(token)
+
+
+def check_front_end_deadline() -> None:
+    """Called for each statement and expression parsed or checked."""
+    deadline = _front_end_deadline.get()
+    if deadline is not None and time.perf_counter() > deadline:
+        raise FrontEndTimeout
 
 
 _stack_size_lock = threading.Lock()

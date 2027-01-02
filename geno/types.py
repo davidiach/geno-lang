@@ -8,7 +8,7 @@ Type representations used by the type checker.
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from typing import Any, Optional, cast
+from typing import Any, ClassVar, NamedTuple, Optional, cast
 
 from .tokens import SourceLocation
 
@@ -55,11 +55,28 @@ TypeError = GenoTypeError
 # =============================================================================
 
 
+# The most parts a type may have when written out, and the most levels. Types
+# share parts, so a short program can build one that would fill a disk.
+MAX_TYPE_PARTS = 1000
+MAX_TYPE_LEVELS = 200
+
+# How many parts of a type a message shows before it writes `...`.
+_SHOWN_TYPE_PARTS = 40
+
+
 @dataclass(frozen=True)
 class Type:
-    """Base class for internal type representation."""
+    """Base class for internal type representation.
 
-    pass
+    ``str()`` writes a type out in full, as keys need it. In an f-string, as in
+    a message, a large type is abridged.
+    """
+
+    # Set on a type object by ``type_facts``.
+    _facts: ClassVar["TypeFacts | None"] = None
+
+    def __format__(self, spec: str) -> str:
+        return format(str(_abridged(self, _SHOWN_TYPE_PARTS)), spec)
 
 
 @dataclass(frozen=True)
@@ -103,7 +120,7 @@ class ListType(Type):
     element_type: Type
 
     def __str__(self) -> str:
-        return f"List[{self.element_type}]"
+        return f"List[{self.element_type!s}]"
 
 
 @dataclass(frozen=True)
@@ -111,7 +128,7 @@ class ArrayType(Type):
     element_type: Type
 
     def __str__(self) -> str:
-        return f"Array[{self.element_type}]"
+        return f"Array[{self.element_type!s}]"
 
 
 @dataclass(frozen=True)
@@ -119,7 +136,7 @@ class OptionType(Type):
     value_type: Type
 
     def __str__(self) -> str:
-        return f"Option[{self.value_type}]"
+        return f"Option[{self.value_type!s}]"
 
 
 @dataclass(frozen=True)
@@ -128,7 +145,7 @@ class ResultType(Type):
     err_type: Type
 
     def __str__(self) -> str:
-        return f"Result[{self.ok_type}, {self.err_type}]"
+        return f"Result[{self.ok_type!s}, {self.err_type!s}]"
 
 
 @dataclass(frozen=True)
@@ -155,7 +172,7 @@ class FuncType(Type):
 
     def __str__(self) -> str:
         params = ", ".join(str(t) for t in self.param_types)
-        base = f"({params}) -> {self.return_type}"
+        base = f"({params}) -> {self.return_type!s}"
         if self.effects:
             return f"{base} with {', '.join(sorted(self.effects))}"
         return base
@@ -167,7 +184,7 @@ class MapType(Type):
     value_type: Type
 
     def __str__(self) -> str:
-        return f"Map[{self.key_type}, {self.value_type}]"
+        return f"Map[{self.key_type!s}, {self.value_type!s}]"
 
 
 @dataclass(frozen=True)
@@ -176,7 +193,7 @@ class MutableMapType(Type):
     value_type: Type
 
     def __str__(self) -> str:
-        return f"MutableMap[{self.key_type}, {self.value_type}]"
+        return f"MutableMap[{self.key_type!s}, {self.value_type!s}]"
 
 
 @dataclass(frozen=True)
@@ -184,7 +201,7 @@ class VecType(Type):
     element_type: Type
 
     def __str__(self) -> str:
-        return f"Vec[{self.element_type}]"
+        return f"Vec[{self.element_type!s}]"
 
 
 @dataclass(frozen=True)
@@ -192,7 +209,7 @@ class SetType(Type):
     element_type: Type
 
     def __str__(self) -> str:
-        return f"Set[{self.element_type}]"
+        return f"Set[{self.element_type!s}]"
 
 
 # Names the checker makes up: `__fresh_T_3` for a type nothing has decided yet,
@@ -362,7 +379,82 @@ class AsyncType(Type):
     result_type: Type
 
     def __str__(self) -> str:
-        return f"Async[{self.result_type}]"
+        return f"Async[{self.result_type!s}]"
+
+
+class TypeFacts(NamedTuple):
+    """What the checker asks of a type again and again.
+
+    ``parts`` and ``levels`` measure the type written out, where a part it
+    shares counts each time. ``variables`` are the type variables in it.
+    ``converts`` says that a value of another type can stand for a part of it:
+    an Int for a Float, a function with fewer effects, an expression that never
+    returns for anything.
+    """
+
+    parts: int = 1
+    levels: int = 1
+    variables: frozenset[TypeVar] = frozenset()
+    has_any: bool = False
+    converts: bool = False
+
+
+_LEAF_FACTS = TypeFacts()
+_ANY_FACTS = TypeFacts(has_any=True)
+_CONVERTING_FACTS = TypeFacts(converts=True)
+_NO_VARIABLES: frozenset[TypeVar] = frozenset()
+_CONVERTING_TYPES: frozenset[type[Type]] = frozenset({FloatType, NeverType, FuncType})
+
+
+def type_facts(t: Type) -> TypeFacts:
+    """The facts of *t*, worked out once for each type object."""
+    if t._facts is not None:
+        return t._facts
+    cls = type(t)
+    decomposed = None if cls in _SIMPLE_LEAF_TYPES else type_children(t)
+    if decomposed is None:
+        if cls is TypeVar:
+            found = TypeFacts(variables=frozenset({cast(TypeVar, t)}))
+        elif cls is AnyType:
+            found = _ANY_FACTS
+        else:
+            found = _CONVERTING_FACTS if cls in _CONVERTING_TYPES else _LEAF_FACTS
+    else:
+        parts, levels, variables, has_any = 1, 1, _NO_VARIABLES, False
+        converts = cls in _CONVERTING_TYPES
+        for child in decomposed[0]:
+            if type(child) in _SIMPLE_LEAF_TYPES:
+                parts += 1
+                converts = converts or type(child) in _CONVERTING_TYPES
+                continue
+            facts = child._facts or type_facts(child)
+            parts += facts.parts
+            if facts is _LEAF_FACTS:
+                continue
+            levels = max(levels, facts.levels)
+            variables = variables | facts.variables if variables else facts.variables
+            has_any = has_any or facts.has_any
+            converts = converts or facts.converts
+        found = TypeFacts(parts, levels + 1, variables, has_any, converts)
+    object.__setattr__(t, "_facts", found)
+    return found
+
+
+def _abridged(t: Type, room: int) -> Type:
+    """*t* with ``...`` for what does not fit in about *room* parts."""
+    if type_facts(t).parts <= room:
+        return t
+    decomposed = type_children(t)
+    if decomposed is None or room < 2:
+        return UserType("...")
+    children, rebuild = decomposed
+    room -= 1
+    shown = []
+    for index, child in enumerate(children):
+        share = room // (len(children) - index)
+        shown.append(_abridged(child, share))
+        room -= min(type_facts(child).parts, share)
+    return rebuild(tuple(shown))
 
 
 # =============================================================================
@@ -558,19 +650,15 @@ class TypeEnv:
 
     def lookup(self, name: str) -> Type | None:
         """Look up a name in the environment."""
-        if name in self.bindings:
-            return self.bindings[name]
-        if self.parent:
-            return self.parent.lookup(name)
-        return None
+        scope = self.binding_scope(name)
+        return None if scope is None else scope.bindings[name]
 
     def binding_scope(self, name: str) -> Optional["TypeEnv"]:
         """Return the scope owning the nearest binding, preserving its identity."""
-        if name in self.bindings:
-            return self
-        if self.parent:
-            return self.parent.binding_scope(name)
-        return None
+        scope: TypeEnv | None = self
+        while scope is not None and name not in scope.bindings:
+            scope = scope.parent
+        return scope
 
     def bind(self, name: str, type_: Type, mutable: bool = False) -> None:
         """Bind a name to a type."""

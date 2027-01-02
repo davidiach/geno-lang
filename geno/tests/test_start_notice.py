@@ -62,6 +62,8 @@ def _deprecations(root: Path) -> list[str]:
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         _run(root)
+    # The warning is the caller's, which Python shows by default.
+    assert {item.filename for item in caught} <= {__file__}
     return [str(item.message) for item in caught]
 
 

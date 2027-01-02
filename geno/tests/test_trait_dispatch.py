@@ -6,6 +6,8 @@ imported (spec 6.10), so other modules may use the same names.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from geno.api import check
@@ -923,3 +925,260 @@ def test_a_trait_of_one_instance_is_implemented_for_a_generic_type() -> None:
     param = "s: Stack[Int]"
     outputs = _outputs(GENERIC_TARGET.format(trait_param=param, impl_param=param))
     assert outputs == dict.fromkeys(outputs, "2\n1\n")
+
+
+DEFAULTS = """func seven() -> Int
+    example -> 7
+    return 7
+end func
+trait Shape
+    func tag(self, by: Int = 2, scale: Float = 1, name: String = f"n{seven()}") -> String
+    func count(self, other: Option[Self] = None, more: List[Self] = []) -> Int
+end trait
+type P = P(x: Int)
+type Q = Q(x: Int) | R
+impl Shape for P
+    func tag(self, by: Int = 2, scale: Float = 1, name: String = f"n{seven()}") -> String
+        example P(1), 2, 1.0, "a" -> "a 3 1.0"
+        example P(1) -> "n7 3 1.0"
+        return f"{name} {self.x + by} {scale}"
+    end func
+    func count(self, other: Option[P], more: List[P]) -> Int
+        example P(1) -> 0
+        return length(more)
+    end func
+end impl
+impl Shape for Q
+    func tag(self, amount: Int, scale: Float, name: String) -> String
+        example R, 2, 1.0, "a" -> "Q 2 1.0 a"
+        return f"Q {amount} {scale} {name}"
+    end func
+    func count(self, other: Option[Q], more: List[Q]) -> Int
+        example R -> 1
+        return length(more) + 1
+    end func
+end impl
+func all[T: Shape](x: T) -> List[String]
+    example R -> ["Q 2 1.0 n7", "Q 4 1.0 n7", "Q 2 1.0 z", "Q 2 2.0 n7"]
+    return [x.tag(), tag(x, 4), x.tag(name: "z"), tag(self: x, scale: 2)]
+end func
+func main() -> Unit with io
+    print([P(1).tag(), P(1).tag(3), tag(P(1)), R.tag()])
+    print([R |> tag, R |> tag(5), P(4) |> tag()])
+    print(all(P(1)))
+    print([P(1).tag(name: "k"), P(1).tag(scale: 3, name: "k", by: 9)])
+    print([P(1).count(), P(1).count(more: [P(1)]), R.count(), count(R, more: [R])])
+end func
+"""
+
+
+def test_a_trait_gives_the_parameters_of_its_methods_default_values() -> None:
+    outputs = _outputs(DEFAULTS)
+    expected = [
+        ["n7 3 1.0", "n7 4 1.0", "n7 3 1.0", "Q 2 1.0 n7"],
+        ["Q 2 1.0 n7", "Q 5 1.0 n7", "n7 6 1.0"],
+        ["n7 3 1.0", "n7 5 1.0", "z 3 1.0", "n7 3 2.0"],
+        ["k 3 1.0", "k 10 3.0"],
+        [0, 1, 1, 2],
+    ]
+    lines = "".join(f"{json.dumps(line)}\n" for line in expected)
+    assert outputs == dict.fromkeys(outputs, lines)
+
+
+UNUSABLE = """trait Show
+    func display(self, pad: Int{trait_default}) -> String
+    func area(self{self_default}) -> Int
+end trait
+type P = P(x: Int)
+impl Show for P
+    func {display}(self, pad: Int{impl_default}) -> String
+        example P(1), 1 -> "1"
+        return "1"
+    end func
+    func area(self) -> Int
+        example P(1) -> 1
+        return 1
+    end func
+    {extra}
+end impl
+"""
+EXTRA = (
+    "func side(self) -> Int\n        example P(1) -> 1\n        return 1\n    end func"
+)
+
+
+@pytest.mark.parametrize(
+    ("change", "message", "line"),
+    [
+        (
+            {"display": "dispaly"},
+            "Trait 'Show' has no method 'dispaly', so no call could run this one. "
+            "Did you mean 'display'?",
+            7,
+        ),
+        (
+            {"extra": EXTRA},
+            "Trait 'Show' has no method 'side', so no call could run this one. "
+            "Declare it in the trait, or write it as a function outside the impl",
+            15,
+        ),
+        (
+            {"impl_default": " = 1"},
+            "Trait 'Show' declares no default value for 'pad' of method 'display', "
+            "so no call can leave it out: write the default value there",
+            7,
+        ),
+        (
+            {"trait_default": " = 2", "impl_default": " = 1"},
+            "Trait 'Show' declares another default value for 'pad' of method "
+            "'display', and calls use that one: leave this one out",
+            7,
+        ),
+        (
+            {"trait_default": ' = "x"'},
+            "Default value type mismatch for 'pad': expected Int, got String",
+            2,
+        ),
+        (
+            {"self_default": ": Self = P(1)"},
+            "Parameter 'self' of trait method 'area' cannot have a default value: a "
+            "call picks the implementation by it",
+            3,
+        ),
+    ],
+)
+def test_a_trait_or_impl_that_no_call_could_use_is_refused(
+    change: dict[str, str], message: str, line: int
+) -> None:
+    parts = dict.fromkeys(
+        ("trait_default", "self_default", "impl_default", "extra"), ""
+    )
+    source = UNUSABLE.format(**{"display": "display", **parts, **change})
+    error = check(source).diagnostics[0]
+    assert (error.message, error.location and error.location.line) == (message, line)
+    assert bool(error.fixes) == ("Did you mean" in message)
+
+
+def test_a_misnamed_method_is_one_error_with_a_fix() -> None:
+    parts = dict.fromkeys(
+        ("trait_default", "self_default", "impl_default", "extra"), ""
+    )
+    (error,) = check(UNUSABLE.format(display="dispaly", **parts)).diagnostics
+    (fix,) = error.fixes
+    assert [edit.text for edit in fix.edits] == ["display"]
+
+
+VALUES = """trait Shape
+    func area(self) -> Float
+    func log(self) -> Unit
+end trait
+trait Other
+    func area(self) -> Float
+end trait
+type Sq = Sq(s: Float)
+type Ci = Ci(r: Int) | Dot
+type Ot = Ot(x: Int)
+impl Shape for Sq
+    func area(self) -> Float
+        example Sq(2.0) -> 4.0
+        return self.s * self.s
+    end func
+    func log(self) -> Unit with io
+        example Sq(1.0) -> ()
+        print(f"log {self.s}")
+    end func
+end impl
+impl Shape for Ci
+    func area(self) -> Int
+        example Dot -> 0
+        match self with
+            | Ci(r) -> return 3 * r
+            | Dot -> return 0
+        end match
+    end func
+    func log(self) -> Unit
+        example Dot -> ()
+        return ()
+    end func
+end impl
+impl Other for Ot
+    func area(self) -> Float
+        example Ot(1) -> 1.0
+        return self.x
+    end func
+end impl
+func areas[T: Shape](xs: List[T]) -> List[Float]
+    example [Ci(1)] -> [3.0]
+    return xs.map(area)
+end func
+func sorted[T: Shape](xs: List[T]) -> List[T]
+    example [Ci(2), Ci(1)] -> [Ci(1), Ci(2)]
+    return xs.sort_by(area)
+end func
+@untested("gives a function")
+func picked[T: Shape](x: T) -> (T) -> Float
+    return area
+end func
+func apply[A, B](f: (A) -> B, x: A) -> B
+    example fn(x: Int) -> x + 1, 1 -> 2
+    return f(x)
+end func
+func run[A](f: (A) -> Unit with io, x: A) -> Unit with io
+    example fn(x: Int) -> (), 1 -> ()
+    f(x)
+end func
+func shadowed(x: Ot) -> List[String]
+    example Ot(1) -> ["local"]
+    let area = fn(x: Ot) -> "local"
+    return [x].map(area)
+end func
+func main() -> Unit with io
+    print([Sq(1.0), Sq(2.5)].map(area))
+    print([Ci(1), Dot] |> map(area))
+    print([Ot(1)].map(area))
+    print(areas([Ci(2)]))
+    print(areas([Sq(2.0)]))
+    print(sorted([Ci(3), Dot, Ci(1)]))
+    print(picked(Ci(2))(Ci(4)))
+    let f: (Sq) -> Float = area
+    let g: (Ci) -> Float = area
+    print((f(Sq(3.0)), g(Ci(3))))
+    print((apply(area, Sq(1.5)), apply(area, Ci(5))))
+    let fs: List[(Ci) -> Float] = [area, fn(c) -> 1]
+    print(fs.map(fn(h) -> h(Ci(1))))
+    print([Some(Ci(1)), None].map(fn(o) -> o.map(area)))
+    run(log, Sq(1.0))
+    run(log, Dot)
+    print(shadowed(Ot(1)))
+end func
+"""
+
+
+def test_a_trait_method_is_a_function_of_the_type_its_place_expects() -> None:
+    outputs = _outputs(VALUES)
+    assert outputs == dict.fromkeys(
+        outputs,
+        "[1.0, 6.25]\n[3, 0]\n[1.0]\n[6.0]\n[4.0]\n[Dot, Ci(r: 1), Ci(r: 3)]\n12.0\n"
+        '(9.0, 9.0)\n(2.25, 15)\n[3.0, 1.0]\n[Some(value: 3), None]\nlog 1.0\n["local"]\n',
+    )
+
+
+@pytest.mark.parametrize(
+    ("statement", "message"),
+    [
+        (
+            "let f: (Ot) -> Unit = log",
+            "declared type (Ot) -> Unit, but the value has type (Self) -> Unit",
+        ),
+        (
+            "let f: (Sq) -> Int = area",
+            "declared type (Sq) -> Int, but the value has type (Sq) -> Float",
+        ),
+        ("print([Sq(1.0)].map(log))", "got (Sq) -> Unit with io"),
+    ],
+)
+def test_a_trait_method_as_a_value_has_the_type_of_its_impl(
+    statement: str, message: str
+) -> None:
+    source = VALUES.replace('let area = fn(x: Ot) -> "local"', statement)
+    assert message in check(source).diagnostics[0].message

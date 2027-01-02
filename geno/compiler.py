@@ -1153,7 +1153,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             (
                 d
                 for d in program.definitions
-                if isinstance(d, FunctionDef) and d.name == "main"
+                if isinstance(d, FunctionDef) and d.name == self.entry_name
             ),
             None,
         )
@@ -1208,7 +1208,8 @@ class Compiler(BaseCompiler, ASTVisitor):
             self.output.write(
                 _compiled_main_guard(
                     is_async=is_async_execution_form(main_defn),
-                    kind=classify_entrypoint_result(program),
+                    main_name=self._mangle_name(self.entry_name),
+                    kind=classify_entrypoint_result(program, entry=self.entry_name),
                 )
             )
         elif self.test_cases is not None:
@@ -1270,7 +1271,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             (
                 defn
                 for defn in dep_graph.parsed[entrypoint].definitions
-                if isinstance(defn, FunctionDef) and defn.name == "main"
+                if isinstance(defn, FunctionDef) and defn.name == self.entry_name
             ),
             None,
         )
@@ -1326,7 +1327,7 @@ class Compiler(BaseCompiler, ASTVisitor):
                     self._compile_type_def(defn)
                 elif isinstance(defn, FunctionDef):
                     self._compile_function_def(defn)
-                    if defn.name == "main" and mod_name == entrypoint:
+                    if defn.name == self.entry_name and mod_name == entrypoint:
                         main_defn = defn
                 elif isinstance(defn, ImplDef):
                     self._compile_impl_def(defn)
@@ -1361,7 +1362,8 @@ class Compiler(BaseCompiler, ASTVisitor):
 
         if main_defn is not None:
             self._writeln(
-                f"_geno_entry_main = get_field({module_bindings[entrypoint]}, 'main')"
+                f"_geno_entry_main = get_field({module_bindings[entrypoint]}, "
+                f"{self.entry_name!r})"
             )
 
         # Add main call
@@ -1372,7 +1374,7 @@ class Compiler(BaseCompiler, ASTVisitor):
                     is_async=is_async_execution_form(main_defn),
                     main_name="_geno_entry_main",
                     kind=classify_entrypoint_result(
-                        dep_graph.parsed[entrypoint], dep_graph.parsed
+                        dep_graph.parsed[entrypoint], dep_graph.parsed, self.entry_name
                     ),
                 )
             )
@@ -4362,7 +4364,7 @@ class Compiler(BaseCompiler, ASTVisitor):
                 for name in sorted(self._pattern_bound_names(arm.pattern))
             }
             with self._expression_scope(bound_names):
-                body_expr = self._compile_expr(return_stmt.value)
+                body_expr = self._compile_stored_value(return_stmt.value)
             awaits_body = awaits_arms and _awaits_directly(arm.body)
             for var_name, var_expr in reversed(bindings):
                 body_expr = self._bind_match_value(
@@ -4394,10 +4396,7 @@ class Compiler(BaseCompiler, ASTVisitor):
         for cond, body in reversed(result_parts):
             result = f"({body} if {cond} else {result})"
 
-        match_result = self._bind_match_value(match_var, scrutinee, result, awaits_arms)
-        return self._promote_expr_to_expected_float(
-            match_result, getattr(expr, "_resolved_type", None)
-        )
+        return self._bind_match_value(match_var, scrutinee, result, awaits_arms)
 
     @staticmethod
     def _bind_match_value(name: str, value: str, body: str, awaits: bool) -> str:

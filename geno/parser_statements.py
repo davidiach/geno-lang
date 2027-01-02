@@ -47,6 +47,7 @@ from .ast_nodes import (
     WildcardPattern,
 )
 from .diagnostics import ErrorCode, Fix, TextEdit, replace_fix
+from .execution_limits import check_front_end_deadline
 from .misspellings import misspelled_keyword
 from .parser_base import _BLOCK_KEYWORDS, _VALUE_STARTS, REMOVED_TRY, ParseError
 from .parser_foreign import ForeignSyntaxMixin
@@ -323,6 +324,7 @@ class StatementParserMixin(ForeignSyntaxMixin):
 
     def _parse_statement(self) -> Statement:
         """Parse a single statement."""
+        check_front_end_deadline()
         self._reject_semicolon()
         self._reject_foreign_statement_keyword()
         self._reject_elif()
@@ -665,9 +667,11 @@ class StatementParserMixin(ForeignSyntaxMixin):
                     location=else_location,
                 )
             )
-            return MatchStatement(
+            let_match = MatchStatement(
                 location=location, scrutinee=scrutinee, arms=arms, label=label
             )
+            let_match._from_if_let = True
+            return let_match
 
         assert condition is not None
         return IfStatement(
