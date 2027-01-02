@@ -418,3 +418,152 @@ def test_a_text_over_the_limit_is_measured_in_code_points() -> None:
         "String size exceeds limit (102 > 100)",
         "String size exceeds limit (101 > 100)",
     ]
+
+
+INT_LOOP = """
+func main() -> Unit with io
+    var total = 7
+    for i in range(1, 500) do
+        total = (total * 31 + i ** 2 - i / 3) % 1000003
+        total = ((total << 3) ^ (total >> 2) & 65535) + ~i - (-i)
+        if total < 0 then
+            total = -total
+        end if
+    end for
+    print((total, length("abc"), bit_or(total, 1)))
+end func
+"""
+
+
+def test_int_arithmetic_within_the_safe_range_needs_no_bigint() -> None:
+    result = run_node_code(
+        """
+        let conversions = 0;
+        const convert = globalThis.BigInt;
+        globalThis.BigInt = value => { conversions += 1; return convert(value); };
+        const log2 = Math.log2;
+        Math.log2 = value => { conversions += 1; return log2(value); };
+        process.on("exit", () => console.error(conversions));
+        """
+        + compile_to_js(INT_LOOP),
+        args=["--cap", "print"],
+    )
+    assert result.stdout == _interpreter_output(INT_LOOP)
+    # The runtime converts its two range bounds when it starts.
+    assert int(result.stderr) <= 2
+
+
+SAFE = 2**53 - 1
+INT_EDGES = [
+    *(0, 1, 2, 3, 5, 7, 30, 31, 32, 33, 52, 53, 54, 1000, 94906265, 94906266),
+    *(2**31 - 1, 2**31, 2**32, 2**32 + 1, 2**52, SAFE // 3, SAFE - 1, SAFE),
+]
+
+
+def _int_outcome(name: str, left: int, right: int) -> object:
+    """What compiled JavaScript gives for the exact result Python computes."""
+    if name in ("div", "mod") and right == 0:
+        return "Division by zero"
+    if name in ("lshift", "rshift") and right < 0:
+        return "Negative shift count"
+    if name in ("lshift", "rshift") and right > 33219:
+        side = name[0].replace("l", "Left").replace("r", "Right")
+        return f"{side} shift amount too large ({right} bits)"
+    if name == "power" and abs(left) > 1 and right > 33219:
+        return f"Exponent too large ({right} bits)"
+    label, compute = {
+        "add": ("Addition", lambda: left + right),
+        "sub": ("Subtraction", lambda: left - right),
+        "mul": ("Multiplication", lambda: left * right),
+        "div": ("Integer division", lambda: _truncated(left, right)),
+        "mod": ("Modulo", lambda: left - right * _truncated(left, right)),
+        "power": (
+            "Exponentiation",
+            lambda: left ** (right % 2 if left == -1 else right),
+        ),
+        "lshift": ("Left shift", lambda: left << right),
+        "rshift": ("Right shift", lambda: left >> right),
+        "bitor": ("Bitwise or", lambda: left | right),
+        "bitand": ("Bitwise and", lambda: left & right),
+        "bitxor": ("Bitwise xor", lambda: left ^ right),
+    }[name]
+    result = compute()
+    if abs(result) > SAFE:
+        return f"{label} result exceeds JavaScript safe integer range"
+    return result
+
+
+def _truncated(left: int, right: int) -> int:
+    quotient = abs(left) // abs(right)
+    return quotient if (left < 0) == (right < 0) else -quotient
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["add", "sub", "mul", "div", "mod", "power"]
+    + ["lshift", "rshift", "bitor", "bitand", "bitxor"],
+)
+def test_int_arithmetic_is_exact_or_an_overflow_error(name: str) -> None:
+    rng = random.Random(name)
+    signed = [sign * edge for edge in INT_EDGES for sign in (1, -1)]
+    pairs = [(left, right) for left in signed for right in signed]
+    for _ in range(3000):
+        bits = rng.choice((8, 27, 32, 53)), rng.choice((3, 8, 27, 32, 53))
+        left, right = (rng.randint(-(2**n) + 1, 2**n - 1) for n in bits)
+        pairs.append((left, right))
+        # A quotient that lies next to a whole number.
+        if right:
+            pairs += [
+                (near, right)
+                for near in (left // right * right + off for off in (-1, 0, 1))
+                if abs(near) <= SAFE
+            ]
+    if name == "power":
+        # A negative exponent gives a Float.
+        pairs = [(left, right) for left, right in pairs if right >= 0]
+    output = run_js_runtime_script(
+        f"""
+        console.log(JSON.stringify({json.dumps(pairs)}.map(([left, right]) => {{
+            try {{
+                const result = _safe_{name}(left, right);
+                return Object.is(result, -0) ? "-0" : result;
+            }} catch (error) {{ return error.message; }}
+        }})));
+        """,
+        max_collection_size=NO_LIMIT,
+    )
+    assert json.loads(output) == [_int_outcome(name, *pair) for pair in pairs]
+
+
+def test_int_arithmetic_has_no_negative_zero_and_leaves_floats_alone() -> None:
+    output = run_js_runtime_script(
+        """
+        const show = value => Object.is(value, -0) ? "-0" : String(value);
+        console.log([
+            _safe_add(-0, -0), _safe_sub(-0, 0), _safe_mul(-3, 0), _safe_div(-1, 2),
+            _safe_mod(-4, 2), _safe_neg(0), _safe_power(-0, 3), _safe_lshift(-0, 2),
+            _safe_bitor(-0, -0), _safe_rshift(-0, 1), _safe_bitnot(-1),
+        ].map(show).join());
+        console.log([
+            _safe_add(0.5, 1), _safe_add(0.1, 0.2), _safe_sub(1, 0.5), _safe_mul(-0.5, 0.0),
+            _safe_div(1, 0.5), _safe_mod(5.5, 2), _safe_neg(0.5), _safe_neg(Infinity),
+            _safe_add(NaN, 1), _safe_power(2, 0.5), _safe_power(2, -1),
+        ].map(show).join());
+        for (const run of [
+            () => _safe_add(2 ** 53, 1), () => _safe_mul(1e300, 2), () => _safe_neg(2 ** 53),
+            () => _safe_bitnot(Number.MAX_SAFE_INTEGER), () => _safe_bitand(0.5, 1),
+        ]) {
+            try { console.log(run()); } catch (error) { console.log(error.message); }
+        }
+        """,
+        max_collection_size=NO_LIMIT,
+    )
+    assert output.splitlines() == [
+        "0,0,0,0,0,0,0,0,0,0,0",
+        "1.5,0.30000000000000004,0.5,-0,2,1.5,-0.5,-Infinity,NaN,1.4142135623730951,0.5",
+        "Addition operand exceeds JavaScript safe integer range",
+        "Multiplication operand exceeds JavaScript safe integer range",
+        "Negation operand exceeds JavaScript safe integer range",
+        "Bitwise not result exceeds JavaScript safe integer range",
+        "Bitwise and operand exceeds JavaScript safe integer range",
+    ]

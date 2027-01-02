@@ -732,6 +732,10 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   a 30,000-character string took 13 seconds. Positions still count code
   points. An f-string over the collection limit reports its real size, as on
   the other backends.
+- `Int` arithmetic in compiled JavaScript no longer converts each operand to a
+  `BigInt` and back when the operands and the result are safe integers, and an
+  `Int` literal is no longer walked like a collection: `fib(32)` takes 0.1
+  seconds instead of 1.1. An overflow is still an error.
 - `json_stringify` writes a key that occurs twice in a `JsonObject` once in
   compiled JavaScript, with the last value, as the other backends do.
 - JSON text escapes U+007F as `\u007f` in compiled JavaScript, as the other

@@ -23,6 +23,9 @@ const _MAX_INTEGER_BITS = (
 ) ? globalThis.__GENO_MAX_INTEGER_BITS : 33219;
 const _MAX_SAFE_JS_INT = _GENO_NUMBER.MAX_SAFE_INTEGER;
 const _MIN_SAFE_JS_INT = _GENO_NUMBER.MIN_SAFE_INTEGER;
+// Every safe integer meets the integer limit, so arithmetic on safe integers
+// with a safe result is exact as written and needs no BigInt or check.
+const _SAFE_JS_INTS_FIT = _MAX_INTEGER_BITS > 53;
 const _MAX_SAFE_JS_BIGINT = BigInt(_MAX_SAFE_JS_INT);
 const _MIN_SAFE_JS_BIGINT = BigInt(_MIN_SAFE_JS_INT);
 
@@ -291,10 +294,14 @@ function _checkedPythonCase(funcName, text, upper) {
 }
 
 function _checkCollectionSize(result, kindOverride = null) {
-    if (typeof result === "string") {
-        _checkTextSize(result, kindOverride || "String");
-        return result;
-    }
+    if (typeof result === "string") _checkTextSize(result, kindOverride || "String");
+    else if (typeof result === "number") {
+        if (_GENO_NUMBER.isInteger(result)) _checkIntegerBits(result);
+    } else if (result !== null && typeof result === "object") _checkNestedSizes(result, kindOverride);
+    return result;
+}
+
+function _checkNestedSizes(result, kindOverride) {
     const stack = [{ value: result, kindOverride }];
     const seen = new _GENO_SET();
     while (stack.length > 0) {
@@ -358,7 +365,6 @@ function _checkCollectionSize(result, kindOverride = null) {
             }
         }
     }
-    return result;
 }
 
 function _checkCollectionKind(kind, size) {
@@ -587,12 +593,17 @@ function _safeIntRangeError(context) {
     return new Error(`${context} exceeds JavaScript safe integer range`);
 }
 
+function _isFittingInt(value) {
+    return _SAFE_JS_INTS_FIT && _GENO_NUMBER.isSafeInteger(value);
+}
+
 function _integerBitLength(value) {
     if (value === 0) return 0;
     return _GENO_MATH.floor(_GENO_MATH.log2(_GENO_MATH.abs(value))) + 1;
 }
 
 function _checkIntegerBits(value) {
+    if (_isFittingInt(value)) return value;
     const bits = _integerBitLength(value);
     if (bits > _MAX_INTEGER_BITS) {
         throw new Error(`Integer exceeds maximum size (${bits} bits)`);
@@ -1404,6 +1415,7 @@ function _divZero() { throw new Error("Division by zero"); }
 
 function _safe_div(a, b) {
     if (b === 0) throw new Error("Division by zero");
+    if (_isFittingInt(a) && _isFittingInt(b)) return (a - a % b) / b + 0;
     if (_GENO_NUMBER.isInteger(a) && _GENO_NUMBER.isInteger(b)) {
         const quotient = _toSafeJsBigInt(a, "Integer division operand")
             / _toSafeJsBigInt(b, "Integer division operand");
@@ -1414,6 +1426,7 @@ function _safe_div(a, b) {
 
 function _safe_mod(a, b) {
     if (b === 0) throw new Error("Division by zero");
+    if (_isFittingInt(a) && _isFittingInt(b)) return a % b + 0;
     if (_GENO_NUMBER.isInteger(a) && _GENO_NUMBER.isInteger(b)) {
         const remainder = _toSafeJsBigInt(a, "Modulo operand")
             % _toSafeJsBigInt(b, "Modulo operand");
@@ -1441,6 +1454,10 @@ function _float_power(a, b) {
 }
 
 function _safe_add(a, b) {
+    if (_isFittingInt(a) && _isFittingInt(b)) {
+        const result = a + b;
+        if (_isFittingInt(result)) return result + 0;
+    }
     if (_GENO_NUMBER.isInteger(a) && _GENO_NUMBER.isInteger(b)) {
         const result = _toSafeJsBigInt(a, "Addition operand")
             + _toSafeJsBigInt(b, "Addition operand");
@@ -1458,6 +1475,10 @@ function _safe_add(a, b) {
 }
 
 function _safe_sub(a, b) {
+    if (_isFittingInt(a) && _isFittingInt(b)) {
+        const result = a - b;
+        if (_isFittingInt(result)) return result + 0;
+    }
     if (_GENO_NUMBER.isInteger(a) && _GENO_NUMBER.isInteger(b)) {
         const result = _toSafeJsBigInt(a, "Subtraction operand")
             - _toSafeJsBigInt(b, "Subtraction operand");
@@ -1467,6 +1488,10 @@ function _safe_sub(a, b) {
 }
 
 function _safe_mul(a, b) {
+    if (_isFittingInt(a) && _isFittingInt(b)) {
+        const result = a * b;
+        if (_isFittingInt(result)) return result + 0;
+    }
     if (_GENO_NUMBER.isInteger(a) && _GENO_NUMBER.isInteger(b)) {
         const result = _toSafeJsBigInt(a, "Multiplication operand")
             * _toSafeJsBigInt(b, "Multiplication operand");
@@ -1498,6 +1523,17 @@ function _checkPowerNumberResult(result) {
     return result;
 }
 
+// The power by exact multiplications, or null once one is not a safe integer.
+function _safeIntPower(base, exponent) {
+    let result = 1;
+    for (let rest = exponent; rest > 0; rest = _GENO_MATH.floor(rest / 2)) {
+        if (rest % 2 === 1) result *= base;
+        if (rest > 1) base *= base;
+        if (!_isFittingInt(result) || !_isFittingInt(base)) return null;
+    }
+    return result + 0;
+}
+
 function _safe_power(a, b) {
     if (typeof b === 'number' && b < 0) {
         if (a === 0) _divZero();
@@ -1506,6 +1542,8 @@ function _safe_power(a, b) {
     if (_GENO_NUMBER.isInteger(a) && _GENO_NUMBER.isInteger(b)) {
         // Only -1, 0 and 1 have small powers of every exponent.
         if (_GENO_MATH.abs(a) > 1 && b > _MAX_INTEGER_BITS) throw new Error("Exponent too large (" + b + " bits)");
+        const exact = _isFittingInt(a) && _isFittingInt(b) ? _safeIntPower(a, b) : null;
+        if (exact !== null) return exact;
         const result = _toSafeJsBigInt(a, "Exponentiation operand")
             ** _toSafeJsBigInt(b, "Exponentiation operand");
         return _fromSafeJsBigInt(result, "Exponentiation result");
@@ -1513,9 +1551,15 @@ function _safe_power(a, b) {
     return _checkPowerNumberResult(a ** b);
 }
 
+function _isInt32(value) { return value === (value | 0); }
+
 function _safe_lshift(a, b) {
     if (typeof b === 'number' && b < 0) throw new Error("Negative shift count");
     if (typeof b === 'number' && b > _MAX_INTEGER_BITS) throw new Error("Left shift amount too large (" + b + " bits)");
+    if (_isFittingInt(a) && b < 31 && _isInt32(b)) {
+        const result = a * (1 << b);
+        if (_isFittingInt(result)) return result + 0;
+    }
     const result = _toSafeJsBigInt(a, "Left shift operand")
         << _toSafeJsBigInt(b, "Left shift amount");
     return _fromSafeJsBigInt(result, "Left shift result");
@@ -1524,35 +1568,41 @@ function _safe_lshift(a, b) {
 function _safe_rshift(a, b) {
     if (typeof b === 'number' && b < 0) throw new Error("Negative shift count");
     if (typeof b === 'number' && b > _MAX_INTEGER_BITS) throw new Error("Right shift amount too large (" + b + " bits)");
+    if (_SAFE_JS_INTS_FIT && _isInt32(a) && b < 32 && _isInt32(b)) return a >> b;
     const result = _toSafeJsBigInt(a, "Right shift operand")
         >> _toSafeJsBigInt(b, "Right shift amount");
     return _fromSafeJsBigInt(result, "Right shift result");
 }
 
 function _safe_bitor(a, b) {
+    if (_SAFE_JS_INTS_FIT && _isInt32(a) && _isInt32(b)) return a | b;
     const result = _toSafeJsBigInt(a, "Bitwise or operand")
         | _toSafeJsBigInt(b, "Bitwise or operand");
     return _fromSafeJsBigInt(result, "Bitwise or result");
 }
 
 function _safe_bitand(a, b) {
+    if (_SAFE_JS_INTS_FIT && _isInt32(a) && _isInt32(b)) return a & b;
     const result = _toSafeJsBigInt(a, "Bitwise and operand")
         & _toSafeJsBigInt(b, "Bitwise and operand");
     return _fromSafeJsBigInt(result, "Bitwise and result");
 }
 
 function _safe_bitxor(a, b) {
+    if (_SAFE_JS_INTS_FIT && _isInt32(a) && _isInt32(b)) return a ^ b;
     const result = _toSafeJsBigInt(a, "Bitwise xor operand")
         ^ _toSafeJsBigInt(b, "Bitwise xor operand");
     return _fromSafeJsBigInt(result, "Bitwise xor result");
 }
 
 function _safe_bitnot(a) {
+    if (_SAFE_JS_INTS_FIT && _isInt32(a)) return ~a;
     const result = ~_toSafeJsBigInt(a, "Bitwise not operand");
     return _fromSafeJsBigInt(result, "Bitwise not result");
 }
 
 function _safe_neg(a) {
+    if (_isFittingInt(a)) return -a + 0;
     if (_GENO_NUMBER.isInteger(a)) {
         return _fromSafeJsBigInt(-_toSafeJsBigInt(a, "Negation operand"), "Negation result");
     }
