@@ -1092,7 +1092,7 @@ class BaseCompiler(ABC):
         function_name = self._fresh_temp()
         argument_names = {id(arg): self._fresh_temp() for arg in expr.arguments}
         names = [function_name, *argument_names.values()]
-        values = [self._compile_expr(expr.function)] + [
+        values = [self._compile_callee(expr.function)] + [
             self._compile_call_argument(arg.value) for arg in expr.arguments
         ]
         arguments = ", ".join(
@@ -1102,6 +1102,10 @@ class BaseCompiler(ABC):
         return names, values, f"{function_name}({arguments})"
 
     _call_snapshot_helper: str
+
+    def _compile_callee(self, function: Expression) -> str:
+        """Compile the function that a call calls."""
+        return self._compile_expr(function)
 
     def _compile_call_argument(self, value: Expression) -> str:
         """Compile one argument, preserving the value read at the call site."""

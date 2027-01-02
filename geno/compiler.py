@@ -90,6 +90,7 @@ from .ast_nodes import (  # Types; Expressions; Patterns; Statements; Definition
     Pattern,
     PatternDestructureStatement,
     Pipeline,
+    PipelineStage,
     PlaceholderExpr,
     Program,
     PropagateExpr,
@@ -151,7 +152,7 @@ from .runtime_report import TRACE_AWAIT_KEY, TRACE_CALL_KEY, TRACE_TABLE_PLACEHO
 from .runtime_report import TraceRecorder as _TraceRecorder
 from .tail_calls import TailCallPlan, plan_tail_calls
 from .tokens import SourceLocation
-from .types import AsyncType, FloatType, TupleType
+from .types import AsyncType, FloatType, FuncType, TupleType
 
 
 @dataclass
@@ -316,6 +317,7 @@ _PYTHON_LOCAL_RESERVED_NAMES = (
             "_MAX_COLLECTION_SIZE",
             "_geno_run_async",
             "_GenoAsync",
+            "_geno_async_function",
             "match_constructor",
             "_BLOCKED_FIELD_NAMES",
             # Core type infrastructure
@@ -3041,10 +3043,9 @@ class Compiler(BaseCompiler, ASTVisitor):
 
         if expr_type is Identifier:
             identifier = cast(Identifier, expr)
-            chosen = self._callee_reference(identifier)
-            if chosen is not None:
-                return chosen
-            return self._compiled_identifier_name(identifier.name)
+            return self._function_value(
+                identifier, self._compile_identifier(identifier)
+            )
 
         if expr_type is TypeIdentifier:
             type_identifier = cast(TypeIdentifier, expr)
@@ -3098,8 +3099,9 @@ class Compiler(BaseCompiler, ASTVisitor):
 
         if expr_type is FieldAccess:
             field_access = cast(FieldAccess, expr)
-            target = self._compile_member_target(field_access.target)
-            return f"get_field({target}, {field_access.field_name!r})"
+            return self._function_value(
+                field_access, self._compile_field_access(field_access)
+            )
 
         if expr_type is Pipeline:
             return self._run_async_once(
@@ -3225,7 +3227,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             return "True" if expr.value else "False"
 
         if isinstance(expr, Identifier):
-            return self._compiled_identifier_name(expr.name)
+            return self._function_value(expr, self._compiled_identifier_name(expr.name))
 
         if isinstance(expr, TypeIdentifier):
             if expr.name == "None":
@@ -3261,8 +3263,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             return f"_safe_index({target}, {index})"
 
         if isinstance(expr, FieldAccess):
-            target = self._compile_member_target(expr.target)
-            return f"get_field({target}, {expr.field_name!r})"
+            return self._function_value(expr, self._compile_field_access(expr))
 
         if isinstance(expr, Pipeline):
             return self._run_async_once(expr, self._compile_pipeline(expr))
@@ -3799,6 +3800,42 @@ class Compiler(BaseCompiler, ASTVisitor):
 
         return operand
 
+    def _compile_identifier(self, expr: Identifier) -> str:
+        chosen = self._callee_reference(expr)
+        if chosen is not None:
+            return chosen
+        return self._compiled_identifier_name(expr.name)
+
+    def _compile_field_access(self, expr: FieldAccess) -> str:
+        target = self._compile_member_target(expr.target)
+        return f"get_field({target}, {expr.field_name!r})"
+
+    def _compile_callee(self, function: Expression) -> str:
+        # What a call gives is wrapped there, so its callee needs no wrapper.
+        if isinstance(function, Identifier):
+            return self._compile_identifier(function)
+        if isinstance(function, FieldAccess):
+            return self._compile_field_access(function)
+        return self._compile_expr(function)
+
+    def _function_value(self, expr: Identifier | FieldAccess, code: str) -> str:
+        """Make a named async function that is used as a value give ``Async``
+        values that may be awaited again, as its direct calls do."""
+        function_type = getattr(expr, "_resolved_type", None)
+        if not isinstance(function_type, FuncType) or not isinstance(
+            function_type.return_type, AsyncType
+        ):
+            return code
+        if isinstance(expr, Identifier):
+            # A local or parameter holds a value that came through here.
+            named = not any(expr.name in names for names in self._name_overrides)
+        else:
+            named = (
+                isinstance(expr.target, (Identifier, TypeIdentifier))
+                and expr.target.name in self._module_param_names
+            )
+        return f"_geno_async_function({code})" if named else code
+
     def _compile_await_operand(self, expr: Expression) -> str:
         """An Async awaited where it is made can't be awaited again: no wrap."""
         if isinstance(expr, FunctionCall):
@@ -3808,7 +3845,7 @@ class Compiler(BaseCompiler, ASTVisitor):
         return self._compile_expr(expr)
 
     @staticmethod
-    def _run_async_once(expr: Expression, code: str) -> str:
+    def _run_async_once(expr: Expression | PipelineStage, code: str) -> str:
         """Wrap a call producing ``Async[T]`` so it may be awaited again (#136)."""
         if isinstance(getattr(expr, "_resolved_type", None), AsyncType):
             return f"_GenoAsync({code})"
@@ -3858,7 +3895,7 @@ class Compiler(BaseCompiler, ASTVisitor):
                         self._trace_candidate(key, expr.location)
                 return fast_path
 
-        func = self._compile_expr(expr.function)
+        func = self._compile_callee(expr.function)
         args = ", ".join(
             "_GENO_MISSING" if arg is None else self._compile_call_argument(arg.value)
             for arg in ordered_args
@@ -3889,7 +3926,7 @@ class Compiler(BaseCompiler, ASTVisitor):
         ]
         arguments.append(f"shape={codec.shape!r}")
         arguments.append(f"types={tuple(codec.types.items())!r}")
-        name = self._compile_expr(expr.function)
+        name = self._compile_callee(expr.function)
         self._trace_candidate(self._trace_callee(name), expr.location)
         return f"{name}({', '.join(arguments)})"
 
@@ -4108,7 +4145,7 @@ class Compiler(BaseCompiler, ASTVisitor):
                 )
                 current_expr = None
                 continue
-            func = self._compile_expr(stage.function)
+            func = self._compile_callee(stage.function)
             piped = self._snapshot_call_value(current_temp, current_expr)
             promotions = stage._piped_promotions
 
@@ -4132,10 +4169,13 @@ class Compiler(BaseCompiler, ASTVisitor):
                 self._trace_callee(func), stage.location or expr.location
             )
             self._trace_indirect_call(stage.function, stage.location or expr.location)
+            result = self._promote_trait_result(f"{func}({arg_str})", stage.function)
+            if stage is not expr.stages[-1]:
+                result = self._run_async_once(stage, result)
             current = self._bind_match_value(
                 current_temp,
                 current,
-                self._promote_trait_result(f"{func}({arg_str})", stage.function),
+                result,
                 _awaits_directly([stage.function, *stage.arguments]),
             )
 

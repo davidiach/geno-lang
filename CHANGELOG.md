@@ -925,6 +925,12 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   says and the other backends do. `let x: Int = ?todo: Int` was `null` there and
   the program went on. The message is the same on every backend, `Typed hole
   '?todo' has not been filled`, and the report points at the hole.
+- An `async` function used by name as a value gives `Async` values that can be
+  awaited more than once in `geno run` and compiled Python, as a direct call
+  does: `let rs = [1].map(load)` failed at the second `await rs[0]` with "cannot
+  reuse already awaited coroutine", and `print(rs)` showed a Python coroutine
+  instead of `<async>`. The same holds for a function that is stored, returned,
+  imported or re-exported, and for an `Async` passed on inside a pipeline.
 
 #### Examples, tests and documentation
 

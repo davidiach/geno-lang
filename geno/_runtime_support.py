@@ -2727,6 +2727,26 @@ class _GenoAsync:
         return self._result
 
 
+# Each async function and the function that stands for it as a value.
+_ASYNC_FUNCTION_VALUES: dict[Any, Any] = {}
+
+
+def _geno_async_function(function: Any) -> Any:
+    """The value of a named *function* that gives an ``Async``.
+
+    Its calls give a `_GenoAsync`, not a coroutine. There is one value for each
+    function, so that it still equals itself.
+    """
+    value = _ASYNC_FUNCTION_VALUES.get(function)
+    if value is None:
+
+        def value(*args: Any, **kwargs: Any) -> Any:
+            return _GenoAsync(function(*args, **kwargs))
+
+        _ASYNC_FUNCTION_VALUES[function] = _ASYNC_FUNCTION_VALUES[value] = value
+    return value
+
+
 class _GenoSet:
     def __init__(self, data=None):
         self._data = data if data is not None else set()
