@@ -28,9 +28,10 @@ from . import tokens as _tokens
 from . import types as _types
 from .ast_nodes import FunctionDef, ImportStatement, Program, TestBlock
 from .entrypoint import find_start_function
-from .lexer import Lexer
+from .lexer import Lexer, LexerError
 from .module_resolver import _STD_DIR
 from .parser import Parser
+from .parser_base import SYNTAX_ERRORS, ParseError, ParseErrors, raise_syntax_errors
 from .project_graph import (
     ProjectGraph,
     ResolvedFile,
@@ -429,6 +430,8 @@ class DependencyGraph:
     original_sources: Dict[str, str] = field(default_factory=dict)
     # Topologically sorted module names (dependencies first)
     sorted_modules: List[str] = field(default_factory=list)
+    # Whether the modules are those that one file imports, not a project's list
+    from_file: bool = False
 
     @cached_property
     def entry_module(self) -> str | None:
@@ -571,6 +574,7 @@ class DependencyGraph:
             graph.file_map[name] = resolved_file
 
         # Step 2: Parse each file and extract imports
+        broken: list[LexerError | ParseError | ParseErrors] = []
         for name, resolved_file in graph.file_map.items():
             resolved_path = resolved_file.path.resolve()
             override_source = overrides.get(resolved_path)
@@ -579,16 +583,18 @@ class DependencyGraph:
                 # A save can land between import discovery and graph expansion.
                 # Reuse the AST only when it describes the source we just read.
                 previous = _preparsed.get(resolved_path) if _preparsed else None
+            else:
+                source_text, previous = override_source, None
+            try:
                 if previous is not None and previous[0] == source_text:
                     program = previous[1]
-                else:
+                elif override_source is None:
                     program, _ = parse_cache.load_or_parse(resolved_path, source_text)
-            else:
-                source_text = override_source
-                program, _ = _parse_module_source(
-                    override_source,
-                    resolved_file.path,
-                )
+                else:
+                    program, _ = _parse_module_source(source_text, resolved_file.path)
+            except SYNTAX_ERRORS as error:
+                broken.append(error)
+                continue
             graph.original_sources[name] = source_text
             if resolved_file.is_dependency and resolved_file.package_name is not None:
                 program, imports, source_text = _rewrite_dependency_imports(
@@ -605,6 +611,8 @@ class DependencyGraph:
             graph.parsed[name] = program
             graph.edges[name] = imports
             graph.normalized_sources[name] = source_text
+
+        raise_syntax_errors(broken)
 
         # Step 2b: Auto-resolve standard library imports
         _resolve_std_imports(graph, parse_cache, overrides)

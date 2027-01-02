@@ -19,11 +19,12 @@ from .ast_nodes import (
     TypeVariant,
 )
 from .diagnostics import ErrorCode, Fix, TextEdit
-from .parser_base import ParseError, ParserBase
+from .parser_base import ParseError
+from .parser_foreign import ForeignSyntaxMixin
 from .tokens import SourceLocation, Token, TokenType, token_type_to_str
 
 
-class TypeParserMixin(ParserBase):
+class TypeParserMixin(ForeignSyntaxMixin):
     """Mixin providing type parsing methods for the Parser."""
 
     def _parse_type_def(self) -> TypeAlias | TypeDef:
@@ -307,6 +308,12 @@ class TypeParserMixin(ParserBase):
             name_token = self._advance()
             name = name_token.value
             type_params: list[TypeAnnotation] = []
+            if (
+                self._current_type is TokenType.DOT
+                and self._peek(1).type is TokenType.TYPE_IDENTIFIER
+            ):
+                self._advance()
+                self._reject_qualified_name()
             if (
                 self._check(TokenType.LT)
                 and self._current().location.line == name_token.location.line

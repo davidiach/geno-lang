@@ -80,6 +80,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `return` alone or declare one. An `if` or `while` condition that is an
   Option, a number or a collection names the test to write (`is_some()`,
   `if let Some(v) = value`, `!= 0`, `is_empty()`).
+- Two more repairs are machine fixes. A call to a function of a module that is
+  not imported (`sin(0.5)`, or a function, type or constructor of the project)
+  gets `import Math` below the other imports, `cos` in `import Math (sin)`, or
+  `M.sin` after `import Math as M`, when one module has the name and the call
+  fits it. A `match` with missing cases offers the arms, each with the body
+  `panic("todo")`: editors and `geno.check` list that fix, whose `placeholder`
+  is true, and `geno check --fix` does not apply it.
+- A missing or misplaced `await` is named, with a fix. `let n: Int = f(1)`,
+  `f(1) + 1`, `f(1).unwrap_or(0)`, a loop over `f(1)` and the like said that the
+  value has type `Async[Int]`; they now say to write `await f(1)` or
+  `(await f(1))`. `await f(1)?` and `await f(1).unwrap_or(0)` apply `await` to
+  all that follows it and get the parentheses.
+- Whole forms of other languages name Geno's, where they gave a general parse
+  error, and carry a fix where the rewrite means the same: `| Some(v) if v > 0`
+  (`when`), `f(a=1)` (`a: 1`), `p with { x: 3 }` (`p with (x: 3)`),
+  `a, b = b, a`, `o ?? 0` (`unwrap_or`), `[0, ...xs]` (`[0] + xs`),
+  `{...m, "a": 1}` (`merge`), `{k: 0 for k in xs}` (`map_from_list`),
+  `while let`, `o is None` (`is_none()`), a `func` inside another
+  (`let name = fn(...) do`), `[0] * n` (`[0 for i in range(n)]`),
+  `1 if c else 0` (`if c then 1 else 0 end if`), statements after
+  `fn(x) ->` (`do ... end fn`) and `impl Trait for Queue[T]`. `(x) => x + 1`
+  becomes `fn(x) -> x + 1`, where the fix left `(x) -> x + 1`; `printf` and
+  `sprintf` point to f-strings, and `Map<String, Int>` is answered with
+  `Map[String, Int]` rather than `Map[Int]`.
+- Names that other languages have for an operation: `to_lowercase`,
+  `trim_left`, `ltrim`, `rfind`, `is_alnum`, `pad_start`, `split_lines`,
+  `ok_or`, `has_key`, `delete` on a Map and others are renamed by a fix.
+  `xs.nth(0)`, `xs.prepend(x)`, `xs.take_last(n)`, `s.slice(0, 2)`,
+  `m.update(...)`, `sleep`, `compare`, `mean`, `exit`, `time`, `args`, `rand`,
+  `input` and others say what to write; some suggested an unrelated function.
+  `", ".join(xs)` and `"-" * 30` carry the fixes `xs.join(", ")` and
+  `"-".repeat(30)`, and `sum(x for x in xs)`, `pass`, `none` and a constructor
+  in lowercase (`some(1)`) are fixed too.
+- `Shapes.Circle(1.0)`, `x: Shapes.Shape` and `Shape.Circle(1.0)` say that a
+  type or constructor is written without its module or type, and which
+  selective import it needs, with a fix; they were an identifier expected.
+  After `import Shapes as S`, an unknown `Circle` says that Shapes has it.
+  `Math.PI` is fixed to `Math.pi()`.
+- A function that ends with a `match` or `if` of values gets the fix
+  `return match ...`, or a `return` before each value where a branch has more
+  statements. The error said that the function may not return on all paths.
+- A misspelled keyword (`retrun x`, `whlie c do`, `if c thne`, `brek`,
+  `fucn f()`, `Return x`) is named, with a fix. `retrun x` was told to write
+  `retrun(x)`, with a fix that did.
+- A reserved word used as a name (`let type = 1`, `func f(end: Int)`) is an
+  error that says so and suggests another name, once: it was an identifier
+  expected, with a second error at the same word. `{ type: 1 }` is fixed to
+  `{ "type": 1 }`.
+- A misspelled constructor in a pattern (`| Cirlce(r)`) and a misspelled field
+  in a constructor, a pattern or a `with` (`P(widht: 1)`) get the same "Did you
+  mean" and fix as other names. Every unknown field of a call is reported, at
+  the field, with the fields that the constructor has.
+- A `func`, `type`, `export` or `@untested` below a function that has no
+  `end func` asks for that `end`, with a fix, where it was an expression
+  expected.
+- The error for a function without an example shows one with the function's
+  parameters, and names `@untested("reason")` for a function that can have
+  none. `@untested` without a reason, `@untested` or `@no_example` inside the
+  body, and `@untested` before `export` say where the annotation goes and carry
+  a fix.
 - A non-exhaustive match names an arm to add (`| Tri(_) -> ...`) or the
   catch-all; a field assignment on a `let` or parameter suggests a `with`
   copy (`p with (x: ...)`); a function that may not return names what to
@@ -311,6 +371,46 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 
 ### Fixed
 
+- `geno check --fix` no longer merges two variables. An assignment to a name
+  that nothing declares (`ns = 0` beside `let n = 10`) was renamed to the
+  nearest variable, so the fixed program checked and printed the wrong number;
+  it now gets `var ns = 0`. A name that differs from a known one only by a
+  digit, an ending, a changed letter or a one- or two-letter word (`items` and
+  `item`, `width2` and `width1`, `row_b` and `row_a`, `xx` and `x`) still says
+  "Did you mean", without a fix.
+- `geno check --fix` no longer turns a call into a call of another operation.
+  `sign(-2)` became `sin(-2)`, `log2` became `log`, `rsplit_once` became
+  `split_once`, `double(21)` became `int_to_float(21)` and `-> number` became
+  `-> Float`, and each fixed program checked and printed a wrong result. A name
+  that another language has for an operation Geno lacks gets no suggestion, or
+  a hint where there is one. `dedup`, `isupper`, `islower`, `substr` and
+  `replaceAll` with a pattern say how Geno's nearest operation differs and lose
+  the fix; `m.set(k, v)` as a statement says to keep the result of
+  `m.insert(k, v)`. An undefined variable `size` or `lower` is not renamed to a
+  function.
+- An unknown type, an import that fails, a private type in an exported
+  signature and an `impl` that cannot hold no longer stop the check: the rest
+  of the file is checked too, and what depends on the mistake is not reported
+  as another one. `geno check` on a project, `geno.check_path` and the language
+  server report every module with an error, except those that import a broken
+  one, and the syntax errors of all files together. Only the first was
+  reported. An unknown trait suggests the nearest one.
+- A variable whose value has an error, such as the result of an unknown method,
+  adds no errors where it is used. Each later binding was told "Cannot infer a
+  concrete type ... as in let y: Int = ...", which is no way to correct it.
+- The arguments of a call to an unknown function or constructor are checked, so
+  a second error in them is reported at once.
+- `geno check --fix`, `geno.fix` and MCP's `geno_fix` apply fixes until none is
+  left, as spec 10.4 says. They stopped after ten rounds, and the lexer and
+  the parser report one error a round, so a file with fifteen `&&` still
+  failed afterwards.
+- A variable that is assigned and never declared (`total = 0`, as in Python) is
+  one error per function instead of one per use. It says to write
+  `var total = 0`, with a fix where the declaration reaches every use, and the
+  name then has the value's type. The same goes for a variable named as a
+  function (`count = 0`), which was told to copy the function into a variable.
+- A `var xs = []` whose element type nothing decides is one error, without a
+  second one at every `xs = xs.append(1)`.
 - A trait method runs the `impl` of the value's own type when two modules of a
   project have types or constructors of the same name. It could run the other
   type's, on every backend, so a program printed the wrong text without an
@@ -678,6 +778,46 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 
 #### Compilers and runtimes
 
+- The interpreter (`geno test`, examples, the REPL, `--unsafe` and the embedding
+  API) no longer walks a whole collection at every call that is given or returns
+  one. It checks a value against the collection and integer limits when it is
+  made or grown, and walks only what a host or a parsing builtin hands in, so
+  `xs.length()`, `k in seen` or `m.get(k)` in a loop no longer cost the
+  collection's size. A value over a limit is reported where it is made, which can
+  be earlier than the call it was passed to.
+- In compiled Python and JavaScript a list or tuple literal, a comprehension, an
+  index write and each step of `map` and `fold` check only the size of the new
+  value, not again everything it holds. `return (tokens, i + 1)` in a loop, or
+  building a list with `fold`, no longer costs the size of the whole value at
+  each step. `add`, `subtract` and `multiply` now enforce the integer limit in
+  compiled Python wherever they are called; a result was only checked once it
+  was put in a list or a tuple. So do `zip`, `m.entries()`, `list_group_by`
+  and `split_once` for the pairs they make, on both, under a limit of one.
+- One field assignment in a program no longer makes its other bindings, arguments
+  and stores copy everything they hold. On every backend a write copies only the
+  parts on its path, and the record that a `var` holds is copied, one level deep,
+  where something else keeps it. A loop that changes a field of a record and
+  appends the record to a list, or a store that is passed on and updated, costs
+  the same per step whatever the size of the list. A program that writes through
+  a call result (`xs.head().x = 1`) still copies every binding.
+- Compiled Python and JavaScript also add in place for `xs = xs + [e]`,
+  `xs += [e]`, `xs = concat(xs, ys)` and `m = m.insert(k, v)`, where only
+  `append` did, so building a list or a map in a loop no longer copies it at each
+  step. Reading the collection on the way no longer stops this: `m.get(k)`,
+  `contains(xs, e)`, printing or comparing it, and an early `return xs`.
+- The interpreter no longer copies a whole value at each `let`, `var`,
+  assignment, destructuring and stored field, as the compiled backends did not.
+  Values that an embedding host passes in or is given are still separate from
+  the program's.
+- A literal, a constructor call or a `with` update keeps the record that a `var`
+  held when it was evaluated. `[p, f()]` showed the change if `f` wrote `p.x`,
+  and so did a loop, a pattern variable or a function over `[p]` when `p.x` was
+  written while it ran. So does an operand: `p == P(f())`, `xs[f()]` and
+  `xs[0:f()]` read what the variable held before the call, and on JavaScript
+  `xs + [f()]` does too, where it joined the changed list.
+- A field write no longer gets lost when evaluating its value or an index writes
+  the same record: with a `take` that changes `s.items[0].stock`,
+  `s.items[0].count = take()` left `count` as it was on every backend.
 - The interpreter compares every record of two lists, maps or tuples. It could
   report values as equal when they differed only in a later record, so `geno
   test` and example verification accepted wrong results.

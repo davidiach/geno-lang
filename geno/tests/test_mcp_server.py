@@ -280,6 +280,18 @@ class TestCheckAndFixTools:
         assert body["wrote"] is False
         assert "var y = x + 1" in body["source"]
 
+    def test_fix_does_not_stop_after_ten_rounds(self, tmp_path: Path) -> None:
+        # The lexer reports one `&&` a round.
+        lines = "    print(1 < 2 && 2 < 3)\n" * 25
+        source = f"func main() -> Unit\n{lines}end func\n"
+        (tmp_path / "Main.geno").write_text(source, encoding="utf-8")
+        server = GenoMcpServer(McpServerConfig(root=tmp_path))
+        for args in ({"source": source}, {"path": "Main.geno"}):
+            body = _call_tool(server, "geno_fix", args)["structuredContent"]
+            assert (body["ok"], body["applied"]) == (True, 25)
+        limited = _call_tool(server, "geno_fix", {"source": source, "max_rounds": 2})
+        assert limited["structuredContent"]["applied"] == 2
+
     def test_fix_file_preview_write_and_read_only_protection(
         self, tmp_path: Path
     ) -> None:

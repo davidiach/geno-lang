@@ -40,7 +40,12 @@ def _fix_note(error: Any, *, indent: str) -> str:
     that the user passed. An installed package is not for the user to edit."""
     if not getattr(error, "fixes", ()):
         return ""
-    note = f"\n{indent}fix: {error.fixes[0].title}"
+    from ..diagnostics import applicable_fix
+
+    fix = applicable_fix(error.fixes)
+    if fix is None:
+        return ""
+    note = f"\n{indent}fix: {fix.title}"
     path = Path(error.location.filename)
     if not path.is_file() or "geno_modules" in path.parts:
         return note
