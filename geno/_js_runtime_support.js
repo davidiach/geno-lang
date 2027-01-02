@@ -3307,12 +3307,11 @@ const _GENO_ENV_NAMES =
         ? _capsFromList(globalThis.__GENO_ENV_NAMES)
         : null;
 
-function _envVariable(builtinName, name) {
+function _requireEnvName(builtinName, name) {
     if (_GENO_ENV_NAMES !== null && !_GENO_ENV_NAMES.has(name)) {
         // Same wording as geno.isolated_host.env_policy_denied_message.
         throw new Error(builtinName + ": environment variable '" + name + "' is not allowed by the host env policy");
     }
-    return (typeof process !== "undefined" && process.env) ? process.env[name] : undefined;
 }
 
 function _requireCap(capName, builtinName) {
@@ -6953,7 +6952,8 @@ function exec_with_input(command, stdin) {
 
 function env_get(name) {
     _requireCap("env", "env_get");
-    const value = _envVariable("env_get", name);
+    _requireEnvName("env_get", name);
+    const value = (typeof process !== "undefined" && process.env) ? process.env[name] : undefined;
     if (value === undefined) {
         return { _tag: "None" };
     }
@@ -6962,7 +6962,8 @@ function env_get(name) {
 
 function env_get_or(name, defaultValue) {
     _requireCap("env", "env_get_or");
-    const value = _envVariable("env_get_or", name);
+    _requireEnvName("env_get_or", name);
+    const value = (typeof process !== "undefined" && process.env) ? process.env[name] : undefined;
     const result = value !== undefined ? value : defaultValue;
     _checkStringResultSize("env_get_or", _stringLength(result));
     return result;
