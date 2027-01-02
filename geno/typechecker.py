@@ -101,6 +101,7 @@ from .ast_nodes import (  # Types; Expressions; Patterns; Statements; Definition
     TypedHole,
     TypeIdentifier,
     UnaryOp,
+    UnreachableArm,
     UnusedValue,
     VariablePattern,
     VarStatement,
@@ -7081,6 +7082,90 @@ class TypeChecker(ExhaustivenessMixin):
 
         if not self._pattern_mismatch_since(errors_before):
             self._check_pattern_exhaustiveness(scrutinee_type, stmt.arms, stmt.location)
+            self._note_unreachable_arms(stmt, scrutinee_type, env)
+
+    def _note_unreachable_arms(
+        self, node: MatchStatement | MatchExpr, scrutinee_type: Type, env: TypeEnv
+    ) -> None:
+        """Keep what the warning about an arm that never runs has to say."""
+        if self._effect_inference_depth or isinstance(
+            scrutinee_type, (AnyType, NeverType, TypeVar)
+        ):
+            return
+        arms = node.arms
+        found = list(self._find_unreachable_arms(scrutinee_type, arms))
+        node._unreachable_arms = ()
+        if not found:
+            return
+        unreachable = {index for index, _cover in found}
+        scrutinee = node.scrutinee
+        ignored = {scrutinee.name} if isinstance(scrutinee, Identifier) else set()
+        notes: list[UnreachableArm] = []
+
+        def misread_in(arm: MatchArm) -> Iterator[tuple[VariablePattern, str | None]]:
+            return self._misread_names(arm.pattern, scrutinee_type, ignored, env)
+
+        for index, cover in found:
+            arm = arms[index]
+            # An or-pattern is one arm per alternative, all at its location.
+            alternatives = [
+                other
+                for other in range(len(arms))
+                if arms[other].location is arm.location
+            ]
+            whole = all(other in unreachable for other in alternatives)
+            if whole and index != alternatives[0]:
+                continue
+            covering = None if cover is None else arms[cover]
+            misread: list[tuple[VariablePattern, str | None]] = []
+            if covering is not None:
+                misread += misread_in(covering)
+                if misread and misread[0][1] is not None:
+                    # The same slip in the other arms, for a fix that settles all.
+                    misread += (
+                        name
+                        for other in arms
+                        if other is not covering
+                        for name in misread_in(other)
+                        if name[1] is not None
+                    )
+            notes.append(
+                UnreachableArm(
+                    location=arm.location if whole else arm.pattern.location,
+                    alternative=not whole,
+                    covered_by=covering,
+                    misread=tuple(misread),
+                )
+            )
+        node._unreachable_arms = tuple(notes)
+
+    def _misread_names(
+        self, pattern: Pattern, type_: Type, ignored: set[str], env: TypeEnv
+    ) -> Iterator[tuple[VariablePattern, str | None]]:
+        """The variables of *pattern* that read as something else: a constructor
+        in another case (``red``), which comes along, or a variable in scope.
+        """
+        cases = self._constructor_cases_for_type(type_) or []
+        if isinstance(pattern, VariablePattern):
+            wanted = pattern.name.replace("_", "").lower()
+            for constructor, fields in cases if len(cases) > 1 else ():
+                if constructor.replace("_", "").lower() == wanted:
+                    yield pattern, f"{constructor}(...)" if fields else constructor
+                    return
+            bound = None if pattern.name in ignored else env.lookup(pattern.name)
+            if bound is not None and not isinstance(bound, (FuncType, ModuleType)):
+                yield pattern, None
+            return
+        parts: list[tuple[Pattern, Type]] = []
+        if isinstance(pattern, TuplePattern) and isinstance(type_, TupleType):
+            parts = list(zip(pattern.elements, type_.element_types))
+        elif isinstance(pattern, ListPattern) and isinstance(type_, ListType):
+            parts = [(element, type_.element_type) for element in pattern.elements]
+        elif isinstance(pattern, ConstructorPattern):
+            name = pattern._resolved_constructor or pattern.constructor
+            parts = list(zip(pattern.subpatterns, dict(cases).get(name, ())))
+        for part, part_type in parts:
+            yield from self._misread_names(part, part_type, ignored, env)
 
     def _pattern_mismatch_since(self, errors_before: int) -> bool:
         """Whether a pattern failed to type-check after ``errors_before`` errors.
@@ -11131,6 +11216,8 @@ class TypeChecker(ExhaustivenessMixin):
 
         if not self._pattern_mismatch_since(errors_before):
             self._check_pattern_exhaustiveness(scrutinee_type, expr.arms, expr.location)
+            if not expr.from_if:
+                self._note_unreachable_arms(expr, scrutinee_type, env)
 
         if result_type is not None:
             # An arm merged by widening (`Ok(1)` beside `Ok(2.5)`) must build

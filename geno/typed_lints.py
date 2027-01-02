@@ -8,10 +8,12 @@ than it seems to, without an error at run time:
 - **W305**: a call whose ``Result`` is dropped, with the error it may hold;
 - **W306**: an async call that nothing awaits, so that it may never run;
 - **W307**: ``Int / Int`` whose whole result is then used as a Float, as in
-  ``return xs.sum() / xs.length()`` from a function that returns a Float.
+  ``return xs.sum() / xs.length()`` from a function that returns a Float;
+- **W308**: a ``match`` arm that never runs, because the arms before it take
+  every value it is for, as after ``| red ->``, a variable and not ``Red``.
 
 The type checker leaves the types on the tree, with what the lints need from a
-scope: ``ExpressionStatement._unused``. So the lints read the tree once it is
+scope: ``ExpressionStatement._unused`` and ``_unreachable_arms`` of a match. So the lints read the tree once it is
 checked, next to those of ``source_lints``.
 """
 
@@ -45,7 +47,9 @@ from .ast_nodes import (
     ListComprehension,
     ListLiteral,
     MapLiteral,
+    MatchArm,
     MatchExpr,
+    MatchStatement,
     ModuleConstant,
     Pipeline,
     PipelineStage,
@@ -61,7 +65,10 @@ from .ast_nodes import (
     TypeDef,
     TypeIdentifier,
     UnaryOp,
+    UnreachableArm,
+    VariablePattern,
     VarStatement,
+    WildcardPattern,
     WithExpr,
     _public_ast_field_names,
 )
@@ -707,6 +714,73 @@ class _Linter:
         message, fixes = self._unused_value(stmt, ends_lambda, returnable, body.in_test)
         self._warn(ErrorCode.WARN_UNUSED_VALUE, message, stmt.location, fixes)
 
+    def _match(self, node: MatchStatement | MatchExpr, body: _Body) -> None:
+        if node._from_if_let if isinstance(node, MatchStatement) else node.from_if_let:
+            self._if_let(node)
+            return
+        default_named = False
+        for index, note in enumerate(node._unreachable_arms):
+            cover = note.covered_by
+            if not note.misread:
+                subject, verb = "This arm", "never runs"
+                if note.alternative:
+                    subject = "This alternative"
+                if cover is None:
+                    why = "the arms before it take every value it matches"
+                elif isinstance(cover.pattern, (VariablePattern, WildcardPattern)):
+                    if default_named:
+                        continue  # said of the first arm after it
+                    default_named = True
+                    if index + 1 < len(node._unreachable_arms):
+                        subject, verb = "This arm and those after it", "never run"
+                    why = f"the arm at line {cover.location.line} takes every value"
+                else:
+                    why = (
+                        f"the arm at line {cover.location.line} takes every value it "
+                        "matches"
+                    )
+                self._warn(
+                    ErrorCode.WARN_UNREACHABLE_ARM,
+                    f"{subject} {verb}: {why}",
+                    note.location,
+                )
+                continue
+            assert cover is not None
+            variable, constructor = note.misread[0]
+            message = (
+                f"'{variable.name}' is a new variable here and takes any value, so "
+                f"the arm at line {note.location.line} never runs. "
+            )
+            if constructor is not None:
+                message += f"To match the constructor, write {constructor}"
+                fixes = _constructor_fix(note)
+            else:
+                message += (
+                    f"To compare with the '{variable.name}' defined before the "
+                    f"match, write | value when value == {variable.name}"
+                )
+                fixes = _comparison_fix(node, cover, variable)
+            self._warn(
+                ErrorCode.WARN_UNREACHABLE_ARM, message, variable.location, fixes
+            )
+
+    def _if_let(self, node: MatchStatement | MatchExpr) -> None:
+        """``if let x = option then``, which is always true."""
+        pattern = node.arms[0].pattern
+        type_ = node.scrutinee._resolved_type
+        if not isinstance(pattern, VariablePattern):
+            return
+        if not isinstance(type_, (OptionType, ResultType)):
+            return
+        wanted = "Some" if isinstance(type_, OptionType) else "Ok"
+        other = "None" if isinstance(type_, OptionType) else "an Err"
+        self._warn(
+            ErrorCode.WARN_UNREACHABLE_ARM,
+            f"'{pattern.name}' takes any value, {other} too, so this 'if let' is "
+            f"always true. To take the value out, write {wanted}({pattern.name})",
+            pattern.location,
+        )
+
     def _not_awaited(
         self, stmt: ExpressionStatement, awaits: bool, ends_lambda: bool
     ) -> None:
@@ -1010,6 +1084,59 @@ def _leading_signs(expression: Expression) -> int:
             return signs
 
 
+def _constructor_fix(note: UnreachableArm) -> tuple[Fix, ...]:
+    """Write each constructor that the match spells in another case."""
+    if str(note.misread[0][1]).endswith("(...)"):
+        return ()
+    renames = [
+        (variable, constructor)
+        for variable, constructor in note.misread
+        if constructor is not None and not constructor.endswith("(...)")
+    ]
+    edits = tuple(
+        TextEdit(
+            variable.location.line,
+            variable.location.column,
+            variable.location.line,
+            variable.location.column + len(variable.name),
+            constructor,
+        )
+        for variable, constructor in renames
+    )
+    names = ", ".join(constructor for _variable, constructor in renames)
+    return (Fix(f"Match {names}", edits),)
+
+
+def _comparison_fix(
+    node: MatchStatement | MatchExpr, cover: MatchArm, variable: VariablePattern
+) -> tuple[Fix, ...]:
+    """``| limit ->`` as ``| value when value == limit ->``, where a later arm
+    still takes the other values."""
+    alone = sum(arm.location is cover.location for arm in node.arms) == 1
+    if cover.pattern is not variable or not alone:
+        return ()
+    if not any(
+        arm.guard is None
+        and arm is not cover
+        and isinstance(arm.pattern, (VariablePattern, WildcardPattern))
+        for arm in node.arms
+    ):
+        return ()
+    used = {other.name for other in _nodes([node]) if type(other) is Identifier}
+    fresh = next((n for n in ("value", "other", "found") if n not in used), None)
+    if fresh is None:
+        return ()
+    line, column = variable.location.line, variable.location.column
+    edit = TextEdit(
+        line,
+        column,
+        line,
+        column + len(variable.name),
+        f"{fresh} when {fresh} == {variable.name}",
+    )
+    return (Fix(f"Compare with '{variable.name}'", (edit,)),)
+
+
 def _holds_async(type_: Any) -> bool:
     """Whether a value of *type_* is an async call, or a collection of them."""
     while isinstance(type_, (ListType, OptionType)):
@@ -1078,6 +1205,8 @@ _HANDLERS: dict[type, Callable[[_Linter, Any, _Body], None]] = {
     LambdaExpr: _Linter._lambda,
     FunctionCall: _Linter._call,
     LetStatement: _Linter._async_binding,
+    MatchExpr: _Linter._match,
+    MatchStatement: _Linter._match,
     Pipeline: _Linter._pipeline,
     UnaryOp: _Linter._negation,
     VarStatement: _Linter._async_binding,
@@ -1085,5 +1214,5 @@ _HANDLERS: dict[type, Callable[[_Linter, Any, _Body], None]] = {
 
 
 def typed_lint_warnings(program: Program, source: str | None) -> list[Diagnostic]:
-    """W304 to W307 for one module that the type checker has checked."""
+    """W304 to W308 for one module that the type checker has checked."""
     return _Linter(program, source).run()

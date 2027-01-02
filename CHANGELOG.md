@@ -75,6 +75,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that returns a Float, `let half: Float = 1 / 2`, `(a / b).to_float()` and
   `f"{a / b:.1f}"`. The fix makes one side a Float. Division that stays an Int,
   `n / 10 * 10` and a quotient that is named first do not warn.
+- W308 warns about a `match` arm that never runs because the arms before it
+  take every value it matches: an arm after `| _ ->`, `| Some(3) ->` after
+  `| Some(n) ->`, and the arms after `| red ->`, where `red` is a new variable
+  and not the constructor `Red`. The fix writes the constructors, or
+  `| value when value == limit ->` where the name is a constant or a local.
+  `if let n = option then`, which is always true, warns too. A last `| _ ->`
+  beside arms that name every case does not.
 - Other languages' type names name the Geno type. `Integer`, `Long`,
   `Boolean`, `Double`, `Char`, `Str`, `Void`, `Dict`, `HashMap`, `HashSet`,
   `Vector`, `ArrayList` and `Maybe` carry a fix to `Int`, `Bool`, `Float`,

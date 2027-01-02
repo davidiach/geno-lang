@@ -560,9 +560,11 @@ class StatementParserMixin(ParserBase):
                     location=else_location,
                 )
             )
-            return MatchStatement(
+            let_match = MatchStatement(
                 location=location, scrutinee=scrutinee, arms=arms, label=label
             )
+            let_match._from_if_let = True
+            return let_match
 
         assert condition is not None
         return IfStatement(

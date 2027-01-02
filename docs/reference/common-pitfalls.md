@@ -529,3 +529,35 @@ async call alone on purpose, bind it to a name that starts with `_`:
 ```geno
 let _ignored = fs_write_text("cache.txt", text)
 ```
+
+## 19. A Lowercase Name in a Pattern Is a New Variable
+
+```
+type Color = Red | Green | Blue
+
+// Warning [W308]: 'red' is a new variable here and takes any value, so the arm
+// at line 9 never runs. To match the constructor, write Red
+func name(c: Color) -> String
+    example Blue -> "red"     // not "blue"
+    match c with
+        | red -> return "red"
+        | green -> return "green"
+        | blue -> return "blue"
+    end match
+end func
+```
+
+```
+// Fix: constructors start with a capital letter
+        | Red -> return "red"
+        | Green -> return "green"
+        | Blue -> return "blue"
+```
+
+A name in a pattern binds the value it meets; it does not compare with a
+constant or a variable of that name. To compare, use a guard:
+`| value when value == limit -> ...`. `geno check` reports W308 for any arm that
+the arms before it leave nothing for, such as `| Some(3) ->` after
+`| Some(n) ->`, and for `if let n = option then`, which is always true where
+`if let Some(n) = option then` was meant. A last `| _ -> ...` beside arms that
+name every case does not warn.

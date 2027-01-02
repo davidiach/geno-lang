@@ -2,15 +2,32 @@
 
 from __future__ import annotations
 
+import itertools
+import random
+import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 import geno
 from geno.__main__ import main as geno_main
+from geno.ast_nodes import (
+    ConstructorPattern,
+    ListPattern,
+    LiteralPattern,
+    MatchArm,
+    Pattern,
+    RestPattern,
+    TuplePattern,
+    WildcardPattern,
+)
 from geno.diagnostics import Diagnostic, ErrorCode, Severity, apply_fix
+from geno.tokens import SourceLocation
+from geno.typechecker import TypeChecker
+from geno.types import BoolType, IntType, ListType, OptionType, TupleType, Type
 
-_NEW_CODES = frozenset({"W304", "W305", "W306", "W307"})
+_NEW_CODES = frozenset({"W304", "W305", "W306", "W307", "W308"})
 
 
 def _warnings(source: str) -> list[Diagnostic]:
@@ -403,6 +420,240 @@ def test_an_int_division_on_purpose_does_not_warn(line: str) -> None:
 def test_a_piped_conversion_is_explained_without_a_fix() -> None:
     source = _main("let n = 3\nprint((n / 2) |> int_to_float)")
     assert _one(source, ErrorCode.WARN_INT_DIVISION).fixes == ()
+
+
+# --- W308: a match arm that never runs -----------------------------------------
+
+
+def _match(arms: str, scrutinee: str = "Option[Int]", example: str = "None") -> str:
+    lines = "".join(f"        {line}\n" for line in arms.split("\n"))
+    return (
+        "type Color = Red | Green | Blue\n"
+        "type Shape = Circle(r: Int) | Dot\n"
+        "let limit = 10\n\n"
+        f"func f(x: {scrutinee}) -> Int\n"
+        f"    example {example} -> 1\n"
+        f"    match x with\n{lines}    end match\n"
+        "end func\n"
+    )
+
+
+def test_a_constructor_in_lower_case_offers_the_constructors() -> None:
+    source = _match(
+        "| red -> return 1\n| green -> return 2\n| blue -> return 3", "Color", "Blue"
+    )
+    warning = _one(source, ErrorCode.WARN_UNREACHABLE_ARM)
+    assert warning.message == (
+        "'red' is a new variable here and takes any value, so the arm at line 9 never "
+        "runs. To match the constructor, write Red"
+    )
+    assert warning.location is not None
+    assert (warning.location.line, warning.location.column) == (8, 11)
+    fixed = _fixed(source, ErrorCode.WARN_UNREACHABLE_ARM)
+    for constructor in ("| Red ->", "| Green ->", "| Blue ->"):
+        assert constructor in fixed
+
+
+def test_a_constructor_with_fields_in_lower_case_is_explained() -> None:
+    source = _match("| circle -> return 1\n| Dot -> return 2", "Shape", "Dot")
+    warning = _one(source, ErrorCode.WARN_UNREACHABLE_ARM)
+    assert warning.message.endswith("To match the constructor, write Circle(...)")
+    assert warning.fixes == ()
+
+
+def test_a_constant_named_in_a_pattern_offers_a_comparison() -> None:
+    source = _match("| limit -> return 1\n| _ -> return 2", "Int", "10")
+    warning = _one(source, ErrorCode.WARN_UNREACHABLE_ARM)
+    assert "To compare with the 'limit' defined before the match" in warning.message
+    fixed = _fixed(source, ErrorCode.WARN_UNREACHABLE_ARM)
+    assert "| value when value == limit -> return 1" in fixed
+    result = geno.run(
+        fixed + _main("print(f(10))\nprint(f(3))"),
+        config=geno.RunConfig(capabilities=["print"]),
+    )
+    assert (result.ok, result.output) == (True, "1\n2\n")
+
+
+@pytest.mark.parametrize(
+    ("arms", "line", "reason"),
+    [
+        (
+            "| _ -> return 1\n| Some(n) -> return n\n| None -> return 2",
+            9,
+            "the arm at line 8 takes every value",
+        ),
+        (
+            "| other -> return 1\n| _ -> return 2",
+            9,
+            "the arm at line 8 takes every value",
+        ),
+        (
+            "| Some(n) -> return n\n| Some(3) -> return 2\n| None -> return 1",
+            9,
+            "the arm at line 8 takes every value it matches",
+        ),
+        (
+            "| Some(1) | Some(2) -> return 1\n| Some(2) | Some(1) -> return 2\n"
+            "| _ -> return 1",
+            9,
+            "the arm at line 8 takes every value it matches",
+        ),
+    ],
+)
+def test_an_arm_after_one_that_takes_its_values_warns(
+    arms: str, line: int, reason: str
+) -> None:
+    warning = _one(_match(arms), ErrorCode.WARN_UNREACHABLE_ARM)
+    assert warning.location is not None and warning.location.line == line
+    assert warning.message.partition(": ")[2] == reason
+
+
+def test_an_arm_that_several_arms_cover_warns() -> None:
+    source = _match(
+        "| Some(true) -> return 1\n| Some(false) -> return 2\n"
+        "| Some(b) -> return 3\n| None -> return 1",
+        "Option[Bool]",
+    )
+    warning = _one(source, ErrorCode.WARN_UNREACHABLE_ARM)
+    assert warning.message == (
+        "This arm never runs: the arms before it take every value it matches"
+    )
+
+
+def test_one_alternative_that_never_runs_is_named() -> None:
+    source = _match("| Some(1) | Some(2) | Some(1) -> return 1\n| _ -> return 1")
+    warning = _one(source, ErrorCode.WARN_UNREACHABLE_ARM)
+    assert warning.message.startswith("This alternative never runs")
+    assert warning.location is not None and warning.location.column == 31
+
+
+@pytest.mark.parametrize(
+    "arms",
+    [
+        "| Some(n) -> return n\n| None -> return 1\n| _ -> return 2",
+        "| Some(n) when n > 3 -> return n\n| Some(n) -> return 1\n| None -> return 1",
+        "| Some(3) -> return 1\n| Some(n) -> return n\n| None -> return 1",
+        "| n when n.is_some() -> return 2\n| _ -> return 1",
+    ],
+)
+def test_arms_that_run_or_a_safe_default_do_not_warn(arms: str) -> None:
+    assert _warnings(_match(arms)) == []
+
+
+def test_an_if_let_that_is_always_true_warns() -> None:
+    source = _main(
+        "let found = [1].find(fn(x) -> x > 3)\n"
+        "if let n = found then\n    print(found)\nend if"
+    )
+    warning = _one(source, ErrorCode.WARN_UNREACHABLE_ARM)
+    assert warning.message.endswith("To take the value out, write Some(n)")
+    for pattern in ("Some(n)", "Some(3) | Some(4)"):
+        assert _warnings(source.replace("let n =", f"let {pattern} =", 1)) == []
+
+
+_NO_LOCATION = SourceLocation(1, 1, "<test>")
+
+
+def _random_pattern(rng: random.Random, kind: str, depth: int = 0) -> Pattern:
+    if depth > 3 or rng.random() < 0.3:
+        return WildcardPattern(_NO_LOCATION)
+    if kind == "bool":
+        return LiteralPattern(_NO_LOCATION, rng.random() < 0.5)
+    if kind == "int":
+        return LiteralPattern(_NO_LOCATION, rng.randrange(2))
+    if kind == "option":
+        if rng.random() < 0.4:
+            return ConstructorPattern(_NO_LOCATION, "None", [])
+        inner = _random_pattern(rng, "bool", depth + 1)
+        return ConstructorPattern(_NO_LOCATION, "Some", [inner])
+    if kind == "pair":
+        parts = [_random_pattern(rng, part, depth + 1) for part in ("bool", "option")]
+        return TuplePattern(_NO_LOCATION, parts)
+    items = [_random_pattern(rng, "int", depth + 1) for _ in range(rng.randrange(3))]
+    if rng.random() < 0.5:
+        items.insert(rng.randrange(len(items) + 1), RestPattern(_NO_LOCATION))
+    return ListPattern(_NO_LOCATION, items)
+
+
+def _matches(pattern: Pattern, value: Any) -> bool:
+    if isinstance(pattern, WildcardPattern):
+        return True
+    if isinstance(pattern, LiteralPattern):
+        return type(pattern.value) is type(value) and pattern.value == value
+    if isinstance(pattern, ConstructorPattern):
+        if pattern.constructor == "None":
+            return value is None
+        return value is not None and _matches(pattern.subpatterns[0], value[0])
+    if isinstance(pattern, TuplePattern):
+        return all(map(_matches, pattern.elements, value))
+    assert isinstance(pattern, ListPattern)
+    rest = [i for i, e in enumerate(pattern.elements) if isinstance(e, RestPattern)]
+    if not rest:
+        return len(value) == len(pattern.elements) and all(
+            map(_matches, pattern.elements, value)
+        )
+    head, tail = pattern.elements[: rest[0]], pattern.elements[rest[0] + 1 :]
+    return (
+        len(value) >= len(head) + len(tail)
+        and all(map(_matches, head, value))
+        and all(map(_matches, tail, value[len(value) - len(tail) :]))
+    )
+
+
+_OPTIONS: list[Any] = [None, [True], [False]]
+_VALUES: dict[str, tuple[Type, list[Any]]] = {
+    "bool": (BoolType(), [True, False]),
+    "int": (IntType(), [0, 1, 2]),
+    "option": (OptionType(BoolType()), _OPTIONS),
+    "pair": (
+        TupleType((BoolType(), OptionType(BoolType()))),
+        list(itertools.product([True, False], _OPTIONS)),
+    ),
+    "list": (
+        ListType(IntType()),
+        [list(v) for n in range(6) for v in itertools.product([0, 1, 2], repeat=n)],
+    ),
+}
+
+
+@pytest.mark.parametrize("kind", list(_VALUES))
+def test_unreachable_arms_agree_with_trying_every_value(kind: str) -> None:
+    rng = random.Random(f"arms of {kind}")
+    type_, values = _VALUES[kind]
+    checker = TypeChecker()
+    for _ in range(150):
+        arms = [
+            MatchArm(_random_pattern(rng, kind), [], _NO_LOCATION) for _ in range(5)
+        ]
+        found = {index for index, _by in checker._find_unreachable_arms(type_, arms)}
+        left = list(values)
+        for index, arm in enumerate(arms):
+            reached = [value for value in left if _matches(arm.pattern, value)]
+            left = [value for value in left if not _matches(arm.pattern, value)]
+            default = isinstance(arm.pattern, WildcardPattern) and not any(
+                isinstance(other.pattern, WildcardPattern) for other in arms[:index]
+            )
+            assert (index in found) == (not reached and not default), arms
+
+
+def test_a_large_match_is_checked_quickly() -> None:
+    arms = [
+        MatchArm(
+            TuplePattern(
+                _NO_LOCATION,
+                [LiteralPattern(_NO_LOCATION, n), LiteralPattern(_NO_LOCATION, n % 7)],
+            ),
+            [],
+            _NO_LOCATION,
+        )
+        for n in range(300)
+    ]
+    checker = TypeChecker()
+    start = time.perf_counter()
+    assert not list(
+        checker._find_unreachable_arms(TupleType((IntType(), IntType())), arms)
+    )
+    assert time.perf_counter() - start < 5
 
 
 # --- Every surface -----------------------------------------------------------

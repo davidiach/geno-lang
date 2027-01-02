@@ -34,8 +34,9 @@ A builtin that changes a list, a map or a text returns a new one, so its result
 has to go somewhere: `xs.append(4)` alone leaves `xs` as it was. `geno check`
 warns about a line that computes a value and drops it (W304); write
 `xs = xs.append(4)`. It also warns about a `Result` that nobody looks at, whose
-error would go unnoticed (W305), an async call that nothing awaits (W306), and
-`Int / Int` whose result is then used as a Float, as `1 / 2` is `0` (W307).
+error would go unnoticed (W305), an async call that nothing awaits (W306),
+`Int / Int` whose result is then used as a Float, as `1 / 2` is `0` (W307), and
+a `match` arm that never runs (W308).
 To drop a value on purpose, name it: `let _ignored = f(x)`.
 
 ### Module Constants

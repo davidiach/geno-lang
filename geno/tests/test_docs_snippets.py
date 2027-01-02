@@ -550,9 +550,9 @@ def test_common_pitfalls_lint_samples_give_the_warnings_they_show():
     samples = [
         sample
         for sample in text.split("```")[1::2]
-        if re.match(r"\n// Warning \[W30[4-9]\]", sample)
+        if re.search(r"^// Warning \[W30[4-9]\]", sample, re.M)
     ]
-    assert len(samples) == 3
+    assert len(samples) == 4
     for sample in samples:
         (shown,) = re.findall(r"Warning \[(W\d+)\]", sample)
         assert [d.code.value for d in check(sample).diagnostics] == [shown]

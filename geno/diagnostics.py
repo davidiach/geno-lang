@@ -94,6 +94,7 @@ class ErrorCode(Enum):
     WARN_UNUSED_RESULT = "W305"  # a Result nobody looks at, with its error
     WARN_NOT_AWAITED = "W306"  # an async call that nothing awaits
     WARN_INT_DIVISION = "W307"  # Int / Int drops a fraction a Float would hold
+    WARN_UNREACHABLE_ARM = "W308"  # earlier arms of the match take every value
 
     # Runtime errors (4xx)
     RUNTIME_DIVISION_BY_ZERO = "E400"

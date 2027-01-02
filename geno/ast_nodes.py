@@ -594,6 +594,20 @@ class LambdaExpr(Expression):
         return visitor.visit_lambda(self)
 
 
+@dataclass(frozen=True)
+class UnreachableArm:
+    """An arm of a match that no value reaches, and the arm in its way."""
+
+    location: SourceLocation
+    # Only this alternative of the arm: another one still matches.
+    alternative: bool
+    # The earlier arm that matches all this one does; None for several.
+    covered_by: "MatchArm | None"
+    # The names of ``covered_by`` that read as something else in scope: each
+    # with the constructor it spells in another case, or None for a variable.
+    misread: tuple[tuple["VariablePattern", str | None], ...] = ()
+
+
 @dataclass
 class MatchExpr(Expression):
     """
@@ -607,6 +621,10 @@ class MatchExpr(Expression):
     from_if: bool = field(default=False, compare=False)
     # Written as `if let PATTERN = x then a else b end if`.
     from_if_let: bool = field(default=False, compare=False)
+    # Set by the typechecker, for the warnings of ``typed_lints``.
+    _unreachable_arms: tuple[UnreachableArm, ...] = field(
+        default=(), init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_match_expr(self)
@@ -952,6 +970,12 @@ class MatchStatement(Statement):
     scrutinee: Expression
     arms: list[MatchArm]
     label: str | None = None
+    # Set by the parser for `if let PATTERN = x then ... end if`.
+    _from_if_let: bool = field(default=False, init=False, repr=False, compare=False)
+    # Set by the typechecker, for the warnings of ``typed_lints``.
+    _unreachable_arms: tuple[UnreachableArm, ...] = field(
+        default=(), init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_match_statement(self)
