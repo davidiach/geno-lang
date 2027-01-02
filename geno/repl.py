@@ -691,7 +691,7 @@ class REPL:
             return
 
         try:
-            with open(filename, encoding="utf-8") as f:
+            with open(filename, encoding="utf-8-sig") as f:
                 source = f.read()
 
             print(f"Loading {filename}...")

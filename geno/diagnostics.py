@@ -8,7 +8,7 @@ Structured error codes and diagnostic types for machine-readable error reporting
 from dataclasses import dataclass
 from enum import Enum, auto
 
-from .tokens import SourceLocation
+from .tokens import BYTE_ORDER_MARK, SourceLocation
 
 
 class Severity(Enum):
@@ -235,6 +235,9 @@ def apply_fixes(source: str, fixes: list[Fix]) -> tuple[str, int]:
 
     Returns the new text and how many fixes were applied.
     """
+    if source.startswith(BYTE_ORDER_MARK):
+        fixed, count = apply_fixes(source.removeprefix(BYTE_ORDER_MARK), fixes)
+        return BYTE_ORDER_MARK + fixed, count
     offsets = [0]
     for line in source.split("\n"):
         offsets.append(offsets[-1] + len(line) + 1)

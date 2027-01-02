@@ -100,7 +100,7 @@ from geno.lsp_syntax import (
 from geno.lsp_syntax import (
     missing_end as _infer_missing_end_text,
 )
-from geno.tokens import KEYWORDS, SourceLocation
+from geno.tokens import BYTE_ORDER_MARK, KEYWORDS, SourceLocation
 
 _logger = logging.getLogger(__name__)
 _IS_WINDOWS = os.name == "nt"
@@ -648,6 +648,13 @@ def _relevant_source_overrides(
 
 
 @dataclass(frozen=True)
+class _Document:
+    """The text of a document that the client has open."""
+
+    source: str
+
+
+@dataclass(frozen=True)
 class _IndexedProjectModule:
     """One module's LSP metadata before per-document visibility filtering."""
 
@@ -771,7 +778,7 @@ def _read_package_source(path: Path) -> str:
     from geno.package_manager import _package_transaction_locks
 
     with _package_transaction_locks(path):
-        return path.read_text(encoding="utf-8")
+        return path.read_text(encoding="utf-8-sig")
 
 
 def _load_project_view(
@@ -1192,6 +1199,8 @@ class GenoLanguageServer:
         # project view was indexed; validated by source on every read.
         self._open_module_symbol_cache: _BoundedDict = _BoundedDict(_DOC_CACHE_MAX)
         self._open_docs: dict[str, str] = {}
+        # Open documents whose text starts with a byte order mark.
+        self._marked_docs: set[str] = set()
         self._open_doc_paths: dict[str, Path] = {}
         self._open_doc_versions: dict[str, int] = {}
         self._open_doc_lsp_versions: dict[str, int] = {}
@@ -1242,11 +1251,16 @@ class GenoLanguageServer:
         _wrapped.__self__ = self  # type: ignore[attr-defined]
         return _wrapped
 
+    def _document(self, uri: str) -> _Document:
+        """The client's document, without a byte order mark."""
+        text = self.server.workspace.get_text_document(uri).source
+        return _Document(text.removeprefix(BYTE_ORDER_MARK))
+
     def _position_source(self, uri: str) -> str | None:
-        """Read the same open-buffer view used by semantic analysis."""
+        """The open-buffer view used by semantic analysis, as the client counts it."""
         source = self._open_docs.get(uri)
         if source is not None:
-            return source
+            return BYTE_ORDER_MARK + source if uri in self._marked_docs else source
         path = _uri_to_path_or_none(uri)
         return self._read_project_source(str(path)) if path is not None else None
 
@@ -1529,6 +1543,11 @@ class GenoLanguageServer:
         lsp_version: int | None = None,
     ) -> None:
         """Update in-memory source and revision for an open document."""
+        if source.startswith(BYTE_ORDER_MARK):
+            source = source.removeprefix(BYTE_ORDER_MARK)
+            self._marked_docs.add(uri)
+        else:
+            self._marked_docs.discard(uri)
         file_path = _uri_to_path_or_none(uri)
         if file_path is not None:
             resolved_path = file_path.resolve()
@@ -2055,6 +2074,7 @@ class GenoLanguageServer:
             self._invalidate_project_view_cache_for_path(path_str)
             self._invalidate_symbol_table_cache_for_path(path_str)
         self._open_docs.pop(uri, None)
+        self._marked_docs.discard(uri)
         self._open_doc_paths.pop(uri, None)
         self._open_doc_versions.pop(uri, None)
         self._open_doc_lsp_versions.pop(uri, None)
@@ -2106,7 +2126,7 @@ class GenoLanguageServer:
         uri = params.text_document.uri
         source = self._open_docs.get(uri)
         if source is None:
-            source = self.server.workspace.get_text_document(uri).source
+            source = self._document(uri).source
 
         try:
             formatted = format_source(source)
@@ -2188,7 +2208,7 @@ class GenoLanguageServer:
 
     def hover(self, params: types.HoverParams) -> types.Hover | None:
         uri = params.text_document.uri
-        doc = self.server.workspace.get_text_document(uri)
+        doc = self._document(uri)
         line = params.position.line
         char = params.position.character
         project_modules = self._project_view_for_uri(uri).project_modules
@@ -2314,7 +2334,7 @@ class GenoLanguageServer:
 
     def definition(self, params: types.DefinitionParams) -> types.Location | None:
         uri = params.text_document.uri
-        doc = self.server.workspace.get_text_document(uri)
+        doc = self._document(uri)
         project_modules = self._project_view_for_uri(uri).project_modules
         line = params.position.line
         char = params.position.character
@@ -2411,7 +2431,7 @@ class GenoLanguageServer:
         params: types.DocumentHighlightParams,
     ) -> list[types.DocumentHighlight]:
         uri = params.text_document.uri
-        doc = self.server.workspace.get_text_document(uri)
+        doc = self._document(uri)
         line = params.position.line
         char = params.position.character
 
@@ -2467,7 +2487,7 @@ class GenoLanguageServer:
         params: types.DocumentSymbolParams,
     ) -> list[types.DocumentSymbol]:
         uri = params.text_document.uri
-        doc = self.server.workspace.get_text_document(uri)
+        doc = self._document(uri)
         table = self._build_symbol_table(uri, doc.source)
         if table is None:
             return []
@@ -2956,7 +2976,7 @@ class GenoLanguageServer:
         params: types.SignatureHelpParams,
     ) -> types.SignatureHelp | None:
         uri = params.text_document.uri
-        doc = self.server.workspace.get_text_document(uri)
+        doc = self._document(uri)
         project_modules = self._project_view_for_uri(uri).project_modules
         call = _find_call(doc.source, params.position.line, params.position.character)
         if call is None:
@@ -3206,7 +3226,7 @@ class GenoLanguageServer:
         from geno.parser_base import ParseError, ParseErrors
 
         uri = params.text_document.uri
-        source = self.server.workspace.get_text_document(uri).source
+        source = self._document(uri).source
         line = params.position.line
         char = params.position.character
 
@@ -3279,7 +3299,7 @@ class GenoLanguageServer:
         params: types.ReferenceParams,
     ) -> list | None:
         uri = params.text_document.uri
-        doc = self.server.workspace.get_text_document(uri)
+        doc = self._document(uri)
         project_modules = self._project_view_for_uri(uri).project_modules
         line = params.position.line
         char = params.position.character

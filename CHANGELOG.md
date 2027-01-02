@@ -1120,6 +1120,11 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   standard error, `geno test --json` and the MCP tool `geno_test` list the files
   under `skipped_files`, and the exit status does not change. `geno init` no
   longer writes `files`, so a new module next to `geno.toml` is picked up.
+- A `.geno` file or a `geno.toml` that starts with a UTF-8 byte order mark, as
+  some Windows editors and PowerShell write it, is read as if the mark were not
+  there. It was "Unexpected character: '\ufeff'" and "Manifest Error: Invalid
+  statement". No location counts the mark, and `geno fmt`, `geno check --fix`
+  and `geno migrate` keep it.
 
 #### Editors, REPL and MCP server
 

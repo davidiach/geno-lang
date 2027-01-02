@@ -1369,7 +1369,7 @@ def _project_function_modules(
                 if resolved.is_dependency or resolved.path.resolve() == current:
                     continue
                 try:
-                    text = resolved.path.read_text(encoding="utf-8")
+                    text = resolved.path.read_text(encoding="utf-8-sig")
                 except OSError:  # pragma: no cover - unreadable sibling
                     continue
                 for name in _importable_function_names(text):

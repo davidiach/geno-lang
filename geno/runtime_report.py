@@ -931,7 +931,7 @@ def read_snippet_line(
                 remaining -= len(raw)
             if not raw.endswith(b"\n") and remaining <= 0:
                 return None  # the line runs past the read limit
-        text = raw.decode("utf-8").rstrip("\r\n")
+        text = raw.decode("utf-8-sig" if line == 1 else "utf-8").rstrip("\r\n")
     except (OSError, UnicodeDecodeError):
         return None
     if len(text) > SNIPPET_LINE_LIMIT:

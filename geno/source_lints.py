@@ -59,7 +59,7 @@ from .diagnostics import (
     replace_fix,
 )
 from .lexer import string_literal_end
-from .tokens import KEYWORDS, SourceLocation
+from .tokens import BYTE_ORDER_MARK, KEYWORDS, SourceLocation
 
 # `{name}`, `{name.field}` or `{name.method()}`: what an f-string interpolates
 # most often. Braces holding anything else (`{}`, `{2}`, JSON) or doubled
@@ -505,6 +505,7 @@ def _computes_on_line(program: Program) -> Callable[[int], bool]:
 
 def source_lint_warnings(program: Program, source: str | None) -> list[Diagnostic]:
     """W301, W303 and, when the source text is known, W302 for one module."""
+    source = source.removeprefix(BYTE_ORDER_MARK) if source is not None else None
     found = find_missing_fstring_prefixes(program, source)
     found.extend(find_unreachable_statements(program))
     if source is not None:

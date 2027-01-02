@@ -15,6 +15,7 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 from .stdin_source import STDIN_ARGUMENT, STDIN_FILENAME, read_stdin_text
+from .tokens import BYTE_ORDER_MARK
 
 # =============================================================================
 # Terminal color helpers
@@ -85,11 +86,15 @@ def rewrite_patch(path: Path, rewritten: str, label: str) -> str:
     """
     with path.open(encoding="utf-8", newline="") as handle:
         original = handle.read()
-    return text_patch(original, _with_line_endings_of(original, rewritten), label)
+    return text_patch(original, _in_the_form_of(original, rewritten), label)
 
 
-def _with_line_endings_of(original: str, rewritten: str) -> str:
-    """*rewritten* with CRLF line endings when most lines of *original* have them."""
+def _in_the_form_of(original: str, rewritten: str) -> str:
+    """*rewritten* as ``rewrite_source`` writes it over *original*.
+
+    It keeps a byte order mark, and the line endings that most lines have."""
+    if original.startswith(BYTE_ORDER_MARK):
+        rewritten = BYTE_ORDER_MARK + rewritten.removeprefix(BYTE_ORDER_MARK)
     if original.count("\r\n") * 2 > original.count("\n"):
         return rewritten.replace("\n", "\r\n")
     return rewritten
@@ -126,7 +131,7 @@ def _format_stdin(*, check: bool, diff: bool) -> None:
             print(f"Would reformat: {STDIN_FILENAME}")
             sys.exit(1)
         return
-    formatted = _with_line_endings_of(original, formatted)
+    formatted = _in_the_form_of(original, formatted)
     if diff:
         _print_exact(text_patch(original, formatted, STDIN_FILENAME))
         return
@@ -163,7 +168,7 @@ def format_files(
     ``-`` formats standard input to standard output.
     """
     from .formatter import FormatError, format_source
-    from .source_files import rewrite_source
+    from .source_files import SOURCE_ENCODING, rewrite_source
 
     paths = [paths] if isinstance(paths, str) else paths
     if list(paths) == [STDIN_ARGUMENT]:
@@ -182,7 +187,7 @@ def format_files(
         # must not abort the whole run and skip every file after it. Report it and
         # carry on, then exit non-zero so the failure is not silent.
         try:
-            source = filepath.read_text(encoding="utf-8")
+            source = filepath.read_text(encoding=SOURCE_ENCODING)
         except (OSError, UnicodeDecodeError) as exc:
             print(f"Error: cannot read {filepath}: {exc}", file=sys.stderr)
             had_error = True

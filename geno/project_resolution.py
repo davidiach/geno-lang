@@ -33,7 +33,7 @@ from .project_graph import (
     dependency_private_graph_name,
     std_private_graph_name,
 )
-from .source_files import read_source
+from .source_files import SOURCE_ENCODING, read_source
 from .stdin_source import STDIN_MODULE, is_stdin_path, source_label
 
 if TYPE_CHECKING:
@@ -451,7 +451,7 @@ def _discover_overlay_modules(
         if override is not None:
             return override
         try:
-            return cast(str, resolved_file.path.read_text(encoding="utf-8"))
+            return cast(str, resolved_file.path.read_text(encoding=SOURCE_ENCODING))
         except (OSError, UnicodeError):
             return None
 

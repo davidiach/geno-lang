@@ -316,7 +316,7 @@ def _apply_fixes_to(filename: str) -> int:
     are. Returns how many fixes were applied.
     """
     from ..diagnostics import apply_fixes
-    from ..source_files import rewrite_source
+    from ..source_files import SOURCE_ENCODING, rewrite_source
 
     path = Path(filename)
     editable = _project_files(path) if path.is_dir() else {path.resolve()}
@@ -324,7 +324,7 @@ def _apply_fixes_to(filename: str) -> int:
     for _round in range(_MAX_FIX_ROUNDS * len(editable)):
         applied_before = applied
         for file_path, fixes in _available_fixes(path, editable).items():
-            source = file_path.read_text(encoding="utf-8")
+            source = file_path.read_text(encoding=SOURCE_ENCODING)
             fixed, count = apply_fixes(source, fixes)
             if count > 0 and fixed != source:
                 rewrite_source(file_path, fixed)

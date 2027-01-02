@@ -35,7 +35,7 @@ def source_label(path: str | Path) -> str:
 
 
 def read_stdin_text() -> str:
-    """The text of standard input with the line endings that it came with.
+    """The text of standard input, with its own byte order mark and line endings.
 
     Raises ``SourceDecodeError``, a ``ValueError``, when there is none."""
     problem: object = "it is closed"
@@ -52,8 +52,13 @@ def read_stdin_text() -> str:
 def read_stdin_source() -> str:
     """The program on standard input. Only the first call reads it."""
     if _text is None:
+        from .tokens import BYTE_ORDER_MARK
+
         remember_stdin_source(
-            read_stdin_text().replace("\r\n", "\n").replace("\r", "\n")
+            read_stdin_text()
+            .removeprefix(BYTE_ORDER_MARK)
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
         )
     assert _text is not None
     return _text

@@ -26,7 +26,7 @@ def _format_source_snippet(location) -> str:
         if location.filename == STDIN_FILENAME:
             lines = stdin_source_lines()
         else:
-            with open(location.filename, encoding="utf-8") as f:
+            with open(location.filename, encoding="utf-8-sig") as f:
                 lines = f.readlines()
         if location.line < 1 or location.line > len(lines):
             return ""
