@@ -158,18 +158,28 @@ def _has_list_without(manifest_path: Path, module_file: Path) -> bool:
 
 
 def explain_unknown_module(
-    message: str, importer: str, *, manifest_path: Path | None = None
+    message: str,
+    importer: str,
+    *,
+    manifest_path: Path | None = None,
+    from_file: bool = False,
 ) -> str:
     """Add to an "Unknown module" *message* why a project lacks the module.
 
     A program run by its file finds a module next to it, in any letter case. A
     project has the files its manifest lists, or else all of its directory,
     under their exact names. *importer* is the file with the import, and
-    *manifest_path* the manifest of its project if that is not its geno.toml."""
+    *manifest_path* the manifest of its project if that is not its geno.toml.
+    *from_file* tells that the imports were looked up from one file."""
     unknown = re.fullmatch(r"Unknown module: '(\w+)'", message)
     if unknown is None or not Path(importer).is_file():
         return message
     wanted = f"{unknown[1]}.geno"
+    if from_file:
+        directory = Path(importer).resolve().parent
+        return (
+            f"Module '{unknown[1]}' not found. Searched for '{wanted}' in {directory}"
+        )
     siblings = [
         path.name
         for path in _source_files_in(Path(importer).parent)

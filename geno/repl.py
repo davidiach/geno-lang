@@ -191,7 +191,7 @@ def _parse_input(
         raise max(error, other, key=_error_position) from None
 
 
-def _error_position(error: ParseError) -> tuple[int, int]:
+def _error_position(error: ParseError | LexerError) -> tuple[int, int]:
     return error.location.line, error.location.column
 
 

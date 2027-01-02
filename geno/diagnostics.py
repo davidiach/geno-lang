@@ -5,6 +5,7 @@ Geno Diagnostics
 Structured error codes and diagnostic types for machine-readable error reporting.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum, auto
 
@@ -189,13 +190,22 @@ class TextEdit:
 
 @dataclass(frozen=True)
 class Fix:
-    """A change that resolves a diagnostic, applied as all of its edits."""
+    """A change that resolves a diagnostic, applied as all of its edits.
+
+    One with a ``placeholder`` writes text for the author to fill in, such as
+    the body of a new match arm. It is offered, and never applied unasked.
+    """
 
     title: str
     edits: tuple[TextEdit, ...]
+    placeholder: bool = False
 
     def to_dict(self) -> dict:
-        return {"title": self.title, "edits": [edit.to_dict() for edit in self.edits]}
+        found = {
+            "title": self.title,
+            "edits": [edit.to_dict() for edit in self.edits],
+        }
+        return {**found, "placeholder": True} if self.placeholder else found
 
 
 def replace_fix(location: SourceLocation, old: str, new: str, title: str = "") -> Fix:
@@ -223,6 +233,22 @@ def insert_fix(title: str, insertions: list[tuple[SourceLocation, str]]) -> Fix:
             for loc, text in insertions
         ),
     )
+
+
+def applicable_fix(fixes: Sequence[Fix]) -> Fix | None:
+    """The fix of a diagnostic that ``geno check --fix`` applies, if any."""
+    return next((fix for fix in fixes if not fix.placeholder), None)
+
+
+def fix_round_limit(source: str) -> int:
+    """How many rounds of fixes ``source`` can need, one fix in each.
+
+    The lexer and the parser report one error at a time, and the shortest text
+    that a fix changes, with what separates it from the next, is three
+    characters long (`&&a`). Every round changes the text, so this only ends a
+    run of fixes that undo each other.
+    """
+    return 10 + len(source) // 3
 
 
 def apply_fix(source: str, fix: Fix) -> str:

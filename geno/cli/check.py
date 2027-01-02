@@ -35,8 +35,9 @@ class _PathReport:
 
     path: str
     skipped: SkippedFiles
-    errors: list[str] = field(default_factory=list)
-    diagnostics: list[Diagnostic] = field(default_factory=list)
+    # Each error as text and as a diagnostic. With a heading, they are a list.
+    errors: list[tuple[str, Diagnostic]] = field(default_factory=list)
+    heading: str | None = None
     warnings: list[Diagnostic] = field(default_factory=list)
     summary: list[str] = field(default_factory=list)
     applied: int | None = None
@@ -45,15 +46,14 @@ class _PathReport:
     def ok(self) -> bool:
         return not self.errors
 
-    def fail(self, text: str, diagnostics: Iterable[Diagnostic]) -> None:
-        self.errors.append(text)
-        self.diagnostics.extend(diagnostics)
+    def fail(self, texts: Iterable[str], diagnostics: Iterable[Diagnostic]) -> None:
+        self.errors.extend(zip(texts, diagnostics, strict=True))
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
             "path": self.path,
             "ok": self.ok,
-            "errors": len(self.diagnostics),
+            "errors": len(self.errors),
             "warnings": len(self.warnings),
         }
         if self.applied is not None:
@@ -85,13 +85,11 @@ def check_paths(
     ``-`` is the program on standard input. With *fix*, the unambiguous fixes of
     every path are applied before the first check.
     """
-    applied: dict[str, int] = {}
-    if fix:
-        for path in paths:
-            applied[path] = _apply_fixes_to(path)
-            if not json_output:
-                noun = "fix" if applied[path] == 1 else "fixes"
-                print(f"Applied {applied[path]} {noun} to {path}")
+    applied = _apply_fixes(paths) if fix else {}
+    if not json_output:
+        for path, count in applied.items():
+            noun = "fix" if count == 1 else "fixes"
+            print(f"Applied {count} {noun} to {path}")
 
     reports = []
     shown: set[str] = set()
@@ -120,10 +118,12 @@ def _print_report(report: _PathReport, shown: set[str]) -> None:
 
     Two paths can reach the same module, whose errors are then the same."""
     print_skipped_files(report.skipped, "checked")
-    for text in report.errors:
-        if text not in shown:
-            shown.add(text)
-            print(text, file=sys.stderr)
+    errors = [(text, found) for text, found in report.errors if str(found) not in shown]
+    if errors and report.heading:
+        print(f"{report.heading} ({len(errors)} errors):", file=sys.stderr)
+    for text, found in errors:
+        shown.add(str(found))
+        print(text, file=sys.stderr)
     for warning in report.warnings:
         if str(warning) not in shown:
             shown.add(str(warning))
@@ -137,7 +137,8 @@ def _print_json(reports: list[_PathReport]) -> None:
 
     diagnostics: list[dict[str, Any]] = []
     for report in reports:
-        for diagnostic in (*report.diagnostics, *report.warnings):
+        found = [diagnostic for _text, diagnostic in report.errors]
+        for diagnostic in (*found, *report.warnings):
             entry = diagnostic.to_dict()
             if entry not in diagnostics:
                 diagnostics.append(entry)
@@ -171,65 +172,82 @@ def _check_path(path: str, target: str | None) -> _PathReport:
     entry_path = stdin_path() if from_stdin else path
     report = _PathReport(shown_path, find_skipped_files(Path(entry_path)))
 
-    def refuse(label: str, error: Exception) -> None:
-        message = describe_project_resolution_error(error)
-        report.fail(f"{label}: {error}", [_make_config_diagnostic(message)])
+    def refuse(text: str, message: str) -> None:
+        report.fail([text], [_make_config_diagnostic(message)])
+
+    def refuse_project(label: str, error: Exception) -> None:
+        refuse(f"{label}: {error}", describe_project_resolution_error(error))
+
+    def refuse_syntax(label: str, error: LexerError | ParseError) -> None:
+        report.fail([_format_error(label, error)], _project_parse_diagnostics(error))
 
     try:
         source = read_stdin_source() if from_stdin else None
         _check_program(report, entry_path, target, source)
     except FileNotFoundError:
         message = f"File not found: {shown_path}"
-        report.fail(f"Error: {message}", [_make_config_diagnostic(message)])
+        refuse(f"Error: {message}", message)
     except OSError as e:
         text = format_unreadable_source(e)
-        report.fail(text, [_make_config_diagnostic(text.removeprefix("Error: "))])
+        refuse(text, text.removeprefix("Error: "))
     except ProjectResolutionError as e:
-        refuse("Error", e)
+        refuse_project("Error", e)
     except ProjectGraphError as e:
-        refuse("Project Error", e)
+        refuse_project("Project Error", e)
     except CircularDependencyError as e:
-        refuse("Circular Import", e)
+        refuse_project("Circular Import", e)
     except NameCollisionError as e:
-        refuse("Name Collision", e)
+        refuse_project("Name Collision", e)
     except DependencyGraphError as e:
-        refuse("Dependency Error", e)
+        refuse_project("Dependency Error", e)
     except ValueError as e:
-        refuse("Manifest Error", e)
+        refuse_project("Manifest Error", e)
     except LexerError as e:
-        report.fail(_format_error("Lexer Error", e), _project_parse_diagnostics(e, {}))
+        refuse_syntax("Lexer Error", e)
     except ParseErrors as e:
-        lines = [f"Parse Errors ({len(e.errors)} errors):"]
-        for err in e.errors:
-            snippet = _format_source_snippet(getattr(err, "location", None))
-            lines.append(f"  {err}{snippet}{_fix_note(err, indent='    ')}")
-        report.fail("\n".join(lines), _project_parse_diagnostics(e, {}))
+        report.heading = "Parse Errors"
+        report.fail(
+            (
+                f"  {err}{_format_source_snippet(getattr(err, 'location', None))}"
+                f"{_fix_note(err, indent='    ')}"
+                for err in e.errors
+            ),
+            _project_parse_diagnostics(e),
+        )
     except ParseError as e:
-        report.fail(_format_error("Parse Error", e), _project_parse_diagnostics(e, {}))
+        refuse_syntax("Parse Error", e)
     except TypeError as e:
-        report.fail(_format_error("Type Error", e), _type_diagnostics(e))
+        _fail_types(report, "Type Error", e)
     except RecursionError:
         message = deep_nesting_message(shown_path)
-        report.fail(f"Error: {message}", [_make_config_diagnostic(message)])
+        refuse(f"Error: {message}", message)
     return report
 
 
-def _type_diagnostics(error: Exception) -> list[Diagnostic]:
-    """The diagnostics of a type or target error, which may hold several."""
-    from ..api import _make_diagnostic
+def _fail_types(
+    report: _PathReport, label: str, error: Exception, target: str | None = None
+) -> None:
+    """Add a type or target error, which may hold several, to *report*.
+
+    The diagnostics name *target*, if there is one."""
+    from ..api import _make_diagnostic, _prefix_diagnostics_for_target
     from ..diagnostics import ErrorCode
 
-    return [
-        _make_diagnostic(each, ErrorCode.TYPE_MISMATCH)
-        for each in getattr(error, "errors", None) or [error]
-    ]
+    errors = getattr(error, "errors", None) or [error]
+    report.fail(
+        (_format_error(label, getattr(each, "backend_error", each)) for each in errors),
+        _prefix_diagnostics_for_target(
+            [_make_diagnostic(each, ErrorCode.TYPE_MISMATCH) for each in errors],
+            target or "",
+            enabled=target is not None,
+        ),
+    )
 
 
 def _check_program(
     report: _PathReport, path: str, target: str | None, source: str | None = None
 ) -> None:
     """Resolve and check the program at *path*, whose text may be *source*."""
-    from ..api import _prefix_diagnostics_for_target
     from ..project_resolution import resolve_project_context
     from ..target_profile import TargetProfile, resolve_manifest_targets
     from ..target_validation import (
@@ -240,7 +258,9 @@ def _check_program(
     from ..typechecker import TypeChecker, TypeError
     from ..var_shadowing import project_warnings
 
-    resolved = resolve_project_context(path, source_override=source)
+    resolved = resolve_project_context(
+        path, source_override=source, allow_missing_imports=True
+    )
     dg = resolved.dependency_graph
 
     # Resolve targets: CLI flag checks one target; manifest checks all declared targets.
@@ -265,19 +285,11 @@ def _check_program(
                 validate_default_run_lowering(dg)
         except (TypeError, TargetValidationError) as error:
             suffix = "" if target_name is None else f" (target: {target_name})"
+            named = target_name if len(target_names) > 1 else None
+            label = "Type Error"
             if isinstance(error, TargetValidationError):
                 label = "Compile Error" if target_name is None else "Target Error"
-                text = _format_error(label + suffix, error.backend_error)
-            else:
-                text = _format_error("Type Error" + suffix, error)
-            report.fail(
-                text,
-                _prefix_diagnostics_for_target(
-                    _type_diagnostics(error),
-                    target_name or "",
-                    enabled=len(target_names) > 1,
-                ),
-            )
+            _fail_types(report, label + suffix, error, named)
     if not report.ok:
         return
 
@@ -303,35 +315,58 @@ def _check_program(
         report.summary.append(f"  {len(report.warnings)} warning{plural}")
 
 
-# A fix can expose the next error (a misspelled name in a call that also lacks
-# argument names); a few rounds settle any realistic file. The type checker
-# stops at the first module of a project that has errors.
-_MAX_FIX_ROUNDS = 10
+def _apply_fixes(paths: Sequence[str]) -> dict[str, int]:
+    """Apply the fixes for every path; return how many each of them got."""
+    applied = dict.fromkeys(paths, 0)
+    seen: set[tuple[Path, int]] = set()
+    # An error in a file can hide those of the files that import it, which may
+    # be earlier in the list; each pass settles at least one path.
+    for _pass in paths:
+        counts = {path: _apply_fixes_to(path, seen) for path in applied}
+        for path, count in counts.items():
+            applied[path] += count
+        if not any(counts.values()):
+            break
+    return applied
 
 
-def _apply_fixes_to(filename: str) -> int:
+def _apply_fixes_to(filename: str, seen: set[tuple[Path, int]]) -> int:
     """Apply every unambiguous fix the diagnostics of ``filename`` carry.
 
     A file is the only one edited; for a directory, the project's own files
-    are. Returns how many fixes were applied.
+    are. No file gets a text again that is in *seen*, which grows with each text
+    replaced. Returns how many fixes were applied.
     """
-    from ..diagnostics import apply_fixes
+    from ..diagnostics import apply_fixes, fix_round_limit
     from ..source_files import SOURCE_ENCODING, rewrite_source
 
     path = Path(filename)
     editable = _project_files(path) if path.is_dir() else {path.resolve()}
     applied = 0
-    for _round in range(_MAX_FIX_ROUNDS * len(editable)):
+    # A fix can expose the next error (a misspelled name in a call that also
+    # lacks argument names), and the lexer and parser report one at a time.
+    rounds = sum(fix_round_limit(_text(file_path)) for file_path in editable)
+    for _round in range(rounds):
         applied_before = applied
         for file_path, fixes in _available_fixes(path, editable).items():
             source = file_path.read_text(encoding=SOURCE_ENCODING)
+            seen.add((file_path, hash(source)))
             fixed, count = apply_fixes(source, fixes)
-            if count > 0 and fixed != source:
+            if count > 0 and (file_path, hash(fixed)) not in seen:
                 rewrite_source(file_path, fixed)
                 applied += count
         if applied == applied_before:
             break
     return applied
+
+
+def _text(path: Path) -> str:
+    from ..source_files import SOURCE_ENCODING
+
+    try:
+        return path.read_text(encoding=SOURCE_ENCODING)
+    except (OSError, ValueError):
+        return ""  # the check reports it
 
 
 def _project_files(directory: Path) -> set[Path]:
@@ -348,6 +383,7 @@ def _project_files(directory: Path) -> set[Path]:
 def _available_fixes(path: Path, editable: set[Path]) -> dict[Path, list[Fix]]:
     """The first fix of each error in an ``editable`` file, by file."""
     from ..dependency_graph import DependencyGraphError
+    from ..diagnostics import applicable_fix
     from ..lexer import LexerError
     from ..parser import ParseError, ParseErrors
     from ..project_graph import ProjectGraphError
@@ -355,7 +391,7 @@ def _available_fixes(path: Path, editable: set[Path]) -> dict[Path, list[Fix]]:
     from ..typechecker import TypeChecker, TypeError
 
     try:
-        resolved = resolve_project_context(str(path))
+        resolved = resolve_project_context(str(path), allow_missing_imports=True)
         TypeChecker().check_project_graph(resolved.dependency_graph)
         return {}
     except (LexerError, ParseError, ParseErrors, TypeError) as error:
@@ -374,12 +410,13 @@ def _available_fixes(path: Path, editable: set[Path]) -> dict[Path, list[Fix]]:
     fixes: dict[Path, list[Fix]] = {}
     for err in errors:
         location = getattr(err, "location", None)
-        if location is None or not getattr(err, "fixes", ()):
+        fix = applicable_fix(getattr(err, "fixes", ()))
+        if location is None or fix is None:
             continue
         try:
             file_path = Path(location.filename).resolve()
         except (OSError, ValueError):
             continue
         if file_path in editable:
-            fixes.setdefault(file_path, []).append(err.fixes[0])
+            fixes.setdefault(file_path, []).append(fix)
     return fixes

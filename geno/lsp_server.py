@@ -1868,7 +1868,7 @@ class GenoLanguageServer:
         modules it imports.
         """
         from geno.api import (
-            _PROJECT_SYNTAX_ERRORS,
+            SYNTAX_ERRORS,
             _project_parse_diagnostics,
             _remap_module_diagnostic_locations,
         )
@@ -1883,7 +1883,7 @@ class GenoLanguageServer:
             )
             if graph is not None and _is_member(file_path, project.files):
                 return _project_diagnostics(project, graph, uri)
-        except _PROJECT_SYNTAX_ERRORS as e:
+        except SYNTAX_ERRORS as e:
             # Some file of the project does not parse. This document may not
             # import it, so check it on its own below.
             syntax_errors = _diagnostics_by_file(_project_parse_diagnostics(e, {}), uri)
@@ -1896,8 +1896,9 @@ class GenoLanguageServer:
                     Mapping[Union[str, Path], str] | None,
                     source_overrides,
                 ),
+                allow_missing_imports=True,
             )
-        except _PROJECT_SYNTAX_ERRORS as e:
+        except SYNTAX_ERRORS as e:
             return {
                 **syntax_errors,
                 **_diagnostics_by_file(_project_parse_diagnostics(e, {}), uri),
@@ -1939,6 +1940,7 @@ class GenoLanguageServer:
                     name: str(resolved.path)
                     for name, resolved in context.dependency_graph.file_map.items()
                 },
+                from_file=True,
             ),
             uri,
         )
@@ -3369,7 +3371,8 @@ class GenoLanguageServer:
             msg = diag.message
 
             # Fixes the diagnostic carries (geno.diagnostics.Fix).
-            actions.extend(_fix_code_actions(uri, diag))
+            fixes = _fix_code_actions(uri, diag)
+            actions.extend(fixes)
 
             # Code action: add missing 'end' block
             closing = (
@@ -3406,7 +3409,9 @@ class GenoLanguageServer:
 
             # Code action: import module for unknown name
             unknown_name = _extract_unknown_symbol_name(msg)
-            if unknown_name is not None:
+            if unknown_name is not None and not any(
+                fix.title.startswith(("Add 'import ", "Import '")) for fix in fixes
+            ):
                 project_view = self._project_view_for_uri(uri)
                 for mod_name, (
                     _,
@@ -3417,7 +3422,7 @@ class GenoLanguageServer:
                         if sym.name == unknown_name:
                             actions.append(
                                 types.CodeAction(
-                                    title=f"Import '{mod_name}'",
+                                    title=f"Add 'import {mod_name}'",
                                     kind=types.CodeActionKind.QuickFix,
                                     diagnostics=[diag],
                                     edit=types.WorkspaceEdit(

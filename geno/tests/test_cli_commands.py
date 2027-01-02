@@ -375,6 +375,83 @@ class TestCheckPaths:
         assert len(report["diagnostics"]) == 1
         assert [path["errors"] for path in report["paths"]] == [1, 1]
 
+    def test_json_holds_the_errors_of_every_module(self, geno, tmp_path):
+        (tmp_path / "geno.toml").write_text('files = ["Main", "Lib", "Other"]\n')
+        (tmp_path / "Main.geno").write_text(
+            "import Lib\nimport Other\n\n"
+            "func main() -> Int\n    return lenght([1])\nend func\n"
+        )
+        for name in ("Lib", "Other", "Extra"):
+            (tmp_path / f"{name}.geno").write_text(
+                f"func {name.lower()}() -> Int\n    example () -> 1\n"
+                '    return "1"\nend func\n'
+            )
+        result = geno("check", "--json", ".", "Lib.geno")
+        assert (result.status, result.err) == (1, "")
+        report = json.loads(result.out)
+        # Main imports broken modules, so its own error waits.
+        assert [found["location"] for found in report["diagnostics"]] == [
+            {"filename": str(tmp_path / name), "line": 3, "column": 5}
+            for name in ("Lib.geno", "Other.geno")
+        ]
+        assert [path["errors"] for path in report["paths"]] == [2, 1]
+        assert report["paths"][0]["skipped_files"] == [str(tmp_path / "Extra.geno")]
+        result = geno("check", ".", "Lib.geno", "Other.geno")
+        assert result.err.count("Type Error:") == 2
+        assert "  Extra.geno\n" in result.err
+
+        # A missing module does not hide the errors of the program that imports it.
+        source = 'import Gone\n\nfunc main() -> Int\n    return "1"\nend func\n'
+        report = json.loads(geno("check", "--json", "-", stdin=source.encode()).out)
+        assert [found["location"] for found in report["diagnostics"]] == [
+            {"filename": "<stdin>", "line": line, "column": column}
+            for line, column in ((1, 1), (4, 5))
+        ]
+
+    def test_syntax_errors_that_two_paths_reach_are_shown_once(self, geno, tmp_path):
+        broken = "export func {0}() -> Int\n    return )\nend func\n"
+        for name in ("A", "B", "C"):
+            (tmp_path / f"{name}.geno").write_text(broken.format(name.lower()))
+        (tmp_path / "Main.geno").write_text(
+            f"import A\nimport B\n\n{broken.format('own')}"
+        )
+        (tmp_path / "More.geno").write_text(
+            f"import A\nimport C\n\n{broken.format('own')}"
+        )
+        result = geno("check", "Main.geno", "More.geno", "B.geno")
+        assert "Parse Errors (3 errors):\n" in result.err
+        assert "Parse Errors (2 errors):\n" in result.err
+        for name in ("A", "B", "C", "Main", "More"):
+            assert result.err.count(f"{tmp_path / name}.geno:") == 1, result.err
+        report = json.loads(geno("check", "--json", "Main.geno", "More.geno").out)
+        assert [path["errors"] for path in report["paths"]] == [3, 3]
+        assert len(report["diagnostics"]) == 5
+
+    def test_fix_repeats_over_every_path(self, geno, tmp_path):
+        # The mistakes in Lib hide those in Main, which comes first.
+        main, lib = tmp_path / "Main.geno", tmp_path / "Lib.geno"
+        sources = [
+            "import Lib\n\nfunc main() -> Int\n    return Lib.size([1]) {0} 1\nend func\n",
+            "export func size(xs: List[Int]) -> Int\n    example [1] -> 1\n"
+            "    if true{0} then\n        return {1}([1])\n    end if\n"
+            "    return length(xs)\nend func\n",
+        ]
+        main.write_text(sources[0].format("&& true and 1 == 1 && 1 =="))
+        lib.write_text(sources[1].format(" && true" * 15, "lenght"))
+        result = geno("check", "--fix", "Main.geno", "Lib.geno")
+        assert result.out.startswith(
+            "Applied 2 fixes to Main.geno\nApplied 16 fixes to Lib.geno\n"
+        )
+        assert "&&" not in main.read_text()
+        assert lib.read_text() == sources[1].format(" and true" * 15, "length")
+
+        main.write_text(sources[0].format("+"))
+        lib.write_text(sources[1].format("", "lenght"))
+        result = geno("check", "--fix", "--json", "Main.geno", "Lib.geno")
+        assert (result.status, result.err) == (0, "")
+        report = json.loads(result.out)
+        assert [path["applied"] for path in report["paths"]] == [0, 1]
+
     def test_json_holds_what_run_json_holds(self, geno, tmp_path):
         (tmp_path / "A.geno").write_text(MISSPELLED)
         result = geno("check", "--json", "A.geno")

@@ -20,11 +20,18 @@ from .dependency_graph import (
     _rewrite_dependency_imports,
     dependency_modules,
 )
+from .lexer import LexerError
 from .module_resolver import (
     CircularImportError,
     ModuleResolutionError,
     _find_in_std,
     resolve_module_sources,
+)
+from .parser_base import (
+    SYNTAX_ERRORS,
+    ParseError,
+    ParseErrors,
+    raise_syntax_errors,
 )
 from .project_graph import (
     ProjectGraph,
@@ -255,12 +262,9 @@ def _package_local_overlay_target(
 
 def _overlay_imports(name: str, source: str) -> list[str]:
     """Parse imports for package-context inference, tolerating bad overlays."""
-    from .lexer import LexerError
-    from .parser_base import ParseError, ParseErrors
-
     try:
         _, imports = _parse_module_source(source, Path(f"{name}.geno"))
-    except (LexerError, ParseError, ParseErrors):
+    except SYNTAX_ERRORS:
         return []
     return cast(list[str], imports)
 
@@ -403,9 +407,6 @@ def _discover_overlay_modules(
     dict[str, ResolvedFile],
 ]:
     """Discover only modules reachable through imports introduced by overlays."""
-    from .lexer import LexerError
-    from .parser_base import ParseError, ParseErrors
-
     source_overrides = {
         target.path.resolve(): overlay_modules[name]
         for name, target in targets.items()
@@ -470,7 +471,7 @@ def _discover_overlay_modules(
         processed.add(graph_key)
         try:
             _, imports = _parse_module_source(source, importer.path)
-        except (LexerError, ParseError, ParseErrors):
+        except SYNTAX_ERRORS:
             continue
 
         local_modules = (
@@ -549,13 +550,10 @@ def _overlay_graph_source(
     if not package_modules:
         return source
 
-    from .lexer import LexerError
-    from .parser_base import ParseError, ParseErrors
-
     try:
         path = resolved.path if resolved else Path(f"{graph_key}.geno")
         program, _ = _parse_module_source(source, path)
-    except (LexerError, ParseError, ParseErrors):
+    except SYNTAX_ERRORS:
         # Downstream surfaces report overlay parse errors with full
         # diagnostics; pass the text through untouched.
         return source
@@ -863,6 +861,8 @@ def _with_baseline_dependency_modules(
     focus_program: Program,
     source_overrides: Mapping[Path, str],
     available_project: ProjectGraph | None = None,
+    *,
+    allow_missing_imports: bool = False,
 ) -> dict[str, ResolvedModuleSource]:
     """Keep on-disk dependency modules that a non-focus override redirected away.
 
@@ -872,9 +872,6 @@ def _with_baseline_dependency_modules(
     override applied and keep the dependency-package modules the overridden
     walk no longer reaches.
     """
-    from .lexer import LexerError
-    from .parser_base import ParseError, ParseErrors
-
     focus_resolved_path = focus_file.path.resolve()
     focus_only = {
         path: source
@@ -887,13 +884,12 @@ def _with_baseline_dependency_modules(
             focus_program,
             source_overrides=focus_only or None,
             project=available_project,
+            allow_missing=allow_missing_imports,
         )
     except (
         CircularImportError,
         ModuleResolutionError,
-        LexerError,
-        ParseError,
-        ParseErrors,
+        *SYNTAX_ERRORS,
         OSError,
         UnicodeError,
     ):
@@ -921,6 +917,7 @@ def _maybe_expand_single_file_project(
     expand_single_file: bool = False,
     source_overrides: Mapping[Path, str] | None = None,
     available_project: ProjectGraph | None = None,
+    allow_missing_imports: bool = False,
 ) -> tuple[ProjectGraph, DependencyGraph, str]:
     """Expand a single-file graph with sibling imports resolved from disk."""
     if not (expand_single_file and _names_one_file(requested_path)):
@@ -943,6 +940,7 @@ def _maybe_expand_single_file_project(
             focus_program,
             source_overrides=source_overrides,
             project=available_project,
+            allow_missing=allow_missing_imports,
         )
     except (CircularImportError, ModuleResolutionError) as exc:
         raise ProjectResolutionError(str(exc)) from exc
@@ -955,8 +953,10 @@ def _maybe_expand_single_file_project(
             focus_program,
             source_overrides or {},
             available_project,
+            allow_missing_imports=allow_missing_imports,
         )
 
+    dependency_graph.from_file = True
     if not resolved_imports:
         return project, dependency_graph, focus_module
 
@@ -1017,6 +1017,7 @@ def _maybe_expand_single_file_project(
         source_overrides,
         _preparsed=preparsed,
     )
+    dependency_graph.from_file = True
     return project, dependency_graph, focus_module
 
 
@@ -1118,8 +1119,13 @@ def resolve_file_context(
     start_path: str | Path,
     source_override: str | None = None,
     source_overrides: Mapping[str | Path, str] | None = None,
+    *,
+    allow_missing_imports: bool = False,
 ) -> ResolvedFileContext:
-    """Resolve a file without observing a partial dependency publication."""
+    """Resolve a file without observing a partial dependency publication.
+
+    ``allow_missing_imports`` is as in ``resolve_project_context``.
+    """
     requested_path = Path(start_path)
     with _package_locks_for(requested_path):
         if not requested_path.exists():
@@ -1130,6 +1136,7 @@ def resolve_file_context(
             requested_path,
             source_override=source_override,
             source_overrides=source_overrides,
+            allow_missing_imports=allow_missing_imports,
         )
 
 
@@ -1137,6 +1144,8 @@ def _resolve_file_context_unlocked(
     requested_path: Path,
     source_override: str | None = None,
     source_overrides: Mapping[str | Path, str] | None = None,
+    *,
+    allow_missing_imports: bool = False,
 ) -> ResolvedFileContext:
     """Resolve a file while its package transaction lock is already held."""
     project = ProjectGraph.discover(requested_path)
@@ -1162,6 +1171,7 @@ def _resolve_file_context_unlocked(
         expand_single_file=expand_single_file,
         source_overrides=normalized_overrides or None,
         available_project=available_project,
+        allow_missing_imports=allow_missing_imports,
     )
     return _read_file_context(
         requested_path,
@@ -1176,8 +1186,14 @@ def resolve_project_context(
     start_path: str | Path,
     source_override: str | None = None,
     source_overrides: Mapping[str | Path, str] | None = None,
+    *,
+    allow_missing_imports: bool = False,
 ) -> ResolvedProjectContext:
-    """Resolve a project without observing a partial dependency publication."""
+    """Resolve a project without observing a partial dependency publication.
+
+    With ``allow_missing_imports``, a file's import of a module that does not
+    exist is left for the type checker to report with the other errors.
+    """
     requested_path = Path(start_path)
     with _package_locks_for(requested_path):
         if not (is_stdin_path(requested_path) or requested_path.exists()):
@@ -1186,13 +1202,40 @@ def resolve_project_context(
             requested_path,
             source_override=source_override,
             source_overrides=source_overrides,
+            allow_missing_imports=allow_missing_imports,
         )
+
+
+def _raise_with_import_syntax_errors(
+    error: LexerError | ParseError | ParseErrors,
+    path: Path,
+    source_overrides: Mapping[Path, str],
+    available_project: ProjectGraph,
+) -> None:
+    """Raise a file's syntax ``error`` with those of the modules it imports."""
+    partial = getattr(error, "partial_program", None)
+    if partial is None:
+        return
+    try:
+        resolve_module_sources(
+            path,
+            partial,
+            source_overrides=source_overrides or None,
+            project=available_project,
+            allow_missing=True,
+        )
+    except SYNTAX_ERRORS as imported:
+        raise_syntax_errors([error, imported])
+    except (CircularImportError, ModuleResolutionError, OSError, ValueError):
+        return  # Reported once the file parses.
 
 
 def _resolve_project_context_unlocked(
     requested_path: Path,
     source_override: str | None = None,
     source_overrides: Mapping[str | Path, str] | None = None,
+    *,
+    allow_missing_imports: bool = False,
 ) -> ResolvedProjectContext:
     """Resolve a project while its package transaction lock is already held."""
 
@@ -1219,10 +1262,17 @@ def _resolve_project_context_unlocked(
             )
         normalized_overrides[requested_path.resolve()] = source_override
 
-    dependency_graph = _resolve_dependency_graph(
-        project,
-        normalized_overrides or None,
-    )
+    try:
+        dependency_graph = _resolve_dependency_graph(
+            project,
+            normalized_overrides or None,
+        )
+    except SYNTAX_ERRORS as error:
+        if expand_single_file:
+            _raise_with_import_syntax_errors(
+                error, requested_path, normalized_overrides, available_project
+            )
+        raise
     if requested_module_name is not None:
         entrypoint = requested_module_name
     elif not project.entrypoint and not dependency_graph.sorted_modules:
@@ -1242,6 +1292,7 @@ def _resolve_project_context_unlocked(
         expand_single_file=expand_single_file,
         source_overrides=normalized_overrides or None,
         available_project=available_project,
+        allow_missing_imports=allow_missing_imports,
     )
     file_context = _read_file_context(
         requested_path,

@@ -13,13 +13,15 @@ from bisect import bisect_left
 from collections.abc import Callable, Collection, Sequence
 from typing import TYPE_CHECKING, TypeVar
 
-from .ast_nodes import BinaryOp, StringLiteral
+from .ast_nodes import BinaryOp, NextArm, StringLiteral
 from .builtin_registry import VALID_EFFECTS
 from .diagnostics import ErrorCode, Fix, TextEdit, insert_fix, replace_fix
 from .lexer import _NUMBER_RE, Lexer, LexerError, string_literal_end
+from .misspellings import misspelled_keyword
 from .runtime_report import CLAUSE_TEXT_LIMIT, truncate_display
 from .tokens import (
     BYTE_ORDER_MARK,
+    KEYWORDS,
     SourceLocation,
     Token,
     TokenType,
@@ -136,10 +138,13 @@ class ParseError(Exception):
 
 
 class ParseErrors(Exception):
-    """Exception containing multiple parse errors."""
+    """Exception containing multiple parse errors.
 
-    def __init__(self, errors: list[ParseError]):
-        self.errors = errors
+    Those of a project hold the lexer errors of its files too.
+    """
+
+    def __init__(self, errors: Sequence[ParseError | LexerError]):
+        self.errors = list(errors)
         self.partial_program: object | None = (
             None  # Set by parse_program for LSP recovery
         )
@@ -148,6 +153,25 @@ class ParseErrors(Exception):
 
     def __str__(self) -> str:
         return "\n".join(str(e) for e in self.errors)
+
+
+SYNTAX_ERRORS = (LexerError, ParseError, ParseErrors)
+
+
+def raise_syntax_errors(
+    found: Sequence[LexerError | ParseError | ParseErrors],
+) -> None:
+    """Raise what the files of a program have wrong, if anything, as one error.
+
+    ``found`` holds what the parse of each broken file raised.
+    """
+    if len(found) == 1:
+        raise found[0]
+    errors: list[ParseError | LexerError] = []
+    for error in found:
+        errors.extend(error.errors if isinstance(error, ParseErrors) else [error])
+    if errors:
+        raise ParseErrors(errors)
 
 
 T = TypeVar("T")
@@ -174,6 +198,78 @@ _CLAUSE_KEYWORDS = {
     TokenType.THEN: "then",
     TokenType.DO: "do",
     TokenType.WITH: "with",
+}
+
+# What follows a name, and not the keyword that `type` or `test` is.
+_AFTER_NAME = frozenset(
+    {
+        TokenType.ARROW,
+        TokenType.ASSIGN,
+        TokenType.COLON,
+        TokenType.COMMA,
+        TokenType.DOT,
+        TokenType.EQ,
+        TokenType.NEQ,
+        TokenType.LT,
+        TokenType.GT,
+        TokenType.LTE,
+        TokenType.GTE,
+        TokenType.PLUS,
+        TokenType.MINUS,
+        TokenType.STAR,
+        TokenType.SLASH,
+        TokenType.LPAREN,
+        TokenType.RPAREN,
+        TokenType.LBRACKET,
+        TokenType.RBRACKET,
+        TokenType.RBRACE,
+        TokenType.IN,
+        TokenType.THEN,
+        TokenType.DO,
+        TokenType.WITH,
+        TokenType.EOF,
+    }
+)
+
+# A definition does not start on the line of these, right after them.
+_BEFORE_NO_DEFINITION = frozenset(
+    {
+        TokenType.DOT,
+        TokenType.COMMA,
+        TokenType.LPAREN,
+        TokenType.LBRACKET,
+        TokenType.LBRACE,
+        TokenType.ASSIGN,
+        TokenType.ARROW,
+        TokenType.COLON,
+        TokenType.BAR,
+        TokenType.EQ,
+        TokenType.PLUS,
+        TokenType.MINUS,
+        TokenType.LET,
+        TokenType.VAR,
+        TokenType.FOR,
+        TokenType.RETURN,
+    }
+)
+
+# A name close to a reserved word, for the message that refuses the word.
+_OTHER_NAMES = {
+    "type": "kind",
+    "end": "stop",
+    "test": "check",
+    "example": "sample",
+    "ref": "link",
+    "in": "source",
+    "with": "other",
+    "match": "found",
+    "import": "imported",
+    "export": "exported",
+    "where": "place",
+    "func": "callback",
+    "fn": "callback",
+    "trait": "feature",
+    "do": "action",
 }
 
 # The words that name a block after `end`.
@@ -292,7 +388,6 @@ _FOREIGN_TYPE_NAMES = {
     "double": "Float",
     "f32": "Float",
     "f64": "Float",
-    "number": "Float",
     "void": "Unit",
     "unit": "Unit",
     "list": "List",
@@ -558,6 +653,18 @@ class ParserBase:
             return self._advance()
         if message is None:
             message = f"Expected {token_type_to_str(token_type)}, got {token_type_to_str(self._current().type)}"
+        if token_type is TokenType.IDENTIFIER:
+            self._reject_reserved_name()
+        elif self._current_type is TokenType.IDENTIFIER and (
+            # The line below `for x in xs` may well start with a `dp`.
+            token_type not in _CLAUSE_KEYWORDS
+            or self._current().location.line == self.tokens[self.pos - 1].location.line
+        ):
+            self._reject_misspelled_keyword(
+                self.pos, (token_type_to_str(token_type).strip("'"),)
+            )
+        if token_type is TokenType.RBRACKET:
+            self._reject_misspelled_return()
         fixes: tuple[Fix, ...] = ()
         location = self._current().location
         keyword = _CLAUSE_KEYWORDS.get(token_type)
@@ -710,6 +817,63 @@ class ParserBase:
         # each level of nesting would double the work.
         self._map_literals[start] = known
         return known
+
+    def _reject_reserved_name(self) -> None:
+        """``let type = 1``, ``func test(...)``: a reserved word used as a name.
+
+        What follows tells it from a keyword whose place this is not.
+        """
+        current = self._current()
+        word = current.value
+        if not isinstance(word, str) or KEYWORDS.get(word) is not current.type:
+            return
+        line = current.location.line
+        following = self._peek(1)
+        if (self.pos > 0 and self.tokens[self.pos - 1].location.line != line) or (
+            following.location.line == line and following.type not in _AFTER_NAME
+        ):
+            return
+        self._advance()  # Recovery would restart at the word, as a definition.
+        raise ParseError(
+            f"'{word}' is a reserved word and cannot be a name. Use another one, "
+            f"such as '{_OTHER_NAMES.get(word, word + '_value')}'",
+            current.location,
+            ErrorCode.PARSE_EXPECTED_TOKEN,
+        )
+
+    def _reject_misspelled_keyword(
+        self, index: int, keywords: Collection[str], *, certain: bool = False
+    ) -> None:
+        """``retrun x``, ``fucn main()``: the token at ``index`` misspells one
+        of ``keywords``, which could stand there.
+
+        With ``certain`` the code after it leaves no other reading, and a
+        changed letter gets the fix too.
+        """
+        written = self.tokens[index]
+        if written.type not in (TokenType.IDENTIFIER, TokenType.TYPE_IDENTIFIER):
+            return
+        word = str(written.value)
+        best, sure = misspelled_keyword(word, keywords)
+        if best is None:
+            return
+        if self._current_type in _BLOCK_KEYWORDS:
+            self._advance()  # Recovery would restart at the `func` of `edn func`.
+        raise ParseError(
+            f"Unknown keyword '{word}'. Did you mean '{best}'?",
+            written.location,
+            ErrorCode.PARSE_EXPECTED_TOKEN,
+            (replace_fix(written.location, word, best),) if sure or certain else (),
+        )
+
+    def _reject_misspelled_return(self) -> None:
+        """``retrun [1, 2]`` and ``retrun []`` read as an index that is wrong."""
+        index = self.pos - 1
+        line = self.tokens[index].location.line
+        while index > 0 and self.tokens[index - 1].location.line == line:
+            index -= 1
+        if self.tokens[index + 1].type is TokenType.LBRACKET:
+            self._reject_misspelled_keyword(index, ("return",))
 
     def _expect_end(self, keyword: TokenType, opener: int | None = None) -> None:
         """Consume ``end <keyword>``, which closes a block.
@@ -1049,6 +1213,23 @@ class ParserBase:
         if any(value is None for _name, value in fields):
             return None
         return ", ".join(f"{name}: {(value or '').strip()}" for name, value in fields)
+
+    def _next_arm(self, arms: Sequence[MatchArm]) -> NextArm | None:
+        """Where a match that ends at the current token takes another arm."""
+        end = self._current().location
+        lines = self._source_lines
+        if lines is None or not 0 < end.line <= len(lines):
+            return None
+        if lines[end.line - 1][: end.column - 1].strip():
+            return NextArm(end, "| ", " ")
+        indent = lines[end.line - 1][: end.column - 1]
+        for arm in arms:
+            line = lines[arm.location.line - 1]
+            if line.lstrip().startswith("|"):
+                indent = line[: line.index("|")]
+                break
+        start = SourceLocation(end.line, 1, end.filename)
+        return NextArm(start, f"{indent}| ", "\n")
 
     def _token_source_end(self, token: Token) -> SourceLocation | None:
         """Where ``token``'s text ends in the source, when it is known."""
@@ -1796,6 +1977,13 @@ class ParserBase:
         current = self._current()
         if current.type is not TokenType.IDENTIFIER:
             return
+        if current.value == "number":
+            raise ParseError(
+                "Geno has no 'number' type: write Int for whole numbers or Float "
+                "for decimals",
+                current.location,
+                ErrorCode.PARSE_INVALID_SYNTAX,
+            )
         geno_name = _FOREIGN_TYPE_NAMES.get(current.value)
         if geno_name is None:
             return
@@ -1859,9 +2047,18 @@ class ParserBase:
         fixes = (
             (Fix("Write type arguments in brackets", tuple(edits)),) if edits else ()
         )
+        shown, written = f"{name.value}[Int]", f"{name.value}<...>"
+        if edits:
+            last = edits[-1]
+            text = self._source_between(
+                name.location,
+                SourceLocation(last.end_line, last.end_column, name.location.filename),
+            )
+            if text is not None:
+                written = text
+                shown = text.replace("<", "[").replace(">", "]")
         raise ParseError(
-            f"Geno writes type arguments in brackets, as in {name.value}[Int], "
-            f"not {name.value}<...>",
+            f"Geno writes type arguments in brackets, as in {shown}, not {written}",
             opening.location,
             ErrorCode.PARSE_INVALID_SYNTAX,
             fixes,
@@ -1891,20 +2088,33 @@ class ParserBase:
             if self.pos > start and self._at_extern_keyword():
                 return  # A later `extern func` starts a definition.
             # `end func` closes the definition that failed; stopping at its
-            # `func` would report "Expected function name" as a second error.
-            if self._current().type in {
-                TokenType.FUNC,
-                TokenType.TYPE,
-                TokenType.IMPORT,
-                TokenType.TRAIT,
-                TokenType.IMPL,
-                TokenType.TEST,
-            } and (
-                self.pos == 0 or self.tokens[self.pos - 1].type is not TokenType.END
+            # `func` would report "Expected function name" as a second error,
+            # as would stopping at a reserved word used as a name (`p.type`).
+            if (
+                self._current().type
+                in {
+                    TokenType.FUNC,
+                    TokenType.TYPE,
+                    TokenType.IMPORT,
+                    TokenType.TRAIT,
+                    TokenType.IMPL,
+                    TokenType.TEST,
+                }
+                and not self._starts_no_definition()
             ):
                 if not self._func_of_failed_extern():
                     return
             self._advance()
+
+    def _starts_no_definition(self) -> bool:
+        """Whether the definition keyword at the current token starts nothing."""
+        if self.pos == 0:
+            return False
+        previous = self.tokens[self.pos - 1]
+        return previous.type is TokenType.END or (
+            previous.type in _BEFORE_NO_DEFINITION
+            and previous.location.line == self._current().location.line
+        )
 
     def _at_extern_keyword(self) -> bool:
         """At the contextual ``extern`` of ``extern func`` or ``extern async func``."""
@@ -1985,6 +2195,9 @@ class ParserBase:
     def _unpack_loop_value(
         name: str, pattern: TuplePattern, value: Expression
     ) -> MatchExpr:
+        raise NotImplementedError
+
+    def _reject_arrow_lambda(self, argument_start: int) -> None:
         raise NotImplementedError
 
     def _parse_effect_list(self, *, in_type: bool = False) -> list[str]:

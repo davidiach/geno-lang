@@ -17,8 +17,9 @@ from pathlib import Path
 from typing import Mapping, cast
 
 from .ast_nodes import ImportStatement, Program
-from .lexer import Lexer
+from .lexer import Lexer, LexerError
 from .parser import Parser
+from .parser_base import SYNTAX_ERRORS, ParseError, ParseErrors, raise_syntax_errors
 from .project_graph import (
     ProjectGraph,
     ProjectGraphError,
@@ -151,14 +152,23 @@ def resolve_module_sources(
     source_overrides: Mapping[Path, str] | None = None,
     *,
     project: ProjectGraph | None = None,
+    allow_missing: bool = False,
 ) -> dict[str, ResolvedModuleSource]:
-    """Return resolved module sources without observing partial package updates."""
+    """Return resolved module sources without observing partial package updates.
+
+    With ``allow_missing``, an import that finds no file is left out, for the
+    type checker to report with what else is wrong.
+    """
     from .package_manager import _package_transaction_locks
 
     base_dir = source_path.parent.resolve()
     with _package_transaction_locks(base_dir):
         return _resolve_module_sources_unlocked(
-            base_dir, program, source_overrides=source_overrides, project=project
+            base_dir,
+            program,
+            source_overrides=source_overrides,
+            project=project,
+            allow_missing=allow_missing,
         )
 
 
@@ -167,6 +177,7 @@ def _resolve_module_sources_unlocked(
     program: Program,
     source_overrides: Mapping[Path, str] | None = None,
     project: ProjectGraph | None = None,
+    allow_missing: bool = False,
 ) -> dict[str, ResolvedModuleSource]:
     overrides = {
         Path(path).resolve(): source
@@ -174,7 +185,12 @@ def _resolve_module_sources_unlocked(
     }
     modules: dict[str, ResolvedModuleSource] = {}
     _resolve_imports(
-        program, base_dir, modules, source_overrides=overrides, project=project
+        program,
+        base_dir,
+        modules,
+        source_overrides=overrides,
+        project=project,
+        allow_missing=allow_missing,
     )
     return modules
 
@@ -186,6 +202,7 @@ def _resolve_imports(
     resolving: set[str] | None = None,
     source_overrides: Mapping[Path, str] | None = None,
     project: ProjectGraph | None = None,
+    allow_missing: bool = False,
 ) -> None:
     """Resolve imports with explicit DFS frames, independent of Python's stack."""
     from .package_manager import find_package_owner_root
@@ -205,6 +222,9 @@ def _resolve_imports(
             names[resolved.module_name] = resolved
             names[resolved.path.stem] = resolved
     import_aliases = project.import_aliases if project is not None else {}
+    broken: dict[
+        str, LexerError | ParseError | ParseErrors
+    ] = {}  # the syntax errors of a module, by key
     pending: list[tuple[Iterator[object], Path, str | None]] = [
         (iter(program.definitions), base_dir, None)
     ]
@@ -271,6 +291,8 @@ def _resolve_imports(
                 # Fallback 4: a module that exists only in memory.
                 if found is None and file_path.resolve() in (source_overrides or {}):
                     found = file_path
+                if found is None and allow_missing:
+                    continue
                 if found is None:
                     raise ModuleResolutionError(name, base_dir, defn.location)
                 file_path = found
@@ -328,7 +350,7 @@ def _resolve_imports(
             if storage_key in resolving:
                 raise CircularImportError(name, base_dir, defn.location)
 
-            if storage_key in modules:
+            if storage_key in modules or storage_key in broken:
                 continue  # already resolved
 
             resolving.add(storage_key)
@@ -343,15 +365,20 @@ def _resolve_imports(
             # Parse the module to find its transitive imports
             # Use the resolved file's directory as base_dir so dependency-internal
             # imports resolve relative to the dependency, not the caller's project
-            if override_source is None:
-                from .dependency_graph import _get_parsed_module_cache
+            try:
+                if override_source is None:
+                    from .dependency_graph import _get_parsed_module_cache
 
-                mod_program, _ = _get_parsed_module_cache().load_or_parse(
-                    resolved_file, source
-                )
-            else:
-                tokens = Lexer(source, str(file_path)).tokenize()
-                mod_program = Parser(tokens, source).parse_program()
+                    mod_program, _ = _get_parsed_module_cache().load_or_parse(
+                        resolved_file, source
+                    )
+                else:
+                    tokens = Lexer(source, str(file_path)).tokenize()
+                    mod_program = Parser(tokens, source).parse_program()
+            except SYNTAX_ERRORS as error:
+                broken[storage_key] = error
+                resolving.discard(storage_key)
+                continue
             modules[storage_key] = ResolvedModuleSource(
                 module_name=declared_file.module_name if declared_file else name,
                 path=resolved_file,
@@ -363,6 +390,7 @@ def _resolve_imports(
             )
             mod_base_dir = resolved_file.parent
             pending.append((iter(mod_program.definitions), mod_base_dir, storage_key))
+    raise_syntax_errors(list(broken.values()))
 
 
 _STD_DIR = Path(__file__).parent / "std"
