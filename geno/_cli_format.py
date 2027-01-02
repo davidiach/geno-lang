@@ -11,7 +11,11 @@ argument parsing and dispatch.
 import os
 import re
 import sys
+from collections.abc import Iterator, Sequence
 from pathlib import Path
+
+from .stdin_source import STDIN_ARGUMENT, STDIN_FILENAME, read_stdin_text
+from .tokens import BYTE_ORDER_MARK
 
 # =============================================================================
 # Terminal color helpers
@@ -82,47 +86,108 @@ def rewrite_patch(path: Path, rewritten: str, label: str) -> str:
     """
     with path.open(encoding="utf-8", newline="") as handle:
         original = handle.read()
+    return text_patch(original, _in_the_form_of(original, rewritten), label)
+
+
+def _in_the_form_of(original: str, rewritten: str) -> str:
+    """*rewritten* as ``rewrite_source`` writes it over *original*.
+
+    It keeps a byte order mark, and the line endings that most lines have."""
+    if original.startswith(BYTE_ORDER_MARK):
+        rewritten = BYTE_ORDER_MARK + rewritten.removeprefix(BYTE_ORDER_MARK)
     if original.count("\r\n") * 2 > original.count("\n"):
-        rewritten = rewritten.replace("\n", "\r\n")
-    return text_patch(original, rewritten, label)
+        return rewritten.replace("\n", "\r\n")
+    return rewritten
 
 
 def print_rewrite_diff(path: Path, rewritten: str) -> None:
     """Print the change from the file at *path* to *rewritten* as a patch."""
-    patch = rewrite_patch(path, rewritten, str(path))
+    _print_exact(rewrite_patch(path, rewritten, str(path)))
+
+
+def _print_exact(text: str) -> None:
+    """Print *text* with the line endings that it has."""
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(newline="\n")  # Windows would write \r\r\n
-    print(patch, end="")
+    print(text, end="")
 
 
-def format_files(path: str, check: bool = False, diff: bool = False):
-    """Format Geno source files."""
+def _format_stdin(*, check: bool, diff: bool) -> None:
+    """Write the formatted program of standard input to standard output."""
     from .formatter import FormatError, format_source
-    from .source_files import rewrite_source
+
+    try:
+        original = read_stdin_text()
+        source = original.replace("\r\n", "\n").replace("\r", "\n")
+        formatted = format_source(source)
+    except FormatError as exc:
+        print(f"Error: cannot format {STDIN_FILENAME}: {exc}", file=sys.stderr)
+        sys.exit(1)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+    if check:
+        if formatted != source:
+            print(f"Would reformat: {STDIN_FILENAME}")
+            sys.exit(1)
+        return
+    formatted = _in_the_form_of(original, formatted)
+    if diff:
+        _print_exact(text_patch(original, formatted, STDIN_FILENAME))
+        return
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")  # as the source itself is
+    _print_exact(formatted)
+
+
+def _files_to_format(paths: Sequence[str]) -> Iterator[Path | str]:
+    """The files at and below *paths*, each once, or why a path has none."""
     from .test_runner import discover_own_files
 
-    target = Path(path)
-    if not target.exists():
-        print(f"Error: '{path}' not found", file=sys.stderr)
-        sys.exit(1)
+    found: set[Path] = set()
+    for path in paths:
+        target = Path(path)
+        if not target.exists():
+            yield f"Error: '{path}' not found"
+            continue
+        files = [target] if target.is_file() else discover_own_files(target)
+        if not files:
+            yield f"No .geno files found in '{path}'"
+        for filepath in sorted(files):
+            resolved = filepath.resolve()
+            if resolved not in found:
+                found.add(resolved)
+                yield filepath
 
-    if target.is_file():
-        files = [target]
-    else:
-        files = discover_own_files(target)
 
-    if not files:
-        print(f"No .geno files found in '{path}'", file=sys.stderr)
-        sys.exit(1)
+def format_files(
+    paths: str | Sequence[str], check: bool = False, diff: bool = False
+) -> None:
+    """Format the Geno source files at and below *paths*.
+
+    ``-`` formats standard input to standard output.
+    """
+    from .formatter import FormatError, format_source
+    from .source_files import SOURCE_ENCODING, rewrite_source
+
+    paths = [paths] if isinstance(paths, str) else paths
+    if list(paths) == [STDIN_ARGUMENT]:
+        _format_stdin(check=check, diff=diff)
+        return
 
     any_changed = False
     had_error = False
-    for filepath in sorted(files):
+    for filepath in _files_to_format(paths):
+        if isinstance(filepath, str):
+            print(filepath, file=sys.stderr)
+            had_error = True
+            continue
+
         # Per-file error boundary: a single unreadable/non-UTF-8/unwritable file
         # must not abort the whole run and skip every file after it. Report it and
         # carry on, then exit non-zero so the failure is not silent.
         try:
-            source = filepath.read_text(encoding="utf-8")
+            source = filepath.read_text(encoding=SOURCE_ENCODING)
         except (OSError, UnicodeDecodeError) as exc:
             print(f"Error: cannot read {filepath}: {exc}", file=sys.stderr)
             had_error = True

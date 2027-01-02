@@ -1533,6 +1533,8 @@ def build_example_interpreter(
     policy: IsolatedRunPolicy,
     sandbox_config: SandboxConfig,
     host_table: Mapping[str, IsolatedHostBinding] | None = None,
+    *,
+    check_examples: bool = True,
 ) -> Interpreter:
     """Build the interpreter that checks examples before ``main`` runs.
 
@@ -1547,7 +1549,7 @@ def build_example_interpreter(
 
     table = host_table or {}
     interpreter = Interpreter(
-        check_examples=True,
+        check_examples=check_examples,
         sandbox_config=sandbox_config,
         capabilities=set(policy.capabilities),
     )

@@ -178,6 +178,7 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install geno-lang
+      - run: geno install  # the packages in geno.toml, if any
       - run: geno check .
       - run: geno test .
       # Optional: also run the examples in the compiled code you ship.

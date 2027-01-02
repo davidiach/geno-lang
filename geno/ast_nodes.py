@@ -620,6 +620,20 @@ class LambdaExpr(Expression):
 
 
 @dataclass(frozen=True)
+class UnreachableArm:
+    """An arm of a match that no value reaches, and the arm in its way."""
+
+    location: SourceLocation
+    # Only this alternative of the arm: another one still matches.
+    alternative: bool
+    # The earlier arm that matches all this one does; None for several.
+    covered_by: "MatchArm | None"
+    # The names of ``covered_by`` that read as something else in scope: each
+    # with the constructor it spells in another case, or None for a variable.
+    misread: tuple[tuple["VariablePattern", str | None], ...] = ()
+
+
+@dataclass(frozen=True)
 class NextArm:
     """Where a match takes another arm, and what goes around its text."""
 
@@ -641,6 +655,10 @@ class MatchExpr(Expression):
     from_if: bool = field(default=False, compare=False)
     # Written as `if let PATTERN = x then a else b end if`.
     from_if_let: bool = field(default=False, compare=False)
+    # Set by the typechecker, for the warnings of ``typed_lints``.
+    _unreachable_arms: tuple[UnreachableArm, ...] = field(
+        default=(), init=False, repr=False, compare=False
+    )
     _next_arm: NextArm | None = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -1023,6 +1041,12 @@ class MatchStatement(Statement):
     scrutinee: Expression
     arms: list[MatchArm]
     label: str | None = None
+    # Set by the parser for `if let PATTERN = x then ... end if`.
+    _from_if_let: bool = field(default=False, init=False, repr=False, compare=False)
+    # Set by the typechecker, for the warnings of ``typed_lints``.
+    _unreachable_arms: tuple[UnreachableArm, ...] = field(
+        default=(), init=False, repr=False, compare=False
+    )
     _next_arm: NextArm | None = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -1057,6 +1081,19 @@ class ContinueStatement(Statement):
         return visitor.visit_continue_statement(self)
 
 
+@dataclass(frozen=True)
+class UnusedValue:
+    """What the scope of an expression statement says about the value it drops."""
+
+    # The variable or field the value looks meant for: `xs` in `xs.append(1)`.
+    place: Expression | None
+    assignable: bool  # a `var`, or a field of one, so it can take the value
+    captured: bool  # by the lambda that the statement is in
+    declared_by_let: bool
+    returnable: bool  # the enclosing function returns this type
+    propagates: bool  # `?` may pass the error of this Result on
+
+
 @dataclass
 class ExpressionStatement(Statement):
     """Expression as statement: f(x)"""
@@ -1065,6 +1102,11 @@ class ExpressionStatement(Statement):
     # Set by the type checker when the expression has type Never, as in
     # `panic("...")`: control does not continue past the statement.
     _diverges: bool = field(default=False, init=False, repr=False, compare=False)
+    # Set by the typechecker when the expression has a value, for the warnings
+    # of ``typed_lints``.
+    _unused: UnusedValue | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_expression_statement(self)

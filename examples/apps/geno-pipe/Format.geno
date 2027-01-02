@@ -107,7 +107,7 @@ func format_output_csv(table: Table, fmt: OutputFormat) -> String
     example (Table(["x"], [Row(["1"])]), CsvFormat) -> "x\n1"
     match fmt with
         | CsvFormat -> return format_csv(table)
-        | _ -> format_csv(table)
+        | _ -> ()
     end match
     return format_output_other(table: table, fmt: fmt)
 end func

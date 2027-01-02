@@ -66,6 +66,7 @@
 !geno/format_spec.py
 !geno/formatter.py
 !geno/harness.py
+!geno/host_grant.py
 !geno/host_names.py
 !geno/init.py
 !geno/interpreter.py
@@ -126,6 +127,7 @@
 !geno/std/Result.geno
 !geno/std/String.geno
 !geno/std/Url.geno
+!geno/stdin_source.py
 !geno/stdlib_scope.py
 !geno/symbol_table.py
 !geno/tail_calls.py
@@ -137,6 +139,7 @@
 !geno/typechecker.py
 !geno/typechecker_calls.py
 !geno/typed_json.py
+!geno/typed_lints.py
 !geno/types.py
 !geno/value_copy.py
 !geno/values.py

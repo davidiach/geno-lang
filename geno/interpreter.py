@@ -103,6 +103,7 @@ from .capabilities import capability_denied_message
 from .constructor_args import constructor_argument_order
 from .copy_elision import CopyElisionPlan
 from .diagnostics import ErrorCode
+from .entrypoint import find_entrypoint_main
 from .execution_limits import DEFAULT_MAX_RECURSION_DEPTH, call_with_recursion_room
 from .extern import python_binding
 from .float_promotion import float_shape
@@ -1863,6 +1864,7 @@ class Interpreter:
         modules: dict[str, "Program"] | None = None,
         execute_main: bool = True,
         dependencies: Collection[str] = (),
+        entry: str = "main",
     ) -> Any:
         """
         Execute a Geno program.
@@ -1874,6 +1876,7 @@ class Interpreter:
             dependencies: The names in *modules* that belong to installed
                 packages. Their examples are not verified, nor are those of
                 the standard library.
+            entry: The function of *program* to invoke instead of `main`.
 
         Returns:
             The result of the main function, or None
@@ -1886,7 +1889,7 @@ class Interpreter:
         self._example_subjects = []
         try:
             return self.run_with_recursion_room(
-                lambda: self._run_program(program, modules, execute_main)
+                lambda: self._run_program(program, modules, execute_main, entry)
             )
         except MemoryError:
             raise self._memory_limit_error() from None
@@ -1916,6 +1919,7 @@ class Interpreter:
         program: Program,
         modules: dict[str, "Program"] | None,
         execute_main: bool,
+        entry: str,
     ) -> Any:
         plan = CopyElisionPlan.analyze([program, *(modules or {}).values()])
         # A later program can call the functions of an earlier one (the REPL).
@@ -1926,14 +1930,7 @@ class Interpreter:
         # Charge initialization, examples and main to one deadline.
         with self._execution_deadline(self.sandbox_config.timeout):
             # Resolve imports first
-            entrypoint_main = next(
-                (
-                    defn
-                    for defn in program.definitions
-                    if isinstance(defn, FunctionDef) and defn.name == "main"
-                ),
-                None,
-            )
+            entrypoint_main = find_entrypoint_main(program, entry)
 
             self._note_builtins()
             if modules is not None:
@@ -2011,7 +2008,7 @@ class Interpreter:
 
             # Look for a main function
             if execute_main and entrypoint_main is not None:
-                main_func = self.global_env.lookup("main")
+                main_func = self.global_env.lookup(entry)
                 result = self._call_function(
                     main_func, [], location=entrypoint_main.location, trusted=True
                 )

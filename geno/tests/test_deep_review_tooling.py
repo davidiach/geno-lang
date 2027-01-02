@@ -149,6 +149,26 @@ def _apply_edits(source, edits, encoding="utf-16-le", unit=2):
     return "".join(lines)
 
 
+@pytest.mark.parametrize(
+    ("encoding", "mark_width"), [("utf-16", 1), ("utf-8", 3), ("utf-32", 1)]
+)
+def test_positions_after_a_byte_order_mark(tmp_path, encoding, mark_width):
+    """The client counts the mark that its text starts with; Geno does not."""
+    main = tmp_path / "Main.geno"
+    line = "func total() -> Int example () -> 1 return lenght([1]) end func\n"
+    main.write_text(line)
+    at = line.index("lenght")
+    for mark, shift in (("", 0), ("\ufeff", mark_width)):
+        server, diagnostics = _server({main: mark + line}, encoding)
+        [found] = diagnostics[main.as_uri()]
+        assert found.range.start.character == at + shift
+        fixed = (mark + line).replace("lenght", "length")
+        server, diagnostics = _server({main: fixed}, encoding)
+        assert diagnostics[main.as_uri()] == []
+        edits = _rename(server, main, 0, 5 + shift, "tally").changes[main.as_uri()]
+        assert [edit.range.start.character for edit in edits] == [5 + shift]
+
+
 @pytest.mark.parametrize("from_definition", [True, False])
 def test_rename_covers_reverse_importers_and_open_buffers(tmp_path, from_definition):
     main, utils = _project(tmp_path)

@@ -698,9 +698,11 @@ class StatementParserMixin(ForeignSyntaxMixin):
                 location=else_location,
             )
         )
-        return MatchStatement(
+        let_match = MatchStatement(
             location=branch.location, scrutinee=branch.condition, arms=arms
         )
+        let_match._from_if_let = True
+        return let_match
 
     def _parse_while_statement(self) -> WhileStatement:
         """Parse: while cond do ... end while [label]"""

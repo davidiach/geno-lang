@@ -96,7 +96,9 @@ The declaration has no body and no examples; it must say `with ffi`, and its
 types are built from `Int`, `Float`, `String`, `Bool`, `Unit`, `List`,
 tuples, `Option`, `Map[String, V]` and `JsonValue`. A function that calls it
 infers `ffi` and needs `@untested("calls the host")` on the line above its
-`func`, since `geno test` does not grant `ffi`.
+`func`, since `geno test` cannot grant `ffi`. For `regex`, `fs`, `env` and
+`http`, keep the examples and run `geno test --cap regex` with the capabilities
+they need.
 
 ## Common LLM Mistakes
 
