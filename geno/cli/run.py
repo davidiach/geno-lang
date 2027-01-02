@@ -55,6 +55,12 @@ from ..execution_limits import (
 # process that exists to spawn the worker. Classification is imported lazily,
 # inside the two paths that already hold the frontend.
 from ..exit_status import exit_status_for_int_result
+from ..stdin_source import (
+    STDIN_ARGUMENT,
+    read_stdin_source,
+    remember_stdin_source,
+    stdin_path,
+)
 from ._util import (
     _format_error,
     _format_source_snippet,
@@ -143,12 +149,17 @@ def _program_has_example_clauses(
     return False
 
 
-def _resolve_run_program(filename: str, target: str | None) -> ResolvedRunProgram:
-    """Resolve source files and target checks for ``geno run``."""
+def _resolve_run_program(
+    filename: str, target: str | None, source: str | None = None
+) -> ResolvedRunProgram:
+    """Resolve source files and target checks for ``geno run``.
+
+    *source* is the program from standard input, where *filename* stands for it.
+    """
     from ..project_resolution import resolve_project_context
     from ..target_profile import resolve_manifest_targets
 
-    resolved = resolve_project_context(filename)
+    resolved = resolve_project_context(filename, source_override=source)
     dependency_graph = resolved.dependency_graph
     target_names: list[str] = (
         [target]
@@ -434,7 +445,7 @@ def _prepare_process_run(
         "max_collection_size",
         "max_integer_bits",
     }
-    optional_keys = {"render_result", "program_args", "env_snapshot"}
+    optional_keys = {"render_result", "program_args", "env_snapshot", "source"}
     if set(request) - optional_keys != expected_keys:
         raise ValueError("invalid process-run request fields")
 
@@ -444,6 +455,7 @@ def _prepare_process_run(
     render_result = request.get("render_result", False)
     program_args = request.get("program_args", [])
     env_snapshot = request.get("env_snapshot")
+    source = request.get("source")
     if not isinstance(filename, str) or not filename or "\x00" in filename:
         raise ValueError("invalid process-run filename")
     if target is not None and not isinstance(target, str):
@@ -456,6 +468,10 @@ def _prepare_process_run(
         not isinstance(arg, str) for arg in program_args
     ):
         raise ValueError("invalid process-run program arguments")
+    if source is not None:
+        if not isinstance(source, str):
+            raise ValueError("invalid process-run source")
+        remember_stdin_source(source)
     # The snapshot holds only the caller's allowed, present variables, and
     # crosses only with an `env` grant; the trusted policy decides both.
     if env_snapshot is not None:
@@ -479,7 +495,7 @@ def _prepare_process_run(
     from ..entrypoint import classify_entrypoint_result, is_async_execution_form
     from ..sandbox import SandboxConfig
 
-    resolved_run = _resolve_run_program(filename, target)
+    resolved_run = _resolve_run_program(filename, target, source)
     dependency_graph = resolved_run.dependency_graph
     program = resolved_run.program
     parsed_modules = resolved_run.parsed_modules
@@ -848,7 +864,7 @@ def run_file(
     allow_env: Collection[str] | None = None,
     max_total_write_bytes: int | None = None,
 ) -> int | None:
-    """Run a Geno source file.
+    """Run a Geno source file, or the program on standard input for ``-``.
 
     By default, compiles to Python and runs in ProcessSandbox for hard timeouts.
     Use --unsafe to run with the direct interpreter (no process isolation).
@@ -948,6 +964,23 @@ def run_file(
                 file=sys.stderr,
             )
 
+    # The hints keep *filename*, the argument to repeat.
+    source: str | None = None
+    entry_path = filename
+    if filename == STDIN_ARGUMENT:
+        entry_path = stdin_path()
+        try:
+            source = read_stdin_source()
+        except ValueError as exc:
+            if run_mode == "json":
+                from ..api import RunResult, _make_config_diagnostic
+
+                failure = [_make_config_diagnostic(str(exc))]
+                print(_format_json_run_output(RunResult(False, diagnostics=failure)))
+            else:
+                print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(1)
+
     # --json mode uses the embedding API for structured output
     if run_mode == "json":
         from ..api import RunConfig, RunResult
@@ -992,7 +1025,7 @@ def run_file(
         try:
             with warnings.catch_warnings(record=True) as notices:
                 warnings.simplefilter("always")
-                result = api_run_path(filename, cfg)
+                result = api_run_path(entry_path, cfg, _source=source)
         finally:
             _restore_cli_args_env()
         for notice in notices:
@@ -1071,7 +1104,7 @@ def run_file(
         )
         try:
             request: dict[str, Any] = {
-                "filename": filename,
+                "filename": entry_path,
                 "target": target,
                 "check_examples": check_examples,
                 "render_result": True,
@@ -1086,6 +1119,8 @@ def run_file(
             }
             if env_snapshot is not None:
                 request["env_snapshot"] = env_snapshot
+            if source is not None:
+                request["source"] = source
             process_config = ProcessSandboxConfig(
                 timeout=timeout,
                 max_memory_bytes=max_memory_bytes,
@@ -1188,7 +1223,7 @@ def run_file(
             print(f"Sandbox Error: {e}", file=sys.stderr)
             sys.exit(1)
         except RecursionError:
-            report_deep_nesting_error(filename)
+            report_deep_nesting_error(entry_path)
             # Unreachable today (the reporter exits), but this branch now sits
             # above the interpreter path rather than inside its try block, so
             # falling through would run the program unsandboxed.
@@ -1219,7 +1254,7 @@ def run_file(
     resolved_run = None
     try:
         try:
-            resolved_run = _resolve_run_program(filename, target)
+            resolved_run = _resolve_run_program(entry_path, target, source)
         except FileNotFoundError:
             raise
         except OSError as e:
@@ -1267,7 +1302,7 @@ def run_file(
                 _install_fs_callbacks(
                     interpreter,
                     roots=_explicit_fs_roots_for_run(
-                        filename, resolved_run.project_root, program_args
+                        entry_path, resolved_run.project_root, program_args
                     ),
                     allow_absolute_paths=(
                         None
@@ -1372,7 +1407,7 @@ def run_file(
         )
         sys.exit(1)
     except RecursionError:
-        report_deep_nesting_error(filename)
+        report_deep_nesting_error(entry_path)
     except GenoRuntimeError as e:
         # Must precede builtin RuntimeError since GenoRuntimeError
         # (geno.values.RuntimeError) extends Exception, not builtin RuntimeError.

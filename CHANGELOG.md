@@ -111,6 +111,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `clock` and `random`. `process`, `serve`, `stdin` and `ffi` are refused, as in
   the default `geno run` ([capability
   reference](docs/reference/capabilities.md#tests-and-the-repl-geno-test-geno-watch-geno-repl)).
+- `geno check --json` prints the result as JSON for scripts and CI: every error
+  and warning with its code, severity, message, location and fixes, in the shape
+  that `geno run --json` uses, and one entry for each path. `geno check` and
+  `geno fmt` take several paths, and `geno check` without a path checks the
+  current directory. `-` is a program on standard input in `geno check -`,
+  `geno run -` and `geno fmt -` (which writes to standard output); its imports
+  are resolved from the current directory.
 
 ### Changed
 

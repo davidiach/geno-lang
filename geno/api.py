@@ -1202,12 +1202,15 @@ def _partial_output(interp: Interpreter | None) -> str:
     return interp.get_output() if interp is not None else ""
 
 
-def run_path(path: str, config: RunConfig | None = None) -> RunResult:
+def run_path(
+    path: str, config: RunConfig | None = None, *, _source: str | None = None
+) -> RunResult:
     """
     Resolve a Geno file or project from disk, then execute its entrypoint.
 
     Explicit ``RunConfig.modules`` overlays take precedence over filesystem
-    project modules, but the resolved entrypoint source always comes from *path*.
+    project modules, but the resolved entrypoint source always comes from *path*,
+    or is ``_source``, which stands in for the text of that file.
     """
     cfg = config or RunConfig()
     timing = Timing()
@@ -1216,7 +1219,9 @@ def run_path(path: str, config: RunConfig | None = None) -> RunResult:
 
     try:
         in_memory = _in_memory_modules(path, cfg.modules)
-        resolved = resolve_project_context(path, source_overrides=in_memory)
+        resolved = resolve_project_context(
+            path, source_override=_source, source_overrides=in_memory
+        )
         merged_inputs = resolved.merged_module_inputs(cfg.modules)
         effective_modules = merged_inputs.module_sources
         overlay_names = merged_inputs.overlay_graph_keys or None

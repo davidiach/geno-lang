@@ -125,6 +125,47 @@ hello.geno` applies every such fix and then checks again. Given a directory, it
 fixes the files of that project, but not those of installed packages. Editors
 offer the fixes as quick fixes.
 
+`geno check` takes any number of files and directories, and checks the current
+directory when you name none. It exits 1 when any of them has an error. With
+`--json` it prints one object for scripts and CI:
+
+```json
+{
+  "ok": false,
+  "diagnostics": [
+    {
+      "code": "E302",
+      "message": "Undefined function: lenght. Did you mean 'length'?",
+      "severity": "error",
+      "location": {"line": 2, "column": 12, "filename": "/work/hello.geno"},
+      "fixes": [
+        {
+          "title": "Change 'lenght' to 'length'",
+          "edits": [
+            {
+              "start": {"line": 2, "column": 12},
+              "end": {"line": 2, "column": 18},
+              "text": "length"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "paths": [{"path": "hello.geno", "ok": false, "errors": 1, "warnings": 0}]
+}
+```
+
+The diagnostics have the shape that `geno run --json` gives them. `location` is
+absent when an error has no place in a file, and `fixes` when there is no
+unambiguous correction. An entry of `paths` also lists its `skipped_files`, if
+any, and with `--fix` the number of fixes `applied`.
+
+The path `-` is a program on standard input, in `geno check -`, `geno run -` and
+`geno fmt -`. Its imports are resolved from the current directory, and errors
+call it `<stdin>`. `geno fmt -` writes the formatted program to standard output.
+A program run this way finds its own standard input already read to the end.
+
 ## Formatting
 
 `geno fmt` puts every file under a path in the one canonical layout:
@@ -134,6 +175,8 @@ geno fmt .            # rewrite files in place
 geno fmt --check .    # exit 1 if any file would change (for CI)
 geno fmt --diff .     # show the changes without writing them
 ```
+
+It takes several files and directories too: `geno fmt src Main.geno`.
 
 Installed packages in `geno_modules/` are left as they are, unless the path is
 inside that directory.

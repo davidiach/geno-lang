@@ -34,6 +34,7 @@ from .project_graph import (
     std_private_graph_name,
 )
 from .source_files import read_source
+from .stdin_source import STDIN_MODULE, is_stdin_path, source_label
 
 if TYPE_CHECKING:
     from .ast_nodes import Program
@@ -57,6 +58,11 @@ def describe_project_resolution_error(exc: Exception) -> str:
         path = exc.filename or str(exc)
         return f"File not found: {path}"
     return str(exc)
+
+
+def _names_one_file(path: Path) -> bool:
+    """Whether *path* is a source file. Standard input has none on disk."""
+    return is_stdin_path(path) or path.is_file()
 
 
 def _missing_path_error(path: str | Path) -> FileNotFoundError:
@@ -682,7 +688,7 @@ class ResolvedFileContext:
     @property
     def filename(self) -> str:
         """Filename to use for diagnostics on the resolved file."""
-        return str(self.module_file.path)
+        return source_label(self.module_file.path)
 
     @property
     def program(self) -> Program:
@@ -752,7 +758,7 @@ class ResolvedProjectContext:
     @property
     def filename(self) -> str:
         """Filename to use for diagnostics on the resolved entrypoint."""
-        return str(self.entry_file.path)
+        return source_label(self.entry_file.path)
 
     @property
     def dependency_example_policies(self) -> dict[str, str]:
@@ -809,7 +815,8 @@ def _single_file_project(
     file_path: Path, project: ProjectGraph, *, module_name: str | None = None
 ) -> ProjectGraph:
     """Narrow *project* to one directly requested file, keeping its settings."""
-    module_name = module_name or file_path.stem
+    if module_name is None:
+        module_name = STDIN_MODULE if is_stdin_path(file_path) else file_path.stem
     return replace(
         project,
         entrypoint=module_name,
@@ -916,7 +923,7 @@ def _maybe_expand_single_file_project(
     available_project: ProjectGraph | None = None,
 ) -> tuple[ProjectGraph, DependencyGraph, str]:
     """Expand a single-file graph with sibling imports resolved from disk."""
-    if not (expand_single_file and requested_path.is_file()):
+    if not (expand_single_file and _names_one_file(requested_path)):
         return project, dependency_graph, focus_module
 
     focus_file = dependency_graph.file_map.get(focus_module)
@@ -1070,7 +1077,7 @@ def _resolve_requested_file_project(
     requested_path: Path, project: ProjectGraph
 ) -> tuple[ProjectGraph, str | None, bool]:
     """Choose the effective project/module for an explicitly requested file path."""
-    if not requested_path.is_file():
+    if not _names_one_file(requested_path):
         return project, None, False
 
     requested_resolved = requested_path.resolve()
@@ -1079,11 +1086,8 @@ def _resolve_requested_file_project(
         None,
     )
     if matched is None:
-        return (
-            _single_file_project(requested_path, project),
-            requested_path.stem,
-            True,
-        )
+        single = _single_file_project(requested_path, project)
+        return single, single.files[0].module_name, True
     return (
         _single_file_project(matched.path, project, module_name=matched.module_name),
         matched.module_name,
@@ -1176,7 +1180,7 @@ def resolve_project_context(
     """Resolve a project without observing a partial dependency publication."""
     requested_path = Path(start_path)
     with _package_locks_for(requested_path):
-        if not requested_path.exists():
+        if not (is_stdin_path(requested_path) or requested_path.exists()):
             raise _missing_path_error(start_path)
         return _resolve_project_context_unlocked(
             requested_path,
@@ -1196,7 +1200,7 @@ def _resolve_project_context_unlocked(
     available_project = project
     requested_module_name: str | None = None
     expand_single_file = False
-    if requested_path.is_file():
+    if _names_one_file(requested_path):
         project, requested_module_name, expand_single_file = (
             _resolve_requested_file_project(
                 requested_path,
@@ -1209,7 +1213,7 @@ def _resolve_project_context_unlocked(
 
     normalized_overrides = _normalize_source_overrides(source_overrides)
     if source_override is not None:
-        if not requested_path.is_file():
+        if not _names_one_file(requested_path):
             raise ProjectResolutionError(
                 "source_override is only supported when resolving a file path"
             )

@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import io
 import json
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 from typing import NamedTuple
 
 import pytest
 
 import geno.__main__ as cli_main
+import geno.stdin_source as stdin_source
 
 needs_node = pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
 
@@ -25,8 +29,12 @@ def geno(capsys, monkeypatch, tmp_path):
     """Run ``geno`` in *tmp_path* in this process."""
     monkeypatch.chdir(tmp_path)
 
-    def run(*args: str) -> Outcome:
+    def run(*args: str, stdin: bytes | None = None) -> Outcome:
         capsys.readouterr()
+        monkeypatch.setattr(stdin_source, "_text", None)
+        if stdin is not None:
+            text = io.TextIOWrapper(io.BytesIO(stdin), encoding="utf-8")
+            monkeypatch.setattr("sys.stdin", text)
         try:
             status = cli_main.main(list(args)) or 0
         except SystemExit as exc:
@@ -319,3 +327,231 @@ class TestUnknownOptions:
         assert result.status == 2
         assert result.err.endswith(f"argument {flag}: requires --target js\n")
         assert not (tmp_path / "a.py").exists()
+
+
+GOOD = """\
+func main() -> Int
+    return 0
+end func
+"""
+
+MISSPELLED = """\
+func main() -> Int
+    return lenght([1])
+end func
+"""
+
+
+class TestCheckPaths:
+    """`geno check` takes several paths, none at all, and reports JSON."""
+
+    def test_the_default_is_the_current_directory(self, geno, tmp_path):
+        (tmp_path / "Main.geno").write_text(MISSPELLED)
+        assert geno("check") == geno("check", ".")
+        assert geno("check").status == 1
+
+    def test_every_path_is_checked(self, geno, tmp_path):
+        (tmp_path / "A.geno").write_text(MISSPELLED)
+        (tmp_path / "B.geno").write_text(GOOD)
+        result = geno("check", "A.geno", "B.geno", "Gone.geno")
+        assert result.status == 1
+        assert result.out.startswith("Type check passed: B.geno\n")
+        assert "Undefined function: lenght" in result.err
+        assert "Error: File not found: Gone.geno\n" in result.err
+        assert result.err.endswith("2 of 3 paths have errors: A.geno, Gone.geno\n")
+
+    def test_an_error_that_two_paths_reach_is_shown_once(self, geno, tmp_path):
+        (tmp_path / "Lib.geno").write_text(
+            'export func one() -> Int\n    example () -> 1\n    return "1"\nend func\n'
+        )
+        (tmp_path / "Main.geno").write_text(
+            "import Lib\n\nfunc main() -> Int\n    return Lib.one()\nend func\n"
+        )
+        result = geno("check", "Lib.geno", "Main.geno")
+        assert result.status == 1
+        assert result.err.count("Type Error:") == 1
+        assert result.err.endswith("2 of 2 paths have errors: Lib.geno, Main.geno\n")
+        report = json.loads(geno("check", "--json", "Lib.geno", "Main.geno").out)
+        assert len(report["diagnostics"]) == 1
+        assert [path["errors"] for path in report["paths"]] == [1, 1]
+
+    def test_json_holds_what_run_json_holds(self, geno, tmp_path):
+        (tmp_path / "A.geno").write_text(MISSPELLED)
+        result = geno("check", "--json", "A.geno")
+        assert (result.status, result.err) == (1, "")
+        report = json.loads(result.out)
+        assert report["ok"] is False
+        assert report["paths"] == [
+            {"path": "A.geno", "ok": False, "errors": 1, "warnings": 0}
+        ]
+        [found] = report["diagnostics"]
+        assert (found["code"], found["severity"]) == ("E302", "error")
+        assert found["location"]["line"], found["location"]["column"] == (2, 12)
+        assert found["location"]["filename"] == str(tmp_path / "A.geno")
+        assert found["fixes"][0]["edits"][0]["text"] == "length"
+        assert (
+            report["diagnostics"]
+            == (json.loads(geno("run", "--json", "A.geno").out)["diagnostics"])
+        )
+
+    def test_json_holds_warnings_and_every_parse_error(self, geno, tmp_path):
+        (tmp_path / "Warns.geno").write_text(
+            'func main() -> String\n    let name = "a"\n    return "Hi {name}"\n'
+            "end func\n"
+        )
+        (tmp_path / "Broken.geno").write_text(
+            "func a() -> Int\n    return )\nend func\n\n"
+            "func b() -> Int\n    return )\nend func\n"
+        )
+        report = json.loads(geno("check", "--json", "Warns.geno").out)
+        assert report["ok"] is True
+        assert [d["severity"] for d in report["diagnostics"]] == ["warning"]
+        report = json.loads(geno("check", "--json", "Broken.geno").out)
+        assert [d["location"]["line"] for d in report["diagnostics"]] == [2, 6]
+
+    @pytest.mark.parametrize(
+        ("manifest", "message"),
+        [
+            ("[package\n", "Expected"),
+            ('targets = ["moon"]\n', "moon"),
+        ],
+    )
+    def test_json_holds_a_manifest_error(self, geno, tmp_path, manifest, message):
+        (tmp_path / "geno.toml").write_text(manifest)
+        (tmp_path / "Main.geno").write_text(GOOD)
+        result = geno("check", "--json")
+        assert (result.status, result.err) == (1, "")
+        [found] = json.loads(result.out)["diagnostics"]
+        assert found["code"] == "E204"
+        assert message in found["message"]
+
+    def test_json_names_the_target_when_there_are_several(self, geno, tmp_path):
+        (tmp_path / "geno.toml").write_text('targets = ["python-cli", "browser"]\n')
+        (tmp_path / "Main.geno").write_text(
+            'func main() -> Unit with fs\n    fs_write_text("a", "b")\nend func\n'
+        )
+        report = json.loads(geno("check", "--json").out)
+        assert report["diagnostics"][0]["message"].startswith("[browser] ")
+        report = json.loads(geno("check", "--json", "--target", "browser").out)
+        assert not report["diagnostics"][0]["message"].startswith("[")
+
+    def test_json_lists_skipped_files(self, geno, tmp_path):
+        _project(tmp_path, 'files = ["Main", "MainTest"]\n')
+        result = geno("check", "--json")
+        assert (result.status, result.err) == (0, "")
+        [path] = json.loads(result.out)["paths"]
+        assert path["skipped_files"] == [str(tmp_path / "src" / "Deep.geno")]
+
+    def test_fix_edits_every_path_first(self, geno, tmp_path):
+        for name in ("A.geno", "B.geno"):
+            (tmp_path / name).write_text(MISSPELLED)
+        result = geno("check", "--fix", "A.geno", "B.geno")
+        assert result.status == 0
+        assert "Applied 1 fix to A.geno\nApplied 1 fix to B.geno\n" in result.out
+        (tmp_path / "A.geno").write_text(MISSPELLED)
+        report = json.loads(geno("check", "--fix", "--json", "A.geno").out)
+        assert (report["ok"], report["paths"][0]["applied"]) == (True, 1)
+
+
+class TestFormatPaths:
+    def test_every_path_is_formatted_once(self, geno, tmp_path):
+        (tmp_path / "sub").mkdir()
+        for name in ("A.geno", "sub/B.geno", "C.geno"):
+            (tmp_path / name).write_text("func main()->Int\n  return 0\nend func\n")
+        result = geno("fmt", "A.geno", "sub", "sub/B.geno")
+        assert (result.status, result.err) == (0, "")
+        assert result.out.count("Formatted: ") == 2
+        assert (tmp_path / "sub/B.geno").read_text() == GOOD
+        assert geno("fmt", "--check", "A.geno", "C.geno").status == 1
+
+    def test_a_missing_path_does_not_hide_the_others(self, geno, tmp_path):
+        (tmp_path / "A.geno").write_text("func main()->Int\n  return 0\nend func\n")
+        result = geno("fmt", "Gone.geno", "A.geno")
+        assert (result.status, result.err) == (1, "Error: 'Gone.geno' not found\n")
+        assert (tmp_path / "A.geno").read_text() == GOOD
+
+
+class TestStandardInput:
+    """`-` is a program on standard input, in the current directory."""
+
+    def test_check(self, geno, tmp_path):
+        result = geno("check", "-", stdin=GOOD.encode())
+        assert (result.status, result.err) == (0, "")
+        assert result.out.startswith("Type check passed: <stdin>\n")
+        result = geno("check", "-", stdin=MISSPELLED.replace("\n", "\r\n").encode())
+        assert result.status == 1
+        assert result.err == (
+            "Type Error: <stdin>:2:12: Undefined function: lenght. "
+            "Did you mean 'length'?\n"
+            "      return lenght([1])\n"
+            "             ^\n"
+            "  fix: Change 'lenght' to 'length'\n"
+        )
+        report = json.loads(geno("check", "--json", "-", stdin=b"func main(").out)
+        assert report["paths"][0]["path"] == "<stdin>"
+        assert report["diagnostics"][0]["location"]["filename"] == "<stdin>"
+
+    @pytest.mark.parametrize("command", ["check", "run"])
+    def test_imports_and_targets_come_from_the_current_project(
+        self, geno, tmp_path, command
+    ):
+        (tmp_path / "geno.toml").write_text('targets = ["browser"]\n')
+        (tmp_path / "Lib.geno").write_text(
+            "export func one() -> Int\n    example () -> 1\n    return 1\nend func\n"
+        )
+        program = "import Lib\n\nfunc main() -> Unit\n    print(Lib.one())\nend func\n"
+        assert geno(command, "-", stdin=program.encode()).status == 0
+        program = 'func main() -> Unit with fs\n    fs_write_text("a", "b")\nend func\n'
+        result = geno(command, "-", stdin=program.encode())
+        assert result.status == 1
+        assert "'fs_write_text' is not available on the 'browser' target" in result.err
+
+    @pytest.mark.parametrize("lane", [(), ("--unsafe",)])
+    def test_run(self, geno, lane):
+        program = 'func main() -> Int\n    print("hi")\n    return 1 / 0\nend func\n'
+        failed = subprocess.run(
+            [sys.executable, "-m", "geno", "run", *lane, "-"],
+            input=program,
+            capture_output=True,
+            text=True,
+        )
+        assert (failed.returncode, failed.stdout) == (1, "hi\n")
+        assert "  <stdin>:3:12 in main\n      return 1 / 0\n" in failed.stderr
+        result = geno("run", *lane, "-", "--", "x", stdin=MAIN.encode())
+        assert (result.status, result.out) == (0, "=> Hello, World\n")
+
+    def test_run_json(self, geno):
+        result = geno("run", "--json", "-", stdin=MAIN.encode())
+        assert json.loads(result.out)["value"] == "Hello, World"
+        result = geno("run", "--json", "-", stdin=MISSPELLED.encode())
+        [found] = json.loads(result.out)["diagnostics"]
+        assert found["location"]["filename"] == "<stdin>"
+
+    def test_the_grant_hint_repeats_the_dash(self, geno):
+        program = 'func main() -> Unit\n    fs_write_text("a", "b")\nend func\n'
+        result = geno("run", "-", stdin=program.encode())
+        assert "geno run --cap clock,fs,print,random -\n" in result.err
+
+    @pytest.mark.parametrize("command", ["check", "fmt", "run", "run --json"])
+    def test_bytes_that_are_not_utf8(self, geno, command):
+        result = geno(*command.split(), "-", stdin=b'func main() "\xff"')
+        assert result.status == 1
+        assert "cannot read <stdin>: 'utf-8' codec" in result.out + result.err
+
+    def test_fmt_writes_to_standard_output(self, geno):
+        ugly = b"func main()->Int\r\n  return 0\r\nend func\r\n"
+        result = geno("fmt", "-", stdin=ugly)
+        assert (result.status, result.err) == (0, "")
+        assert result.out == GOOD.replace("\n", "\r\n")
+        assert geno("fmt", "-", stdin=GOOD.encode()).out == GOOD
+        assert geno("fmt", "--check", "-", stdin=GOOD.encode()).status == 0
+        assert geno("fmt", "--check", "-", stdin=ugly) == Outcome(
+            1, "Would reformat: <stdin>\n", ""
+        )
+        patch = geno("fmt", "--diff", "-", stdin=ugly).out
+        assert patch.startswith("--- <stdin>\n+++ <stdin>\n")
+
+    def test_what_cannot_be_combined_is_a_usage_error(self, geno, tmp_path):
+        (tmp_path / "A.geno").write_text(GOOD)
+        assert geno("check", "--fix", "-", stdin=b"").status == 2
+        assert geno("fmt", "-", "A.geno", stdin=b"").status == 2

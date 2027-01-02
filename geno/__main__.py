@@ -59,6 +59,7 @@ from .execution_limits import (
     MAX_PROPERTY_TRIALS,
 )
 from .exit_status import end_by_interrupt
+from .stdin_source import STDIN_ARGUMENT
 
 # Subcommand implementations are imported lazily: eagerly importing every
 # subcommand made each CLI invocation pay for all of them. dispatch_args
@@ -71,6 +72,7 @@ _LAZY_REEXPORTS = {
     "build_app": "geno.cli.build",
     "bundle_project": "geno.cli.build",
     "check_file": "geno.cli.check",
+    "check_paths": "geno.cli.check",
     "fix_file": "geno.cli.check",
     "compile_file": "geno.cli.compile",
     "constrain_cli": "geno.cli.constrain",
@@ -273,7 +275,9 @@ def build_parser() -> _ArgumentParser:
 
     # Run command
     run_parser = subparsers.add_parser("run", help="Run a Geno file")
-    run_parser.add_argument("file", help="Source file to run")
+    run_parser.add_argument(
+        "file", help="Source file to run, or - for a program on standard input"
+    )
     run_parser.add_argument(
         "--no-check-examples", action="store_true", help="Skip example verification"
     )
@@ -418,7 +422,19 @@ def build_parser() -> _ArgumentParser:
     check_parser = subparsers.add_parser(
         "check", help="Check types and target compatibility"
     )
-    check_parser.add_argument("file", help="Source file or project to check")
+    check_parser.add_argument(
+        "paths",
+        nargs="*",
+        default=["."],
+        metavar="PATH",
+        help="Source files or projects to check, or - for standard input (default: .)",
+    )
+    check_parser.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        help="Output structured JSON",
+    )
     check_parser.add_argument(
         "--target",
         choices=["python-cli", "node-cli", "browser", "python-hosted"],
@@ -612,7 +628,12 @@ def build_parser() -> _ArgumentParser:
     # Fmt command
     fmt_parser = subparsers.add_parser("fmt", help="Auto-format Geno source files")
     fmt_parser.add_argument(
-        "path", nargs="?", default=".", help="File or directory to format (default: .)"
+        "paths",
+        nargs="*",
+        default=["."],
+        metavar="PATH",
+        help="Files or directories to format (default: .), or - alone to format "
+        "standard input to standard output",
     )
     fmt_mode = fmt_parser.add_mutually_exclusive_group()
     fmt_mode.add_argument(
@@ -899,12 +920,15 @@ def dispatch_args(
             source_map=args.source_map,
         )
     elif args.command == "check":
-        if getattr(args, "fix", False):
-            fix_file = _command("fix_file")
-            fix_file(args.file, target=getattr(args, "target", None))
-        else:
-            check_file = _command("check_file")
-            check_file(args.file, target=getattr(args, "target", None))
+        if args.fix and STDIN_ARGUMENT in args.paths:
+            parser.error("argument --fix: standard input cannot be edited")
+        check_paths = _command("check_paths")
+        check_paths(
+            args.paths,
+            target=args.target,
+            fix=args.fix,
+            json_output=args.json_output,
+        )
     elif args.command == "constrain":
         constrain_cli = _command("constrain_cli")
         constrain_cli(
@@ -943,8 +967,10 @@ def dispatch_args(
             allow_env=args.allow_env,
         )
     elif args.command == "fmt":
+        if STDIN_ARGUMENT in args.paths and len(args.paths) > 1:
+            parser.error("standard input (-) cannot be formatted with other paths")
         format_files = _command("format_files")
-        format_files(args.path, check=args.check, diff=args.diff)
+        format_files(args.paths, check=args.check, diff=args.diff)
     elif args.command == "migrate":
         migrate_files = _command("migrate_files")
         migrate_files(args.path, check=args.check, diff=args.diff)
