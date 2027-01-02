@@ -47,7 +47,8 @@ from .ast_nodes import (
     WildcardPattern,
 )
 from .diagnostics import ErrorCode, Fix, TextEdit, replace_fix
-from .parser_base import _VALUE_STARTS, REMOVED_TRY, ParseError, ParserBase
+from .parser_base import _VALUE_STARTS, REMOVED_TRY, ParseError
+from .parser_foreign import ForeignSyntaxMixin
 from .tokens import SourceLocation, Token, TokenType
 
 # A value written as one token: `print x` becomes `print(x)`.
@@ -76,7 +77,7 @@ _STATEMENT_ENDS = frozenset(
 )
 
 
-class StatementParserMixin(ParserBase):
+class StatementParserMixin(ForeignSyntaxMixin):
     """Mixin providing statement parsing methods for the Parser."""
 
     def _parse_statement_list(self) -> list[Statement]:
@@ -154,6 +155,8 @@ class StatementParserMixin(ParserBase):
         if current.location.line != previous.location.line:
             return
         self._reject_semicolon(own_line=True)
+        self._reject_lambda_without_fn()
+        self._reject_tuple_after_value()
         if current.type is TokenType.IDENTIFIER and current.value == "as":
             # `x as Float` (Rust, TypeScript, Kotlin).
             raise ParseError(
@@ -227,6 +230,7 @@ class StatementParserMixin(ParserBase):
         at, name = self._current(), self._peek(1)
         if at.type is not TokenType.AT or name.value not in ("untested", "no_example"):
             return
+        self._reject_unclosed_block()
         raise ParseError(
             f"'@{name.value}' goes before 'func', not in the function's body"
             + (': @untested("reason")' if name.value == "untested" else ""),
@@ -328,7 +332,8 @@ class StatementParserMixin(ParserBase):
         ):
             return self._parse_compound_assign_or_expr()
         else:
-            return self._parse_expression_statement()
+            inner = self._reject_inner_definition()
+            return inner if inner is not None else self._parse_expression_statement()
 
     def _parse_assert_statement(self) -> AssertStatement:
         """Parse: assert expression"""
@@ -449,8 +454,11 @@ class StatementParserMixin(ParserBase):
         ``obj.f = v``), a compound assignment (``x += v``), or an expression
         statement."""
         location = self._current().location
+        start = self.pos
         expr = self._parse_expression()
         self._reject_assignment_to_decrement(expr)
+        if self._check(TokenType.COMMA):
+            self._reject_tuple_assignment(start, expr)
 
         operator = self._compound_assign_operator()
         if operator is not None:
@@ -632,6 +640,7 @@ class StatementParserMixin(ParserBase):
         """Parse: while cond do ... end while [label]"""
         location = self._current().location
         self._expect(TokenType.WHILE)
+        self._reject_while_let()
         condition = self._parse_expression()
         self._expect(TokenType.DO)
         body = self._parse_statement_list()
@@ -695,6 +704,7 @@ class StatementParserMixin(ParserBase):
             if self._check(TokenType.IDENTIFIER) and self._current().value == "when":
                 self._advance()  # consume 'when'
                 guard = self._parse_expression()
+            self._reject_if_guard()
             self._expect(TokenType.ARROW)
             body = self._parse_statement_list()
             if not body:
@@ -798,9 +808,11 @@ class StatementParserMixin(ParserBase):
         """Parse an expression statement, or a compound assignment ``x += v``."""
         self._reject_increment()
         location = self._token_start(self._current())
-        self._expression_statement = self.pos
+        start = self._expression_statement = self.pos
         expr = self._parse_expression()
         self._reject_assignment_to_decrement(expr)
+        if self._check(TokenType.COMMA, TokenType.ASSIGN):
+            self._reject_tuple_assignment(start, expr)
         operator = self._compound_assign_operator()
         if operator is not None:
             return self._parse_compound_assignment(location, expr, operator)

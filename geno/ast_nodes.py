@@ -392,6 +392,11 @@ class BinaryOp(Expression):
     operator: str
     left: Expression
     right: Expression
+    # Set by the parser on `"-" * 30` and `[0] * n`: the fixes for the error
+    # that the product of a literal string or list is.
+    _repetition_fix: tuple[Any, ...] = field(
+        default=(), init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_binary_op(self)

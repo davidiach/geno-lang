@@ -731,6 +731,8 @@ class Parser(
             TokenType.TYPE_IDENTIFIER, "Expected type name (PascalCase)"
         )
         target_type = type_name_token.value
+        if self._check(TokenType.LBRACKET):
+            self._skip_impl_type_arguments(trait_name, type_name_token)
 
         # Parse full function definitions until 'end impl'; an untyped
         # `self` has the implementing type.
@@ -756,6 +758,32 @@ class Parser(
         impl._name_location = trait_name_token.location
         impl._target_location = type_name_token.location
         return impl
+
+    def _skip_impl_type_arguments(self, trait: str, name: Token) -> None:
+        """``impl Container for Queue[T]``: reported, and the rest still read."""
+        opening = self.pos
+        self._restore_postfix_position(opening - 1)
+        self._parse_type()
+        end = self._token_end(self.tokens[self.pos - 1])
+        arguments = self._source_between(self.tokens[opening].location, end) or "[T]"
+        method = self._peek(1)
+        shown = method.value if method.type is TokenType.IDENTIFIER else "name"
+        variables = [
+            token.value
+            for token in self.tokens[opening : self.pos]
+            if token.type is TokenType.TYPE_IDENTIFIER and len(token.value) == 1
+        ]
+        quantified = f"[{', '.join(dict.fromkeys(variables))}]" if variables else ""
+        self._record_error(
+            ParseError(
+                f"An impl is for a type without type arguments, so '{trait}' "
+                f"cannot be implemented for {name.value}{arguments}. Write a generic "
+                f"function instead, as in func {shown}{quantified}"
+                f"(value: {name.value}{arguments})",
+                self.tokens[opening].location,
+                ErrorCode.PARSE_INVALID_SYNTAX,
+            )
+        )
 
     def _parse_function_def(self, is_async: bool = False) -> FunctionDef:
         """Parse a function definition."""
@@ -913,6 +941,9 @@ class Parser(
         """Parse the optional name after ``end func``, which must be ``name``."""
         if not self._check(TokenType.IDENTIFIER) or self._at_extern_def():
             return None
+        word = self._current()
+        if word.value != name and word.location.line > self._peek(-1).location.line:
+            return None  # The next statement, after an inner function.
         closing = self._advance()
         if closing.value != name:
             raise ParseError(

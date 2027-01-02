@@ -1894,9 +1894,18 @@ class ParserBase:
         fixes = (
             (Fix("Write type arguments in brackets", tuple(edits)),) if edits else ()
         )
+        shown, written = f"{name.value}[Int]", f"{name.value}<...>"
+        if edits:
+            last = edits[-1]
+            text = self._source_between(
+                name.location,
+                SourceLocation(last.end_line, last.end_column, name.location.filename),
+            )
+            if text is not None:
+                written = text
+                shown = text.replace("<", "[").replace(">", "]")
         raise ParseError(
-            f"Geno writes type arguments in brackets, as in {name.value}[Int], "
-            f"not {name.value}<...>",
+            f"Geno writes type arguments in brackets, as in {shown}, not {written}",
             opening.location,
             ErrorCode.PARSE_INVALID_SYNTAX,
             fixes,
@@ -2020,6 +2029,9 @@ class ParserBase:
     def _unpack_loop_value(
         name: str, pattern: TuplePattern, value: Expression
     ) -> MatchExpr:
+        raise NotImplementedError
+
+    def _reject_arrow_lambda(self, argument_start: int) -> None:
         raise NotImplementedError
 
     def _parse_effect_list(self, *, in_type: bool = False) -> list[str]:

@@ -88,6 +88,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   value has type `Async[Int]`; they now say to write `await f(1)` or
   `(await f(1))`. `await f(1)?` and `await f(1).unwrap_or(0)` apply `await` to
   all that follows it and get the parentheses.
+- Whole forms of other languages name Geno's, where they gave a general parse
+  error, and carry a fix where the rewrite means the same: `| Some(v) if v > 0`
+  (`when`), `f(a=1)` (`a: 1`), `p with { x: 3 }` (`p with (x: 3)`),
+  `a, b = b, a`, `o ?? 0` (`unwrap_or`), `[0, ...xs]` (`[0] + xs`),
+  `{...m, "a": 1}` (`merge`), `{k: 0 for k in xs}` (`map_from_list`),
+  `while let`, `o is None` (`is_none()`), a `func` inside another
+  (`let name = fn(...) do`), `[0] * n` (`[0 for i in range(n)]`),
+  `1 if c else 0` (`if c then 1 else 0 end if`), statements after
+  `fn(x) ->` (`do ... end fn`) and `impl Trait for Queue[T]`. `(x) => x + 1`
+  becomes `fn(x) -> x + 1`, where the fix left `(x) -> x + 1`; `printf` and
+  `sprintf` point to f-strings, and `Map<String, Int>` is answered with
+  `Map[String, Int]` rather than `Map[Int]`.
+- A `func`, `type`, `export` or `@untested` below a function that has no
+  `end func` asks for that `end`, with a fix, where it was an expression
+  expected.
 - The error for a function without an example shows one with the function's
   parameters, and names `@untested("reason")` for a function that can have
   none. `@untested` without a reason, `@untested` or `@no_example` inside the

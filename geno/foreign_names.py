@@ -26,7 +26,7 @@ _KNOWN_OPERATIONS = """
     bin capitalize center chop compare cmp encode decode fmt gsub sub title
     title_case swapcase removeprefix removesuffix partition rpartition replacen
     rindex rsplit rsplit_once rsplitn splitn split_at splitAt split_off sprintf
-    strip_prefix strip_suffix squeeze translate zfill
+    printf strip_prefix strip_suffix squeeze translate zfill
 
     binary_search chain chunk_by chunked_by combinations cons count_by countBy
     cycle drop_while dropWhile dropwhile filter_not filterNot filter_false find_map
@@ -56,10 +56,15 @@ FOREIGN_OPERATION_HINTS = {
     "int_min": "Geno has no smallest Int: start from the first value, or from None",
     "max_int": "Geno has no largest Int: start from the first value, or from None",
     "min_int": "Geno has no smallest Int: start from the first value, or from None",
+    "printf": (
+        "print(value) writes one value and ends the line; put values in its text "
+        'with an f-string, as in print(f"{n} items")'
+    ),
     "rsplit_once": (
         "Find the last separator with last_index_of, then take the two parts "
         "with substring"
     ),
+    "sprintf": 'Put values in a text with an f-string, as in f"{n} items"',
     "unwrap_err": "Read the error of a Result with match: | Err(e) -> ...",
 }
 

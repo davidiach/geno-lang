@@ -428,6 +428,18 @@ def _numeric_bound_hint(left: Type, right: Type) -> str:
     return f". Declare a numeric bound to use arithmetic: [{params[0].name}: Num]"
 
 
+def _repetition_hint(left: Type, right: Type) -> str:
+    """What to write for ``"-" * 30`` or ``[0] * n`` (Python), or ''."""
+    operands = (type(left), type(right))
+    if IntType not in operands:
+        return ""
+    if StringType in operands:
+        return ". To repeat a string, write s.repeat(n)"
+    if ListType in operands:
+        return ". To fill a list, write [value for i in range(n)]"
+    return ""
+
+
 def _ordering_bound_hint(left: Type, right: Type) -> str:
     params = [p for p in _unbounded_params(left, right) if not p.has_bound("Ord")]
     if not params:
@@ -9160,14 +9172,16 @@ class TypeChecker(ExhaustivenessMixin):
             ) is not None:
                 return num_result
             else:
+                repeated = _repetition_hint(left_type, right_type)
+                if expr.operator == "*" and repeated:
+                    self._error(
+                        f"Cannot apply '*' to {left_type} and {right_type}{repeated}",
+                        expr.location,
+                        fixes=expr._repetition_fix,
+                    )
+                    return _ANY_TYPE
                 hint = _numeric_bound_hint(left_type, right_type)
-                if (
-                    expr.operator == "*"
-                    and isinstance(left_type, StringType)
-                    and isinstance(right_type, IntType)
-                ):
-                    hint = ". To repeat a string, write s.repeat(n)"
-                elif expr.operator == "+" and (
+                if expr.operator == "+" and (
                     isinstance(left_type, StringType)
                     or isinstance(right_type, StringType)
                 ):

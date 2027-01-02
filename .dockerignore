@@ -62,6 +62,7 @@
 !geno/exit_status.py
 !geno/extern.py
 !geno/float_promotion.py
+!geno/foreign_names.py
 !geno/format_spec.py
 !geno/formatter.py
 !geno/harness.py
@@ -96,6 +97,7 @@
 !geno/parser.py
 !geno/parser_base.py
 !geno/parser_expressions.py
+!geno/parser_foreign.py
 !geno/parser_patterns.py
 !geno/parser_statements.py
 !geno/parser_types.py
