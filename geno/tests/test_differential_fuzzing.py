@@ -19,8 +19,13 @@ run unconditionally.
 
 import os
 import shutil
+from dataclasses import replace
 
 import pytest
+
+from geno.api import RunConfig, run
+from geno.copy_elision import CopyElisionPlan
+from geno.tests.fuzzing.aliasing import AliasingProgram
 
 # corpus and runner have no hypothesis dependency, so import them eagerly.
 from geno.tests.fuzzing.corpus import load_failure_corpus, load_seed_corpus
@@ -77,6 +82,35 @@ if HYPOTHESIS_AVAILABLE:
             assert result.match, (
                 f"Divergence detected:\n{result.error}\n\nSource:\n{program.source}"
             )
+
+
+@pytest.mark.slow
+def test_a_write_changes_one_variable_in_random_aliasing_programs(monkeypatch):
+    """Sharing values gives what copying every binding deeply gives."""
+    shared_plan = CopyElisionPlan.__dict__["analyze"].__func__
+
+    def copy_everything(cls, programs):
+        return replace(shared_plan(cls, programs), writes_change_one_variable=False)
+
+    compared = 0
+    for seed in range(16 if not IS_DEEP else 400):
+        source = AliasingProgram(seed).source()
+        with monkeypatch.context() as patch:
+            patch.setattr(CopyElisionPlan, "analyze", classmethod(copy_everything))
+            copied = run(source, config=RunConfig(capabilities={"print"}))
+        if not copied.ok:  # an index of an empty list, in a few programs
+            assert "out of bounds" in copied.diagnostics[0].message, source
+            continue
+        compared += 1
+        result = run_all_backends(
+            source,
+            oracle=copied.output,
+            max_steps=None,
+            include_js=HAS_NODE,
+            require_js=REQUIRE_NODE,
+        )
+        assert result.match, f"Seed {seed}:\n{result.error}\n\nSource:\n{source}"
+    assert compared > 8
 
 
 @pytest.mark.slow

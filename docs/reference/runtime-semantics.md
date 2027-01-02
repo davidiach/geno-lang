@@ -69,11 +69,26 @@ immutable collections.
 A `with` expression also creates an independent value, and its result may be
 bound with `var` and mutated.
 
-On every backend, two positions still share a record that a `var` holds
-instead of copying it. A pattern, loop or comprehension variable bound to the
-whole record shows later field writes through the `var`. So does an element of
-a literal, or an argument of a constructor, if evaluating a later one writes
-the field. Bind the record with `let` first to keep its current value.
+An element of a literal, an argument of a constructor and a value of a `with`
+update are snapshots too: each keeps what it read when it was evaluated, even
+if a later part of the same expression, or a loop or `match` over it, writes
+the record. On every backend, one position still shares a record that a `var`
+holds: a pattern variable that names the whole record (`match p with | q ->`)
+shows later field writes through the `var`. Bind the record with `let` first to
+keep its current value.
+
+A field write such as `s.items[i].count = take(s)` evaluates the indices on its
+path and checks that they exist, then evaluates the value, and then writes what
+the variable holds at that point. Code that the value or an index runs can
+write the same record, and neither write is lost.
+
+These are rules about what a program can see. The backends share a value until
+a write, and then copy only the parts on the path of the write, so binding,
+passing or storing a large value costs the same as a small one. One form is
+slower: a program that writes a field through the result of a call, as in
+`xs.head().x = 1`, changes the element inside the list, and every binding in
+that program copies its value deeply. Write `xs[0].x = 1` with a `var xs`, or
+`v.set(0, v.get(0) with (x: 1))` for a `Vec`.
 
 `Array`, `Vec`, `Set`, and `MutableMap` are explicit mutable reference types.
 Assignments of these collections share their underlying storage. Construct a

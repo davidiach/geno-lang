@@ -675,6 +675,24 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   each step. `add`, `subtract` and `multiply` now enforce the integer limit in
   compiled Python wherever they are called; a result was only checked once it
   was put in a list or a tuple.
+- One field assignment in a program no longer makes its other bindings, arguments
+  and stores copy everything they hold. On every backend a write copies only the
+  parts on its path, and the record that a `var` holds is copied, one level deep,
+  where something else keeps it. A loop that changes a field of a record and
+  appends the record to a list, or a store that is passed on and updated, costs
+  the same per step whatever the size of the list. A program that writes through
+  a call result (`xs.head().x = 1`) still copies every binding.
+- The interpreter no longer copies a whole value at each `let`, `var`,
+  assignment, destructuring and stored field, as the compiled backends did not.
+  Values that an embedding host passes in or is given are still separate from
+  the program's.
+- A literal, a constructor call or a `with` update keeps the record that a `var`
+  held when it was evaluated. `[p, f()]` showed the change if `f` wrote `p.x`,
+  and so did a loop, a pattern variable or a function over `[p]` when `p.x` was
+  written while it ran.
+- A field write no longer gets lost when evaluating its value or an index writes
+  the same record: with a `take` that changes `s.items[0].stock`,
+  `s.items[0].count = take()` left `count` as it was on every backend.
 - The interpreter compares every record of two lists, maps or tuples. It could
   report values as equal when they differed only in a later record, so `geno
   test` and example verification accepted wrong results.

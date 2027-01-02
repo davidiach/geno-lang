@@ -1451,10 +1451,13 @@ class Compiler(BaseCompiler, ASTVisitor):
                 helper = self._fresh_temp()
                 with self._naming_scope(default_expr):
                     compiled_default = self._compile_expr(default_expr)
-                if self._needs_deep_copy(
-                    default_expr, field_types[field_name], mutable_binding=True
-                ):
-                    compiled_default = f"_geno_deepcopy({compiled_default})"
+                compiled_default = self._bound_value(
+                    compiled_default,
+                    default_expr,
+                    field_types[field_name],
+                    owns=False,
+                    mutable=True,
+                )
                 expected = getattr(
                     default_expr, "_expected_runtime_type", field_types[field_name]
                 )
@@ -2395,6 +2398,10 @@ class Compiler(BaseCompiler, ASTVisitor):
 
     def _compile_field_assign_statement(self, stmt: FieldAssignStatement) -> None:
         """Compile field assignment against frozen Python constructor dataclasses."""
+        value = None
+        if stmt._value_first:
+            self._hold_path_indices(stmt)
+            value = self._hold_value(self._compile_written_value(stmt))
         path: list[FieldAccess | IndexAccess] = []
         root = stmt.target
         while isinstance(root, (FieldAccess, IndexAccess)):
@@ -2417,7 +2424,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             self._writeln(f"{trail} = [[{root_value}, None, None]]")
             for node in reversed(path):
                 if isinstance(node, IndexAccess):
-                    step = f"True, {self._compile_expr(node.index)}"
+                    step = f"True, {self._compile_index(node)}"
                 else:
                     step = f"False, {node.field_name!r}"
                 call = f"_geno_own_step({trail}, {step})"
@@ -2425,13 +2432,17 @@ class Compiler(BaseCompiler, ASTVisitor):
             target = f"{trail}[-1][0]"
         else:
             target = self._compile_write_target(stmt.target)
-        value = self._snapshot_value(self._compile_stored_value(stmt.value), stmt.value)
+        if value is None:
+            value = self._compile_written_value(stmt)
         self._writeln(f"_object_setattr({target}, {stmt.field_name!r}, {value})")
 
-    def _snapshot_value(self, value: str, expr: Expression | None = None) -> str:
-        if self._needs_deep_copy(expr, None, mutable_binding=True):
-            return f"_geno_deepcopy({value})"
-        return value
+    def _compile_written_value(self, stmt: FieldAssignStatement) -> str:
+        return self._snapshot_value(self._compile_stored_value(stmt.value), stmt.value)
+
+    def _hold_value(self, value: str) -> str:
+        temporary = self._fresh_temp()
+        self._writeln(f"{temporary} = {value}")
+        return temporary
 
     def _compile_write_target(self, expr: Expression) -> str:
         """Compile the value a field write lands in, unsharing its path (#129)."""
@@ -2440,7 +2451,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             return f"_geno_own_field({parent}, {expr.field_name!r})"
         if isinstance(expr, IndexAccess):
             parent = self._compile_write_target(expr.target)
-            index = self._compile_expr(expr.index)
+            index = self._compile_index(expr)
             return f"_geno_own_index({parent}, {index})"
         return self._compile_expr(expr)
 
@@ -2581,12 +2592,8 @@ class Compiler(BaseCompiler, ASTVisitor):
         value = self._compile_expr(stmt.value)
         name = self._declare_block_binding(stmt.name)
         expected_runtime = getattr(stmt, "_expected_runtime_type", type_annot)
-        rhs = (
-            f"_geno_deepcopy({value})"
-            if self._needs_deep_copy(
-                stmt.value, expected_runtime, mutable_binding=False
-            )
-            else value
+        rhs = self._bound_value(
+            value, stmt.value, expected_runtime, owns=stmt._owns_value, mutable=False
         )
         rhs = self._promote_expr_to_expected_float(rhs, expected_runtime, stmt.value)
         if type_annot is not None and name not in self._nonlocal_param_names:
@@ -2628,10 +2635,8 @@ class Compiler(BaseCompiler, ASTVisitor):
                 return
         value = self._compile_expr(stmt.value)
         name = self._declare_block_binding(stmt.name)
-        rhs = (
-            f"_geno_deepcopy({value})"
-            if self._needs_deep_copy(stmt.value, expected_type, mutable_binding=True)
-            else value
+        rhs = self._bound_value(
+            value, stmt.value, expected_type, owns=stmt._owns_value, mutable=True
         )
         rhs = self._promote_expr_to_expected_float(rhs, expected_type, stmt.value)
         if type_annot is not None and name not in self._nonlocal_param_names:
@@ -2661,10 +2666,8 @@ class Compiler(BaseCompiler, ASTVisitor):
                 index >= len(elem_types)
                 or self._copy_elision_plan.type_may_reach_mutation(elem_types[index])
             )
-            rhs = (
-                f"_geno_deepcopy({temporary}[{index}])"
-                if elem_needs_copy
-                else f"{temporary}[{index}]"
+            rhs = self._bound_part(
+                f"{temporary}[{index}]", elem_needs_copy, name in stmt._owning_names
             )
             self._writeln(f"{target} = {rhs}")
 
@@ -2692,7 +2695,9 @@ class Compiler(BaseCompiler, ASTVisitor):
                 type_hint is None
                 or self._copy_elision_plan.annotation_may_reach_mutation(type_hint)
             )
-            rhs = f"_geno_deepcopy({access_expr})" if field_needs_copy else access_expr
+            rhs = self._bound_part(
+                access_expr, field_needs_copy, name in stmt._owning_names
+            )
             self._writeln(f"{target} = {rhs}")
 
     def _compile_return_statement(self, stmt: ReturnStatement) -> None:
@@ -2766,8 +2771,9 @@ class Compiler(BaseCompiler, ASTVisitor):
                     self._writeln_int_bits_check(name)
                 return
         value = self._compile_expr(stmt.value)
-        if self._needs_deep_copy(stmt.value, expected_type, mutable_binding=True):
-            value = f"_geno_deepcopy({value})"
+        value = self._bound_value(
+            value, stmt.value, expected_type, owns=stmt._owns_value, mutable=True
+        )
         value = self._promote_expr_to_expected_float(value, expected_type, stmt.value)
         self._writeln(f"{self._compiled_identifier_name(stmt.target)} = {value}")
 
@@ -3045,7 +3051,9 @@ class Compiler(BaseCompiler, ASTVisitor):
             chosen = self._callee_reference(identifier)
             if chosen is not None:
                 return chosen
-            return self._compiled_identifier_name(identifier.name)
+            return self._compile_variable_read(
+                identifier, self._compiled_identifier_name(identifier.name)
+            )
 
         if expr_type is TypeIdentifier:
             type_identifier = cast(TypeIdentifier, expr)
@@ -3091,7 +3099,7 @@ class Compiler(BaseCompiler, ASTVisitor):
         if expr_type is IndexAccess:
             index_expr = cast(IndexAccess, expr)
             target = self._compile_expr(index_expr.target)
-            index = self._compile_expr(index_expr.index)
+            index = self._compile_index(index_expr)
             self._trace_candidate("_safe_index", expr.location)
             return f"_safe_index({target}, {index})"
 
@@ -3234,7 +3242,9 @@ class Compiler(BaseCompiler, ASTVisitor):
             return "True" if expr.value else "False"
 
         if isinstance(expr, Identifier):
-            return self._compiled_identifier_name(expr.name)
+            return self._compile_variable_read(
+                expr, self._compiled_identifier_name(expr.name)
+            )
 
         if isinstance(expr, TypeIdentifier):
             if expr.name == "None":
@@ -3265,7 +3275,7 @@ class Compiler(BaseCompiler, ASTVisitor):
 
         if isinstance(expr, IndexAccess):
             target = self._compile_expr(expr.target)
-            index = self._compile_expr(expr.index)
+            index = self._compile_index(expr)
             return f"_safe_index({target}, {index})"
 
         if isinstance(expr, FieldAccess):
@@ -3385,6 +3395,7 @@ class Compiler(BaseCompiler, ASTVisitor):
         return f"_promote_float_shape({value}, {shape!r})"
 
     _call_snapshot_helper = "_geno_unshared_part"
+    _deep_copy_helper = "_geno_deepcopy"
 
     def _compile_call_argument(self, value: Expression) -> str:
         """Snapshot a call argument and widen it for a Float parameter (#137)."""

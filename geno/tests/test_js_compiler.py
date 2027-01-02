@@ -3611,8 +3611,8 @@ try {
         assert "let xs = (3 <= _MAX_COLLECTION_SIZE ? [" in js_code
         assert "_deepCopy" not in js_code.split("function main")[1]
 
-    def test_var_map_from_call_deep_copies(self):
-        """Function call results holding mutated records are deep-copied for safety."""
+    def test_record_in_a_literal_is_copied_where_it_is_read(self):
+        """A record that is written later is copied as the tuple takes it."""
         source = """
         type Point = Point(x: Int, y: Int)
 
@@ -3627,7 +3627,8 @@ try {
         js_code = compile_to_js(source)
         assert isinstance(js_code, str)
         main_body = js_code.split("function main")[1]
-        assert "let m = _deepCopy(" in main_body
+        assert '[_checkCollectionSize("a"), _genoUnsharedPart(p)]' in main_body
+        assert "let m = map_from_list(" in main_body
         assert compile_and_run_js(source) == "1"
 
 
@@ -4029,7 +4030,7 @@ class TestJSCompilerPreludeTreeShaking:
 
 
 class TestJSDeepCopyOptimization:
-    """Verify _deepCopy is skipped only for alias-free freshly constructed values."""
+    """Verify that only the record a write would change is copied."""
 
     def test_list_literal_no_deep_copy(self):
         source = """
@@ -4058,7 +4059,7 @@ class TestJSDeepCopyOptimization:
         assert "_deepCopy" not in main_section
         assert compile_and_run_js(source) == "42"
 
-    def test_constructor_call_with_mutable_arg_still_deep_copies(self):
+    def test_constructor_argument_written_below_is_shared(self):
         source = """
         type Point = Point(x: Int, y: Int)
         type Wrap = Wrap(p: Point)
@@ -4073,11 +4074,13 @@ class TestJSDeepCopyOptimization:
         js_code = compile_to_js(source)
         assert isinstance(js_code, str)
         main_section = js_code.split("function main")[1]
-        assert "let w = _deepCopy(" in main_section
+        assert "let w = Wrap(p);" in main_section
+        assert "_genoOwnField(w, 'p').x = " in main_section
         assert compile_and_run_js(source) == "1"
 
-    def test_function_call_still_deep_copies(self):
-        """Function calls returning mutated record containers still deep-copy."""
+    def test_call_result_bound_to_a_written_variable_copies_its_top(self):
+        """The list the call returns may have another holder; its records are
+        copied one by one, by the writes."""
         source = """
         type Point = Point(x: Int, y: Int)
 
@@ -4095,10 +4098,11 @@ class TestJSDeepCopyOptimization:
         js_code = compile_to_js(source)
         assert isinstance(js_code, str)
         main_section = js_code.split("function main")[1]
-        assert "_deepCopy" in main_section
+        assert "let xs = _genoUnsharedPart(make_list());" in main_section
+        assert "_deepCopy" not in main_section
         assert compile_and_run_js(source) == "9"
 
-    def test_variable_alias_still_deep_copies(self):
+    def test_read_of_a_written_variable_copies_its_top(self):
         source = """
         type Point = Point(x: Int, y: Int)
 
@@ -4112,10 +4116,10 @@ class TestJSDeepCopyOptimization:
         js_code = compile_to_js(source)
         assert isinstance(js_code, str)
         main_section = js_code.split("function main")[1]
-        assert main_section.count("_deepCopy") >= 1
+        assert "const q = _genoUnsharedPart(p);" in main_section
         assert compile_and_run_js(source) == "1"
 
-    def test_list_literal_with_mutable_element_still_deep_copies(self):
+    def test_list_element_written_below_is_shared(self):
         source = """
         type Point = Point(x: Int, y: Int)
 
@@ -4129,7 +4133,8 @@ class TestJSDeepCopyOptimization:
         js_code = compile_to_js(source)
         assert isinstance(js_code, str)
         main_section = js_code.split("function main")[1]
-        assert "let xs = _deepCopy(" in main_section
+        assert "? [p] :" in main_section
+        assert "_genoOwnIndex(xs, _checkCollectionSize(0)).x = " in main_section
         assert compile_and_run_js(source) == "1"
 
     def test_value_semantics_preserved(self):

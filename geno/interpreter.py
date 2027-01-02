@@ -680,6 +680,11 @@ class Interpreter:
             capabilities: Granted runtime capabilities. Omitted uses the CLI-style
                 direct interpreter default; None is fail-closed.
         """
+        # Whether the copies that ``written_variables`` marks are the only ones
+        # that the programs run so far need. Until then every binding copies
+        # its value.
+        self._shares_values = False
+        self._needs_deep_copies = False
         self.global_env: Environment = ModuleEnvironment()
         self.type_defs: dict[str, TypeDef] = {}
         self._scoped_type_defs: dict[str, TypeDef] = {}
@@ -1898,6 +1903,11 @@ class Interpreter:
         modules: dict[str, "Program"] | None,
         execute_main: bool,
     ) -> Any:
+        plan = CopyElisionPlan.analyze([program, *(modules or {}).values()])
+        # A later program can call the functions of an earlier one (the REPL).
+        if not plan.writes_change_one_variable:
+            self._needs_deep_copies = True
+        self._shares_values = not self._needs_deep_copies
         # Constant initializers execute too, including during imports.
         # Charge initialization, examples and main to one deadline.
         with self._execution_deadline(self.sandbox_config.timeout):
@@ -1989,7 +1999,7 @@ class Interpreter:
             if execute_main and entrypoint_main is not None:
                 main_func = self.global_env.lookup("main")
                 result = self._call_function(
-                    main_func, [], location=entrypoint_main.location
+                    main_func, [], location=entrypoint_main.location, trusted=True
                 )
                 if entrypoint_main.is_async:
                     return self._execute_async_value(result, entrypoint_main.location)
@@ -2785,7 +2795,7 @@ class Interpreter:
         value = env.lookup(expr.name)
         if value is _UNBOUND:
             raise RuntimeError(f"Undefined variable: {expr.name}", expr.location)
-        return value
+        return _unshared_part(value) if expr._reads_snapshot else value
 
     def _module_scope(self, env: Environment) -> Environment:
         """The top-level scope of the module whose code runs in *env*."""
@@ -3116,7 +3126,12 @@ class Interpreter:
         shape = expr._float_promotion
         if shape is not None and shape is not FLOAT_PROMOTION_UNKNOWN:
             value = _promote_value_of(expr, value, shape)
-        return _snapshot_call_argument(value, expr._resolved_type)
+        return self._passed_value(value, expr._resolved_type)
+
+    def _passed_value(self, value: Any, type_hint: Type | None) -> Any:
+        if self._shares_values:
+            return value
+        return _snapshot_call_argument(value, type_hint)
 
     def _reorder_evaluated_args(
         self,
@@ -3334,6 +3349,12 @@ class Interpreter:
         they hold is within the collection limits. A host's are walked.
         """
         self._check_timeout(location)
+        if not trusted and self._shares_values:
+            # The host can change what it passes and what it is given, which
+            # other bindings of the program may share.
+            self._check_collection_limits(args, location)
+            args = [copy_value(arg) for arg in args]
+            return copy_value(self._call_function(func, args, location, trusted=True))
         if isinstance(func, Closure):
             if self.call_depth >= self.max_recursion_depth:
                 # RecursionLimitError is a SandboxError rather than a
@@ -3477,7 +3498,10 @@ class Interpreter:
                 self._check_collection_limits(args[skip:], location)
             self._step()
             implementation = func.func
+            from_host = func.result_parts == "host"
             try:
+                if from_host and self._shares_values:
+                    args = [copy_value(arg) for arg in args]
                 # Python runs a bound method called as ``method(*args)`` in a
                 # new C frame, and its C recursion limit would stop nested
                 # callbacks far short of ``max_recursion_depth``.
@@ -3487,6 +3511,8 @@ class Interpreter:
                     result = implementation(*args)
                 if result is None:
                     result = ()
+                elif from_host and self._shares_values:
+                    result = copy_value(result)
             # These arms run only once a builtin has failed, so a successful
             # call pays nothing for them (proposal 0018).
             except SandboxError as e:
@@ -3528,7 +3554,7 @@ class Interpreter:
                     e,
                 )
                 raise RuntimeError(str(e), location) from None
-            if func.result_parts == "host":
+            if from_host:
                 # A host can also have changed a reference it was passed.
                 self._check_collection_limits([result, *args], location)
             elif func.result_parts == "new":
@@ -4109,7 +4135,7 @@ class Interpreter:
                 []
                 if has_placeholder
                 else [
-                    _snapshot_call_argument(
+                    self._passed_value(
                         _promote_to_float_shape(current, promotions.get(0)),
                         current_type,
                     )
@@ -4118,7 +4144,7 @@ class Interpreter:
             for arg_expr in stage.arguments:
                 if isinstance(arg_expr, PlaceholderExpr):
                     piped = _promote_to_float_shape(current, promotions.get(len(args)))
-                    args.append(_snapshot_call_argument(piped, current_type))
+                    args.append(self._passed_value(piped, current_type))
                 else:
                     args.append(self._eval_argument(arg_expr, env))
 
@@ -4166,7 +4192,7 @@ class Interpreter:
             getattr(default_expr, "_expected_runtime_type", field_type),
             default_expr,
         )
-        return self._deep_copy_value(value)
+        return self._bound_value(value)
 
     def _eval_constructor_call(
         self, expr: ConstructorCall, env: Environment
@@ -4523,9 +4549,11 @@ class Interpreter:
         if not result:
             raise RuntimeError("Assertion failed", stmt.location)
 
-    @staticmethod
-    def _deep_copy_value(value: Any, memo: dict[int, Any] | None = None) -> Any:
-        return copy_value(value, memo)
+    def _bound_value(self, value: Any, owns: bool = False) -> Any:
+        """The value a binding or a slot takes, when it must not share *value*."""
+        if not self._shares_values:
+            return copy_value(value)
+        return _unshared_part(value) if owns else value
 
     def _exec_let(self, stmt: LetStatement, env: Environment) -> None:
         """Execute a let statement."""
@@ -4535,7 +4563,7 @@ class Interpreter:
             getattr(stmt, "_expected_runtime_type", stmt.type_annotation),
             stmt.value,
         )
-        value = self._deep_copy_value(value)
+        value = self._bound_value(value, stmt._owns_value)
         env.declare(stmt.name, value, mutable=False)
 
     def _bind_module_constants(self, program: Program, env: Environment) -> None:
@@ -4549,7 +4577,7 @@ class Interpreter:
                 getattr(defn, "_expected_runtime_type", defn.type_annotation),
                 defn.value,
             )
-            env.bind(defn.name, self._deep_copy_value(value), mutable=False)
+            env.bind(defn.name, self._bound_value(value), mutable=False)
 
     def _exec_var(self, stmt: VarStatement, env: Environment) -> None:
         """Execute a var statement."""
@@ -4559,7 +4587,7 @@ class Interpreter:
             getattr(stmt, "_expected_runtime_type", stmt.type_annotation),
             stmt.value,
         )
-        value = self._deep_copy_value(value)
+        value = self._bound_value(value, stmt._owns_value)
         env.declare(stmt.name, value, mutable=True)
 
     def _exec_tuple_destructure(
@@ -4577,7 +4605,8 @@ class Interpreter:
                 stmt.location,
             )
         for name, elem in zip(stmt.names, value):
-            env = env.declare(name, self._deep_copy_value(elem), mutable=stmt.mutable)
+            owned = self._bound_value(elem, name in stmt._owning_names)
+            env = env.declare(name, owned, mutable=stmt.mutable)
 
     def _exec_pattern_destructure(
         self, stmt: PatternDestructureStatement, env: Environment
@@ -4595,9 +4624,8 @@ class Interpreter:
                 stmt.location,
             )
         for name, bound_val in bindings.items():
-            env = env.declare(
-                name, self._deep_copy_value(bound_val), mutable=stmt.mutable
-            )
+            owned = self._bound_value(bound_val, name in stmt._owning_names)
+            env = env.declare(name, owned, mutable=stmt.mutable)
 
     def _exec_assign(self, stmt: AssignStatement, env: Environment) -> None:
         """Execute an assignment."""
@@ -4605,7 +4633,7 @@ class Interpreter:
         value = _promote_int_to_expected_float(
             value, getattr(stmt, "_expected_runtime_type", None), stmt.value
         )
-        value = self._deep_copy_value(value)
+        value = self._bound_value(value, stmt._owns_value)
         if not env.assign(stmt.target, value):
             raise RuntimeError(
                 f"Cannot assign to '{stmt.target}': not mutable or not defined",
@@ -4616,7 +4644,7 @@ class Interpreter:
         """Execute an index assignment: arr[i] = value."""
         target = self.eval_expr(stmt.target, env)
         index = self._eval_stored(stmt.index, env)
-        value = self._deep_copy_value(self._eval_stored(stmt.value, env))
+        value = self._bound_value(self._eval_stored(stmt.value, env))
         self._check_value_size(index, stmt.location)
         self._check_value_size(value, stmt.location)
 
@@ -4650,14 +4678,33 @@ class Interpreter:
                 self._check_collection_size(
                     "MutableMap", len(target._data) + 1, stmt.location
                 )
-            target._data[self._deep_copy_value(index)] = value
+            target._data[copy_value(index)] = value
         else:
             raise RuntimeError(
                 f"Cannot use index assignment on {type(target).__name__}",
                 stmt.location,
             )
 
-    def _eval_write_target(self, expr: Expression, env: Environment) -> Any:
+    def _hold_path_indices(
+        self, expr: Expression, env: Environment, indices: dict[int, Any]
+    ) -> Any:
+        """Read a field write's path, keeping its indices by expression ID.
+
+        A write whose value could keep a part on the path evaluates the value
+        before those parts are replaced by copies, but after the indices.
+        """
+        if isinstance(expr, FieldAccess):
+            parent = self._hold_path_indices(expr.target, env, indices)
+            return self._field_of(parent, expr)
+        if isinstance(expr, IndexAccess):
+            parent = self._hold_path_indices(expr.target, env, indices)
+            index = indices[id(expr)] = self.eval_expr(expr.index, env)
+            return self._index_into(parent, index, expr)
+        return self.eval_expr(expr, env)
+
+    def _eval_write_target(
+        self, expr: Expression, env: Environment, indices: dict[int, Any]
+    ) -> Any:
         """Evaluate the value a field write lands in, unsharing its path.
 
         A snapshot keeps one copy of a part that two places shared, so each
@@ -4668,16 +4715,16 @@ class Interpreter:
         elements copies that element alone and puts back a tuple rebuilt
         around the copy; a tuple root is rebound to the rebuilt tuple.
         """
-        return self._own_write_path(expr, env)[0]
+        return self._own_write_path(expr, env, indices)[0]
 
     def _own_write_path(
-        self, expr: Expression, env: Environment
+        self, expr: Expression, env: Environment, indices: dict[int, Any]
     ) -> tuple[Any, Callable[[Any], object] | None]:
         """``_eval_write_target``, with how to put back a rebuilt tuple there."""
         if isinstance(expr, Identifier):
             return self.eval_expr(expr, env), partial(env.assign, expr.name)
         if isinstance(expr, FieldAccess):
-            parent, _ = self._own_write_path(expr.target, env)
+            parent, _ = self._own_write_path(expr.target, env, indices)
             if (
                 isinstance(parent, ConstructorValue)
                 and expr.field_name in parent.fields
@@ -4688,8 +4735,12 @@ class Interpreter:
                 return child, put
             return self._field_of(parent, expr), None
         if isinstance(expr, IndexAccess):
-            parent, put_parent = self._own_write_path(expr.target, env)
-            index = self.eval_expr(expr.index, env)
+            parent, put_parent = self._own_write_path(expr.target, env, indices)
+            index = (
+                indices[id(expr)]
+                if id(expr) in indices
+                else self.eval_expr(expr.index, env)
+            )
             child = self._index_into(parent, index, expr)
             if isinstance(parent, tuple):
                 if put_parent is None:
@@ -4714,8 +4765,14 @@ class Interpreter:
 
     def _exec_field_assign(self, stmt: FieldAssignStatement, env: Environment) -> None:
         """Execute a field assignment: obj.field = value."""
-        target = self._eval_write_target(stmt.target, env)
-        value = self._deep_copy_value(self._eval_stored(stmt.value, env))
+        indices: dict[int, Any] = {}
+        if stmt._value_first:
+            self._hold_path_indices(stmt.target, env, indices)
+            value = self._bound_value(self._eval_stored(stmt.value, env))
+            target = self._eval_write_target(stmt.target, env, indices)
+        else:
+            target = self._eval_write_target(stmt.target, env, indices)
+            value = self._bound_value(self._eval_stored(stmt.value, env))
         self._check_value_size(value, stmt.location)
 
         if isinstance(target, ConstructorValue):
