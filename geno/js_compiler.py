@@ -1055,9 +1055,14 @@ class JSCompiler(BaseCompiler):
                 f'const {owner} = typeof require !== "undefined" && '
                 'typeof module !== "undefined" && require.main === module;'
             )
-            self._writeln(f"if ({owner}) _genoInstallReporter({report_args});")
-        elif traced:
+            self._writeln(f"if ({owner}) {{")
+            self._indent()
+        if traced:
             self._writeln(f"_genoInstallReporter({report_args});")
+            self._writeln("_genoCheckArguments();")
+        if owner is not None:
+            self._dedent()
+            self._writeln("}")
         if is_async:
             self._writeln("(async () => {")
             self._indent()

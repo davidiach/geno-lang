@@ -195,10 +195,13 @@ def test_python_runtime_stops_cap_parsing_at_the_separator() -> None:
 def test_js_runtime_stops_cap_parsing_at_the_separator() -> None:
     """The JS prelude must apply the same boundary as the Python one."""
     source = JS_RUNTIME.read_text(encoding="utf-8")
-    match = re.search(
+    initialiser = re.search(
         r"const _GENO_CAPS = \(function\(\) \{.*?\n\}\)\(\);", source, re.DOTALL
     )
-    assert match is not None, "could not locate the _GENO_CAPS initialiser"
+    assert initialiser is not None, "could not locate the _GENO_CAPS initialiser"
+    assert "_genoReadOptions(process.argv)" in initialiser.group(0)
+    match = re.search(r"function _genoReadOptions\(argv\) \{.*?\n\}", source, re.DOTALL)
+    assert match is not None, "could not locate the option reader"
     assert '=== "--") break' in match.group(0), (
         "the JS capability parser must stop at the `--` separator so program "
         "arguments cannot grant capabilities"

@@ -4761,6 +4761,7 @@ def _compiled_main_guard_opening(*, is_async: bool, main_name: str = "main") -> 
     """
     call = f"asyncio.run({main_name}())" if is_async else f"{main_name}()"
     lines = ["\n\nif __name__ == '__main__':\n"]
+    lines.append("    if not _geno_check_arguments():\n        raise SystemExit(2)\n")
     if is_async:
         lines.append("    import asyncio\n")
     lines.append(_STANDALONE_DEEP_RUNNER)

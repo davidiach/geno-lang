@@ -7149,6 +7149,47 @@ def clamp(value, min_val, max_val):
 # =============================================================================
 
 
+# The names --cap takes (geno/capabilities.py KNOWN_CAPABILITIES; a test pins it).
+_GENO_CAPABILITY_NAMES = (
+    "clock",
+    "env",
+    "ffi",
+    "fs",
+    "http",
+    "print",
+    "process",
+    "random",
+    "regex",
+    "serve",
+    "stdin",
+)
+
+
+def _geno_read_options(argv: list[str]) -> tuple[list[str], list[str]]:
+    """The capability names a standalone program is given, and what it ignores.
+
+    Everything after the ``--`` separator is untrusted program input (it is
+    exactly what cli_args() returns), so it must never be able to grant a
+    capability to its own host.
+    """
+    names: list[str] = []
+    ignored: list[str] = []
+    i = 1
+    while i < len(argv) and argv[i] != "--":
+        value = None
+        if argv[i].startswith("--cap="):
+            value = argv[i][len("--cap=") :]
+        elif argv[i] == "--cap" and i + 1 < len(argv) and argv[i + 1] != "--":
+            i += 1
+            value = argv[i]
+        if value is None:
+            ignored.append(argv[i])
+        else:
+            names += [name.strip() for name in value.split(",") if name.strip()]
+        i += 1
+    return names, ignored
+
+
 def _geno_parse_caps():
     """Parse --cap flags from sys.argv when running as standalone compiled output.
 
@@ -7163,20 +7204,36 @@ def _geno_parse_caps():
         argv = _sys.argv
     except Exception:  # sandbox may block sys access
         return set()
-    caps: set = set()
-    i = 1
-    while i < len(argv):
-        # Stop at the program-argument separator.  Everything after `--` is
-        # untrusted program input (it is exactly what cli_args() returns), so
-        # it must never be able to grant a capability to its own host.
-        if argv[i] == "--":
-            break
-        if argv[i] == "--cap" and i + 1 < len(argv):
-            caps.update(argv[i + 1].split(","))
-            i += 2
-        else:
-            i += 1
-    return caps
+    return set(_geno_read_options(argv)[0])
+
+
+def _geno_check_arguments() -> bool:
+    """Report the arguments a standalone program cannot use, before ``main``.
+
+    False when the program must not run with them.
+    """
+    import sys
+
+    if not _GENO_CAPS_FROM_ARGV:
+        return True
+    names, ignored = _geno_read_options(sys.argv)
+    unknown = [name for name in names if name not in _GENO_CAPABILITY_NAMES]
+    message = None
+    if unknown:
+        valid = ", ".join(_GENO_CAPABILITY_NAMES)
+        message = f"Unknown capability '{unknown[0]}'. Valid capabilities: {valid}."
+    elif "--cap" in ignored:
+        message = "--cap needs a capability name, as in --cap print"
+    if message is not None:
+        sys.stderr.write(f"Error: {message}\n")
+        return False
+    if ignored:
+        shown = ", ".join(f"'{argument}'" for argument in ignored)
+        sys.stderr.write(
+            f"Warning: ignored {shown}. The program's own arguments go after '--', "
+            "and its only option is --cap NAME.\n"
+        )
+    return True
 
 
 _GENO_CAPS: frozenset[str]

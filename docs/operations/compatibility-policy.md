@@ -496,6 +496,15 @@ start if it is a browser app or has a `main` without parameters.
 `entrypoint` warns when it picks another module than that rule would. To choose,
 set `entrypoint` in `geno.toml` or pass the file.
 
+### After 0.7.0: compiled programs check their `--cap` names
+
+A compiled Python or Node program stops with status 2 before `main` runs when
+`--cap` names something that is no capability (`--cap pritn`) or names nothing
+(`--cap` at the end, or before `--`). 0.7.0 ignored the name, so the program ran
+until a builtin needed the grant that was misspelled. `geno run` has always
+refused such a name. This is a defect fix, so it has no proposal of its own.
+Correct the name, or leave it out: it granted nothing.
+
 ### After 0.7.0: programs the 0.7 specification already excluded
 
 0.7.0 accepted some programs that its own specification does not allow. The

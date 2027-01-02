@@ -3561,6 +3561,33 @@ function _capsFromList(values) {
     return caps;
 }
 
+// The names --cap takes (geno/capabilities.py KNOWN_CAPABILITIES; a test pins it).
+const _GENO_CAPABILITY_NAMES = [
+    "clock", "env", "ffi", "fs", "http", "print", "process", "random", "regex", "serve", "stdin",
+];
+
+// The capability names a standalone program is given, and what it ignores.
+// Everything after the `--` separator is untrusted program input (it is
+// exactly what cli_args() returns), so it must never grant a capability to
+// its own host.
+function _genoReadOptions(argv) {
+    const names = [];
+    const ignored = [];
+    for (let i = 2; i < argv.length; i++) {
+        if (argv[i] === "--") break;
+        let value = null;
+        if (argv[i].startsWith("--cap=")) {
+            value = argv[i].slice("--cap=".length);
+        } else if (argv[i] === "--cap" && i + 1 < argv.length && argv[i + 1] !== "--") {
+            i += 1;
+            value = argv[i];
+        }
+        if (value === null) ignored.push(argv[i]);
+        else names.push(...value.split(",").map(name => name.trim()).filter(name => name !== ""));
+    }
+    return [names, ignored];
+}
+
 const _GENO_CAPS = (function() {
     try {
         if (
@@ -3570,19 +3597,7 @@ const _GENO_CAPS = (function() {
             return _capsFromList(globalThis.__GENO_CAPS);
         }
         if (typeof process === "undefined" || !process.argv) return new _GENO_SET();
-        const argv = process.argv;
-        const caps = new _GENO_SET();
-        for (let i = 2; i < argv.length; i++) {
-            // Stop at the program-argument separator.  Everything after `--`
-            // is untrusted program input (it is exactly what cli_args()
-            // returns), so it must never grant a capability to its own host.
-            if (argv[i] === "--") break;
-            if (argv[i] === "--cap" && i + 1 < argv.length) {
-                argv[i + 1].split(",").forEach(c => caps.add(c));
-                i++;
-            }
-        }
-        return caps;
+        return new _GENO_SET(_genoReadOptions(process.argv)[0]);
     } catch (e) {
         return new _GENO_SET();
     }
@@ -3593,6 +3608,30 @@ const _GENO_CAPS = (function() {
 const _GENO_CAPS_FROM_ARGV = !(
     typeof globalThis !== "undefined" && Array.isArray(globalThis.__GENO_CAPS)
 ) && typeof process !== "undefined" && !!process.argv;
+
+// Report the arguments a standalone program cannot use, before `main`.
+function _genoCheckArguments() {
+    if (!_GENO_CAPS_FROM_ARGV) return;
+    const [names, ignored] = _genoReadOptions(process.argv);
+    const unknown = names.find(name => !_GENO_CAPABILITY_NAMES.includes(name));
+    let message = null;
+    if (unknown !== undefined) {
+        message = "Unknown capability '" + unknown + "'. Valid capabilities: "
+            + _GENO_CAPABILITY_NAMES.join(", ") + ".";
+    } else if (ignored.includes("--cap")) {
+        message = "--cap needs a capability name, as in --cap print";
+    }
+    if (message !== null) {
+        process.stderr.write("Error: " + message + "\n");
+        process.exit(2);
+    }
+    if (ignored.length > 0) {
+        process.stderr.write(
+            "Warning: ignored " + ignored.map(argument => "'" + argument + "'").join(", ")
+            + ". The program's own arguments go after '--', and its only option is --cap NAME.\n"
+        );
+    }
+}
 
 function _requireCap(capName, builtinName) {
     if (!_GENO_CAPS.has(capName)) {

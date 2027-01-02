@@ -7,15 +7,21 @@ compiled Python and, when Node is installed, compiled JavaScript.
 from __future__ import annotations
 
 import json
+import re
 import runpy
+import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from geno import _runtime_support
 from geno.api import RunConfig, check, run
+from geno.capabilities import KNOWN_CAPABILITIES
 from geno.compiler import compile_to_python
+from geno.js_runtime_prelude import JS_RUNTIME_PRELUDE
 from geno.lexer import Lexer
 from geno.parser import Parser
 from geno.server import _bounded_json_response_body
@@ -743,4 +749,102 @@ end test
     [violation] = json.loads(result.stdout)["files"][0]["violations"]
     assert violation["message"].endswith(
         "(left was [1, 2, 3, 4, 5, 6], right was [1, 2, 3, 4, 5, 6, 7])"
+    )
+
+
+# ---------------------------------------------------------------------------
+# The arguments of a compiled program
+# ---------------------------------------------------------------------------
+
+ARGUMENTS = """func main() -> Unit with io, env
+  print(cli_args())
+end func
+"""
+_VALID_CAPABILITIES = ", ".join(sorted(KNOWN_CAPABILITIES))
+_ARGUMENT_HINT = (
+    "The program's own arguments go after '--', and its only option is --cap NAME."
+)
+
+
+@pytest.mark.parametrize("target", ["python", "js", "esm"])
+@pytest.mark.parametrize(
+    ("arguments", "status", "stdout", "stderr"),
+    [
+        (["--cap=env,print", "--", "a", "--", "b"], 0, '["a", "--", "b"]\n', ""),
+        (["--cap=env", "--cap", " print , ", "--"], 0, "[]\n", ""),
+        (
+            ["--cap", "env,print", "a.txt"],
+            0,
+            "[]\n",
+            f"Warning: ignored 'a.txt'. {_ARGUMENT_HINT}\n",
+        ),
+        (
+            ["--cpa", "fs", "--cap", "env,print", "-v", "--", "a.txt", "--zork"],
+            0,
+            '["a.txt", "--zork"]\n',
+            f"Warning: ignored '--cpa', 'fs', '-v'. {_ARGUMENT_HINT}\n",
+        ),
+        (
+            ["--cap", "env,pritn"],
+            2,
+            "",
+            "Error: Unknown capability 'pritn'. "
+            f"Valid capabilities: {_VALID_CAPABILITIES}.\n",
+        ),
+        (
+            ["--cap", "env,print", "--cap"],
+            2,
+            "",
+            "Error: --cap needs a capability name, as in --cap print\n",
+        ),
+        # What follows `--` is the program's, so it grants nothing.
+        (
+            ["--cap", "--", "--cap", "env,print"],
+            2,
+            "",
+            "Error: --cap needs a capability name, as in --cap print\n",
+        ),
+    ],
+)
+def test_a_compiled_program_reports_the_arguments_it_cannot_use(
+    target: str,
+    arguments: list[str],
+    status: int,
+    stdout: str,
+    stderr: str,
+    tmp_path: Path,
+) -> None:
+    if target != "python" and NODE is None:
+        pytest.skip("Node.js is not installed")
+    path = _write(tmp_path, "program.geno", ARGUMENTS)
+    if target == "python":
+        result = _standalone(path, tmp_path / "out", *arguments)
+    else:
+        result = _node(path, tmp_path / "js", *arguments, esm=target == "esm")
+    assert (result.returncode, result.stdout, result.stderr) == (
+        status,
+        stdout,
+        stderr,
+    )
+
+
+def test_importing_compiled_python_does_not_judge_the_hosts_arguments(
+    tmp_path: Path,
+) -> None:
+    _write(tmp_path, "program.py", compile_to_python(ARGUMENTS))
+    host = _write(tmp_path, "host.py", "import program\nprint('loaded')\n")
+    result = subprocess.run(
+        [sys.executable, str(host), "--cap", "nothing", "--verbose", "x"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert (result.returncode, result.stdout, result.stderr) == (0, "loaded\n", "")
+
+
+def test_the_compiled_runtimes_know_every_capability() -> None:
+    assert sorted(_runtime_support._GENO_CAPABILITY_NAMES) == sorted(KNOWN_CAPABILITIES)
+    declared = JS_RUNTIME_PRELUDE.split("const _GENO_CAPABILITY_NAMES = ")[1]
+    assert sorted(re.findall(r'"(\w+)"', declared.split("];")[0])) == sorted(
+        KNOWN_CAPABILITIES
     )

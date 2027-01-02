@@ -975,6 +975,15 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   infinite recursion.` where they showed the host's text (`maximum recursion
   depth exceeded`, `RangeError: Maximum call stack size exceeded`); `geno test
   --backend python` and `--backend js` do too.
+- **Compiled programs read their command line with more care.** `--cap=print`
+  and blanks in a list (`--cap 'clock, print'`) work in compiled Python as in
+  `geno run`, and in compiled JavaScript too. An unknown capability name or a
+  `--cap` without one stops the program with status 2; it was ignored, and the
+  program failed later at the builtin that needed it
+  ([compatibility](docs/operations/compatibility-policy.md)). An unknown option,
+  or an argument given without the `--` that comes before the program's own, is
+  still ignored, but a warning on stderr names it. `--cap -- --cap fs` no longer
+  reads a grant from the program's arguments.
 
 #### Examples, tests and documentation
 
