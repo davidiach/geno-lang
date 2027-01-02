@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `[]`, `{}`, `None`, `Ok(0)` and nullary constructors work as the start value
+  of a `fold` whose result has a known type: in a function that returns
+  `List[Int]`, `xs.fold([], fn(acc, x) -> acc + [x])` types `acc`. Every
+  generic call takes what its arguments leave open from the type its context
+  expects, in a pipeline's last stage too, and checks a lambda after the one
+  that decides its parameters. Without a context the error shows what is known
+  of the type (`gives only List[_]`) instead of suggesting `Int`, and
+  `[0.5].fold(0, fn(acc, x) -> acc + x)` says to write `0.0`.
 - Stdlib-only Model Context Protocol server (`geno mcp [--root DIR] [--read-only]`):
   exposes `geno_check`, `geno_fix`, `geno_test`, `geno_fmt`, `geno_constrain`,
   and `geno_doc` tools alongside `geno://targets` and `geno://stdlib` resources

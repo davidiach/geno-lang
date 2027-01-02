@@ -188,3 +188,109 @@ def test_inferred_programs_run_identically_on_every_backend() -> None:
         ),
         '[30, 20]\n[4.5, 1.5, 3.0]\n6\n42\n6\n[9, 4]\ntwo1\n["big", "small", "big"]\n',
     )
+
+
+def test_the_expected_result_types_an_empty_start_value() -> None:
+    """`[]`, `{}`, `None` and `Ok(0)` leave a part of `acc` open."""
+    _assert_parity(
+        """type Chain[T] = End | Link(head: T, rest: Chain[T])
+
+func squares(xs: List[Int]) -> List[Int]
+    example [1, 2] -> [1, 4]
+    return xs.fold([], fn(acc, x) -> acc + [x * x])
+end func
+
+func reversed(xs: List[Float]) -> Chain[Float]
+    example [] -> End
+    return xs.fold(End, fn(acc, x) -> Link(x, acc))
+end func
+
+func lengths(words: List[String]) -> Map[String, Int]
+    example ["a"] -> {"a": 1}
+    return words.fold({}, fn(acc, word) -> acc.insert(word, word.length()))
+end func
+
+func main() -> Unit with io
+    print(squares([1, 2, 3]))
+    print(reversed([1.0, 2.5]))
+    print(lengths(["a", "bcd"]))
+    let halves: List[Float] = fold(
+        list: [1, 3], initial: [], reducer: fn(acc, x) -> acc + [x / 2.0]
+    )
+    print(halves)
+    var best: Option[Int] = [3, 4].fold(None, fn(acc, x) -> Some(acc.unwrap_or(0) + x))
+    print(best)
+    let sum: Result[Int, String] = [3, 4].fold(Ok(0), fn(acc, x) -> match acc with
+        | Ok(n) -> Ok(n + x)
+        | Err(e) -> Err(e + "!")
+    end match)
+    print(sum)
+    let pair: (Int, List[String]) = [3, 4].fold((0, []), fn(acc, x) -> match acc with
+        | (n, seen) -> (n + x, seen + [to_string(x)])
+    end match)
+    print(pair)
+    let piped: List[Int] = [1, 2] |> map(fn(x) -> x + 1) |> fold([], fn(acc, x) -> [x] + acc)
+    print(piped)
+    print(squares([4].fold([], fn(acc, x) -> acc + [x, x])))
+end func
+""",
+        "[1, 4, 9]\n"
+        "Link(head: 2.5, rest: Link(head: 1.0, rest: End))\n"
+        '{"a": 1, "bcd": 3}\n'
+        "[0.5, 1.5]\n"
+        "Some(value: 7)\n"
+        "Ok(value: 7)\n"
+        '(7, ["3", "4"])\n'
+        "[3, 2]\n"
+        "[16, 16]\n",
+    )
+
+
+def test_a_lambda_waits_for_the_lambda_that_decides_its_parameters() -> None:
+    _assert_parity(
+        """func compose[A, B, C](g: (B) -> C, f: (A) -> B, a: A) -> C
+    example fn(x: Int) -> x, fn(x: Int) -> x, 1 -> 1
+    return g(f(a))
+end func
+
+func main() -> Unit with io
+    print(compose(g: fn(text) -> text + "!", f: fn(n) -> to_string(n * 2), a: 21))
+end func
+""",
+        "42!\n",
+    )
+
+
+def test_the_arguments_decide_before_the_expected_result() -> None:
+    """A start value of 0 stays an Int, and the sum divides as one."""
+    _assert_parity(
+        _main(
+            "    let halved: Float = [3, 4].fold(0, fn(acc, x) -> (acc + x) / 2)\n"
+            "    print(halved)\n"
+        ),
+        "2.0\n",
+    )
+
+
+@pytest.mark.parametrize(
+    ("start", "known"),
+    [("[]", "List[_]"), ("{}", "Map[_, _]"), ("None", "Option[_]")],
+)
+def test_an_open_start_value_shows_what_is_known(start: str, known: str) -> None:
+    [error] = _errors(_main(f"    let all = [1].fold({start}, fn(acc, x) -> acc)\n"))
+    assert error.error_code == ErrorCode.TYPE_GENERIC_INFERENCE
+    assert f"which gives only {known}; annotate it" in error.message
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "[0.5].fold(0, fn(acc, x) -> acc + x)",
+        "fold(list: [0.5], initial: 0, reducer: fn(acc, x) -> acc + x)",
+        "[0.5] |> fold(0, fn(acc, x) -> acc + x)",
+    ],
+)
+def test_an_int_start_value_for_a_float_says_to_write_it_as_one(call: str) -> None:
+    [error] = _errors(_main(f"    let sum: Float = {call}\n"))
+    assert "The argument 0 makes it Int: write 0.0 for a Float" in error.message
+    _check(_main(f"    let sum: Float = {call.replace('0,', '0.0,')}\n"))

@@ -84,6 +84,12 @@ class Expression(ASTNode):
     _expected_runtime_type: Any | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    # The type that the place of this expression expects, set before it is
+    # checked: `fn(x) -> x * 2` takes its parameter types from it, and a generic
+    # call what its arguments leave open.
+    _context_type: Any | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
     _resolved_builtin_name: str | None = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -599,15 +605,6 @@ class LambdaExpr(Expression):
     return_type: TypeAnnotation | None
     body: Expression | None = None
     block_body: list["Statement"] | None = None
-    # The parameter types the call or binding receiving this lambda expects,
-    # for parameters written without a type: fn(x) -> x * 2.
-    _expected_param_types: tuple[Any, ...] | None = field(
-        default=None, init=False, repr=False, compare=False
-    )
-    # The return type it expects, for a block body that never completes.
-    _expected_return_type: Any = field(
-        default=None, init=False, repr=False, compare=False
-    )
     # Set by the typechecker when a `?` in the body can return from the lambda.
     _propagates: bool = field(default=False, init=False, repr=False, compare=False)
 
