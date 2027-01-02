@@ -65,7 +65,7 @@ if TYPE_CHECKING:
     from .ast_nodes import Program
     from .constraints import AllowedNext
     from .interpreter import Interpreter
-from .values import RuntimeLimitError, _value_to_json
+from .values import RuntimeLimitError, value_to_json
 
 logger = logging.getLogger(__name__)
 
@@ -1207,7 +1207,7 @@ _MAX_REPEATED_RESULT_PARTS = 1_000_000
 class _ConvertedParts(set[int]):
     """The ids of the containers that the conversion of one result is inside.
 
-    ``_value_to_json`` adds each container it enters. A part that the value
+    ``value_to_json`` adds each container it enters. A part that the value
     holds in many places is written out in each of them, so the repeats are
     limited and the run's deadline is checked on the way.
     """
@@ -1238,7 +1238,7 @@ class _ConvertedParts(set[int]):
 def _result_to_json(value: Any, interp: Interpreter) -> Any:
     """``value_to_json(value)`` within the limits of the run that returned it."""
     try:
-        return _value_to_json(value, _ConvertedParts(interp))
+        return value_to_json(value, _ConvertedParts(interp))
     except MemoryError:
         raise interp._memory_limit_error() from None
 

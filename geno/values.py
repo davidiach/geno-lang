@@ -685,7 +685,7 @@ def is_int_digit_limit_error(error: BaseException) -> bool:
     return isinstance(error, ValueError) and "integer string conversion" in str(error)
 
 
-def value_to_json(value: Any) -> Any:
+def value_to_json(value: Any, seen: set[int] | None = None) -> Any:
     """
     Convert a Geno runtime value to a JSON-serializable Python object.
 
@@ -697,8 +697,11 @@ def value_to_json(value: Any) -> Any:
         Map[K,V]                 -> dict (keys converted to strings)
         ConstructorValue         -> {"_constructor": name, "fields": {...}}
         Closure / BuiltinFunction -> {"_function": name}
+
+    *seen* holds the ids of the containers that the conversion is inside. A
+    caller can pass a set of its own whose ``add`` stops the conversion.
     """
-    return _value_to_json(value, seen=set())
+    return _value_to_json(value, seen=set() if seen is None else seen)
 
 
 def _json_key_text(value: Any) -> str:

@@ -247,7 +247,7 @@ def test_running_out_of_memory_for_the_result_is_a_limit(
     def _fail(*_args: object) -> None:
         raise MemoryError
 
-    monkeypatch.setattr("geno.api._value_to_json", _fail)
+    monkeypatch.setattr("geno.api.value_to_json", _fail)
     result, _ = _run("func main() -> Int\n    return 1\nend func\n")
     assert not result.ok
     assert result.diagnostics[0].message == "Memory limit exceeded"
