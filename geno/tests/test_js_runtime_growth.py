@@ -6,9 +6,12 @@ for ``n``, where the whole-collection cost would make it four times or more.
 """
 
 import json
+import random
 
 import pytest
 
+from geno.js_compiler import compile_to_js
+from geno.tests._script_runner import run_node_code
 from geno.tests.test_backend_parity import (
     HAS_NODE,
     _compiled_js_output,
@@ -208,4 +211,210 @@ def test_an_indexed_map_still_meets_the_collection_limit() -> None:
         "MutableMap size exceeds limit (13 > 12)",
         "MutableMap size exceeds limit (13 > 12)",
         "Map size exceeds limit (13 > 12)",
+    ]
+
+
+# Counts the code units that the runtime reads: one for charCodeAt, the whole
+# text for a search, a regular expression or an iteration.
+COUNT_CODE_UNITS = """
+let codeUnitsRead = 0;
+const readUnit = String.prototype.charCodeAt;
+String.prototype.charCodeAt = function (i) { codeUnitsRead += 1; return readUnit.call(this, i); };
+const iterate = String.prototype[Symbol.iterator];
+String.prototype[Symbol.iterator] = function () { codeUnitsRead += this.length; return iterate.call(this); };
+const matches = RegExp.prototype.test;
+RegExp.prototype.test = function (text) { codeUnitsRead += text.length; return matches.call(this, text); };
+process.on("exit", () => console.error(codeUnitsRead));
+"""
+
+TEXT_PROGRAMS = {
+    "index": """
+    let text = string_repeat(text: "ab, cd,CHAR", count: COUNT)
+    let other = string_repeat(text: "CHAR-", count: COUNT)
+    var hits = 0
+    var i = 0
+    while i < length(text) do
+        if text[i] == other[i % other.length()] or text[i] == "a" then
+            hits += 1
+        end if
+        i += 1
+    end while
+    print(hits)
+    """,
+    "slice": """
+    let text = string_repeat(text: "ab, cd,CHAR", count: COUNT)
+    var hits = 0
+    for i in range(0, length(text) - 2) do
+        if text[i:i + 2] == "ab" or text.substring(i, i + 1) == "CHAR" then
+            hits += 1
+        end if
+        if string_char_at(text, i) == "c" and length(text[i - 1:i + 99]) > 1 then
+            hits += 1
+        end if
+    end for
+    print(hits)
+    """,
+    "build": """
+    var plus = ""
+    var compound = "x"
+    var template = ""
+    for i in range(0, COUNT) do
+        plus = plus + "CHAR"
+        compound += "CHAR,"
+        template = f"{template}{i % 10}CHAR"
+        if plus.length() > compound.length() or template[i] == "x" then
+            print("unreachable")
+        end if
+    end for
+    print((plus.length(), compound[COUNT], template[-1], template.length()))
+    """,
+    "compare": """
+    let texts = range(0, COUNT).map(fn(i: Int) -> f"{i % 10}CHAR" + string_repeat(text: "z", count: COUNT))
+    var smaller = 0
+    for i in range(1, COUNT) do
+        if texts[i - 1] < texts[i] then
+            smaller += 1
+        end if
+    end for
+    print((smaller, texts[3] >= "3", "CHAR" > "z"))
+    """,
+}
+
+
+@pytest.mark.parametrize(
+    "char", ["e", "\u4e2d", "\U0001f600"], ids=["ascii", "bmp", "astral"]
+)
+@pytest.mark.parametrize("program", TEXT_PROGRAMS)
+def test_string_operations_do_not_read_the_whole_text(program: str, char: str) -> None:
+    def source(count: int) -> str:
+        body = TEXT_PROGRAMS[program].replace("CHAR", char)
+        return f"func main() -> Unit with io{body.replace('COUNT', str(count))}\nend func\n"
+
+    def code_units_read(count: int) -> int:
+        result = run_node_code(
+            COUNT_CODE_UNITS + compile_to_js(source(count)), args=["--cap", "print"]
+        )
+        assert result.returncode == 0, result.stderr
+        return int(result.stderr)
+
+    assert _compiled_js_output(source(40)) == _interpreter_output(source(40))
+    smaller = code_units_read(400)
+    assert code_units_read(800) <= 2.5 * smaller
+
+
+def test_string_operations_agree_with_python_on_code_points() -> None:
+    """Long and short texts, with pairs, lone surrogates and neither."""
+    rng = random.Random(20270102)
+    lone = "\ud800", "\udc00", "\udfff"
+    alphabets = (
+        "ab",
+        "a\xe9\uffff",
+        "a\U0001f600\uffff",
+        "ab\U00010000",
+        ("a", "\U0001f600", *lone),
+    )
+
+    def text(size: int) -> str:
+        made = "".join(rng.choices(rng.choice(alphabets), k=size))
+        # Keep clear of the pair that two lone halves would make in JavaScript.
+        for low in lone[1:]:
+            made = made.replace("\ud800" + low, "\ud800a")
+        return made
+
+    script = ["const results = [], texts = [];"]
+    expected: list[object] = []
+
+    def check(javascript: str, python: object) -> None:
+        script.append(f"results.push({javascript});")
+        expected.append(python)
+
+    texts = [text(rng.choice((0, 1, 5, 63, 64, 65, 200, 1000))) for _ in range(60)]
+    for index, value in enumerate(texts):
+        script.append(f"texts.push({json.dumps(value)});")
+        size = len(value)
+        check(f"length(texts[{index}])", size)
+        for _ in range(12):
+            start, stop = (rng.randint(-size - 3, size + 3) for _ in range(2))
+            check(f"_genoSlice(texts[{index}], {start}, {stop})", value[start:stop])
+            check(f"_genoSlice(texts[{index}], undefined, {stop})", value[:stop])
+            check(f"_genoSlice(texts[{index}], {start}, undefined)", value[start:])
+            check(
+                f"substring(texts[{index}], {start}, {stop})",
+                value[max(0, start) : min(size, stop)],
+            )
+            check(
+                f"string_char_at(texts[{index}], {start})",
+                value[start] if 0 <= start < size else "",
+            )
+            if -size <= start < size:
+                check(f"_safe_index(texts[{index}], {start})", value[start])
+            needle = value[start : start + 2]
+            if needle:
+                check(
+                    f"_stringIndexOf(texts[{index}], {json.dumps(needle)})",
+                    value.find(needle),
+                )
+                check(
+                    f"_stringLastIndexOf(texts[{index}], {json.dumps(needle)})",
+                    value.rfind(needle),
+                )
+            other = rng.choice(texts[: index + 1])
+            near = value[: max(start, 0)] + text(rng.choice((0, 1, 2)))
+            near = near.encode("utf-16", "surrogatepass").decode(
+                "utf-16", "surrogatepass"
+            )
+            for left, right in ((value, other), (value, near), (near, value)):
+                check(
+                    f"Math.sign(_compareOrderedValues({json.dumps(left)}, {json.dumps(right)}))",
+                    (left > right) - (left < right),
+                )
+        built = ""
+        script.append("{ let built = '', template = '';")
+        for _ in range(40):
+            part = text(rng.choice((1, 3, 90)))
+            if built[-1:] == "\ud800" and part[0] in lone:
+                part = "a" + part
+            built += part
+            script.append(f"built = _safe_add(built, {json.dumps(part)});")
+            script.append(
+                "{ const builder = new _GenoFString(); builder.append(template);"
+            )
+            script.append(
+                f"builder.append({json.dumps(part)}); template = builder.finish(); }}"
+            )
+            at = rng.randrange(len(built))
+            check("length(built)", len(built))
+            check(f"_safe_index(built, {at})", built[at])
+            check(f"_genoSlice(template, {at}, {at + 70})", built[at : at + 70])
+        check("built === template", True)
+        script.append("}")
+    script.append("console.log(JSON.stringify(results));")
+    output = run_js_runtime_script("\n".join(script), max_collection_size=NO_LIMIT)
+    assert json.loads(output) == expected
+
+
+def test_a_text_over_the_limit_is_measured_in_code_points() -> None:
+    output = run_js_runtime_script(
+        """
+        const face = String.fromCodePoint(0x1f600);
+        console.log(length(_safe_add(face.repeat(50), face.repeat(50))));
+        const builder = new _GenoFString();
+        builder.append(face.repeat(100));
+        for (const grow of [
+            () => _safe_add(face.repeat(50), face.repeat(51)),
+            () => _safe_add(face.repeat(100), "ab"),
+            () => builder.append("ab"),
+            () => _checkCollectionSize([face.repeat(101)]),
+        ]) {
+            try { grow(); console.log("grew"); } catch (error) { console.log(error.message); }
+        }
+        """,
+        max_collection_size=100,
+    )
+    assert output.splitlines() == [
+        "100",
+        "String size exceeds limit (101 > 100)",
+        "String size exceeds limit (102 > 100)",
+        "String size exceeds limit (102 > 100)",
+        "String size exceeds limit (101 > 100)",
     ]

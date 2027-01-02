@@ -726,6 +726,12 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   map, and `m.insert(k, v)` cost one walk per entry, so a loop that inserted
   2,000 keys took 25 seconds. Tuple, record and constructor keys are found the
   same way; only a key that holds a `nan` is still compared with each one.
+- Strings in compiled JavaScript cost what an operation touches, not their
+  whole length. `s[i]`, `s.length()`, slices, `substring`, `+`, `+=`, f-strings
+  and comparisons each copied the whole text, so a loop over the characters of
+  a 30,000-character string took 13 seconds. Positions still count code
+  points. An f-string over the collection limit reports its real size, as on
+  the other backends.
 - `json_stringify` writes a key that occurs twice in a `JsonObject` once in
   compiled JavaScript, with the last value, as the other backends do.
 - JSON text escapes U+007F as `\u007f` in compiled JavaScript, as the other

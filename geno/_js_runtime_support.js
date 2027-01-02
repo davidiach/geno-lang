@@ -45,13 +45,130 @@ function _stringCodePoints(text) {
     return Array.from(text);
 }
 
+// A String counts and indexes code points, a JavaScript string code units. They
+// are the same unless the text holds a surrogate pair, so a long text is
+// searched for one once, and the texts used last are remembered: their size in
+// code points and, for a text with pairs, `marks`: where every
+// _GENO_TEXT_BLOCK-th code point starts, as far as one was needed.
+const _GENO_SURROGATE_PAIR = /[\ud800-\udbff][\udc00-\udfff]/;
+const _GENO_TEXT_BLOCK = 64;
+const _GENO_MEASURED_TEXTS = 4;
+const _GENO_MEASURED = [];
+let _geno_measured_uses = 0;
+
+function _isSurrogatePairAt(text, offset) {
+    return (text.charCodeAt(offset) & 0xfc00) === 0xd800
+        && (text.charCodeAt(offset + 1) & 0xfc00) === 0xdc00;
+}
+
+// The code unit `count` code points after code unit `offset`.
+function _skipCodePoints(text, offset, count) {
+    for (; count > 0; count -= 1) offset += _isSurrogatePairAt(text, offset) ? 2 : 1;
+    return offset;
+}
+
+// The number of code points that start before code unit `end`.
+function _countCodePoints(text, end) {
+    let size = 0;
+    for (let offset = 0; offset < end; size += 1) {
+        offset += _isSurrogatePairAt(text, offset) ? 2 : 1;
+    }
+    return size;
+}
+
+// What is remembered of `text`, or null.
+function _rememberedText(text) {
+    for (const entry of _GENO_MEASURED) {
+        if (entry.text === text) {
+            entry.used = _geno_measured_uses += 1;
+            return entry;
+        }
+    }
+    return null;
+}
+
+// Remember `text` in the place of the text used least recently.
+function _rememberText(text, size) {
+    const entry = { text, size, marks: [0], used: _geno_measured_uses += 1 };
+    let place = _GENO_MEASURED.length;
+    if (place === _GENO_MEASURED_TEXTS) {
+        place = 0;
+        for (let i = 1; i < _GENO_MEASURED_TEXTS; i++) {
+            if (_GENO_MEASURED[i].used < _GENO_MEASURED[place].used) place = i;
+        }
+    }
+    _GENO_MEASURED[place] = entry;
+    return entry;
+}
+
 function _stringLength(text) {
-    return _stringCodePoints(text).length;
+    const entry = text.length > _GENO_TEXT_BLOCK ? _rememberedText(text) : null;
+    if (entry !== null) return entry.size;
+    const size = _GENO_SURROGATE_PAIR.test(text) ? _countCodePoints(text, text.length) : text.length;
+    if (text.length > _GENO_TEXT_BLOCK) _rememberText(text, size);
+    return size;
+}
+
+// The code unit at which code point `index` starts, for 0 <= index <= length.
+function _stringOffset(text, index) {
+    if (_stringLength(text) === text.length) return index;
+    if (text.length <= _GENO_TEXT_BLOCK) return _skipCodePoints(text, 0, index);
+    const marks = _rememberedText(text).marks;
+    const block = _GENO_MATH.floor(index / _GENO_TEXT_BLOCK);
+    while (marks.length <= block) {
+        marks.push(_skipCodePoints(text, marks[marks.length - 1], _GENO_TEXT_BLOCK));
+    }
+    return _skipCodePoints(text, marks[block], index % _GENO_TEXT_BLOCK);
+}
+
+// The code points from `start` up to `stop`, each between 0 and the length.
+function _stringSlice(text, start, stop) {
+    if (start >= stop) return "";
+    const part = text.slice(_stringOffset(text, start), _stringOffset(text, stop));
+    if (part.length > _GENO_TEXT_BLOCK && part !== text) _rememberText(part, stop - start);
+    return part;
+}
+
+// The length of `text` if it is short or remembered, else -1.
+function _knownStringLength(text) {
+    if (text.length <= _GENO_TEXT_BLOCK) return _stringLength(text);
+    const entry = _rememberedText(text);
+    return entry === null ? -1 : entry.size;
+}
+
+// `left + right` within the size limit. The length follows from theirs, so a
+// text built in a loop is not read again at each step.
+function _joinText(left, right) {
+    const text = left + right;
+    if (text.length > _GENO_TEXT_BLOCK && left !== "" && right !== "") {
+        const leftSize = _knownStringLength(left);
+        const rightSize = _knownStringLength(right);
+        if (leftSize >= 0 && rightSize >= 0) {
+            // A high surrogate and a low one become one character.
+            const merged = (right.charCodeAt(0) & 0xfc00) === 0xdc00
+                && (left.charCodeAt(left.length - 1) & 0xfc00) === 0xd800;
+            const size = leftSize + rightSize - (merged ? 1 : 0);
+            const entry = merged ? null : _rememberedText(left);
+            if (entry === null) {
+                _rememberText(text, size);
+            } else {
+                // The marks of `left` hold for `text` too.
+                entry.text = text;
+                entry.size = size;
+            }
+        }
+    }
+    _checkTextSize(text);
+    return text;
+}
+
+// A text has at most as many code points as code units.
+function _checkTextSize(text, kind = "String") {
+    if (text.length > _MAX_COLLECTION_SIZE) _checkCollectionKind(kind, _stringLength(text));
 }
 
 function _stringCharAt(text, index) {
-    const chars = _stringCodePoints(text);
-    return (index >= 0 && index < chars.length) ? chars[index] : "";
+    return (index >= 0 && index < _stringLength(text)) ? _stringSlice(text, index, index + 1) : "";
 }
 
 function _stringSubstring(text, start, stop, funcName = "substring") {
@@ -62,20 +179,23 @@ function _stringSubstring(text, start, stop, funcName = "substring") {
     }
     _requireInt(funcName, start, "start");
     _requireInt(funcName, stop, "stop");
-    const chars = _stringCodePoints(text);
-    start = _GENO_MATH.max(0, start);
-    stop = _GENO_MATH.min(chars.length, stop);
-    return chars.slice(start, stop).join("");
+    const size = _stringLength(text);
+    // A negative stop counts from the end.
+    if (stop < 0) stop += size;
+    return _stringSlice(text, _GENO_MATH.max(0, start), _GENO_MATH.min(size, stop));
+}
+
+// The code point index of code unit `offset`, or -1 for -1.
+function _stringPosition(text, offset) {
+    return offset <= 0 || _stringLength(text) === text.length ? offset : _countCodePoints(text, offset);
 }
 
 function _stringIndexOf(text, sub) {
-    const codeUnitIndex = text.indexOf(sub);
-    return codeUnitIndex === -1 ? -1 : _stringLength(text.slice(0, codeUnitIndex));
+    return _stringPosition(text, text.indexOf(sub));
 }
 
 function _stringLastIndexOf(text, sub) {
-    const codeUnitIndex = text.lastIndexOf(sub);
-    return codeUnitIndex === -1 ? -1 : _stringLength(text.slice(0, codeUnitIndex));
+    return _stringPosition(text, text.lastIndexOf(sub));
 }
 
 function _stringPad(text, width, fill_char, left) {
@@ -171,13 +291,17 @@ function _checkedPythonCase(funcName, text, upper) {
 }
 
 function _checkCollectionSize(result, kindOverride = null) {
+    if (typeof result === "string") {
+        _checkTextSize(result, kindOverride || "String");
+        return result;
+    }
     const stack = [{ value: result, kindOverride }];
     const seen = new _GENO_SET();
     while (stack.length > 0) {
         const item = stack.pop();
         const value = item.value;
         if (typeof value === 'string') {
-            _checkCollectionKind(item.kindOverride || "String", _stringLength(value));
+            _checkTextSize(value, item.kindOverride || "String");
             continue;
         }
         if (value instanceof globalThis.Uint8Array) {
@@ -245,24 +369,16 @@ function _checkCollectionKind(kind, size) {
 
 class _GenoFString {
     constructor() {
-        this.parts = [];
-        this.size = 0;
+        this.text = "";
         this.active = new _GENO_SET();
     }
 
     append(part) {
-        let size = this.size;
-        // Match Python's Unicode code-point limit without allocating an array.
-        for (const _character of part) {
-            size += 1;
-            _checkCollectionKind("String", size);
-        }
-        this.size = size;
-        if (part) this.parts.push(part);
+        this.text = _joinText(this.text, part);
     }
 
     finish() {
-        return this.parts.join("");
+        return this.text;
     }
 
     appendQuoted(value) {
@@ -676,7 +792,7 @@ function _valuesEqual(a, b, nanFree = false) {
     if (a === undefined) a = null;
     if (b === undefined) b = null;
     if (a === null || b === null) return a === b;
-    if (typeof a !== typeof b) return false;
+    if (typeof a !== typeof b || typeof a !== 'object') return false;
     if (a instanceof GenoArray && b instanceof GenoArray) {
         if (a.length !== b.length) return false;
         for (let i = 0; i < a.length; i++) {
@@ -861,17 +977,17 @@ function _mapClone(m) {
     return result;
 }
 
+// Code point order. Code units order alike, except that a surrogate pair stands
+// for a character after every single one.
 function _comparePythonStrings(left, right) {
-    const leftChars = _stringCodePoints(left);
-    const rightChars = _stringCodePoints(right);
-    const len = _GENO_MATH.min(leftChars.length, rightChars.length);
-    for (let i = 0; i < len; i += 1) {
-        const leftCp = leftChars[i].codePointAt(0);
-        const rightCp = rightChars[i].codePointAt(0);
-        if (leftCp < rightCp) return -1;
-        if (leftCp > rightCp) return 1;
-    }
-    return leftChars.length - rightChars.length;
+    if (left === right) return 0;
+    const len = _GENO_MATH.min(left.length, right.length);
+    let i = 0;
+    while (i < len && left.charCodeAt(i) === right.charCodeAt(i)) i += 1;
+    if (i === len) return left.length - right.length;
+    // The texts may differ in the second half of a pair.
+    if (i > 0 && (_isSurrogatePairAt(left, i - 1) || _isSurrogatePairAt(right, i - 1))) i -= 1;
+    return left.codePointAt(i) - right.codePointAt(i);
 }
 
 function _genoSortKey(value, seen) {
@@ -1335,8 +1451,9 @@ function _safe_add(a, b) {
     if (a instanceof globalThis.Uint8Array && b instanceof globalThis.Uint8Array) {
         return bytes_concat(a, b);
     }
+    if (typeof a === 'string' && typeof b === 'string') return _joinText(a, b);
     const result = a + b;
-    if (typeof result === 'string' || Array.isArray(result)) _checkCollectionSize(result);
+    if (typeof result === 'string') _checkTextSize(result);
     return result;
 }
 
@@ -1461,10 +1578,10 @@ function _safe_index(target, index, showKey = _stringifyValue) {
     }
     if (typeof target === 'string') {
         if (!_GENO_NUMBER.isInteger(index)) throw new Error("String index must be integer");
-        const chars = _stringCodePoints(target);
-        const position = index < 0 ? index + chars.length : index;
-        if (position < 0 || position >= chars.length) throw new Error("Index " + index + " out of bounds for string of length " + chars.length);
-        return chars[position];
+        const size = _stringLength(target);
+        const position = index < 0 ? index + size : index;
+        if (position < 0 || position >= size) throw new Error("Index " + index + " out of bounds for string of length " + size);
+        return size === target.length ? target[position] : _stringSlice(target, position, position + 1);
     }
     if (target instanceof globalThis.Uint8Array) {
         if (!_GENO_NUMBER.isInteger(index)) throw new Error("Bytes index must be integer");
@@ -1583,9 +1700,9 @@ function _genoFormatSpec(value, kind, fill, align, sign, zero, width, comma, pre
     } else {
         if (typeof value !== "string") throw new Error("Format spec needs a String here");
         numeric = false;
-        body = precision === null ? value : _stringCodePoints(value).slice(0, precision).join("");
+        body = precision === null ? value : _stringSlice(value, 0, _GENO_MATH.min(precision, _stringLength(value)));
     }
-    const length = _stringCodePoints(prefix + body).length;
+    const length = _stringLength(prefix + body);
     if (length >= width) return prefix + body;
     const missing = width - length;
     if (zero) return prefix + "0".repeat(missing) + body;
@@ -1608,7 +1725,13 @@ function _genoSlice(target, start, stop) {
     }
     if (Array.isArray(target)) return target.slice(start, stop);
     if (typeof target === 'string') {
-        return _stringCodePoints(target).slice(start, stop).join("");
+        const size = _stringLength(target);
+        const position = bound => bound < 0 ? _GENO_MATH.max(bound + size, 0) : _GENO_MATH.min(bound, size);
+        return _stringSlice(
+            target,
+            start === undefined ? 0 : position(start),
+            stop === undefined ? size : position(stop),
+        );
     }
     if (target instanceof globalThis.Uint8Array) {
         return target.slice(start, stop);
@@ -2098,11 +2221,12 @@ class _GenoBoundedDisplay extends _GenoFString {
     constructor(displayLimit) {
         super();
         this.displayLimit = displayLimit;
+        this.size = 0;
     }
 
     append(part) {
-        for (const _character of part) this.size += 1;
-        if (part) this.parts.push(part);
+        this.size += _stringLength(part);
+        this.text += part;
         if (this.size > this.displayLimit) throw new _GenoDisplayLimitReached();
     }
 
@@ -2130,8 +2254,7 @@ function _formatValueBounded(value, displayLimit, shape = null) {
         if (!(e instanceof _GenoDisplayLimitReached)) throw e;
     }
     if (_boundedWriter.size <= displayLimit) return _boundedWriter.finish();
-    return _stringCodePoints(_boundedWriter.finish())
-        .slice(0, _GENO_MATH.max(displayLimit - 3, 0)).join("") + "...";
+    return _stringSlice(_boundedWriter.finish(), 0, _GENO_MATH.max(displayLimit - 3, 0)) + "...";
 }
 
 // Copy of geno/runtime_report.py contract_message (a test pins it).
