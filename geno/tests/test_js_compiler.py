@@ -6,6 +6,7 @@ Tests for the Geno JavaScript Compiler
 import json
 import pathlib
 import re
+import subprocess
 from types import SimpleNamespace
 from typing import cast
 
@@ -22,6 +23,7 @@ from geno.js_compiler import JSCompileError, JSCompiler, compile_to_js
 from geno.js_runtime_prelude import JS_RUNTIME_PRELUDE
 from geno.parser import parse
 from geno.tests._script_runner import (
+    GENERATED_PROGRAM_TIMEOUT,
     declares_int_main,
     entrypoint_observation,
     run_node_code,
@@ -129,10 +131,12 @@ def _slow_tree_shake_prelude(user_code: str) -> str:
     assert js_compiler._PRELUDE_ALL_NAMES is not None
     assert js_compiler._PRELUDE_SECTION_DEPS is not None
 
-    needed_names: set[str] = set(js_compiler._CORE_NAMES)
+    needed_names: set[str] = set()
     for name in js_compiler._PRELUDE_ALL_NAMES:
-        if re.search(rf"\b{re.escape(name)}\b", user_code):
-            needed_names.add(name)
+        for match in re.finditer(rf"\b{re.escape(name)}\b", user_code):
+            before = user_code[: match.start()]
+            if not before.endswith(".") or before.endswith("..."):
+                needed_names.add(name)
 
     changed = True
     while changed:
@@ -2016,15 +2020,9 @@ class TestJSCompilerConversions:
         assert compile_and_run_js(source) == "5.0"
 
     def test_math_stdlib_helpers_reject_unsafe_int_results(self):
-        js_code = compile_to_js(
-            """
-            func main() -> Unit
-                return ()
-            end func
-            """
-        )
-        assert isinstance(js_code, str)
-        js_code += """
+        js_code = (
+            JS_RUNTIME_PRELUDE
+            + """
 _GENO_CAPS.add("random");
 const checks = [];
 for (const thunk of [
@@ -2042,6 +2040,7 @@ for (const thunk of [
 }
 console.log(JSON.stringify(checks));
 """
+        )
         result = run_node_code(js_code)
         assert result.returncode == 0, result.stderr
         assert result.stdout.strip().splitlines()[-1] == "[true,true,true,true]"
@@ -2627,16 +2626,9 @@ class TestJSCompilerMapOperations:
 
     def test_map_runtime_round_trip(self):
         """Verify map_insert and map_get work in the JS runtime."""
-        js_code = compile_to_js(
-            """
-        func main() -> Int
-            return 0
-        end func
-        """
-        )
-        assert isinstance(js_code, str)
-        # Append a direct runtime exercise after the compiled program
-        js_code += """
+        js_code = (
+            JS_RUNTIME_PRELUDE
+            + """
 const m1 = new Map();
 const m2 = map_insert(m1, "a", 42);
 const m3 = map_insert(m2, "b", 99);
@@ -2646,11 +2638,11 @@ console.log(is_some(r1));
 console.log(unwrap(r1));
 console.log(is_none(r2));
 """
+        )
 
         result = run_node_code(js_code)
         assert result.returncode == 0, result.stderr
         lines = result.stdout.strip().split("\n")
-        # Skip the "0" from main()
         assert lines[-3] == "true"
         assert lines[-2] == "42"
         assert lines[-1] == "true"
@@ -3548,8 +3540,7 @@ try {
         assert "function Red()" in js_code
         assert "function Green()" in js_code
         assert "function Blue()" in js_code
-        assert "_tag" in js_code
-        assert "Object.freeze" in js_code
+        assert "{ _tag: 'Red' }" in js_code
 
     def test_for_loop_uses_const_of(self):
         source = """
@@ -3975,7 +3966,86 @@ class TestJSRuntimeFailureReporter:
         assert "require.main === module" in code
 
 
+TRIVIAL_PROGRAM = "func main() -> Int\n    return 1\nend func\n"
+
+# Programs that reach different parts of the runtime, each with its output.
+SHAKEN_PROGRAMS = {
+    "collections": """
+    var seen: MutableMap[(Int, String), Float] = mutable_map_new()
+    seen[(1, "a")] = 0.5
+    let tags = set_from_list(["b", "a"])
+    let counts = {"x": 1}.insert("y", 2)
+    print(f"{seen} {tags} {counts} {[3, 1, 2].sort_by(fn(x: Int) -> -x)}")
+    """,
+    "text": """
+    print("a-b".split("-").map(to_upper).join("+") + f"{1234.5:,.2f}|{bytes_from_utf8("hi")}")
+    print(parse_int("12").map(fn(n: Int) -> n * 2))
+    print(regex_replace(pattern: "[0-9]+", replacement: "#", text: "a1b22"))
+    """,
+    "json": """
+    print(json_stringify(JsonObject([("a", JsonArray([JsonInt(1), JsonNull]))])))
+    print(json_decode[Map[String, List[Int]]]("{\\"k\\": [1, 2]}"))
+    """,
+    "failure": """
+    let xs = [1, 2]
+    print(length(xs))
+    print(xs[int_to_float(length(xs)) |> float_to_int(_)])
+    """,
+}
+
+
 class TestJSCompilerPreludeTreeShaking:
+    def test_a_trivial_program_carries_little_of_the_runtime(self):
+        script = compile_to_js(TRIVIAL_PROGRAM)
+        module = compile_to_js(TRIVIAL_PROGRAM, esm=True)
+        page = js_compiler.compile_to_html(TRIVIAL_PROGRAM)
+        for output in (script, module, page):
+            assert len(output) < 50_000
+            for unused in ("http_fetch", "json_", "GenoSet.prototype", "regex_"):
+                assert unused not in output
+
+    def test_every_runtime_declaration_is_a_section_of_its_own(self):
+        js_compiler._init_prelude_sections()
+        sections = js_compiler._PRELUDE_SECTIONS
+        assert "".join(source for _names, source in sections) == JS_RUNTIME_PRELUDE
+        bindings = [
+            next(filter(None, match.groups()))
+            for match in js_compiler._JS_PRELUDE_BINDING_RE.finditer(JS_RUNTIME_PRELUDE)
+        ]
+        assert [
+            name for names, _source in sections for name in names if "<" not in name
+        ] == bindings
+        # Only the directive is part of every program.
+        assert [source for names, source in sections if not names] == [
+            '"use strict";\n'
+        ]
+
+    @pytest.mark.parametrize("esm", [False, True], ids=["script", "esm"])
+    @pytest.mark.parametrize("name", SHAKEN_PROGRAMS)
+    def test_a_shaken_program_runs_as_with_the_whole_runtime(self, name, esm, tmp_path):
+        source = (
+            f"func main() -> Unit with io, regex{SHAKEN_PROGRAMS[name]}\nend func\n"
+        )
+        program = parse(source)
+        TypeChecker().check_program(program)
+        script = tmp_path / ("app.mjs" if esm else "app.js")
+        outcomes = []
+        for tree_shake in (True, False):
+            code = JSCompiler().compile(program, tree_shake=tree_shake, esm=esm)
+            if esm:
+                code = js_compiler._to_esm(code, program, include_node_preamble=True)
+            script.write_text(code, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script), "--cap", "print,regex"],
+                capture_output=True,
+                text=True,
+                timeout=GENERATED_PROGRAM_TIMEOUT,
+                check=False,
+            )
+            outcomes.append((result.returncode, result.stdout, result.stderr))
+        assert outcomes[0] == outcomes[1]
+        assert outcomes[0][1]
+
     @pytest.mark.parametrize(
         "user_code",
         [
