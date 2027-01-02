@@ -51,6 +51,7 @@ OVER_THE_LIMIT = {
     ),
     "append": ("var xs = [0]", "xs = xs.append(i)", "List size exceeds limit"),
     "list +": ("var xs = [0]", "xs = xs + xs", "List size exceeds limit (32 > 20)"),
+    "list +=": ("var xs = [0]", "xs += [i, i]", "List size exceeds limit (21 > 20)"),
     "list in a record": (
         'var b = Box("", [0])',
         "b.items = b.items + b.items",

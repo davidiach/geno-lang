@@ -2439,6 +2439,29 @@ class Compiler(BaseCompiler, ASTVisitor):
     def _compile_written_value(self, stmt: FieldAssignStatement) -> str:
         return self._snapshot_value(self._compile_stored_value(stmt.value), stmt.value)
 
+    def _write_growth(
+        self,
+        operation: str,
+        name: str,
+        added: list[str],
+        location: SourceLocation | None,
+    ) -> None:
+        if operation == "insert":
+            key, value = added
+            self._trace_candidate("_check_collection_kind", location)
+            self._writeln(
+                f"if len({name}) >= _MAX_COLLECTION_SIZE and {key} not in {name}: "
+                f'_check_collection_kind("Map", len({name}) + 1)'
+            )
+            self._writeln(f"{name}[{key}] = {value}")
+            return
+        size = f"len({name}) + " + (
+            "1" if operation == "append" else f"len({added[0]})"
+        )
+        self._trace_candidate("_list_size_exceeded", location)
+        self._writeln(f"if {size} > _MAX_COLLECTION_SIZE: _list_size_exceeded({size})")
+        self._writeln(f"{name}.{operation}({added[0]})")
+
     def _hold_value(self, value: str) -> str:
         temporary = self._fresh_temp()
         self._writeln(f"{temporary} = {value}")
@@ -2747,18 +2770,7 @@ class Compiler(BaseCompiler, ASTVisitor):
         self._writeln(f"if {name}.bit_length() > _MAX_INTEGER_BITS: _int_oob({name})")
 
     def _compile_assign_statement(self, stmt: AssignStatement) -> None:
-        item = self._copy_elision_plan.in_place_append_item(stmt)
-        if item is not None:
-            name = self._compiled_identifier_name(stmt.target)
-            # Evaluate the argument exactly once, even when the list is full.
-            temp = self._fresh_temp()
-            self._writeln(f"{temp} = {self._compile_call_argument(item)}")
-            self._trace_candidate("_list_size_exceeded", stmt.value.location)
-            self._writeln(
-                f"if len({name}) >= _MAX_COLLECTION_SIZE: "
-                f"_list_size_exceeded(len({name}) + 1)"
-            )
-            self._writeln(f"{name}.append({temp})")
+        if self._compile_growth(stmt):
             return
         expected_type = getattr(stmt, "_expected_runtime_type", None)
         if not self._expected_runtime_type_is_float(expected_type):

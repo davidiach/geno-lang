@@ -682,6 +682,11 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   appends the record to a list, or a store that is passed on and updated, costs
   the same per step whatever the size of the list. A program that writes through
   a call result (`xs.head().x = 1`) still copies every binding.
+- Compiled Python and JavaScript also add in place for `xs = xs + [e]`,
+  `xs += [e]`, `xs = concat(xs, ys)` and `m = m.insert(k, v)`, where only
+  `append` did, so building a list or a map in a loop no longer copies it at each
+  step. Reading the collection on the way no longer stops this: `m.get(k)`,
+  `contains(xs, e)`, printing or comparing it, and an early `return xs`.
 - The interpreter no longer copies a whole value at each `let`, `var`,
   assignment, destructuring and stored field, as the compiled backends did not.
   Values that an embedding host passes in or is given are still separate from

@@ -16,6 +16,7 @@ from geno.api import RunConfig, run
 from geno.compiler import compile_to_python
 from geno.copy_elision import CopyElisionPlan
 from geno.interpreter import Interpreter
+from geno.mutation_ownership import _builtin_uses
 from geno.parser import parse
 from geno.repl import REPL
 from geno.tests.test_backend_parity import (
@@ -25,7 +26,6 @@ from geno.tests.test_backend_parity import (
     _interpreter_output,
 )
 from geno.values import ConstructorValue
-from geno.written_variables import _builtin_uses
 
 BACKENDS = [
     _interpreter_output,
@@ -410,6 +410,21 @@ def test_a_builtin_never_returns_its_argument(backend):
     assert backend(source) == "".join(f"{name} 99 {kept}\n" for name in MADE_BY)
     main = _main_code(source)
     assert "_geno_unshared_part(" not in main and "_geno_deepcopy(" not in main
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_an_element_a_builtin_returns_keeps_its_value(backend):
+    source = _program("""
+    var xs = [P(1, 1)]
+    var m = {0: P(2, 2)}
+    let read = [xs.first(), xs.get(0), list_find(xs, fn(p) -> true), m.get(0)]
+    let (a, b) = (head(xs), map_get_or(map: m, key: 0, default: P(0, 0)))
+    xs[0].x = 9
+    m[0].x = 9
+    print(f"{read.map(fn(o) -> o.unwrap().x)} {a.x} {b.x} {xs[0].x} {m[0].x}")
+""")
+    assert backend(source) == "[1, 1, 1, 2] 1 2 9 9\n"
+    assert "_geno_unshared_part(" not in _main_code(source)
 
 
 @pytest.mark.parametrize("backend", BACKENDS)

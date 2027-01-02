@@ -275,7 +275,7 @@ class TestOwnedListAppend:
             return xs
         end func
         """)
-        assert not CopyElisionPlan.analyze([program]).owned_appends
+        assert not CopyElisionPlan.analyze([program]).owned_growth
 
     @pytest.mark.parametrize(
         ("item", "message"),
@@ -782,7 +782,7 @@ class TestDiamondMemoizationAndASTNodeAbstractness:
             type_aliases=plan.type_aliases,
             aliased_import_names=plan.aliased_import_names,
             pure_leaf_functions=plan.pure_leaf_functions,
-            owned_appends=plan.owned_appends,
+            owned_growth=plan.owned_growth,
         )
         assert mut_plan.type_may_reach_mutation(UserType("T20")) is False
 
@@ -795,7 +795,7 @@ class TestDiamondMemoizationAndASTNodeAbstractness:
             type_aliases=plan.type_aliases,
             aliased_import_names=plan.aliased_import_names,
             pure_leaf_functions=plan.pure_leaf_functions,
-            owned_appends=plan.owned_appends,
+            owned_growth=plan.owned_growth,
         )
         assert mut_leaf_plan.type_may_reach_mutation(UserType("T20")) is True
 

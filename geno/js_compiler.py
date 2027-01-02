@@ -962,13 +962,7 @@ class JSCompiler(BaseCompiler):
             self._emit_block_close()
 
     def _compile_assign_statement(self, stmt: AssignStatement) -> None:
-        item = self._copy_elision_plan.in_place_append_item(stmt)
-        if item is not None:
-            name = self._compiled_identifier_name(stmt.target)
-            temp = self._fresh_temp()
-            self._writeln(f"const {temp} = {self._compile_call_argument(item)};")
-            self._writeln(self._list_growth_guard(name))
-            self._writeln(f"{name}.push({temp});")
+        if self._compile_growth(stmt):
             return
         value = self._compile_expr(stmt.value)
         value = self._bound_value(
@@ -3615,6 +3609,35 @@ class JSCompiler(BaseCompiler):
 
     def _compile_written_value(self, stmt: FieldAssignStatement) -> str:
         return self._snapshot_value(self._compile_expr(stmt.value), stmt.value)
+
+    def _write_growth(
+        self,
+        operation: str,
+        name: str,
+        added: list[str],
+        location: SourceLocation | None,
+    ) -> None:
+        self._trace_candidate("_checkCollectionKind", location)
+        if operation == "insert":
+            key, value = added
+            known = self._builtin_reference("map_contains_key")
+            self._writeln(
+                f"if ({name}.size >= _MAX_COLLECTION_SIZE && !{known}({name}, {key})) "
+                f'_checkCollectionKind("Map", {name}.size + 1);'
+            )
+            self._writeln(f"_mapSet({name}, {key}, {value});")
+            return
+        size = f"{name}.length + " + (
+            "1" if operation == "append" else f"{added[0]}.length"
+        )
+        self._writeln(
+            f'if ({size} > _MAX_COLLECTION_SIZE) _checkCollectionKind("List", {size});'
+        )
+        if operation == "append":
+            self._writeln(f"{name}.push({added[0]});")
+        else:
+            item = self._fresh_temp()
+            self._writeln(f"for (const {item} of {added[0]}) {name}.push({item});")
 
     def _hold_value(self, value: str) -> str:
         temporary = self._fresh_temp()

@@ -1427,6 +1427,34 @@ class BaseCompiler(ABC):
         """Evaluate *value* now, into a temporary whose name is returned."""
         raise NotImplementedError
 
+    def _compiled_identifier_name(self, name: str) -> str:
+        """Resolve the variable *name* in the scope being compiled."""
+        raise NotImplementedError
+
+    def _compile_growth(self, stmt: AssignStatement) -> bool:
+        """Compile ``xs = xs + more`` in place where only ``xs`` holds its value."""
+        growth = self._copy_elision_plan.in_place_growth(stmt)
+        if growth is None:
+            return False
+        # Evaluate each operand exactly once, even when the collection is full.
+        added = [
+            self._hold_value(self._compile_call_argument(operand))
+            for operand in growth.operands
+        ]
+        name = self._compiled_identifier_name(stmt.target)
+        self._write_growth(growth.operation, name, added, stmt.value.location)
+        return True
+
+    def _write_growth(
+        self,
+        operation: str,
+        name: str,
+        added: list[str],
+        location: SourceLocation | None,
+    ) -> None:
+        """Check the new size of the collection *name*, then add to it."""
+        raise NotImplementedError
+
     def _hold_path_indices(self, stmt: FieldAssignStatement) -> None:
         """Evaluate the path of a write whose value is evaluated first.
 

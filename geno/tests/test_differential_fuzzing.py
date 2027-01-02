@@ -29,6 +29,7 @@ from geno.tests.fuzzing.aliasing import AliasingProgram
 
 # corpus and runner have no hypothesis dependency, so import them eagerly.
 from geno.tests.fuzzing.corpus import load_failure_corpus, load_seed_corpus
+from geno.tests.fuzzing.growing import GrowingProgram
 from geno.tests.fuzzing.runner import BackendResult, DiffResult, run_all_backends
 
 try:
@@ -111,6 +112,17 @@ def test_a_write_changes_one_variable_in_random_aliasing_programs(monkeypatch):
         )
         assert result.match, f"Seed {seed}:\n{result.error}\n\nSource:\n{source}"
     assert compared > 8
+
+
+@pytest.mark.slow
+def test_a_kept_collection_never_grows_in_random_programs():
+    """The interpreter copies what it adds to, so it is the reference."""
+    for seed in range(16 if not IS_DEEP else 400):
+        source = GrowingProgram(seed).source()
+        result = run_all_backends(
+            source, max_steps=None, include_js=HAS_NODE, require_js=REQUIRE_NODE
+        )
+        assert result.match, f"Seed {seed}:\n{result.error}\n\nSource:\n{source}"
 
 
 @pytest.mark.slow

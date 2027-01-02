@@ -151,6 +151,7 @@ SUBSYSTEMS: tuple[Subsystem, ...] = (
             "geno/tests/test_js_compiler.py",
             "geno/tests/test_copy_elision.py",
             "geno/tests/test_written_variables.py",
+            "geno/tests/test_in_place_growth.py",
             "geno/tests/test_ast_layer_coverage.py",
             "geno/tests/test_compiled_capabilities.py",
             "geno/tests/test_builtin_fail_closed.py",

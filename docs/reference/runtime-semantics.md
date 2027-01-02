@@ -90,6 +90,25 @@ slower: a program that writes a field through the result of a call, as in
 that program copies its value deeply. Write `xs[0].x = 1` with a `var xs`, or
 `v.set(0, v.get(0) with (x: 1))` for a `Vec`.
 
+Adding to a list or a map makes a new one, which costs its length. Compiled
+Python and JavaScript add to it in place instead where nothing else can hold
+it, so the usual loop costs the same at each step:
+
+```geno
+var words: List[String] = []
+var counts: Map[String, Int] = {}
+for word in text.split(" ") do
+    words += [word]
+    counts = counts.insert(word, counts.get(word).unwrap_or(0) + 1)
+end for
+```
+
+This holds for `append`, `concat` and `+` on a list and for `insert` on a map,
+when the function declares the `var` once, with a list or map literal, and only
+adds to it and reads it. Binding it to another name, passing it to a function of
+the program, storing it, naming it in a lambda or iterating over it with `for`
+keeps its value, so from there on each addition copies.
+
 `Array`, `Vec`, `Set`, and `MutableMap` are explicit mutable reference types.
 Assignments of these collections share their underlying storage. Construct a
 new collection when independent mutable storage is required.

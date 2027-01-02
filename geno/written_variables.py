@@ -12,7 +12,7 @@ holds the value of a written variable:
   expression makes a new one (a literal, a constructor call, ``append``);
 - a read of a written variable that keeps the value copies it, one level deep.
   A read that only looks at it does not: ``v.a``, ``v[i]``, ``v == w``, a
-  ``for`` loop's iterable, a builtin that returns a number.
+  ``for`` loop's iterable, a list given to a builtin.
 
 No other binding, argument or literal copies anything, whatever its type.
 
@@ -31,7 +31,6 @@ copy its value deeply.
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
-from functools import cache
 from typing import Any
 
 from .ast_nodes import (
@@ -70,30 +69,27 @@ from .ast_nodes import (
     WithExpr,
     _public_ast_field_names,
 )
-from .builtin_registry import BUILTIN_REGISTRY, BuiltinSpec
-from .mutation_ownership import _resolved_builtin, _stage_builtin, _stage_placeholders
+from .mutation_ownership import (
+    _SCALAR_TYPES,
+    _builtin_use,
+    _BuiltinUse,
+    _resolved_builtin,
+    _stage_builtin,
+    _stage_placeholders,
+)
 from .parser_patterns import pattern_bound_names
 from .types import (
     AnyType,
-    BoolType,
-    BytesType,
-    FloatType,
-    FuncType,
-    IntType,
     ListType,
     MapType,
-    StringType,
     Type,
     TypeParam,
     TypeVar,
-    UnitType,
     UserType,
 )
 
 __all__ = ["field_write_root", "mark_reads"]
 
-_SCALAR_TYPES = (IntType, FloatType, StringType, BytesType, BoolType, UnitType)
-_CONTAINER_TYPES = (ListType, MapType)
 # A value of any other type is never changed in place: a write through a tuple
 # rebinds the variable to a rebuilt tuple.
 _WRITABLE_TYPES = (UserType, ListType, MapType, AnyType, TypeVar, TypeParam)
@@ -169,46 +165,6 @@ def _children(node: Any) -> Iterator[Any]:
             yield from child.values()
         else:
             yield child
-
-
-class _BuiltinUse:
-    """What a builtin does with its arguments, read from its signature.
-
-    A mutating builtin copies what it stores, so a builtin that returns a
-    scalar keeps nothing, and one that returns a List or Map makes a new one
-    from the parts of its List and Map arguments.
-    """
-
-    def __init__(self, spec: BuiltinSpec, signature: FuncType) -> None:
-        returned = signature.return_type
-        self.makes_new = isinstance(returned, _CONTAINER_TYPES)
-        self.calls_back = signature.effect_polymorphic or any(
-            isinstance(param, FuncType) for param in signature.param_types
-        )
-        self.borrowed = frozenset(
-            index
-            for index, param in enumerate(signature.param_types)
-            if isinstance(returned, _SCALAR_TYPES)
-            or (self.makes_new and isinstance(param, _CONTAINER_TYPES))
-        )
-        self.borrowed_names = frozenset(
-            name
-            for index, name in enumerate(spec.source_param_names)
-            if index in self.borrowed
-        )
-
-
-@cache
-def _builtin_uses() -> dict[str, _BuiltinUse]:
-    return {
-        spec.source_name: _BuiltinUse(spec, spec.signature)
-        for spec in BUILTIN_REGISTRY.values()
-        if spec.signature is not None
-    }
-
-
-def _builtin_use(name: str | None) -> _BuiltinUse | None:
-    return None if name is None else _builtin_uses().get(name)
 
 
 def _runs_no_code(node: Any) -> bool:
@@ -323,7 +279,7 @@ class _ReadMarker:
                 argument.value,
                 borrowed=use is not None
                 and (
-                    argument.name in use.borrowed_names
+                    argument.name in use.names(use.borrowed)
                     if named
                     else index in use.borrowed
                 )
