@@ -337,6 +337,19 @@ _VALUE_ENDS = frozenset(
     }
 )
 
+# Tokens after which a lambda can start.
+LAMBDA_CONTEXTS = frozenset(
+    {
+        TokenType.ARROW,
+        TokenType.ASSIGN,
+        TokenType.COLON,
+        TokenType.COMMA,
+        TokenType.LBRACKET,
+        TokenType.LPAREN,
+        TokenType.RETURN,
+    }
+)
+
 # Operators whose operand cannot start with `not` or be a lambda.
 _TIGHT_OPERATORS = frozenset(
     {
@@ -369,6 +382,47 @@ _SIMPLE_OPERAND_RE = re.compile(
 )
 
 
+def _arrow_lambda_start(tokens: list[Token]) -> int | None:
+    """Where the parameters of ``x => body`` or ``(x, y) => body`` start.
+
+    ``tokens`` are those before the ``=>``; None where it ends a pattern.
+    """
+    start = len(tokens) - 1
+    if start >= 0 and tokens[start].type is TokenType.RPAREN:
+        depth = 1
+        while depth and start > 0:
+            start -= 1
+            depth += {TokenType.RPAREN: 1, TokenType.LPAREN: -1}.get(
+                tokens[start].type, 0
+            )
+    elif start < 0 or tokens[start].type is not TokenType.IDENTIFIER:
+        return None
+    if start == 0 or tokens[start - 1].type not in LAMBDA_CONTEXTS:
+        return None
+    return start
+
+
+def _arrow_lambda_error(
+    source: str, pos: int, location: SourceLocation, tokens: list[Token], start: int
+) -> LexerError:
+    """``(x) => x + 1`` (JavaScript, C#): Geno writes ``fn(x) -> x + 1``."""
+    message = "Geno writes a lambda as fn(x) -> body, not (x) => body"
+    first = tokens[start]
+    fixes: tuple[Fix, ...] = ()
+    if source[pos + 2 :].lstrip().startswith("{"):
+        message += "; one with statements is fn(x) do ... end fn"
+    else:
+        line, column = first.location.line, first.location.column
+        edits = [TextEdit(line, column, line, column, "fn")]
+        if first.type is TokenType.IDENTIFIER:
+            end = column + len(first.value)
+            edits = [TextEdit(line, column, line, end, f"fn({first.value})")]
+        arrow = location.column
+        edits.append(TextEdit(location.line, arrow, location.line, arrow + 2, "->"))
+        fixes = (Fix("Write 'fn(...) ->'", tuple(edits)),)
+    return LexerError(message, location, ErrorCode.LEX_UNEXPECTED_CHAR, fixes)
+
+
 def _foreign_operator_error(
     source: str,
     pos: int,
@@ -382,6 +436,10 @@ def _foreign_operator_error(
     ``or``, but ``f(|| b)`` is a Rust closure and ``println!(x)`` a macro call.
     """
     written, word = foreign
+    if written == "=>":
+        lambda_start = _arrow_lambda_start(tokens)
+        if lambda_start is not None:
+            return _arrow_lambda_error(source, pos, location, tokens, lambda_start)
     message = f"Geno writes '{word.strip()}', not '{written}'"
     title = f"Change '{written}' to '{word.strip()}'"
     before = source[pos - 1] if pos else " "

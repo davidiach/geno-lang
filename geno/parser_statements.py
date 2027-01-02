@@ -47,7 +47,9 @@ from .ast_nodes import (
     WildcardPattern,
 )
 from .diagnostics import ErrorCode, Fix, TextEdit, replace_fix
-from .parser_base import _VALUE_STARTS, REMOVED_TRY, ParseError, ParserBase
+from .misspellings import misspelled_keyword
+from .parser_base import _BLOCK_KEYWORDS, _VALUE_STARTS, REMOVED_TRY, ParseError
+from .parser_foreign import ForeignSyntaxMixin
 from .tokens import SourceLocation, Token, TokenType
 
 # A value written as one token: `print x` becomes `print(x)`.
@@ -63,6 +65,16 @@ _ONE_WORD_VALUES = frozenset(
     }
 )
 
+# The keywords that start a statement or a specification and a value follows.
+_VALUE_STATEMENTS = ("return", "throw", "assert", "requires", "ensures", "example")
+
+# The keyword after a block's condition or value, and the ones it goes with.
+_BLOCK_CLAUSES = {
+    TokenType.THEN: ("if",),
+    TokenType.DO: ("for", "while"),
+    TokenType.WITH: ("match",),
+}
+
 # What can follow a statement on its line.
 _STATEMENT_ENDS = frozenset(
     {
@@ -76,7 +88,7 @@ _STATEMENT_ENDS = frozenset(
 )
 
 
-class StatementParserMixin(ParserBase):
+class StatementParserMixin(ForeignSyntaxMixin):
     """Mixin providing statement parsing methods for the Parser."""
 
     def _parse_statement_list(self) -> list[Statement]:
@@ -154,6 +166,9 @@ class StatementParserMixin(ParserBase):
         if current.location.line != previous.location.line:
             return
         self._reject_semicolon(own_line=True)
+        self._reject_lambda_without_fn()
+        self._reject_tuple_after_value()
+        self._reject_misspelled_statement(start)
         if current.type is TokenType.IDENTIFIER and current.value == "as":
             # `x as Float` (Rust, TypeScript, Kotlin).
             raise ParseError(
@@ -179,6 +194,35 @@ class StatementParserMixin(ParserBase):
             current.location,
             ErrorCode.PARSE_INVALID_SYNTAX,
         )
+
+    def _reject_misspelled_statement(self, start: int) -> None:
+        """``retrun x``, ``whlie c do``: the statement that started at ``start``
+        is a misspelled keyword and the first part of what follows it."""
+        current = self._current()
+        one_word = start == self.pos - 1
+        if one_word and current.type is TokenType.IF:
+            self._reject_misspelled_keyword(start, ("else",))
+        if one_word and current.type in _BLOCK_KEYWORDS:
+            self._reject_misspelled_keyword(start, ("end",))
+            return
+        clause = self._line_reaches(0, _BLOCK_CLAUSES)
+        # `whlie (c) do` starts as a call.
+        if clause is not None and (
+            one_word
+            or (clause is current and self.tokens[start + 1].type is TokenType.LPAREN)
+        ):
+            self._reject_misspelled_keyword(
+                start, _BLOCK_CLAUSES[clause.type], certain=True
+            )
+        if one_word:
+            if current.type is TokenType.IDENTIFIER and self._peek(1).type in (
+                TokenType.ASSIGN,
+                TokenType.COLON,
+            ):
+                self._reject_misspelled_keyword(start, ("let", "var"))
+            self._reject_misspelled_keyword(start, _VALUE_STATEMENTS)
+        if misspelled_keyword(str(self.tokens[self.pos - 1].value), ("await",))[1]:
+            self._reject_misspelled_keyword(self.pos - 1, ("await",))
 
     def _reject_elif(self) -> None:
         """``elif c:`` (Python), ``elsif c then`` (Ruby): Geno writes ``else if``.
@@ -222,11 +266,68 @@ class StatementParserMixin(ParserBase):
             (replace_fix(current.location, current.value, "else if"),),
         )
 
+    def _reject_annotation_in_body(self) -> None:
+        """``@untested("...")`` where an ``example`` goes, inside the function."""
+        at, name = self._current(), self._peek(1)
+        if name.value not in ("untested", "no_example"):
+            return
+        self._reject_unclosed_block()
+        raise ParseError(
+            f"'@{name.value}' goes before 'func', not in the function's body"
+            + (': @untested("reason")' if name.value == "untested" else ""),
+            at.location,
+            ErrorCode.PARSE_INVALID_SYNTAX,
+            self._annotation_before_func_fix(at, name),
+        )
+
+    def _annotation_before_func_fix(self, at: Token, name: Token) -> tuple[Fix, ...]:
+        """Move the annotation on a line of its own to the line above ``func``."""
+        func = self._open_declaration(TokenType.FUNC)
+        lines = self._source_lines
+        if func is None or lines is None:
+            return ()
+        if func > 0 and self.tokens[func - 1].type is TokenType.ASYNC:
+            func -= 1
+        declaration = self.tokens[func]
+        before = self.tokens[func - 1] if func > 0 else None
+        if before is not None and before.location.line == declaration.location.line:
+            if before.type is not TokenType.EXPORT:
+                return ()
+        elif declaration.location.column != 1:
+            return ()  # A method: it needs no example.
+        text = lines[at.location.line - 1].strip()
+        reason = [token.type for token in self.tokens[self.pos + 2 : self.pos + 5]]
+        if name.value == "no_example" or reason[0] is not TokenType.LPAREN:
+            length = 2
+            if name.value == "untested":
+                text = text.replace("@untested", '@untested("no example yet")', 1)
+        elif reason == [TokenType.LPAREN, TokenType.STRING, TokenType.RPAREN]:
+            length = 5
+        else:
+            return ()
+        following = self._peek(length).location
+        if self._line_start(self.pos) is not at or following.line <= at.location.line:
+            return ()
+        start = declaration.location
+        return (
+            Fix(
+                f"Move '@{name.value}' before 'func'",
+                (
+                    TextEdit(
+                        start.line, start.column, start.line, start.column, f"{text}\n"
+                    ),
+                    TextEdit(at.location.line, 1, at.location.line + 1, 1, ""),
+                ),
+            ),
+        )
+
     def _parse_statement(self) -> Statement:
         """Parse a single statement."""
         self._reject_semicolon()
         self._reject_foreign_statement_keyword()
         self._reject_elif()
+        if self._current_type is TokenType.AT:
+            self._reject_annotation_in_body()
         if self._check(TokenType.ASSERT):
             return self._parse_assert_statement()
         if self._check(TokenType.LET):
@@ -273,7 +374,8 @@ class StatementParserMixin(ParserBase):
         ):
             return self._parse_compound_assign_or_expr()
         else:
-            return self._parse_expression_statement()
+            inner = self._reject_inner_definition()
+            return inner if inner is not None else self._parse_expression_statement()
 
     def _parse_assert_statement(self) -> AssertStatement:
         """Parse: assert expression"""
@@ -394,8 +496,11 @@ class StatementParserMixin(ParserBase):
         ``obj.f = v``), a compound assignment (``x += v``), or an expression
         statement."""
         location = self._current().location
+        start = self.pos
         expr = self._parse_expression()
         self._reject_assignment_to_decrement(expr)
+        if self._check(TokenType.COMMA):
+            self._reject_tuple_assignment(start, expr)
 
         operator = self._compound_assign_operator()
         if operator is not None:
@@ -579,6 +684,7 @@ class StatementParserMixin(ParserBase):
         """Parse: while cond do ... end while [label]"""
         location = self._current().location
         self._expect(TokenType.WHILE)
+        self._reject_while_let()
         condition = self._parse_expression()
         self._expect(TokenType.DO)
         body = self._parse_statement_list()
@@ -642,6 +748,7 @@ class StatementParserMixin(ParserBase):
             if self._check(TokenType.IDENTIFIER) and self._current().value == "when":
                 self._advance()  # consume 'when'
                 guard = self._parse_expression()
+            self._reject_if_guard()
             self._expect(TokenType.ARROW)
             body = self._parse_statement_list()
             if not body:
@@ -654,15 +761,18 @@ class StatementParserMixin(ParserBase):
                 "Match must have at least one arm (each arm starts with '|')"
             )
 
+        next_arm = self._next_arm(arms)
         self._expect_end(TokenType.MATCH, self._open_blocks[-1])
 
         label = None
         if self._check(TokenType.STRING):
             label = self._advance().value
 
-        return MatchStatement(
+        statement = MatchStatement(
             location=location, scrutinee=scrutinee, arms=arms, label=label
         )
+        statement._next_arm = next_arm
+        return statement
 
     def _parse_return_statement(self) -> ReturnStatement:
         """Parse: return [expr]  (expr is optional, defaults to ())"""
@@ -742,9 +852,11 @@ class StatementParserMixin(ParserBase):
         """Parse an expression statement, or a compound assignment ``x += v``."""
         self._reject_increment()
         location = self._token_start(self._current())
-        self._expression_statement = self.pos
+        start = self._expression_statement = self.pos
         expr = self._parse_expression()
         self._reject_assignment_to_decrement(expr)
+        if self._check(TokenType.COMMA, TokenType.ASSIGN):
+            self._reject_tuple_assignment(start, expr)
         operator = self._compound_assign_operator()
         if operator is not None:
             return self._parse_compound_assignment(location, expr, operator)

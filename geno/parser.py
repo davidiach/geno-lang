@@ -50,6 +50,19 @@ from .parser_statements import StatementParserMixin
 from .parser_types import TypeParserMixin
 from .tokens import SourceLocation, Token, TokenType, token_type_to_str
 
+# The keywords that start a definition.
+_DEFINITION_KEYWORDS = (
+    "func",
+    "type",
+    "trait",
+    "impl",
+    "test",
+    "let",
+    "import",
+    "export",
+    "async",
+)
+
 
 class Parser(
     ExpressionParserMixin,
@@ -124,6 +137,7 @@ class Parser(
         untested_reason: str | None = None
         no_example = False
         json_attrs: dict[str, str] | None = None
+        annotation = self._current()
         if self._check(TokenType.AT):
             attr_name, attr_val = self._parse_top_level_annotation()
             if attr_name == "untested":
@@ -137,7 +151,13 @@ class Parser(
         is_exported = False
         if self._check(TokenType.EXPORT):
             if untested_reason is not None:
-                raise self._error("@untested must come after 'export', not before")
+                export = self._current()
+                raise ParseError(
+                    "@untested must come after 'export', not before",
+                    export.location,
+                    ErrorCode.PARSE_INVALID_SYNTAX,
+                    self._export_first_fix(annotation, export),
+                )
             self._advance()  # consume 'export'
             is_exported = True
             if self._check(TokenType.AT):
@@ -301,6 +321,8 @@ class Parser(
         else:
             self._reject_semicolon()
             self._reject_foreign_declaration()
+            if self._peek(1).location.line == self._current().location.line:
+                self._reject_misspelled_keyword(self.pos, _DEFINITION_KEYWORDS)
             raise self._error(
                 f"Expected 'func', 'type', 'trait', 'impl', 'test', 'let', 'export', or 'import', got {token_type_to_str(self._current().type)}"
             )
@@ -348,12 +370,39 @@ class Parser(
         constant._name_location = name_token.location
         return constant
 
+    def _export_first_fix(self, annotation: Token, export: Token) -> tuple[Fix, ...]:
+        """Move ``export``, written after an annotation, before it."""
+        following = self._peek(1).location
+        if following.line != export.location.line:
+            return ()
+        return (
+            Fix(
+                "Write 'export' first",
+                (
+                    TextEdit(
+                        annotation.location.line,
+                        annotation.location.column,
+                        annotation.location.line,
+                        annotation.location.column,
+                        "export ",
+                    ),
+                    TextEdit(
+                        export.location.line,
+                        export.location.column,
+                        following.line,
+                        following.column,
+                        "",
+                    ),
+                ),
+            ),
+        )
+
     def _parse_top_level_annotation(self) -> tuple[str, Any]:
         """Parse a top-level annotation: ``@untested("...")``, ``@no_example``, or ``@json(...)``."""
         self._expect(TokenType.AT)
         name = self._expect(TokenType.IDENTIFIER, "Expected annotation name after '@'")
         if name.value == "untested":
-            self._expect(TokenType.LPAREN, "Expected '(' after '@untested'")
+            self._reject_untested_without_reason(name)
             reason = self._expect(
                 TokenType.STRING, "Expected reason string in @untested()"
             )
@@ -373,6 +422,46 @@ class Parser(
         raise self._error(
             f"Unknown annotation '@{name.value}', "
             "expected '@untested', '@no_example', or '@json'"
+        )
+
+    def _reject_untested_without_reason(self, name: Token) -> None:
+        """``@untested`` or ``@untested "why"``: the reason goes in parentheses."""
+        if self._match(TokenType.LPAREN):
+            return
+        end = self._token_end(name)
+        written = self._current()
+        fixes: tuple[Fix, ...] = (
+            insert_fix("Add a reason", [(end, '("no example yet")')]),
+        )
+        if written.type is TokenType.STRING and (
+            written.location.line == name.location.line
+        ):
+            start, stop = written.location, self._token_source_end(written)
+            fixes = ()
+            if stop is not None:
+                fixes = (
+                    Fix(
+                        "Write the reason in parentheses",
+                        (
+                            TextEdit(
+                                start.line,
+                                name.location.column + len("untested"),
+                                start.line,
+                                start.column,
+                                "(",
+                            ),
+                            TextEdit(
+                                stop.line, stop.column, stop.line, stop.column, ")"
+                            ),
+                        ),
+                    ),
+                )
+        raise ParseError(
+            "Expected '(' after '@untested': it takes a reason, as in "
+            '@untested("reads a file")',
+            name.location,
+            ErrorCode.PARSE_EXPECTED_TOKEN,
+            fixes,
         )
 
     def _parse_type_json_options(self) -> dict[str, str]:
@@ -526,6 +615,7 @@ class Parser(
             exported=exported,
         )
         statement._name_location = name.location
+        statement._end_line = self.tokens[self.pos - 1].location.line
         if alias is not None:
             statement._alias_location = alias_tok.location
         return statement
@@ -656,6 +746,8 @@ class Parser(
             TokenType.TYPE_IDENTIFIER, "Expected type name (PascalCase)"
         )
         target_type = type_name_token.value
+        if self._check(TokenType.LBRACKET):
+            self._skip_impl_type_arguments(trait_name, type_name_token)
 
         # Parse full function definitions until 'end impl'; an untyped
         # `self` has the implementing type.
@@ -681,6 +773,32 @@ class Parser(
         impl._name_location = trait_name_token.location
         impl._target_location = type_name_token.location
         return impl
+
+    def _skip_impl_type_arguments(self, trait: str, name: Token) -> None:
+        """``impl Container for Queue[T]``: reported, and the rest still read."""
+        opening = self.pos
+        self._restore_postfix_position(opening - 1)
+        self._parse_type()
+        end = self._token_end(self.tokens[self.pos - 1])
+        arguments = self._source_between(self.tokens[opening].location, end) or "[T]"
+        method = self._peek(1)
+        shown = method.value if method.type is TokenType.IDENTIFIER else "name"
+        variables = [
+            token.value
+            for token in self.tokens[opening : self.pos]
+            if token.type is TokenType.TYPE_IDENTIFIER and len(token.value) == 1
+        ]
+        quantified = f"[{', '.join(dict.fromkeys(variables))}]" if variables else ""
+        self._record_error(
+            ParseError(
+                f"An impl is for a type without type arguments, so '{trait}' "
+                f"cannot be implemented for {name.value}{arguments}. Write a generic "
+                f"function instead, as in func {shown}{quantified}"
+                f"(value: {name.value}{arguments})",
+                self.tokens[opening].location,
+                ErrorCode.PARSE_INVALID_SYNTAX,
+            )
+        )
 
     def _parse_function_def(self, is_async: bool = False) -> FunctionDef:
         """Parse a function definition."""
@@ -838,6 +956,9 @@ class Parser(
         """Parse the optional name after ``end func``, which must be ``name``."""
         if not self._check(TokenType.IDENTIFIER) or self._at_extern_def():
             return None
+        word = self._current()
+        if word.value != name and word.location.line > self._peek(-1).location.line:
+            return None  # The next statement, after an inner function.
         closing = self._advance()
         if closing.value != name:
             raise ParseError(

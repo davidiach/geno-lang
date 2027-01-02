@@ -24,18 +24,19 @@ The reproducible run configuration and methodology are in:
 ## Key-Free Result: Seeded Mistakes
 
 `docs/benchmark/seeded-mistakes.md` is a result anyone can reproduce without a
-model: 29 mistakes that models carry over from other languages (`let mut`,
+model: 34 mistakes that models carry over from other languages (`let mut`,
 `True`, `&&`, `elif`, `len(xs)`, an implicit return, `match x` without
 `with`, ...) or make by slip are seeded into each of the 78 reference
-solutions, and the 907 mutants are checked and repaired with `geno.fix`.
+solutions, and the 1124 mutants are checked and repaired with `geno.fix`.
 Every mutant but one is rejected (a JavaScript-style `let` for a variable the
 solution never reassigns is valid Geno). Every mistake except one is reported
 on its own line: a `let` that should be `var` is reported where the variable
-is reassigned, with a fix that edits the declaration. The fixes repair all
-828 mutants of the 28 mistakes that have a fix, a missing return type
-included (its fix writes the type the function's `return` values have), and
-none of the 78 mutants that drop every `example` clause. No repaired program
-fails a test. It measures the repair path only, not how often models make
+is reassigned, with a fix that edits the declaration. The fixes repair every
+mutant of 32 mistakes, a missing return type included (its fix writes the type
+the function's `return` values have), and 40 of the 59 that drop `var`: the
+other 19 start with an empty list, which then needs its element type. They
+repair none of the 78 mutants that drop every `example` clause. No repaired
+program fails a test. It measures the repair path only, not how often models make
 each mistake; regenerate it with `python3 scripts/seeded_mistakes.py --write`.
 
 Local `results/experiment_*` directories in development checkouts may contain

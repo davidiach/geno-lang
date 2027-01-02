@@ -203,7 +203,8 @@ def test_a_pattern_of_the_wrong_type_is_a_type_error():
         "    return 0\n"
         "end func\n"
     )
-    assert "Constructor Ok does not belong to type Option" in _messages(source)
+    message = "Constructor Ok does not belong to type Option; its constructors are"
+    assert any(m.startswith(message) for m in _messages(source))
 
 
 def test_expression_branches_must_agree_and_say_so_as_if_branches():
