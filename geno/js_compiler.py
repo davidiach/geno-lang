@@ -538,6 +538,8 @@ _JS_LOCAL_RESERVED_NAMES = (
             "_safe_bitxor",
             "_GenoFString",
             "_checkCollectionSize",
+            "_checkCollectionKind",
+            "_checkValueSize",
             "_MAX_COLLECTION_SIZE",
             "_MAX_INTEGER_BITS",
             "_checkIntegerBits",
@@ -908,18 +910,27 @@ class JSCompiler(BaseCompiler):
             self._emit_block_close()
 
     def _compile_assign_statement(self, stmt: AssignStatement) -> None:
-        item = self._copy_elision_plan.in_place_append_item(stmt)
-        if item is not None:
-            name = self._compiled_identifier_name(stmt.target)
-            temp = self._fresh_temp()
-            self._writeln(f"const {temp} = {self._compile_call_argument(item)};")
-            self._writeln(self._list_growth_guard(name))
-            self._writeln(f"{name}.push({temp});")
+        if self._compile_growth(stmt):
             return
         value = self._compile_expr(stmt.value)
-        if self._needs_deep_copy(stmt.value, None, mutable_binding=True):
-            value = f"_deepCopy({value})"
+        value = self._bound_value(
+            value, stmt.value, owns=stmt._owns_value, mutable=True
+        )
         self._writeln(f"{self._compiled_identifier_name(stmt.target)} = {value};")
+
+    def _compile_sequence_literal(
+        self, expr: ListLiteral | TupleExpr, kind: str
+    ) -> str:
+        """Check the size of the literal only: its parts are checked as they
+        are made, so walking them again would cost what they hold."""
+        elements = ", ".join(self._compile_expr(e) for e in expr.elements)
+        size = len(expr.elements)
+        if size == 0:
+            return "[]"
+        return (
+            f"({size} <= _MAX_COLLECTION_SIZE ? [{elements}]"
+            f' : _checkCollectionKind("{kind}", {size}))'
+        )
 
     @staticmethod
     def _list_growth_guard(name: str) -> str:
@@ -929,11 +940,6 @@ class JSCompiler(BaseCompiler):
             f"({name}.length + 1) + "
             f'" > " + _MAX_COLLECTION_SIZE + ")"); }}'
         )
-
-    def _snapshot_value(self, value: str, expr: Expression | None = None) -> str:
-        if self._needs_deep_copy(expr, None, mutable_binding=True):
-            return f"_deepCopy({value})"
-        return value
 
     def _emit_main_result(
         self,
@@ -1851,8 +1857,13 @@ class JSCompiler(BaseCompiler):
                 helper = self._fresh_temp()
                 with self._naming_scope(default_expr):
                     compiled_default = self._compile_expr(default_expr)
-                if self._needs_deep_copy(default_expr, field_types[field_name]):
-                    compiled_default = f"_deepCopy({compiled_default})"
+                compiled_default = self._bound_value(
+                    compiled_default,
+                    default_expr,
+                    field_types[field_name],
+                    owns=False,
+                    mutable=False,
+                )
                 self._writeln(f"function {helper}() {{ return {compiled_default}; }}")
                 self._writeln(
                     f"_GENO_FIELD_DEFAULTS.set("
@@ -3432,33 +3443,37 @@ class JSCompiler(BaseCompiler):
             name = self._mangle_name(defn.name)
             identity = self._fresh_temp()
             self._active_module_bindings[defn.name] = identity
-            if self._needs_deep_copy(defn.value, defn.type_annotation):
-                self._writeln(f"const {name} = _deepCopy({value});")
-            else:
-                self._writeln(f"const {name} = {value};")
+            value = self._bound_value(
+                value, defn.value, defn.type_annotation, owns=False, mutable=False
+            )
+            self._writeln(f"const {name} = {value};")
             self._writeln(f"const {identity} = {name};")
 
     def _compile_let_statement(self, stmt: LetStatement) -> None:
         value = self._compile_expr(stmt.value)
         keyword = self._binding_keyword(stmt.name, "const")
         name = self._compiled_identifier_name(stmt.name)
-        if self._needs_deep_copy(
-            stmt.value, stmt.type_annotation, mutable_binding=False
-        ):
-            self._writeln(f"{keyword}{name} = _deepCopy({value});")
-        else:
-            self._writeln(f"{keyword}{name} = {value};")
+        value = self._bound_value(
+            value,
+            stmt.value,
+            stmt.type_annotation,
+            owns=stmt._owns_value,
+            mutable=False,
+        )
+        self._writeln(f"{keyword}{name} = {value};")
 
     def _compile_var_statement(self, stmt: VarStatement) -> None:
         value = self._compile_expr(stmt.value)
         keyword = self._binding_keyword(stmt.name, "let")
         name = self._compiled_identifier_name(stmt.name)
-        if self._needs_deep_copy(
-            stmt.value, stmt.type_annotation, mutable_binding=True
-        ):
-            self._writeln(f"{keyword}{name} = _deepCopy({value});")
-        else:
-            self._writeln(f"{keyword}{name} = {value};")
+        value = self._bound_value(
+            value,
+            stmt.value,
+            stmt.type_annotation,
+            owns=stmt._owns_value,
+            mutable=True,
+        )
+        self._writeln(f"{keyword}{name} = {value};")
 
     def _compile_tuple_destructure(self, stmt: TupleDestructureStatement) -> None:
         # Destructuring can combine new names with same-scope rebindings.
@@ -3478,10 +3493,8 @@ class JSCompiler(BaseCompiler):
                 index >= len(elem_types)
                 or self._copy_elision_plan.type_may_reach_mutation(elem_types[index])
             )
-            rhs = (
-                f"_deepCopy({temporary}[{index}])"
-                if elem_needs_copy
-                else f"{temporary}[{index}]"
+            rhs = self._bound_part(
+                f"{temporary}[{index}]", elem_needs_copy, name in stmt._owning_names
             )
             self._writeln(f"{keyword}{target} = {rhs};")
 
@@ -3506,7 +3519,9 @@ class JSCompiler(BaseCompiler):
                 type_hint is None
                 or self._copy_elision_plan.annotation_may_reach_mutation(type_hint)
             )
-            rhs = f"_deepCopy({access_expr})" if field_needs_copy else access_expr
+            rhs = self._bound_part(
+                access_expr, field_needs_copy, name in stmt._owning_names
+            )
             self._writeln(f"{keyword}{target} = {rhs};")
 
     # ``_compile_{assign,index_assign}_statement`` live on ``BaseCompiler`` —
@@ -3519,6 +3534,10 @@ class JSCompiler(BaseCompiler):
             stmt.field_name,
             context="in field assignment",
         )
+        value = None
+        if stmt._value_first:
+            self._hold_path_indices(stmt)
+            value = self._hold_value(self._compile_written_value(stmt))
         root = stmt.target
         while isinstance(root, (FieldAccess, IndexAccess)):
             root = root.target
@@ -3532,8 +3551,40 @@ class JSCompiler(BaseCompiler):
             name = self._compile_expr(root)
             self._writeln(f"{name} = {name}.slice();")
         target = self._compile_write_target(stmt.target)
-        value = self._snapshot_value(self._compile_expr(stmt.value), stmt.value)
+        if value is None:
+            value = self._compile_written_value(stmt)
         self._writeln(f"{target}.{stmt.field_name} = {value};")
+
+    def _compile_written_value(self, stmt: FieldAssignStatement) -> str:
+        return self._snapshot_value(self._compile_expr(stmt.value), stmt.value)
+
+    def _write_growth(
+        self,
+        operation: str,
+        name: str,
+        added: list[str],
+        location: SourceLocation | None,
+    ) -> None:
+        self._trace_candidate("_checkCollectionKind", location)
+        if operation == "insert":
+            self._writeln(f'_mapSet({name}, {", ".join(added)}, "Map");')
+            return
+        size = f"{name}.length + " + (
+            "1" if operation == "append" else f"{added[0]}.length"
+        )
+        self._writeln(
+            f'if ({size} > _MAX_COLLECTION_SIZE) _checkCollectionKind("List", {size});'
+        )
+        if operation == "append":
+            self._writeln(f"{name}.push({added[0]});")
+        else:
+            item = self._fresh_temp()
+            self._writeln(f"for (const {item} of {added[0]}) {name}.push({item});")
+
+    def _hold_value(self, value: str) -> str:
+        temporary = self._fresh_temp()
+        self._writeln(f"const {temporary} = {value};")
+        return temporary
 
     def _compile_write_target(self, expr: Expression) -> str:
         """Compile the value a field write lands in, unsharing its path.
@@ -3551,7 +3602,7 @@ class JSCompiler(BaseCompiler):
             return f"_genoOwnField({parent}, {expr.field_name!r})"
         if isinstance(expr, IndexAccess):
             parent = self._compile_write_target(expr.target)
-            index = self._compile_expr(expr.index)
+            index = self._compile_index(expr)
             return f"_genoOwnIndex({parent}, {index})"
         return self._compile_expr(expr)
 
@@ -3820,7 +3871,9 @@ class JSCompiler(BaseCompiler):
             chosen = self._callee_reference(expr)
             if chosen is not None:
                 return chosen
-            return self._compiled_identifier_name(expr.name)
+            return self._compile_variable_read(
+                expr, self._compiled_identifier_name(expr.name)
+            )
 
         if isinstance(expr, TypeIdentifier):
             if expr.name == "None":
@@ -3832,8 +3885,7 @@ class JSCompiler(BaseCompiler):
             return name
 
         if isinstance(expr, ListLiteral):
-            elements = ", ".join(self._compile_expr(e) for e in expr.elements)
-            return f"_checkCollectionSize([{elements}])"
+            return self._compile_sequence_literal(expr, "List")
 
         if isinstance(expr, MapLiteral):
             pairs = ", ".join(
@@ -3863,7 +3915,7 @@ class JSCompiler(BaseCompiler):
 
         if isinstance(expr, IndexAccess):
             target = self._compile_expr(expr.target)
-            index = self._compile_expr(expr.index)
+            index = self._compile_index(expr)
             self._trace_candidate("_safe_index", expr.location)
             target_type = self._expr_static_type(expr.target)
             show_key = (
@@ -3890,8 +3942,7 @@ class JSCompiler(BaseCompiler):
         if isinstance(expr, TupleExpr):
             if not expr.elements:
                 return "null"
-            elements = ", ".join(self._compile_expr(e) for e in expr.elements)
-            return f'_checkCollectionSize([{elements}], "Tuple")'
+            return self._compile_sequence_literal(expr, "Tuple")
 
         if isinstance(expr, MatchExpr):
             return self._compile_match_expr(expr)
@@ -3928,12 +3979,12 @@ class JSCompiler(BaseCompiler):
                     f"{guard}{{ const {item_temp} = {elem}; "
                     f"{self._list_growth_guard(result_temp)} "
                     f"{result_temp}.push({item_temp}); }} }} "
-                    f"return _checkCollectionSize({result_temp}); }}"
+                    f"return {result_temp}; }}"
                 )
                 if awaits:
                     return f"(await (async ({iter_temp}) => {loop})({iterable}))"
                 return f"(({iter_temp}) => {loop})({iterable})"
-            return f"_checkCollectionSize(({iterable}).map(({var}) => {elem}))"
+            return f"_checkValueSize(({iterable}).map(({var}) => {elem}))"
 
         if isinstance(expr, AwaitExpr):
             inner = self._compile_expr(expr.expr)
@@ -4095,6 +4146,7 @@ class JSCompiler(BaseCompiler):
         return f"(({parameters}) => {name}({values}, {shape}, {types}))({sources})"
 
     _call_snapshot_helper = "_genoUnsharedPart"
+    _deep_copy_helper = "_deepCopy"
 
     def _compile_function_call(self, expr: FunctionCall) -> str:
         if id(expr) in self._tail_trampoline_calls:

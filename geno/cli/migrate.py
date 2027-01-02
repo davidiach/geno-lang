@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .._cli_format import print_rewrite_diff
 from ..migrate import MigrationError, migrate_source
-from ..source_files import rewrite_source
+from ..source_files import SOURCE_ENCODING, rewrite_source
 
 
 def migrate_files(path: str, check: bool = False, diff: bool = False) -> None:
@@ -32,7 +32,7 @@ def migrate_files(path: str, check: bool = False, diff: bool = False) -> None:
     had_error = False
     for filepath in sorted(files):
         try:
-            source = filepath.read_text(encoding="utf-8")
+            source = filepath.read_text(encoding=SOURCE_ENCODING)
             result = migrate_source(source)
         except (OSError, UnicodeDecodeError, MigrationError) as exc:
             print(f"Error: cannot migrate {filepath}: {exc}", file=sys.stderr)

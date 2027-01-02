@@ -6,6 +6,9 @@ from pathlib import Path
 
 import pytest
 
+from geno.cli.build import build_app
+from geno.cli.docs import generate_docs
+from geno.cli.init import init_project
 from geno.init import create_project
 
 
@@ -17,7 +20,7 @@ class TestCreateProject:
         assert project.exists()
         assert (project / "geno.toml").exists()
         assert (project / "Main.geno").exists()
-        assert len(files) == 2
+        assert len(files) == 3
 
     def test_app_template(self, tmp_path):
         project = tmp_path / "myapp"
@@ -27,7 +30,7 @@ class TestCreateProject:
         assert (project / "Main.geno").exists()
         toml_content = (project / "geno.toml").read_text()
         assert 'entrypoint = "Main"' in toml_content
-        assert len(files) == 2
+        assert len(files) == 3
 
     def test_lib_template(self, tmp_path):
         project = tmp_path / "mylib"
@@ -50,7 +53,59 @@ class TestCreateProject:
 
         assert (project / "geno.toml").exists()
         assert (project / "Main.geno").exists()
-        assert len(files) == 2
+        assert len(files) == 3
+
+    def test_an_existing_readme_and_gitignore_are_kept(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        project = tmp_path / "repo"
+        project.mkdir()
+        (project / "README.md").write_text("# Mine\n")
+        (project / ".gitignore").write_text("*.log\n")
+        monkeypatch.chdir(project)
+        init_project(".", "cli")
+
+        assert (project / "README.md").read_text() == "# Mine\n"
+        assert (project / ".gitignore").read_text() == "*.log\n"
+        assert capsys.readouterr().out == (
+            "Created project '.':\n"
+            "  geno.toml\n"
+            "  Main.geno\n"
+            f"  {Path('.github/workflows/ci.yml')}\n"
+            "Kept the files that were there:\n"
+            "  README.md\n"
+            "  .gitignore (add geno_modules/, where `geno install` puts packages)\n"
+        )
+
+    def test_a_kept_gitignore_that_has_the_packages_needs_no_advice(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        (tmp_path / ".gitignore").write_text("/geno_modules\n")
+        monkeypatch.chdir(tmp_path)
+        init_project(".", "minimal")
+        assert capsys.readouterr().out.endswith("were there:\n  .gitignore\n")
+
+    @pytest.mark.parametrize("template", ["minimal", "app", "cli", "web", "api", "lib"])
+    def test_git_leaves_out_packages_and_build_output(
+        self, tmp_path, monkeypatch, template
+    ):
+        project = tmp_path / "p"
+        create_project(project, template)
+        monkeypatch.chdir(project)
+        ignored = (project / ".gitignore").read_text().splitlines()
+        entry = "Lib.geno" if template == "lib" else "Main.geno"
+        generate_docs(entry, "docs.html", "Docs")
+        assert "geno_modules/" in ignored and "docs.html" in ignored
+        if template in ("web", "app"):
+            build_app(entry)
+            build_app(entry, single_file=True)
+            assert (project / "dist").is_dir() and "dist/" in ignored
+            assert (project / "Main.html").is_file() and "Main.html" in ignored
+
+    def test_ci_installs_the_packages_first(self, tmp_path):
+        create_project(tmp_path / "p", "cli")
+        steps = (tmp_path / "p/.github/workflows/ci.yml").read_text()
+        assert steps.index("geno install") < steps.index("geno check")
 
     def test_existing_conflicting_file_raises_without_overwriting(self, tmp_path):
         project = tmp_path / "exists"
@@ -75,7 +130,7 @@ class TestCreateProject:
         assert (project / "README.md").exists()
         toml_content = (project / "geno.toml").read_text()
         assert 'entrypoint = "Main"' in toml_content
-        assert len(files) == 4
+        assert len(files) == 5
 
     def test_web_template(self, tmp_path):
         project = tmp_path / "myweb"
@@ -89,7 +144,7 @@ class TestCreateProject:
         assert "func init()" in main
         assert "update" in main
         assert "render" in main
-        assert len(files) == 4
+        assert len(files) == 5
 
     @pytest.mark.parametrize("template", ["minimal", "app", "cli", "web", "api", "lib"])
     def test_generated_sources_are_already_formatted(self, tmp_path, template):
@@ -116,7 +171,7 @@ class TestCreateProject:
         assert (project / "Main.geno").exists()
         assert (project / "Routes.geno").exists()
         assert (project / ".github" / "workflows" / "ci.yml").exists()
-        assert len(files) == 5
+        assert len(files) == 6
 
     def test_geno_toml_compatible_with_bundle(self, tmp_path):
         """Verify geno.toml format is compatible with the bundle command."""

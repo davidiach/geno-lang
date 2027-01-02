@@ -486,6 +486,37 @@ that limit's error.
 4. no frozen case is affected, because none imports a module; and
 5. the release owner records it in release evidence.
 
+### After 0.7.0: a test filter that selects nothing fails
+
+`geno test --filter` with a pattern that matches no example, test block or, with
+`--properties`, property check now exits 1 and says so. 0.7.0 printed
+`0 passed, 0 failed` and exited 0, so a typo or a renamed function turned a CI
+step into one that tests nothing. With `--json` the report has `"success":
+false` and an `error` key. A project whose files do not load reports that
+instead, as before. This is a defect fix, so it has no proposal of its own.
+Correct the pattern, or remove the step; a job that runs one pattern over many
+projects has to skip the projects that do not use it.
+
+### After 0.7.0: command-line options are read as written
+
+A mistyped option could be dropped or taken for another one, so a command ran
+with other limits, or outside the sandbox, without a word. These command lines
+now end with a usage error (exit status 2):
+
+- an option written in part: `geno run --unsaf`, `geno test --filt x`. Write
+  the whole name;
+- an option of `geno run` that Geno does not have, before the file or between
+  the file and `--`. Put the program's own arguments after `--`; and
+- `geno compile --esm` or `--source-map` without `--target js`, which did
+  nothing. Remove the option or add the target.
+
+An option that Geno does not have after the file, in a command without `--`,
+still goes to the program. When it looks like one of Geno's own, `geno run` also
+prints a warning. With `geno run -- app.geno`, all that follows the file belongs
+to the program, a second `--` included. `--entry` is now one of Geno's own
+options, so a program that reads its own `--entry` needs the `--` before it. The
+other changes are defect fixes, so they have no proposal of their own.
+
 ### After 0.7.0: an unclear entry module is deprecated
 
 A later release will start the only module of a project that can start, or
@@ -637,3 +668,32 @@ Compatibility regressions are bugs. Reports should include the last working
 Geno version, first failing version, target, minimal source, and observed
 diagnostic or output. A confirmed regression should gain a frozen test before
 the issue is closed.
+
+### After 0.7.0: an expression keeps the record it read
+
+Spec 3.2.1 says that binding, passing or storing a constructor value takes a
+snapshot. 0.7.0 made one exception that it documented: a part of a literal, of a
+constructor call or of a `with` update that was read from a `var` showed the
+field writes that happened before the whole was bound. An operand of a
+comparison, `in`, an index, a slice or a comprehension did too if a later
+operand wrote the record. Each such part is now a snapshot, taken when it is
+evaluated:
+
+```geno
+var p = P(1)
+let bump = fn() do
+    p.x = p.x + 1
+    return 0
+end fn
+let xs = [p, P(bump())]   // [P(1), P(0)]; 0.7.0 gave [P(2), P(0)]
+for q in [p] do
+    p.x = 9
+    print(q.x)            // 2; 0.7.0 printed 9
+end for
+let same = p == P(10 + bump())   // false; 0.7.0 gave true
+```
+
+A field write also takes effect when its value or an index runs code that writes
+the same record or assigns the variable; 0.7.0 lost it. Both are defect fixes
+without a proposal of their own, and both apply to every backend. To see the
+later write, read the `var` after it: `let xs = [P(bump())]`, then `[p] + xs`.

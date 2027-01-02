@@ -14,7 +14,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, List, Mapping
 
-from ._serve import install_clock_callbacks
 from .ast_nodes import ExampleClause, FunctionDef, TestBlock
 from .diagnostics import GenoStack, format_labeled_error, location_to_dict
 from .execution_limits import (
@@ -29,6 +28,8 @@ from .harness import (
     example_call_args,
     extract_harnesses,
 )
+from .host_grant import HostGrant
+from .project_graph import SkippedFiles, find_skipped_files
 from .project_resolution import describe_project_resolution_error
 from .sandbox import SandboxConfig
 from .tokens import SourceLocation
@@ -442,6 +443,29 @@ class SuiteResult:
     property_config: PropertyConfig | None = None
     # The backend the examples and test blocks ran on (proposal 0024).
     backend: str = INTERPRETER_BACKEND
+    # Files of a tested project directory that are not part of the project
+    skipped: SkippedFiles = field(default_factory=SkippedFiles)
+    filter_pattern: str | None = None
+
+    @property
+    def unmatched_filter(self) -> str | None:
+        """The message for a ``--filter`` that selected nothing, if it did not.
+
+        A file that did not load may hold what the filter names."""
+        if not self.filter_pattern or self.errors or self.total:
+            return None
+        if self.property_results:
+            return None
+        what = "example or test block"
+        if self.property_config is not None:
+            what = "example, test block or property check"
+        message = f"No {what} matches the filter {self.filter_pattern!r}"
+        if not set(self.filter_pattern) & set("*?["):
+            message += (
+                ". It is compared with whole names; for a part of a name, write "
+                f"'*{self.filter_pattern}*'"
+            )
+        return message
 
     @property
     def property_results(self) -> list[PropertyResult]:
@@ -507,7 +531,12 @@ class SuiteResult:
 
     @property
     def success(self) -> bool:
-        return self.failed == 0 and self.errors == 0 and self.property_failures == 0
+        return (
+            self.failed == 0
+            and self.errors == 0
+            and self.property_failures == 0
+            and self.unmatched_filter is None
+        )
 
     def to_dict(self, *, name_backend: bool | None = None) -> dict:
         """The ``geno test --json`` payload.
@@ -515,7 +544,9 @@ class SuiteResult:
         The ``properties`` key appears only when the suite ran property
         checks, and ``backend`` (on the payload and on each file) only for a
         compiled backend or inside a ``--backend all`` report (proposal
-        0024), so the payload of a plain run is unchanged.
+        0024), so the payload of a plain run is unchanged. ``skipped_files``
+        appears only when the project leaves files out, and ``error`` only when
+        ``--filter`` selected nothing.
         """
         if name_backend is None:
             name_backend = self.backend != INTERPRETER_BACKEND
@@ -551,6 +582,10 @@ class SuiteResult:
             "untested": self.untested,
             "success": self.success,
         }
+        if self.unmatched_filter is not None:
+            payload["error"] = self.unmatched_filter
+        if self.skipped.paths:
+            payload["skipped_files"] = [str(path) for path in self.skipped.paths]
         report = self.property_report()
         if report is not None:
             payload["properties"] = report.to_dict()
@@ -665,6 +700,16 @@ class BackendComparison:
     backend: str = "all"
     property_config: None = None
 
+    @property
+    def skipped(self) -> SkippedFiles:
+        """Every backend tests the same project."""
+        return next((s.skipped for s in self.suites.values()), SkippedFiles())
+
+    @property
+    def unmatched_filter(self) -> str | None:
+        messages = [suite.unmatched_filter for suite in self.suites.values()]
+        return messages[0] if messages and None not in messages else None
+
     def _sum(self, name: str) -> int:
         return sum(getattr(suite, name) for suite in self.suites.values())
 
@@ -696,7 +741,7 @@ class BackendComparison:
         )
 
     def to_dict(self) -> dict:
-        return {
+        payload = {
             "backend": self.backend,
             "backends": {
                 name: suite.to_dict(name_backend=True)
@@ -710,6 +755,11 @@ class BackendComparison:
             "untested": self.untested,
             "success": self.success,
         }
+        if self.unmatched_filter is not None:
+            payload["error"] = self.unmatched_filter
+        if self.skipped.paths:
+            payload["skipped_files"] = [str(path) for path in self.skipped.paths]
+        return payload
 
 
 def _violation_dict(violation: SpecViolation) -> dict:
@@ -812,16 +862,21 @@ def run_test_suite(
     sandbox_config: SandboxConfig | None = None,
     properties: PropertyConfig | None = None,
     backend: str = INTERPRETER_BACKEND,
+    grant: HostGrant | None = None,
 ) -> SuiteResult:
     """Run tests on a list of files and return aggregated results.
 
     With *properties*, each file's eligible functions are also property
     checked after its examples and test blocks (``geno test --properties``).
     *backend* ``"python"`` or ``"js"`` runs the examples and test blocks in
-    compiled code instead (``geno.compiled_tests``).
+    compiled code instead (``geno.compiled_tests``). *grant* is what ``--cap``
+    grants them, on every backend; property checks never get a capability.
     """
+    grant = grant or HostGrant.default()
     property_config = _suite_property_config(properties, filter_pattern)
-    suite = SuiteResult(property_config=property_config, backend=backend)
+    suite = SuiteResult(
+        property_config=property_config, backend=backend, filter_pattern=filter_pattern
+    )
     sandbox_config = sandbox_config or default_test_sandbox_config()
     if backend != INTERPRETER_BACKEND:
         from .compiled_tests import run_compiled_project
@@ -835,6 +890,7 @@ def run_test_suite(
                     target=target,
                     timeout=sandbox_config.timeout,
                     entry_only=True,
+                    grant=grant,
                 )
             )
         return suite
@@ -846,6 +902,7 @@ def run_test_suite(
             target=target,
             sandbox_config=sandbox_config,
             properties=property_config,
+            grant=grant,
         )
         suite.file_results.append(result)
 
@@ -859,6 +916,7 @@ def run_project_test_suite(
     sandbox_config: SandboxConfig | None = None,
     properties: PropertyConfig | None = None,
     backend: str = INTERPRETER_BACKEND,
+    grant: HostGrant | None = None,
 ) -> SuiteResult:
     """Run tests using ProjectGraph.
 
@@ -871,9 +929,10 @@ def run_project_test_suite(
     checked, with that module's checker, after its examples and test blocks.
     Standard-library and dependency-package modules are not: their examples
     run, but their properties are not the project's to fix.
+
+    *grant* is as in ``run_test_suite``.
     """
     from .dependency_graph import DependencyGraphError
-    from .interpreter import Interpreter
     from .lexer import LexerError
     from .parser import ParseError, ParseErrors
     from .project_graph import ProjectGraphError
@@ -889,23 +948,28 @@ def run_project_test_suite(
     from .values import GenoRuntimeError
 
     sandbox_config = sandbox_config or default_test_sandbox_config()
+    grant = grant or HostGrant.default()
     property_config = _suite_property_config(properties, filter_pattern)
+    skipped = find_skipped_files(project_path)
     if backend != INTERPRETER_BACKEND:
         from .compiled_tests import run_compiled_project
 
         return SuiteResult(
             backend=backend,
+            skipped=skipped,
+            filter_pattern=filter_pattern,
             file_results=run_compiled_project(
                 project_path,
                 backend,
                 filter_pattern=filter_pattern,
                 target=target,
                 timeout=sandbox_config.timeout,
+                grant=grant,
             ),
         )
 
     def _project_error_result(message: str) -> SuiteResult:
-        suite = SuiteResult(property_config=property_config)
+        suite = SuiteResult(property_config=property_config, skipped=skipped)
         suite.file_results.append(FileTestResult(path=str(project_path), error=message))
         return suite
 
@@ -970,6 +1034,7 @@ def run_project_test_suite(
     all_programs = []
     suite_steps = 0
     suite_output_length = 0
+    host_table = grant.host_table(project_path, context.project.root)
     for mod_name in dg.sorted_modules:
         program = dg.parsed[mod_name]
         # Loading every module into one global environment lets later modules
@@ -977,8 +1042,7 @@ def run_project_test_suite(
         # Load the module under test as the entry module instead; its imports
         # still resolve through their own lexical environments. Carry counters
         # forward so isolation does not grant each module a fresh suite budget.
-        interp = Interpreter(check_examples=False, sandbox_config=sandbox_config)
-        install_clock_callbacks(interp)
+        interp = grant.interpreter(sandbox_config, host_table)
         interp.steps = suite_steps
         interp._output_length = suite_output_length
         try:
@@ -994,7 +1058,9 @@ def run_project_test_suite(
     # Load all contexts before testing, as before: exhaustion during a test
     # should fail subsequent tests rather than turn module loading into a
     # project error that discards the results already collected.
-    suite = SuiteResult(property_config=property_config)
+    suite = SuiteResult(
+        property_config=property_config, skipped=skipped, filter_pattern=filter_pattern
+    )
     for mod_name, program, interp in all_programs:
         resolved_file = dg.file_map.get(mod_name)
         file_path = str(resolved_file.path) if resolved_file else mod_name
@@ -1073,6 +1139,7 @@ def _test_file(
     target: str | None = None,
     sandbox_config: SandboxConfig | None = None,
     properties: PropertyConfig | None = None,
+    grant: HostGrant | None = None,
 ) -> FileTestResult:
     """Run tests for a single file using the interpreter's example verification.
 
@@ -1083,7 +1150,6 @@ def _test_file(
     import time
 
     from .dependency_graph import DependencyGraphError
-    from .interpreter import Interpreter
     from .lexer import LexerError
     from .parser import ParseError, ParseErrors
     from .project_graph import ProjectGraphError
@@ -1096,6 +1162,7 @@ def _test_file(
     from .typechecker import TypeChecker
 
     sandbox_config = sandbox_config or default_test_sandbox_config()
+    grant = grant or HostGrant.default()
 
     file_start = time.monotonic()
 
@@ -1177,8 +1244,9 @@ def _test_file(
         # A file with no examples and no test blocks is not loaded at all.
         if total_examples > 0 or len(test_blocks) > 0:
             # Load into interpreter (don't auto-verify — we verify per-function)
-            interp = Interpreter(check_examples=False, sandbox_config=sandbox_config)
-            install_clock_callbacks(interp)
+            interp = grant.interpreter(
+                sandbox_config, grant.host_table(filepath, context.project.root)
+            )
             # Match project-mode tests: register definitions without running main().
             interp.run(program, modules=parsed_modules, execute_main=False)
 

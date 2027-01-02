@@ -69,11 +69,48 @@ immutable collections.
 A `with` expression also creates an independent value, and its result may be
 bound with `var` and mutated.
 
-On every backend, two positions still share a record that a `var` holds
-instead of copying it. A pattern, loop or comprehension variable bound to the
-whole record shows later field writes through the `var`. So does an element of
-a literal, or an argument of a constructor, if evaluating a later one writes
-the field. Bind the record with `let` first to keep its current value.
+The parts of an expression are snapshots too. An element of a literal, an
+argument, a value of a `with` update and an operand of `+`, `==`, `in`, an
+index, a slice or an f-string each keep what they read when they were
+evaluated, even if a later part of the same expression, or a loop or `match`
+over it, writes the record: in `p == P(next())` the comparison uses the `p`
+from before the call. On every backend, two positions still show later field
+writes through a `var`: a pattern variable that names the whole record
+(`match p with | q ->`), and a `for` loop over a list that a `var` holds, which
+reads each element when it reaches it. Bind the value with `let` first to keep
+it as it is.
+
+A field write such as `s.items[i].count = take(s)` evaluates the indices on its
+path and checks that they exist, then evaluates the value, and then writes what
+the variable holds at that point. Code that the value or an index runs can
+write the same record, and neither write is lost.
+
+These are rules about what a program can see. The backends share a value until
+a write, and then copy only the parts on the path of the write, so binding,
+passing or storing a large value costs the same as a small one. One form is
+slower: a program that writes a field through the result of a call, as in
+`xs.head().x = 1`, changes the element inside the list, and every binding in
+that program copies its value deeply. Write `xs[0].x = 1` with a `var xs`, or
+`v.set(0, v.get(0) with (x: 1))` for a `Vec`.
+
+Adding to a list or a map makes a new one, which costs its length. Compiled
+Python and JavaScript add to it in place instead where nothing else can hold
+it, so the usual loop costs the same at each step:
+
+```geno
+var words: List[String] = []
+var counts: Map[String, Int] = {}
+for word in text.split(" ") do
+    words += [word]
+    counts = counts.insert(word, counts.get(word).unwrap_or(0) + 1)
+end for
+```
+
+This holds for `append`, `concat` and `+` on a list and for `insert` on a map,
+when the function declares the `var` once, with a list or map literal, and only
+adds to it and reads it. Binding it to another name, passing it to a function of
+the program, storing it, naming it in a lambda or iterating over it with `for`
+keeps its value, so from there on each addition copies.
 
 `Array`, `Vec`, `Set`, and `MutableMap` are explicit mutable reference types.
 Assignments of these collections share their underlying storage. Construct a
@@ -226,7 +263,9 @@ status. A synchronous `main` declared `Async[Int]` that returns without awaiting
 keeps that declared type: it is displayed and exits 0 rather than being awaited on
 the program's behalf.
 
-Only `main` declared in the selected entry program is invoked. Embedding APIs
+Only `main` declared in the selected entry program is invoked. `geno run --entry
+NAME` (after 0.7.0) invokes that function of the entry program instead, and what
+this section says about `main` is then true of it. Embedding APIs
 such as `geno.api.run()` return the value in `RunResult` and never terminate the
 host process. Importing generated Python or Node ESM defines and exports the
 program without invoking `main` or exiting the importer. For a program of

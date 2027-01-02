@@ -5,6 +5,8 @@ from __future__ import annotations
 import copy
 from typing import Any, Callable
 
+from .tokens import BYTE_ORDER_MARK
+
 
 def source_lines(source: str) -> list[str]:
     """Split *source* into the lines the lexer and the editor count.
@@ -45,6 +47,9 @@ def convert_positions(
             if not 0 <= item.line < len(lines) or item.character < 0:
                 return copy.copy(item)
             line = lines[item.line]
+            # Analysis does not count a byte order mark; the client does.
+            marked = item.line == 0 and line.startswith(BYTE_ORDER_MARK)
+            line = line.removeprefix(BYTE_ORDER_MARK) if marked else line
 
             def units(text: str) -> int:
                 if encoding == "utf-8":
@@ -53,11 +58,12 @@ def convert_positions(
                     return len(text)
                 return len(text.encode("utf-16-le")) // 2
 
+            skipped = units(BYTE_ORDER_MARK) if marked else 0
             if to_client:
-                character = units(line[: item.character])
+                character = skipped + units(line[: item.character])
             else:
                 character = 0
-                offset = 0
+                offset = skipped
                 for char in line:
                     if offset >= item.character:
                         break

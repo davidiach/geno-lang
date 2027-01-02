@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Collection
 from pathlib import Path
 from typing import TYPE_CHECKING, Union
 
@@ -97,12 +98,16 @@ def watch_run(
     verbose: bool = False,
     unsafe: bool = False,
     properties: PropertyConfig | None = None,
+    capabilities: set[str] | None = None,
+    allow_env: Collection[str] | None = None,
 ):
     """Watch .geno files and re-run on changes.
 
     In test mode (--test), re-runs ``geno test`` on changes, with property
     checks when *properties* is given (as ``geno test --watch --properties``
     does). Otherwise, re-runs ``geno run`` on the target file/project.
+    *capabilities* and *allow_env* are that command's ``--cap`` and
+    ``--allow-env``.
     """
     target = Path(path)
     if not target.exists():
@@ -110,13 +115,20 @@ def watch_run(
         sys.exit(1)
 
     if test_mode:
+        from ..host_grant import GrantError, HostGrant
         from .test import _run_tests_watch
 
+        try:
+            grant = HostGrant.from_options("geno watch --test", capabilities, allow_env)
+        except GrantError as error:
+            print(f"Error: {error}", file=sys.stderr)
+            sys.exit(1)
         _run_tests_watch(
             path,
             filter_pattern=filter_pattern,
             verbose=verbose,
             properties=properties,
+            grant=grant,
         )
         return
 
@@ -130,7 +142,13 @@ def watch_run(
         start = time.monotonic()
         exit_status: int | None = None
         try:
-            exit_status = run_file(str(target), check_examples=True, unsafe=unsafe)
+            exit_status = run_file(
+                str(target),
+                check_examples=True,
+                unsafe=unsafe,
+                capabilities=capabilities,
+                allow_env=allow_env,
+            )
         except SystemExit as error:
             if isinstance(error.code, int):
                 exit_status = error.code
