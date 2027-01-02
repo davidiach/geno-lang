@@ -526,6 +526,8 @@ an edit:
 | a name bound twice in one pattern, where the last part won: `(a, a)` in a match arm, `let (a, a) = ...`, `for (a, a) in ...` | a name for each part; `(a, b) when a == b` to compare them |
 | a type parameter named twice: `type P[T, T] = (T, T)` | a name for each parameter |
 | branches that hold a mutable value of `Int` and one of `Float`, such as an `Array[Int]` and an `Array[Float]`; the result could store a `Float` in the first | one element type for both |
+| an `impl` method that the trait does not declare, which no call could run | declare it in the trait, or write a function outside the `impl` |
+| a default value of an `impl` parameter that the trait does not give it, or of a trait method's `self`; no call could use either | the default value in the trait |
 | a call with a `Float` of `if c then f else g end if`, where `f` takes an `Int` | functions that both take a `Float` |
 
 An empty `GENO_PROCESS_EXECUTABLES` now allows no program. 0.7.0 treated it as

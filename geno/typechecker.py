@@ -8,6 +8,7 @@ Verifies type annotations and catches type errors before runtime.
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import functools
 import heapq
@@ -153,7 +154,7 @@ from .project_graph import (
     module_display_name,
 )
 from .stdlib_scope import binds_unqualified
-from .tail_calls import _walk
+from .tail_calls import _children, _walk
 from .tokens import SourceLocation
 from .typechecker_calls import CallParameterInfo, resolve_call_parameter_info
 from .types import (
@@ -229,6 +230,9 @@ _MAKING_EXPRS = frozenset(
     }
 )
 
+# What these bind hides other names in the values they give.
+_NAMING_EXPRS = (LambdaExpr, MatchExpr, ListComprehension)
+
 _ANY_TYPE = AnyType()
 _INT_TYPE = IntType()
 _FLOAT_TYPE = FloatType()
@@ -236,6 +240,7 @@ _BOOL_TYPE = BoolType()
 _STRING_TYPE = StringType()
 _BYTES_TYPE = BytesType()
 _UNIT_TYPE = UnitType()
+_SELF_TYPE = UserType("Self")
 _BUILTIN_SIMPLE_TYPES = {
     "Int": _INT_TYPE,
     "Float": _FLOAT_TYPE,
@@ -758,6 +763,16 @@ def _made_from(expr: Expression) -> Sequence[Expression]:
             return [expr.body]
         return [stmt.value for stmt in _block_returns(expr.block_body or [])]
     return ()
+
+
+def _same_source(left: object, right: object) -> bool:
+    """Whether two pieces of syntax are written alike."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, (list, tuple)) or dataclasses.is_dataclass(left):
+        parts, others = list(_children(left)), list(_children(right))
+        return len(parts) == len(others) and all(map(_same_source, parts, others))
+    return isinstance(left, SourceLocation) or left == right
 
 
 def _mentions(root: object, name: str) -> int:
@@ -2623,6 +2638,12 @@ class TypeChecker(ExhaustivenessMixin):
             if isinstance(defn, TestBlock):
                 self._collect_tested_names(defn.body)
 
+        for defn in program.definitions:
+            if isinstance(defn, TraitDef):
+                with self._allow_trait_self_type():
+                    for sig in defn.methods:
+                        self._check_parameter_defaults(sig.params)
+
         # Third pass: check type field defaults and function bodies before final effect validation.
         self._check_type_def_defaults(program, validate_effects=False)
         for defn in program.definitions:
@@ -3746,6 +3767,63 @@ class TypeChecker(ExhaustivenessMixin):
                 ErrorCode.TYPE_UNDEFINED_VAR,
             )
 
+    def _reject_undeclared_methods(
+        self, defn: ImplDef, trait_def: TraitDef
+    ) -> Collection[str]:
+        """Reject a method that the trait does not declare: no call reaches it.
+
+        Returns the trait's methods that the impl has under another name.
+        """
+        declared = [sig.name for sig in trait_def.methods]
+        written = {method.name for method in defn.methods}
+        missing = [name for name in declared if name not in written]
+        renamed: list[str] = []
+        for method in defn.methods:
+            if method.name in declared:
+                continue
+            meant = _closest_name(method.name, missing)
+            hint, fixes = _rename_fixes(method.name, missing, method._name_location)
+            if meant is not None and hint:
+                renamed.append(meant)
+            else:
+                hint, fixes = (
+                    (
+                        " Declare it in the trait, or write it as a function outside "
+                        "the impl"
+                    ),
+                    (),
+                )
+            self._error(
+                f"Trait '{trait_def.name}' has no method '{method.name}', so no call "
+                f"could run this one.{hint}",
+                method._name_location or method.location,
+                fixes=fixes,
+            )
+        return renamed
+
+    def _inherit_defaults(
+        self, defn: ImplDef, sig: TraitMethodSig, method: FunctionDef
+    ) -> None:
+        """Give the impl's *method* the default values that the trait declares.
+
+        A caller can see only the trait's, so an impl may repeat one but have
+        no other.
+        """
+        for declared, param in zip(sig.params[1:], method.params[1:]):
+            default = declared.default_value
+            if param.default_value is None:
+                param.default_value = copy.deepcopy(default)
+            elif default is None or not _same_source(default, param.default_value):
+                where = f"'{param.name}' of method '{sig.name}'"
+                self._error(
+                    f"Trait '{defn.trait_name}' declares no default value for {where}, "
+                    "so no call can leave it out: write the default value there"
+                    if default is None
+                    else f"Trait '{defn.trait_name}' declares another default value "
+                    f"for {where}, and calls use that one: leave this one out",
+                    param.default_value.location,
+                )
+
     def _validate_impl_method_names(self, defn: ImplDef) -> None:
         """Reject a method defined twice in one impl block.
 
@@ -4315,6 +4393,13 @@ class TypeChecker(ExhaustivenessMixin):
                         f"{', ...' if method_sig.params else ''})",
                         method_sig.location,
                     )
+                elif method_sig.params[0].default_value is not None:
+                    self._error(
+                        f"Parameter '{method_sig.params[0].name}' of trait method "
+                        f"'{method_sig.name}' cannot have a default value: a call "
+                        "picks the implementation by it",
+                        method_sig.params[0].location,
+                    )
 
         # Register each method name for trait dispatch lookup
         for method_sig in defn.methods:
@@ -4322,17 +4407,15 @@ class TypeChecker(ExhaustivenessMixin):
                 self.trait_methods[method_sig.name] = []
             self.trait_methods[method_sig.name].append((defn.name, defn))
 
-    def _trait_method_param_names(
+    def _trait_method_params(
         self, trait_name: str, method_name: str
-    ) -> list[str] | None:
-        """Return parameter names for ``trait_name.method_name``."""
+    ) -> Sequence[Parameter]:
+        """The parameters that the trait declares for its method."""
         trait_def = self.trait_defs.get(trait_name)
-        if trait_def is None:
-            return None
-        for method_sig in trait_def.methods:
+        for method_sig in trait_def.methods if trait_def is not None else ():
             if method_sig.name == method_name:
-                return [param.name for param in method_sig.params]
-        return None
+                return method_sig.params
+        return ()
 
     @staticmethod
     def _substitute_trait_self(t: Type, replacement: Type) -> Type:
@@ -4450,6 +4533,8 @@ class TypeChecker(ExhaustivenessMixin):
             return
         self._validate_impl_method_names(defn)
 
+        renamed = self._reject_undeclared_methods(defn, trait_def)
+
         # Build a map of implemented method names to their FunctionDef nodes;
         # a repeated method was reported above, so keep the first.
         impl_method_map: dict[str, FunctionDef] = {}
@@ -4459,6 +4544,8 @@ class TypeChecker(ExhaustivenessMixin):
         # Verify all required methods are implemented and signatures match
         for sig in trait_def.methods:
             if sig.name not in impl_method_map:
+                if sig.name in renamed:
+                    continue  # reported where the impl has the other name
                 self._error(
                     f"Missing implementation of method '{sig.name}' "
                     f"for trait '{defn.trait_name}' on type '{defn.target_type}'",
@@ -4477,6 +4564,8 @@ class TypeChecker(ExhaustivenessMixin):
                     impl_method.location,
                 )
                 continue
+
+            self._inherit_defaults(defn, sig, impl_method)
 
             # Verify return type matches
             with self._allow_trait_self_type():
@@ -4559,6 +4648,9 @@ class TypeChecker(ExhaustivenessMixin):
                 self.global_env.bind(sig.name, dispatch_type)
                 self._user_defined_names.add(sig.name)
                 self.func_param_names[sig.name] = [p.name for p in sig.params]
+                self.func_default_counts[sig.name] = sum(
+                    p.default_value is not None for p in sig.params
+                )
 
     def _check_test_block(self, test_block: TestBlock) -> None:
         """Type check a test block's body."""
@@ -4673,6 +4765,28 @@ class TypeChecker(ExhaustivenessMixin):
                     ErrorCode.TYPE_GENERIC_PARAMS,
                 )
 
+    def _check_parameter_defaults(self, params: Sequence[Parameter]) -> None:
+        """Type check the default values of *params*."""
+        for param in params:
+            if param.default_value is not None:
+                expected_type = self._resolve_type(param.param_type)
+                default_type = self._check_as(
+                    param.default_value, expected_type, self.global_env
+                )
+                self._record_expected_runtime_type(param.default_value, expected_type)
+                if not self._types_strictly_compatible(expected_type, default_type):
+                    self._error(
+                        f"Default value type mismatch for '{param.name}': "
+                        f"{_mismatch(expected_type, default_type)}"
+                        + self._lambda_effect_cause(
+                            expected_type,
+                            default_type,
+                            param.default_value,
+                            self.global_env,
+                        ),
+                        param.default_value.location,
+                    )
+
     def _check_function_def(
         self,
         defn: FunctionDef,
@@ -4762,26 +4876,7 @@ class TypeChecker(ExhaustivenessMixin):
             local_env.bind(param.name, param_type)
             self._record_binding(param.name, param_type, param.location, local_env)
 
-        # Type-check default value expressions
-        for param in defn.params:
-            if param.default_value is not None:
-                expected_type = self._resolve_type(param.param_type)
-                default_type = self._check_as(
-                    param.default_value, expected_type, self.global_env
-                )
-                self._record_expected_runtime_type(param.default_value, expected_type)
-                if not self._types_strictly_compatible(expected_type, default_type):
-                    self._error(
-                        f"Default value type mismatch for '{param.name}': "
-                        f"{_mismatch(expected_type, default_type)}"
-                        + self._lambda_effect_cause(
-                            expected_type,
-                            default_type,
-                            param.default_value,
-                            self.global_env,
-                        ),
-                        param.default_value.location,
-                    )
+        self._check_parameter_defaults(defn.params)
 
         # Set current return type for return statement checking
         # For async functions, the actual return type (not wrapped in AsyncType)
@@ -5768,7 +5863,10 @@ class TypeChecker(ExhaustivenessMixin):
             return None
 
         for trait_name, _trait_def in self.trait_methods[callee.name]:
-            param_names = self._trait_method_param_names(trait_name, callee.name) or []
+            param_names = [
+                param.name
+                for param in self._trait_method_params(trait_name, callee.name)
+            ]
             ordered_args = self._try_reorder_call_args(expr.arguments, param_names)
             if not ordered_args or ordered_args[0] is None:
                 continue
@@ -7772,6 +7870,9 @@ class TypeChecker(ExhaustivenessMixin):
             ):
                 # What a lambda returns is widened where it returns, below.
                 actual = replace(actual, return_type=expected.return_type)
+            elif isinstance(expr, Identifier) and expr._trait_parameter is not None:
+                # Any impl may run, and one may return Int for the trait's Float.
+                actual = replace(cast(FuncType, actual), return_type=_ANY_TYPE)
             expr._float_promotion = self._promotion_shape(expected, actual)
 
         if type(expr) in _LEAF_EXPRS:
@@ -8697,6 +8798,10 @@ class TypeChecker(ExhaustivenessMixin):
 
     def _check_identifier(self, expr: Identifier, env: TypeEnv) -> Type:
         """Type check an identifier."""
+        if expr._context_type is not None:
+            chosen = self._chosen_function(expr, env)
+            if chosen is not None:
+                return chosen
         lexical_env = env
         env = self._name_env(expr, env)
         if self._reject_ambiguous_import_use(expr.name, env, expr.location):
@@ -8808,6 +8913,27 @@ class TypeChecker(ExhaustivenessMixin):
             return self._refer_to_generic(expr, target, type_)
         return type_
 
+    def _chosen_function(self, expr: Identifier, env: TypeEnv) -> Type | None:
+        """The type of a function that *expr* names as its place expects it.
+
+        `area` stands for a function of each type that implements its trait. In
+        `shapes.map(area)` the expected type says which: it is the one that a
+        call with an argument of its first parameter's type means.
+        """
+        expected = expr._context_type
+        if not isinstance(expected, FuncType) or not expected.param_types:
+            return None
+        receiver = expected.param_types[0]
+        expr._trait = None
+        if not self._may_name_trait_method(expr, env):
+            return None
+        for trait_name, _trait_def in self.trait_methods[expr.name]:
+            method_type = self._trait_method_type(trait_name, expr.name, receiver)
+            if method_type is not None:
+                self._bind_trait_callee(expr, trait_name, method_type, receiver, env)
+                return method_type
+        return None
+
     def _unit_assigned(self) -> set[str]:
         """The variables that the function or test block being checked assigns."""
         body, names = self._assigned_names
@@ -8875,7 +9001,7 @@ class TypeChecker(ExhaustivenessMixin):
         """
         return [
             _ANY_TYPE
-            if self._needs_context(argument.value)
+            if self._needs_context(argument.value, env)
             else self._check_expression(argument.value, env)
             for argument in arguments
         ]
@@ -10008,24 +10134,32 @@ class TypeChecker(ExhaustivenessMixin):
             positional_count = sum(
                 1 for arg in arguments[receiver:] if arg.name is None
             )
-            written = max(len(arguments), len(impl_func_type.param_types)) - receiver
+            most = len(impl_func_type.param_types)
+            least = most - self._call_parameter_info(identifier_func, env).default_count
+            written = max(len(arguments), least) - receiver
             if written >= 3 and positional_count > 0 and not _is_stage_call(expr):
                 self._error(
                     f"Function '{method_name}' has {len(impl_func_type.param_types)} parameters; use named arguments for clarity (e.g., param_name: value)",
                     expr.location,
                 )
 
-            if len(arguments) != len(impl_func_type.param_types):
+            if not least <= len(arguments) <= most:
                 self._error(
                     f"'{method_name}' expects "
-                    f"{_count_noun(len(impl_func_type.param_types), 'argument')}, "
-                    f"but {len(arguments)} {'was' if len(arguments) == 1 else 'were'} "
-                    "given",
+                    + (
+                        _count_noun(most, "argument")
+                        if least == most
+                        else f"{least} to {most} arguments"
+                    )
+                    + f", but {len(arguments)} "
+                    f"{'was' if len(arguments) == 1 else 'were'} given",
                     expr.location,
                     ErrorCode.TYPE_WRONG_ARITY,
                 )
             for i, expected_type in enumerate(impl_func_type.param_types):
                 call_arg = ordered_trait_args[i]
+                if call_arg is None and i >= least:
+                    continue
                 if call_arg is None:
                     self._error(
                         f"Missing argument for parameter '{trait_param_names[i]}'",
@@ -10096,7 +10230,7 @@ class TypeChecker(ExhaustivenessMixin):
         if self._already_reported(func_type):
             for argument in arguments:
                 # The unknown function would say what a lambda is given.
-                if not self._needs_context(argument.value):
+                if not self._needs_context(argument.value, env):
                     self._check_expression(argument.value, env)
             return _ANY_TYPE
 
@@ -10118,7 +10252,7 @@ class TypeChecker(ExhaustivenessMixin):
         if (
             not (min_args <= len(arguments) <= max_args)
             and arguments
-            and not self._needs_context(arguments[0].value)
+            and not self._needs_context(arguments[0].value, env)
         ):
             # `max(xs)`: a call the named function rejects by its argument
             # count may still be the method call it spells (`xs.max()`).
@@ -10229,7 +10363,7 @@ class TypeChecker(ExhaustivenessMixin):
             if (
                 any(arg.name and arg.name not in param_names for arg in arguments)
                 and arguments[0].name is None
-                and not self._needs_context(arguments[0].value)
+                and not self._needs_context(arguments[0].value, env)
             ):
                 # The names may be those of the method call this one spells.
                 first_type = self._check_receiver(arguments[0].value, env)
@@ -10250,7 +10384,7 @@ class TypeChecker(ExhaustivenessMixin):
             named = list(zip(ordered_args, func_type.param_types))
             slots = [(arg.value if arg else None, type_) for arg, type_ in named]
             for i in self._arguments_in_order(
-                slots, func_type.return_type, expr._context_type, subs
+                slots, func_type.return_type, expr._context_type, subs, env
             ):
                 maybe_arg, expected_type = named[i]
                 self._remade = None
@@ -10305,7 +10439,7 @@ class TypeChecker(ExhaustivenessMixin):
             positional = list(zip(arguments, func_type.param_types))
             slots = [(arg.value, type_) for arg, type_ in positional]
             for i in self._arguments_in_order(
-                slots, func_type.return_type, expr._context_type, subs
+                slots, func_type.return_type, expr._context_type, subs, env
             ):
                 arg, expected_type = positional[i]
                 self._remade = None
@@ -10594,7 +10728,7 @@ class TypeChecker(ExhaustivenessMixin):
             # Reported again only where the call is checked again.
             self._await_result(target, receiver_type)
             for arg in expr.arguments:
-                if not self._needs_context(arg.value):
+                if not self._needs_context(arg.value, env):
                     self._check_expression(arg.value, env)
             return _ANY_TYPE
         if (
@@ -10675,6 +10809,11 @@ class TypeChecker(ExhaustivenessMixin):
         self, callee: Expression, env: TypeEnv
     ) -> CallParameterInfo:
         """The parameter names and defaults of what *callee* calls in scope *env*."""
+        if isinstance(callee, Identifier) and callee._trait is not None:
+            params = self._trait_method_params(callee._trait, callee.name)
+            defaults = sum(param.default_value is not None for param in params)
+            names = tuple(param.name for param in params)
+            return CallParameterInfo(callee.name, defaults, names, callee.name)
         if isinstance(callee, Identifier) and callee._builtin_callee:
             names = tuple(self._target_param_names(_CallTarget(callee.name, True)))
             return CallParameterInfo(callee.name, 0, names, callee.name)
@@ -11625,7 +11764,7 @@ class TypeChecker(ExhaustivenessMixin):
             for arg_expr in stage.arguments:
                 if not (
                     isinstance(arg_expr, PlaceholderExpr)
-                    or self._needs_context(arg_expr)
+                    or self._needs_context(arg_expr, env)
                 ):
                     self._check_expression(arg_expr, env)
             return _ANY_TYPE
@@ -11677,9 +11816,9 @@ class TypeChecker(ExhaustivenessMixin):
             expected_arg_count = len(stage.arguments) + 1
 
         max_args = len(func_type.param_types)
-        min_args = max_args
-        if stage._trait_method_type is None:
-            min_args -= self._call_parameter_info(stage.function, env).default_count
+        min_args = (
+            max_args - self._call_parameter_info(stage.function, env).default_count
+        )
         if not min_args <= expected_arg_count <= max_args:
             as_call = self._check_rejected_stage(expr, index, current_type, env)
             if as_call is not None:
@@ -11743,7 +11882,9 @@ class TypeChecker(ExhaustivenessMixin):
                 zip(stage.arguments, func_type.param_types[shift:])
             )
         ]
-        for i in self._arguments_in_order(slots, func_type.return_type, context, subs):
+        for i in self._arguments_in_order(
+            slots, func_type.return_type, context, subs, env
+        ):
             arg_expr = stage.arguments[i]
             if i in placeholder_positions:
                 continue
@@ -12151,21 +12292,37 @@ class TypeChecker(ExhaustivenessMixin):
             return expected
         return None
 
-    @classmethod
-    def _needs_context(cls, value: Expression) -> bool:
+    def _needs_context(self, value: Expression, env: TypeEnv | None) -> bool:
         """A lambda with an unannotated parameter waits for its context.
 
-        So does what gives one, as `Some(fn(x) -> x)` and `fn(a: Int) ->
-        fn(b) -> a + b` do.
+        So do a function value that the context chooses (``_chosen_function``),
+        and what gives one, as `Some(fn(x) -> x)` and `fn(a: Int) -> fn(b) ->
+        a + b` do. *env* is the scope of *value*, if it has no names of its own.
         """
         if isinstance(value, LambdaExpr) and any(
             isinstance(param.param_type, InferredType) for param in value.params
         ):
             return True
-        return any(map(cls._needs_context, _made_from(value)))
+        if isinstance(value, Identifier):
+            return env is not None and self._is_chosen_by_type(value, env)
+        if isinstance(value, _NAMING_EXPRS):
+            env = None
+        return any(self._needs_context(part, env) for part in _made_from(value))
 
-    def _awaited_types(self, value: Expression, expected: Type) -> Iterator[Type]:
-        """The types that the unannotated parameters in *value* have.
+    def _is_chosen_by_type(self, value: Identifier, env: TypeEnv) -> bool:
+        """Whether *value* names several functions, by the type of an argument."""
+        if not self._may_name_trait_method(value, env):
+            return False
+        type_ = env.lookup(value.name)
+        return not isinstance(type_, FuncType) or type_.param_types[:1] == (_SELF_TYPE,)
+
+    def _awaited_types(
+        self, value: Expression, expected: Type, env: TypeEnv | None
+    ) -> Iterator[Type]:
+        """The types that say what the waiting parts of *value* are.
+
+        They are those of a lambda's unannotated parameters, and of the first
+        argument of a function value.
 
         *expected* is the type of its place.
         """
@@ -12173,11 +12330,15 @@ class TypeChecker(ExhaustivenessMixin):
             for param, type_ in zip(value.params, expected.param_types):
                 if isinstance(param.param_type, InferredType):
                     yield type_
+        elif isinstance(value, Identifier) and isinstance(expected, FuncType):
+            yield from expected.param_types[:1]
         elif not any(True for _ in self._parts(value, expected)):
             yield expected  # a variable does not show the types of the parts
+        if isinstance(value, _NAMING_EXPRS):
+            env = None
         for part, type_ in self._parts(value, expected):
-            if self._needs_context(part):
-                yield from self._awaited_types(part, type_)
+            if self._needs_context(part, env):
+                yield from self._awaited_types(part, type_, env)
 
     def _arguments_in_order(
         self,
@@ -12185,6 +12346,7 @@ class TypeChecker(ExhaustivenessMixin):
         result: Type,
         context: Type | None,
         subs: dict[str, Type],
+        env: TypeEnv,
     ) -> Iterator[int]:
         """The order in which to check the arguments of a call.
 
@@ -12198,7 +12360,7 @@ class TypeChecker(ExhaustivenessMixin):
         """
         waiting: dict[int, tuple[Expression, Type]] = {}
         for index, (value, expected) in enumerate(slots):
-            if value is not None and self._needs_context(value):
+            if value is not None and self._needs_context(value, env):
                 waiting[index] = value, expected
             else:
                 yield index
@@ -12207,7 +12369,7 @@ class TypeChecker(ExhaustivenessMixin):
                 index: [
                     variable.name
                     for type_ in self._awaited_types(
-                        value, self._apply_substitutions(expected, subs)
+                        value, self._apply_substitutions(expected, subs), env
                     )
                     for variable in type_facts(type_).variables
                 ]
@@ -12331,7 +12493,7 @@ class TypeChecker(ExhaustivenessMixin):
                 for i, _, field_type, field_arg in field_slots
             ]
             for index in self._arguments_in_order(
-                slots, _UNIT_TYPE, None, type_param_bindings
+                slots, _UNIT_TYPE, None, type_param_bindings, env
             ):
                 i, field_name, field_type, field_arg = field_slots[index]
                 if field_arg is None:
@@ -12522,7 +12684,7 @@ class TypeChecker(ExhaustivenessMixin):
         types = list(context.element_types)
         slots = list(zip(expr.elements, types))
         subs: dict[str, Type] = {}
-        for index in self._arguments_in_order(slots, _UNIT_TYPE, None, subs):
+        for index in self._arguments_in_order(slots, _UNIT_TYPE, None, subs, env):
             element, wanted = slots[index]
             types[index] = self._check_as(
                 element, self._apply_substitutions(wanted, subs), env

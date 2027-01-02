@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The parameters of a trait method can have default values: with
+  `func show(self, by: Int = 2)` in the trait, `p.show()`, `show(p)` and
+  `p |> show` work for every type that implements it, also through a bound. The
+  default was accepted, and a call that left the argument out was refused. An
+  impl may leave the default out or repeat it; another one is an error.
+- A trait method works as a function value where a function type is expected:
+  `shapes.map(area)`, `shapes.sort_by(area)`, `let f: (Square) -> Float = area`.
+  It was "expected (Square) -> Float, got (Self) -> Float".
 - The expected type reaches the type arguments of constructors and of generic
   functions and builtins: `let a: Array[Float] = array_new(3, 0)`,
   `vec_from_list([1, 2])` as a `Vec[Float]`, `set_from_list`, `Box(1)` as a
@@ -502,6 +510,9 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   ran the first with a Float and divided differently on each backend; the
   result now takes an Int. Compiled Python widens the Int that such a function
   returns, as the other backends do.
+- A method in an `impl` that the trait does not declare is an error that suggests
+  the trait's nearest method: `func dispaly(self)` was accepted, and no call
+  could run it.
 - A name bound twice in one pattern is an error (E309) in every pattern, as it
   was in `let Point(x, x) = p`. In `match`, `if let`, `let (a, a) = ...`,
   `for (a, a) in ...` and comprehensions the last part won, so `| (a, a)`
