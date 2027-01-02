@@ -599,7 +599,7 @@ class TestParserStatements:
         """
         with pytest.raises((ParseError, ParseErrors)) as exc_info:
             parse_source(source)
-        assert "Expected '->', got 'if'" in str(exc_info.value)
+        assert "with 'when', not 'if'" in str(exc_info.value)
 
 
 class TestParserPatterns:

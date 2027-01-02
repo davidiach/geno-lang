@@ -76,6 +76,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `return` alone or declare one. An `if` or `while` condition that is an
   Option, a number or a collection names the test to write (`is_some()`,
   `if let Some(v) = value`, `!= 0`, `is_empty()`).
+- Two more repairs are machine fixes. A call to a function of a module that is
+  not imported (`sin(0.5)`, or a function, type or constructor of the project)
+  gets `import Math` below the other imports, `cos` in `import Math (sin)`, or
+  `M.sin` after `import Math as M`, when one module has the name and the call
+  fits it. A `match` with missing cases offers the arms, each with the body
+  `panic("todo")`: editors and `geno.check` list that fix, whose `placeholder`
+  is true, and `geno check --fix` does not apply it.
+- A missing or misplaced `await` is named, with a fix. `let n: Int = f(1)`,
+  `f(1) + 1`, `f(1).unwrap_or(0)`, a loop over `f(1)` and the like said that the
+  value has type `Async[Int]`; they now say to write `await f(1)` or
+  `(await f(1))`. `await f(1)?` and `await f(1).unwrap_or(0)` apply `await` to
+  all that follows it and get the parentheses.
+- Whole forms of other languages name Geno's, where they gave a general parse
+  error, and carry a fix where the rewrite means the same: `| Some(v) if v > 0`
+  (`when`), `f(a=1)` (`a: 1`), `p with { x: 3 }` (`p with (x: 3)`),
+  `a, b = b, a`, `o ?? 0` (`unwrap_or`), `[0, ...xs]` (`[0] + xs`),
+  `{...m, "a": 1}` (`merge`), `{k: 0 for k in xs}` (`map_from_list`),
+  `while let`, `o is None` (`is_none()`), a `func` inside another
+  (`let name = fn(...) do`), `[0] * n` (`[0 for i in range(n)]`),
+  `1 if c else 0` (`if c then 1 else 0 end if`), statements after
+  `fn(x) ->` (`do ... end fn`) and `impl Trait for Queue[T]`. `(x) => x + 1`
+  becomes `fn(x) -> x + 1`, where the fix left `(x) -> x + 1`; `printf` and
+  `sprintf` point to f-strings, and `Map<String, Int>` is answered with
+  `Map[String, Int]` rather than `Map[Int]`.
+- Names that other languages have for an operation: `to_lowercase`,
+  `trim_left`, `ltrim`, `rfind`, `is_alnum`, `pad_start`, `split_lines`,
+  `ok_or`, `has_key`, `delete` on a Map and others are renamed by a fix.
+  `xs.nth(0)`, `xs.prepend(x)`, `xs.take_last(n)`, `s.slice(0, 2)`,
+  `m.update(...)`, `sleep`, `compare`, `mean`, `exit`, `time`, `args`, `rand`,
+  `input` and others say what to write; some suggested an unrelated function.
+  `", ".join(xs)` and `"-" * 30` carry the fixes `xs.join(", ")` and
+  `"-".repeat(30)`, and `sum(x for x in xs)`, `pass`, `none` and a constructor
+  in lowercase (`some(1)`) are fixed too.
+- `Shapes.Circle(1.0)`, `x: Shapes.Shape` and `Shape.Circle(1.0)` say that a
+  type or constructor is written without its module or type, and which
+  selective import it needs, with a fix; they were an identifier expected.
+  After `import Shapes as S`, an unknown `Circle` says that Shapes has it.
+  `Math.PI` is fixed to `Math.pi()`.
+- A function that ends with a `match` or `if` of values gets the fix
+  `return match ...`, or a `return` before each value where a branch has more
+  statements. The error said that the function may not return on all paths.
+- A misspelled keyword (`retrun x`, `whlie c do`, `if c thne`, `brek`,
+  `fucn f()`, `Return x`) is named, with a fix. `retrun x` was told to write
+  `retrun(x)`, with a fix that did.
+- A reserved word used as a name (`let type = 1`, `func f(end: Int)`) is an
+  error that says so and suggests another name, once: it was an identifier
+  expected, with a second error at the same word. `{ type: 1 }` is fixed to
+  `{ "type": 1 }`.
+- A misspelled constructor in a pattern (`| Cirlce(r)`) and a misspelled field
+  in a constructor, a pattern or a `with` (`P(widht: 1)`) get the same "Did you
+  mean" and fix as other names. Every unknown field of a call is reported, at
+  the field, with the fields that the constructor has.
+- A `func`, `type`, `export` or `@untested` below a function that has no
+  `end func` asks for that `end`, with a fix, where it was an expression
+  expected.
+- The error for a function without an example shows one with the function's
+  parameters, and names `@untested("reason")` for a function that can have
+  none. `@untested` without a reason, `@untested` or `@no_example` inside the
+  body, and `@untested` before `export` say where the annotation goes and carry
+  a fix.
 - A non-exhaustive match names an arm to add (`| Tri(_) -> ...`) or the
   catch-all; a field assignment on a `let` or parameter suggests a `with`
   copy (`p with (x: ...)`); a function that may not return names what to
@@ -294,6 +354,46 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 
 ### Fixed
 
+- `geno check --fix` no longer merges two variables. An assignment to a name
+  that nothing declares (`ns = 0` beside `let n = 10`) was renamed to the
+  nearest variable, so the fixed program checked and printed the wrong number;
+  it now gets `var ns = 0`. A name that differs from a known one only by a
+  digit, an ending, a changed letter or a one- or two-letter word (`items` and
+  `item`, `width2` and `width1`, `row_b` and `row_a`, `xx` and `x`) still says
+  "Did you mean", without a fix.
+- `geno check --fix` no longer turns a call into a call of another operation.
+  `sign(-2)` became `sin(-2)`, `log2` became `log`, `rsplit_once` became
+  `split_once`, `double(21)` became `int_to_float(21)` and `-> number` became
+  `-> Float`, and each fixed program checked and printed a wrong result. A name
+  that another language has for an operation Geno lacks gets no suggestion, or
+  a hint where there is one. `dedup`, `isupper`, `islower`, `substr` and
+  `replaceAll` with a pattern say how Geno's nearest operation differs and lose
+  the fix; `m.set(k, v)` as a statement says to keep the result of
+  `m.insert(k, v)`. An undefined variable `size` or `lower` is not renamed to a
+  function.
+- An unknown type, an import that fails, a private type in an exported
+  signature and an `impl` that cannot hold no longer stop the check: the rest
+  of the file is checked too, and what depends on the mistake is not reported
+  as another one. `geno check` on a project, `geno.check_path` and the language
+  server report every module with an error, except those that import a broken
+  one, and the syntax errors of all files together. Only the first was
+  reported. An unknown trait suggests the nearest one.
+- A variable whose value has an error, such as the result of an unknown method,
+  adds no errors where it is used. Each later binding was told "Cannot infer a
+  concrete type ... as in let y: Int = ...", which is no way to correct it.
+- The arguments of a call to an unknown function or constructor are checked, so
+  a second error in them is reported at once.
+- `geno check --fix`, `geno.fix` and MCP's `geno_fix` apply fixes until none is
+  left, as spec 10.4 says. They stopped after ten rounds, and the lexer and
+  the parser report one error a round, so a file with fifteen `&&` still
+  failed afterwards.
+- A variable that is assigned and never declared (`total = 0`, as in Python) is
+  one error per function instead of one per use. It says to write
+  `var total = 0`, with a fix where the declaration reaches every use, and the
+  name then has the value's type. The same goes for a variable named as a
+  function (`count = 0`), which was told to copy the function into a variable.
+- A `var xs = []` whose element type nothing decides is one error, without a
+  second one at every `xs = xs.append(1)`.
 - A trait method runs the `impl` of the value's own type when two modules of a
   project have types or constructors of the same name. It could run the other
   type's, on every backend, so a program printed the wrong text without an

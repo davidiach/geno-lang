@@ -12,7 +12,17 @@ import pytest
 
 import geno
 from geno.cli import _util
-from geno.diagnostics import Fix, TextEdit, apply_fix, apply_fixes
+from geno.cli.check import fix_file
+from geno.diagnostics import (
+    Diagnostic,
+    ErrorCode,
+    Fix,
+    Severity,
+    TextEdit,
+    apply_fix,
+    apply_fixes,
+    replace_fix,
+)
 from geno.tokens import SourceLocation
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -25,6 +35,7 @@ def _program(body: str) -> str:
         "    let x = 2\n"
         f"    {body}\n"
         "end func\n"
+        "type Ring = Ring(radius: Int)\n"
     )
 
 
@@ -50,10 +61,12 @@ def _program(body: str) -> str:
         ("let n = lenght([1])", "Did you mean 'length'?", "Change 'lenght'"),
         ("let n = [1].lenght()", "Did you mean 'length'?", "Change 'lenght'"),
         ('let t: Strin = "a"', "Did you mean 'String'?", "Change 'Strin'"),
-        ("let p = Pnt(1)", "Did you mean 'Pt'?", "Change 'Pnt'"),
+        ("let p = Pnt(1)", "Did you mean 'Pt'?", None),
+        ("let p = Rign(1)", "Did you mean 'Ring'?", "Change 'Rign'"),
         ("print(lengthh)", "Did you mean 'length'?", "Change 'lengthh'"),
         ("print(Pt(1).width)", "Unknown field 'width'", None),
-        ("print(Pt(1).xx)", "Did you mean 'x'?", "Change 'xx' to 'x'"),
+        ("print(Pt(1).xx)", "Did you mean 'x'?", None),
+        ("print(Ring(1).raduis)", "Did you mean 'radius'?", "Change 'raduis'"),
         (
             'print(contains_substring("ab", "b"))',
             "was removed in Geno 0.6",
@@ -87,7 +100,8 @@ def _program(body: str) -> str:
         ("print([1].size())", "Did you mean 'length'?", "Change 'size' to 'length'"),
         ("print(str(x))", "Did you mean 'to_string'?", "Change 'str'"),
         ('print("a".upper())', "Did you mean 'to_upper'?", "Change 'upper'"),
-        ("print(xx + 1)", "Did you mean 'x'?", "Change 'xx' to 'x'"),
+        ("print(xx + 1)", "Did you mean 'x'?", None),
+        ("let count = 1\n    print(cuont + 1)", "Did you mean 'count'?", "Change"),
     ],
 )
 def test_a_diagnostic_carries_a_fix_that_resolves_it(body, message, title) -> None:
@@ -191,7 +205,7 @@ def test_rejected_overlap_never_slices_with_invalid_coordinates() -> None:
 def test_geno_check_fix_applies_every_fix(tmp_path: Path) -> None:
     path = tmp_path / "fixme.geno"
     path.write_text(
-        "type Point = Pt(x: Int)\n\n"
+        "type Point = Point(x: Int)\n\n"
         "func main() -> Unit\n"
         "    let mut total = 0\n"
         "    let ok = True\n"
@@ -199,7 +213,7 @@ def test_geno_check_fix_applies_every_fix(tmp_path: Path) -> None:
         '        print(substring("abc", 0, 2))\n'
         "    end if\n"
         "    print([1].lenght())\n"
-        "    total = total + Pnt(1).x\n"
+        "    total = total + Piont(1).x\n"
         "end func\n",
         encoding="utf-8",
     )
@@ -224,7 +238,7 @@ def test_geno_check_fix_applies_every_fix(tmp_path: Path) -> None:
     assert "Applied 6 fixes" in fixed.stdout
     assert "Type check passed" in fixed.stdout
     assert path.read_text(encoding="utf-8") == (
-        "type Point = Pt(x: Int)\n\n"
+        "type Point = Point(x: Int)\n\n"
         "func main() -> Unit\n"
         "    var total = 0\n"
         "    let ok = true\n"
@@ -232,7 +246,7 @@ def test_geno_check_fix_applies_every_fix(tmp_path: Path) -> None:
         '        print(substring(text: "abc", start: 0, stop: 2))\n'
         "    end if\n"
         "    print([1].length())\n"
-        "    total = total + Pt(1).x\n"
+        "    total = total + Point(1).x\n"
         "end func\n"
     )
 
@@ -379,6 +393,66 @@ def test_an_implicit_return_gets_a_return() -> None:
     assert geno.check(fixed).ok
 
 
+_LEVEL = "type Level = Low | High(n: Int)\n\nfunc value(level: Level) -> Int\n"
+
+
+@pytest.mark.parametrize(
+    ("body", "fixed", "where"),
+    [
+        (
+            "match level with\n    | Low -> 1\n    | High(n) -> n * 2\nend match",
+            "return match level with\n    | Low -> 1\n    | High(n) -> n * 2\nend match",
+            "before the 'match'",
+        ),
+        (
+            "if level == Low then\n    1\nelse if level == High(2) then\n    4\n"
+            'else\n    panic("high")\nend if',
+            "return if level == Low then\n    1\nelse if level == High(2) then\n    4\n"
+            'else\n    panic("high")\nend if',
+            "before the 'if'",
+        ),
+        (
+            "match level with\n    | Low -> return 1\n    | High(n) ->\n"
+            "        let m = n * 2\n        if m > 4 then\n            4\n"
+            "        else\n            m\n        end if\nend match",
+            "match level with\n    | Low -> return 1\n    | High(n) ->\n"
+            "        let m = n * 2\n        if m > 4 then\n            return 4\n"
+            "        else\n            return m\n        end if\nend match",
+            "before each value",
+        ),
+    ],
+)
+def test_a_final_match_or_if_of_values_gets_a_return(
+    body: str, fixed: str, where: str
+) -> None:
+    def program(lines: str) -> str:
+        return (
+            f"{_LEVEL}    example Low -> 1\n    example High(2) -> 4\n"
+            + "".join(f"    {line}\n" for line in lines.split("\n"))
+            + "end func\n"
+        )
+
+    (diagnostic,) = geno.check(program(body)).diagnostics
+    assert "Function 'value' ends with a value it does not return" in diagnostic.message
+    assert where in diagnostic.message
+    assert apply_fix(program(body), diagnostic.fixes[0]) == program(fixed)
+    assert geno.check(program(fixed)).ok
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "if level == Low then\n        1\n    end if",
+        'match level with\n        | Low -> 1\n        | High(_) -> "two"\n    end match',
+    ],
+)
+def test_a_final_match_or_if_with_a_path_of_no_value_gets_no_fix(body: str) -> None:
+    source = f"{_LEVEL}    example Low -> 1\n    {body}\nend func\n"
+    (diagnostic,) = geno.check(source).diagnostics
+    assert "may not return a value on all paths" in diagnostic.message
+    assert diagnostic.fixes == ()
+
+
 def test_a_final_expression_of_the_wrong_type_gets_no_return_fix() -> None:
     source = 'func f(n: Int) -> Int\n    example 2 -> 4\n    print("x")\nend func\n'
     diagnostic = geno.check(source).diagnostics[0]
@@ -462,7 +536,7 @@ end func
 
 func main() -> Unit
     let n = 3
-    let widths = 2
+    let widht = 2
     let height = 4
     let row = Row("a", 1)
     {body}
@@ -489,15 +563,15 @@ end func
         ),
         ('print(Row { name: f"{n}", n: -n })', 'print(Row(name: f"{n}", n: -n))'),
         # The label of a shorthand argument is not the misspelled name.
-        ("print(area(width:, height:))", "print(area(width: widths, height:))"),
-        ("print(area(width :, height:))", "print(area(width : widths, height:))"),
+        ("print(area(width:, height:))", "print(area(width: widht, height:))"),
+        ("print(area(width :, height:))", "print(area(width : widht, height:))"),
         (
-            'let names = "z"\n    print(Row(name:, n:))',
-            'let names = "z"\n    print(Row(name: names, n:))',
+            'let nmae = "z"\n    print(Row(name:, n:))',
+            'let nmae = "z"\n    print(Row(name: nmae, n:))',
         ),
         (
-            'let names = "z"\n    print(row with (name:))',
-            'let names = "z"\n    print(row with (name: names))',
+            'let nmae = "z"\n    print(row with (name:))',
+            'let nmae = "z"\n    print(row with (name: nmae))',
         ),
     ],
 )
@@ -537,11 +611,11 @@ def test_a_module_name_before_a_dot_is_capitalized_and_imported() -> None:
     assert result.check.ok, result.source
     assert result.source.startswith("import Math\n")
     assert "print(Math.sqrt(4.0))" in result.source
-    # `lists` is nearer, and List has no `total` to call.
+    # `lits` is nearer, and List has no `total` to call.
     diagnostic = geno.check(
-        _program("let lists = 1\n    print(list.total)")
+        _program("let lits = 1\n    print(list.total)")
     ).diagnostics[0]
-    assert [fix.title for fix in diagnostic.fixes] == ["Change 'list' to 'lists'"]
+    assert [fix.title for fix in diagnostic.fixes] == ["Change 'list' to 'lits'"]
 
 
 @pytest.mark.parametrize(
@@ -555,6 +629,50 @@ def test_a_module_name_before_a_dot_is_capitalized_and_imported() -> None:
 )
 def test_a_pipeline_stage_is_not_called_twice(body: str, fixed: str) -> None:
     assert f"    {fixed}\n" in geno.fix(_program(body)).source
+
+
+def _many_errors() -> dict[str, str]:
+    """Programs whose errors are reported, and so fixed, one a round."""
+    return {
+        "lexer": _program("\n    ".join(["print(x > 1 && x < 3)"] * 40)),
+        "one line": _program("print(" + "&&".join(["true"] * 40) + ")"),
+        "parser": _program(
+            "\n    ".join(["if x == 1 {\n        print(x)\n    }"] * 14)
+        ),
+    }
+
+
+@pytest.mark.parametrize("name", list(_many_errors()))
+def test_fixes_do_not_stop_after_ten_rounds(name: str, tmp_path: Path) -> None:
+    source = _many_errors()[name]
+    result = geno.fix(source)
+    assert result.check.ok, [d.message for d in result.check.diagnostics]
+    path = tmp_path / "Main.geno"
+    path.write_text(source, encoding="utf-8")
+    fix_file(str(path))
+    assert path.read_text(encoding="utf-8") == result.source
+    assert not geno.fix(source, max_rounds=3).check.ok
+
+
+def test_fixes_that_undo_each_other_end() -> None:
+    def check(text: str) -> geno.CheckResult:
+        location = SourceLocation(1, 1, "<api>")
+        other = "b" if text[0] == "a" else "a"
+        fix = replace_fix(location, text[0], other)
+        return geno.CheckResult(
+            False,
+            [
+                Diagnostic(
+                    ErrorCode.TYPE_MISMATCH,
+                    "no",
+                    Severity.ERROR,
+                    location,
+                    fixes=(fix,),
+                )
+            ],
+        )
+
+    assert geno.fix("a" * 9000, _check=check).applied == 1
 
 
 def test_geno_fix_applies_fixes_until_none_is_left() -> None:
@@ -1015,7 +1133,7 @@ def test_the_advice_names_a_windows_file_so_that_cmd_reads_it(monkeypatch):
 
     monkeypatch.setattr(_util, "Path", WindowsPath)
     error = SimpleNamespace(
-        fixes=[SimpleNamespace(title="Use 'var'")],
+        fixes=[Fix("Use 'var'", ())],
         location=SourceLocation(1, 1, "C:\\app\\sub\\Lib.geno"),
     )
     note = _util._fix_note(error, indent="  ")

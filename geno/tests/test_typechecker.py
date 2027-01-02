@@ -3627,7 +3627,7 @@ class TestMissingImportHints:
         from geno.typechecker import _stdlib_function_modules
 
         index = _stdlib_function_modules()
-        assert index["char_at"] == ("String",)
+        assert set(index["char_at"]) == {"String"}
         assert "chunk" in index
         # Names defined by several modules are all recorded.
         assert set(index["flatten"]) == {"List", "Option"}
