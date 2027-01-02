@@ -17,8 +17,9 @@ from .ast_nodes import BinaryOp, NextArm, StringLiteral
 from .builtin_registry import VALID_EFFECTS
 from .diagnostics import ErrorCode, Fix, TextEdit, insert_fix, replace_fix
 from .lexer import _NUMBER_RE, Lexer, LexerError, string_literal_end
+from .misspellings import misspelled_keyword
 from .runtime_report import CLAUSE_TEXT_LIMIT, truncate_display
-from .tokens import SourceLocation, Token, TokenType, token_type_to_str
+from .tokens import KEYWORDS, SourceLocation, Token, TokenType, token_type_to_str
 
 if TYPE_CHECKING:
     from .ast_nodes import (
@@ -190,6 +191,78 @@ _CLAUSE_KEYWORDS = {
     TokenType.THEN: "then",
     TokenType.DO: "do",
     TokenType.WITH: "with",
+}
+
+# What follows a name, and not the keyword that `type` or `test` is.
+_AFTER_NAME = frozenset(
+    {
+        TokenType.ARROW,
+        TokenType.ASSIGN,
+        TokenType.COLON,
+        TokenType.COMMA,
+        TokenType.DOT,
+        TokenType.EQ,
+        TokenType.NEQ,
+        TokenType.LT,
+        TokenType.GT,
+        TokenType.LTE,
+        TokenType.GTE,
+        TokenType.PLUS,
+        TokenType.MINUS,
+        TokenType.STAR,
+        TokenType.SLASH,
+        TokenType.LPAREN,
+        TokenType.RPAREN,
+        TokenType.LBRACKET,
+        TokenType.RBRACKET,
+        TokenType.RBRACE,
+        TokenType.IN,
+        TokenType.THEN,
+        TokenType.DO,
+        TokenType.WITH,
+        TokenType.EOF,
+    }
+)
+
+# A definition does not start on the line of these, right after them.
+_BEFORE_NO_DEFINITION = frozenset(
+    {
+        TokenType.DOT,
+        TokenType.COMMA,
+        TokenType.LPAREN,
+        TokenType.LBRACKET,
+        TokenType.LBRACE,
+        TokenType.ASSIGN,
+        TokenType.ARROW,
+        TokenType.COLON,
+        TokenType.BAR,
+        TokenType.EQ,
+        TokenType.PLUS,
+        TokenType.MINUS,
+        TokenType.LET,
+        TokenType.VAR,
+        TokenType.FOR,
+        TokenType.RETURN,
+    }
+)
+
+# A name close to a reserved word, for the message that refuses the word.
+_OTHER_NAMES = {
+    "type": "kind",
+    "end": "stop",
+    "test": "check",
+    "example": "sample",
+    "ref": "link",
+    "in": "source",
+    "with": "other",
+    "match": "found",
+    "import": "imported",
+    "export": "exported",
+    "where": "place",
+    "func": "callback",
+    "fn": "callback",
+    "trait": "feature",
+    "do": "action",
 }
 
 # The words that name a block after `end`.
@@ -569,6 +642,18 @@ class ParserBase:
             return self._advance()
         if message is None:
             message = f"Expected {token_type_to_str(token_type)}, got {token_type_to_str(self._current().type)}"
+        if token_type is TokenType.IDENTIFIER:
+            self._reject_reserved_name()
+        elif self._current_type is TokenType.IDENTIFIER and (
+            # The line below `for x in xs` may well start with a `dp`.
+            token_type not in _CLAUSE_KEYWORDS
+            or self._current().location.line == self.tokens[self.pos - 1].location.line
+        ):
+            self._reject_misspelled_keyword(
+                self.pos, (token_type_to_str(token_type).strip("'"),)
+            )
+        if token_type is TokenType.RBRACKET:
+            self._reject_misspelled_return()
         fixes: tuple[Fix, ...] = ()
         location = self._current().location
         keyword = _CLAUSE_KEYWORDS.get(token_type)
@@ -721,6 +806,63 @@ class ParserBase:
         # each level of nesting would double the work.
         self._map_literals[start] = known
         return known
+
+    def _reject_reserved_name(self) -> None:
+        """``let type = 1``, ``func test(...)``: a reserved word used as a name.
+
+        What follows tells it from a keyword whose place this is not.
+        """
+        current = self._current()
+        word = current.value
+        if not isinstance(word, str) or KEYWORDS.get(word) is not current.type:
+            return
+        line = current.location.line
+        following = self._peek(1)
+        if (self.pos > 0 and self.tokens[self.pos - 1].location.line != line) or (
+            following.location.line == line and following.type not in _AFTER_NAME
+        ):
+            return
+        self._advance()  # Recovery would restart at the word, as a definition.
+        raise ParseError(
+            f"'{word}' is a reserved word and cannot be a name. Use another one, "
+            f"such as '{_OTHER_NAMES.get(word, word + '_value')}'",
+            current.location,
+            ErrorCode.PARSE_EXPECTED_TOKEN,
+        )
+
+    def _reject_misspelled_keyword(
+        self, index: int, keywords: Collection[str], *, certain: bool = False
+    ) -> None:
+        """``retrun x``, ``fucn main()``: the token at ``index`` misspells one
+        of ``keywords``, which could stand there.
+
+        With ``certain`` the code after it leaves no other reading, and a
+        changed letter gets the fix too.
+        """
+        written = self.tokens[index]
+        if written.type not in (TokenType.IDENTIFIER, TokenType.TYPE_IDENTIFIER):
+            return
+        word = str(written.value)
+        best, sure = misspelled_keyword(word, keywords)
+        if best is None:
+            return
+        if self._current_type in _BLOCK_KEYWORDS:
+            self._advance()  # Recovery would restart at the `func` of `edn func`.
+        raise ParseError(
+            f"Unknown keyword '{word}'. Did you mean '{best}'?",
+            written.location,
+            ErrorCode.PARSE_EXPECTED_TOKEN,
+            (replace_fix(written.location, word, best),) if sure or certain else (),
+        )
+
+    def _reject_misspelled_return(self) -> None:
+        """``retrun [1, 2]`` and ``retrun []`` read as an index that is wrong."""
+        index = self.pos - 1
+        line = self.tokens[index].location.line
+        while index > 0 and self.tokens[index - 1].location.line == line:
+            index -= 1
+        if self.tokens[index + 1].type is TokenType.LBRACKET:
+            self._reject_misspelled_keyword(index, ("return",))
 
     def _expect_end(self, keyword: TokenType, opener: int | None = None) -> None:
         """Consume ``end <keyword>``, which closes a block.
@@ -1935,20 +2077,33 @@ class ParserBase:
             if self.pos > start and self._at_extern_keyword():
                 return  # A later `extern func` starts a definition.
             # `end func` closes the definition that failed; stopping at its
-            # `func` would report "Expected function name" as a second error.
-            if self._current().type in {
-                TokenType.FUNC,
-                TokenType.TYPE,
-                TokenType.IMPORT,
-                TokenType.TRAIT,
-                TokenType.IMPL,
-                TokenType.TEST,
-            } and (
-                self.pos == 0 or self.tokens[self.pos - 1].type is not TokenType.END
+            # `func` would report "Expected function name" as a second error,
+            # as would stopping at a reserved word used as a name (`p.type`).
+            if (
+                self._current().type
+                in {
+                    TokenType.FUNC,
+                    TokenType.TYPE,
+                    TokenType.IMPORT,
+                    TokenType.TRAIT,
+                    TokenType.IMPL,
+                    TokenType.TEST,
+                }
+                and not self._starts_no_definition()
             ):
                 if not self._func_of_failed_extern():
                     return
             self._advance()
+
+    def _starts_no_definition(self) -> bool:
+        """Whether the definition keyword at the current token starts nothing."""
+        if self.pos == 0:
+            return False
+        previous = self.tokens[self.pos - 1]
+        return previous.type is TokenType.END or (
+            previous.type in _BEFORE_NO_DEFINITION
+            and previous.location.line == self._current().location.line
+        )
 
     def _at_extern_keyword(self) -> bool:
         """At the contextual ``extern`` of ``extern func`` or ``extern async func``."""

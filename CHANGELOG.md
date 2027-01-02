@@ -117,6 +117,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A function that ends with a `match` or `if` of values gets the fix
   `return match ...`, or a `return` before each value where a branch has more
   statements. The error said that the function may not return on all paths.
+- A misspelled keyword (`retrun x`, `whlie c do`, `if c thne`, `brek`,
+  `fucn f()`, `Return x`) is named, with a fix. `retrun x` was told to write
+  `retrun(x)`, with a fix that did.
+- A reserved word used as a name (`let type = 1`, `func f(end: Int)`) is an
+  error that says so and suggests another name, once: it was an identifier
+  expected, with a second error at the same word. `{ type: 1 }` is fixed to
+  `{ "type": 1 }`.
+- A misspelled constructor in a pattern (`| Cirlce(r)`) and a misspelled field
+  in a constructor, a pattern or a `with` (`P(widht: 1)`) get the same "Did you
+  mean" and fix as other names. Every unknown field of a call is reported, at
+  the field, with the fields that the constructor has.
 - A `func`, `type`, `export` or `@untested` below a function that has no
   `end func` asks for that `end`, with a fix, where it was an expression
   expected.

@@ -50,6 +50,19 @@ from .parser_statements import StatementParserMixin
 from .parser_types import TypeParserMixin
 from .tokens import SourceLocation, Token, TokenType, token_type_to_str
 
+# The keywords that start a definition.
+_DEFINITION_KEYWORDS = (
+    "func",
+    "type",
+    "trait",
+    "impl",
+    "test",
+    "let",
+    "import",
+    "export",
+    "async",
+)
+
 
 class Parser(
     ExpressionParserMixin,
@@ -308,6 +321,8 @@ class Parser(
         else:
             self._reject_semicolon()
             self._reject_foreign_declaration()
+            if self._peek(1).location.line == self._current().location.line:
+                self._reject_misspelled_keyword(self.pos, _DEFINITION_KEYWORDS)
             raise self._error(
                 f"Expected 'func', 'type', 'trait', 'impl', 'test', 'let', 'export', or 'import', got {token_type_to_str(self._current().type)}"
             )

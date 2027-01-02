@@ -87,6 +87,7 @@
 !geno/manifest.py
 !geno/mcp_server.py
 !geno/migrate.py
+!geno/misspellings.py
 !geno/module_resolver.py
 !geno/monitoring.py
 !geno/mutation_ownership.py

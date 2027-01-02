@@ -15,6 +15,7 @@ import re
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
+from itertools import zip_longest
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -132,6 +133,9 @@ from .json_shape import (
     validate_type_json_mapping,
 )
 from .manifest import VALID_EXAMPLE_POLICIES, module_example_policy
+from .misspellings import likely_typo as _likely_typo
+from .misspellings import misspelled_keyword
+from .misspellings import transposition_distance as _transposition_distance
 from .mutation_ownership import (
     function_owned_names,
     is_fresh_expression,
@@ -801,26 +805,6 @@ def _suggest_name(name: str, candidates: Iterable[str], max_dist: int = 2) -> st
     return f" Did you mean '{best}'?" if best is not None else ""
 
 
-def _transposition_distance(a: str, b: str, substitution: int = 1) -> int:
-    """Edit distance that counts swapping two adjacent letters as one edit.
-
-    With ``substitution=2`` a changed letter costs a deletion and an
-    insertion, which separates typos from different words.
-    """
-    rows = [list(range(len(b) + 1))] + [
-        [i] + [0] * len(b) for i in range(1, len(a) + 1)
-    ]
-    for i in range(1, len(a) + 1):
-        for j in range(1, len(b) + 1):
-            cost = substitution if a[i - 1] != b[j - 1] else 0
-            rows[i][j] = min(
-                rows[i - 1][j] + 1, rows[i][j - 1] + 1, rows[i - 1][j - 1] + cost
-            )
-            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
-                rows[i][j] = min(rows[i][j], rows[i - 2][j - 2] + 1)
-    return rows[-1][-1]
-
-
 # Other languages' names for an operation Geno spells differently, with the
 # same arguments: the fix for using the foreign name. Where the Geno name
 # depends on the receiver, the first one the receiver has is used.
@@ -1226,64 +1210,8 @@ def _example_inputs_text(example: ExampleClause, zero_input: bool) -> str:
 
 
 # The words of a name: `max_row2` and `maxRow2` are `max`, `row` and `2`.
-_NAME_WORDS = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|[0-9]+")
-
-
-def _slip_of(written: str, known: str) -> bool:
-    """Whether one word is the other with letters swapped, lost or doubled.
-
-    A changed letter (`lower`, `power`) and letters added at an end (`item`,
-    `items`; `sin`, `asin`) make another word as often as a slip, except a
-    doubled last letter (`lengthh`). In a word of three letters a lost or
-    extra one does too (`sin`, `sign`).
-    """
-    short, long = sorted((written, known), key=len)
-    if len(short) < 3 or len(long) - len(short) > 1 or not (short + long).isalpha():
-        return False
-    if long.startswith(short) or long.endswith(short):
-        return set(long[len(short) :]) == {short[-1]} and long.startswith(short)
-    edits = _transposition_distance(written, known)
-    if _transposition_distance(written, known, substitution=2) != edits:
-        return False
-    return len(short) > 3 or len(short) == len(long)
-
-
-def _likely_typo(name: str, best: str, candidates: set[str]) -> bool:
-    """Whether ``best`` is the one candidate ``name`` is a slip of the keys for.
-
-    One edit, or two for names of six letters or more, counting a swap of
-    adjacent letters as one, and no other candidate as close. Every word of
-    the two names must be the same or a slip of the other's (``_slip_of``), so
-    `row_a` is not a typo of `row_b`, `width2` of `width1` or `ns` of `n`.
-    """
-    distance = _transposition_distance(name, best)
-    if distance > (1 if len(name) < 6 else 2) or min(len(name), len(best)) < 3:
-        return False
-    written, known = (
-        [word.lower() for word in _NAME_WORDS.findall(text)] for text in (name, best)
-    )
-    same_words = len(written) == len(known) and all(
-        a == b or _slip_of(a, b) for a, b in zip(written, known)
-    )
-    joined, known_joined = "".join(written), "".join(known)
-    # `lis1t` for `list1`: its one digit is a place away.
-    moved_digit = (
-        len(name) == len(best) >= 5
-        and sum(char.isdigit() for char in name) == 1
-        and sorted(joined) == sorted(known_joined)
-        and re.sub(r"\d", "", joined) == re.sub(r"\d", "", known_joined)
-    )
-    respaced = joined == known_joined and re.findall(r"\d+", name) == re.findall(
-        r"\d+", best
-    )
-    if not (respaced or same_words or moved_digit):
-        return False
-    return not any(
-        other != best and _transposition_distance(name, other) <= distance
-        for other in candidates
-        if abs(len(other) - len(name)) <= distance
-    )
-
+# The keywords that can be a statement's only word or come before a value.
+_STATEMENT_KEYWORDS = ("return", "break", "continue", "else", "end", "assert", "throw")
 
 # Removed builtins whose replacement takes the same arguments.
 _REMOVED_BUILTIN_RENAMES = {
@@ -8452,6 +8380,8 @@ class TypeChecker(ExhaustivenessMixin):
                     and expr.name not in _FUNCTION_ONLY_NAMES
                 ):
                     fixes = ()
+                if not fixes:
+                    hint, fixes = self._misspelled_statement(expr) or (hint, fixes)
                 message = f"Undefined variable: {expr.name}{'.' if hint else ''}{hint}"
                 member = self._member_read_from(expr)
                 module = _capitalized_module(expr.name) if member else None
@@ -8668,6 +8598,29 @@ class TypeChecker(ExhaustivenessMixin):
                     (insert_fix(f"Import '{name}' too", [(end, f", {name}")]),),
                 )
         return hint, (self._import_fix(module),)
+
+    def _misspelled_statement(
+        self, name: Identifier
+    ) -> tuple[str, tuple[Fix, ...]] | None:
+        """``brek``, ``esle`` and ``retrun(x)``: the undefined ``name`` starts a
+        statement and is a slip of the keys for its keyword."""
+        start = self._discarded_call
+        while isinstance(start, BinaryOp | FunctionCall | IndexAccess):
+            if isinstance(start, BinaryOp):
+                start = start.left
+            else:
+                start = (
+                    start.function if isinstance(start, FunctionCall) else start.target
+                )
+        if start is not name:
+            return None
+        best, sure = misspelled_keyword(name.name, _STATEMENT_KEYWORDS)
+        if best is None or not sure:
+            return None
+        return (
+            f" Did you mean the keyword '{best}'?",
+            (replace_fix(name.location, name.name, best),),
+        )
 
     def _import_fix(self, module: str) -> Fix:
         """The fix that adds ``import module``, which may be ``Module (name)``,
@@ -9144,6 +9097,38 @@ class TypeChecker(ExhaustivenessMixin):
         )
         return _ANY_TYPE
 
+    def _report_unknown_fields(
+        self,
+        owner: ConstructorCall | ConstructorPattern,
+        written: Iterable[tuple[str | None, SourceLocation | None]],
+        declared: Sequence[str],
+        code: ErrorCode,
+    ) -> bool:
+        """Report each ``written`` field that the constructor does not have."""
+        written = list(written)
+        names = {name for name, _location in written}
+        unknown = [
+            (name, location)
+            for name, location in written
+            if name is not None and name not in declared
+        ]
+        for name, location in unknown:
+            hint, fixes = _rename_fixes(
+                name,
+                [field for field in declared if field not in names],
+                location,
+                operation=False,
+            )
+            self._error(
+                f"Constructor {owner.constructor} has no field '{name}'; its "
+                f"fields are: {', '.join(declared) or 'none'}"
+                f"{'.' + hint if fixes else ''}",
+                location or owner.location,
+                code,
+                fixes,
+            )
+        return bool(unknown)
+
     def _order_named_fields(
         self, pattern: ConstructorPattern, declared: list[str]
     ) -> bool:
@@ -9156,15 +9141,12 @@ class TypeChecker(ExhaustivenessMixin):
         """
         assert pattern.field_names is not None
         written = dict(zip(pattern.field_names, pattern.subpatterns))
-        unknown = [name for name in pattern.field_names if name not in declared]
-        if unknown:
-            known = ", ".join(declared) if declared else "none"
-            self._error(
-                f"Constructor {pattern.constructor} has no field "
-                f"'{unknown[0]}'; its fields are: {known}",
-                written[unknown[0]].location,
-                ErrorCode.TYPE_PATTERN_MISMATCH,
-            )
+        if self._report_unknown_fields(
+            pattern,
+            zip_longest(pattern.field_names, pattern._field_name_locations),
+            declared,
+            ErrorCode.TYPE_PATTERN_MISMATCH,
+        ):
             return False
         missing = [name for name in declared if name not in written]
         if missing and not pattern.ignores_rest:
@@ -9628,6 +9610,9 @@ class TypeChecker(ExhaustivenessMixin):
             hint, fixes = self._undefined_call_hint(
                 expr, identifier_func, argument_types, env
             )
+            if not fixes:
+                keyword = self._misspelled_statement(identifier_func)
+                hint, fixes = keyword or (hint, fixes)
             # Every hint form is a sentence of its own, so the name needs a
             # stop before it: without one the two run together as
             # "Undefined function: char_at Did you forget to 'import String'?".
@@ -10894,7 +10879,9 @@ class TypeChecker(ExhaustivenessMixin):
                 self._record_field_use(field_name, location, target_type)
 
         updated: set[str] = set()
-        for field_name, value_expr in expr.updates:
+        for (field_name, value_expr), location in zip_longest(
+            expr.updates, expr._field_name_locations
+        ):
             if field_name in updated:
                 self._error(
                     f"Field '{field_name}' appears twice in this 'with'",
@@ -10902,10 +10889,15 @@ class TypeChecker(ExhaustivenessMixin):
                 )
             updated.add(field_name)
             if field_name not in all_fields:
+                hint, fixes = _rename_fixes(
+                    field_name, all_fields, location, operation=False
+                )
                 self._error(
-                    f"Unknown field '{field_name}' on type {target_type}",
-                    value_expr.location,
+                    f"Unknown field '{field_name}' on type {target_type}"
+                    f"{'.' if hint else ''}{hint}",
+                    location or value_expr.location,
                     ErrorCode.TYPE_UNKNOWN_FIELD,
+                    fixes,
                 )
                 continue
             value_type = self._check_expression(value_expr, env)
@@ -11577,6 +11569,15 @@ class TypeChecker(ExhaustivenessMixin):
             }
 
             order: list[int] | None = None
+            if expr.argument_names is not None and self._report_unknown_fields(
+                expr,
+                zip_longest(expr.argument_names, expr._argument_name_locations),
+                [field_name for field_name, _ in fields],
+                ErrorCode.TYPE_WRONG_ARITY,
+            ):
+                for arg in expr.arguments:
+                    self._check_expression(arg, env)
+                return _ANY_TYPE
             if expr.argument_names is not None or default_fields:
                 try:
                     order = constructor_argument_order(
@@ -12051,10 +12052,19 @@ class TypeChecker(ExhaustivenessMixin):
                 pattern._resolved_constructor = ctor_name
             pattern._constructor_not_in_scope = not in_scope
             if ctor_name not in type_info.variants:
+                hint, fixes = _rename_fixes(
+                    pattern.constructor,
+                    [name for name in type_info.variants if name in self._constructors],
+                    pattern.location,
+                    operation=False,
+                )
                 self._error(
-                    f"Constructor {pattern.constructor} does not belong to type {type_name}",
+                    f"Constructor {pattern.constructor} does not belong to type "
+                    f"{type_name}; its constructors are: "
+                    f"{', '.join(type_info.variants)}{'.' + hint if fixes else ''}",
                     pattern.location,
                     ErrorCode.TYPE_PATTERN_MISMATCH,
+                    fixes,
                 )
                 self._bind_untyped_names(pattern, env, mutable=mutable)
                 return

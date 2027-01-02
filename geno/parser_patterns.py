@@ -464,6 +464,7 @@ class PatternParserMixin(ForeignSyntaxMixin):
             value = self._advance().type == TokenType.TRUE
             return LiteralPattern(location=location, value=value)
 
+        self._reject_reserved_name()
         raise self._error(
             f"Expected match pattern (e.g., a literal, variable name, constructor, or '_' wildcard), "
             f"got {token_type_to_str(self._current().type)}"

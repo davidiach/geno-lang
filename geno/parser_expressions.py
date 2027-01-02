@@ -79,6 +79,22 @@ _OPERAND_STARTS = frozenset(
     }
 )
 
+# The keywords that no value starts with and that a name could well be.
+_NAME_LIKE_KEYWORDS = frozenset(
+    {
+        TokenType.TYPE,
+        TokenType.TEST,
+        TokenType.EXAMPLE,
+        TokenType.REF,
+        TokenType.END,
+        TokenType.WHERE,
+        TokenType.IMPORT,
+        TokenType.EXPORT,
+        TokenType.TRAIT,
+        TokenType.IMPL,
+    }
+)
+
 # What `*` repeats in Python.
 _REPEATED = (ListLiteral, StringLiteral)
 
@@ -1225,6 +1241,10 @@ class ExpressionParserMixin(ForeignSyntaxMixin):
                 operator,
                 ErrorCode.PARSE_INVALID_SYNTAX,
             )
+        if self._current_type in _NAME_LIKE_KEYWORDS:
+            self._reject_reserved_name()
+        if self._current_type is TokenType.RBRACKET:
+            self._reject_misspelled_return()
         raise self._error(
             f"Expected expression (e.g., a value, variable, or function call), "
             f"got {token_type_to_str(self._current().type)}"
@@ -1243,7 +1263,21 @@ class ExpressionParserMixin(ForeignSyntaxMixin):
             self._reject_braced_record_update(location, spread=True)
         entries: list[MapEntry] = []
         while not self._check(TokenType.RBRACE):
-            key_start = self._token_start(self._current())
+            key_token = self._current()
+            key_start = self._token_start(key_token)
+            if (
+                key_token.type in _NAME_LIKE_KEYWORDS
+                and self._peek(1).type is TokenType.COLON
+            ):
+                # JavaScript's `{ type: 1 }`.
+                quoted = f'"{key_token.value}"'
+                self._advance()
+                raise ParseError(
+                    f"A text key of a map goes in quotes: write {quoted}",
+                    key_token.location,
+                    ErrorCode.PARSE_EXPECTED_TOKEN,
+                    (replace_fix(key_token.location, key_token.value, quoted),),
+                )
             key = self._parse_expression()
             if not entries:
                 if self._check(TokenType.WITH):

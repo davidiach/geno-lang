@@ -47,7 +47,8 @@ from .ast_nodes import (
     WildcardPattern,
 )
 from .diagnostics import ErrorCode, Fix, TextEdit, replace_fix
-from .parser_base import _VALUE_STARTS, REMOVED_TRY, ParseError
+from .misspellings import misspelled_keyword
+from .parser_base import _BLOCK_KEYWORDS, _VALUE_STARTS, REMOVED_TRY, ParseError
 from .parser_foreign import ForeignSyntaxMixin
 from .tokens import SourceLocation, Token, TokenType
 
@@ -63,6 +64,16 @@ _ONE_WORD_VALUES = frozenset(
         TokenType.FALSE,
     }
 )
+
+# The keywords that start a statement or a specification and a value follows.
+_VALUE_STATEMENTS = ("return", "throw", "assert", "requires", "ensures", "example")
+
+# The keyword after a block's condition or value, and the ones it goes with.
+_BLOCK_CLAUSES = {
+    TokenType.THEN: ("if",),
+    TokenType.DO: ("for", "while"),
+    TokenType.WITH: ("match",),
+}
 
 # What can follow a statement on its line.
 _STATEMENT_ENDS = frozenset(
@@ -157,6 +168,7 @@ class StatementParserMixin(ForeignSyntaxMixin):
         self._reject_semicolon(own_line=True)
         self._reject_lambda_without_fn()
         self._reject_tuple_after_value()
+        self._reject_misspelled_statement(start)
         if current.type is TokenType.IDENTIFIER and current.value == "as":
             # `x as Float` (Rust, TypeScript, Kotlin).
             raise ParseError(
@@ -182,6 +194,35 @@ class StatementParserMixin(ForeignSyntaxMixin):
             current.location,
             ErrorCode.PARSE_INVALID_SYNTAX,
         )
+
+    def _reject_misspelled_statement(self, start: int) -> None:
+        """``retrun x``, ``whlie c do``: the statement that started at ``start``
+        is a misspelled keyword and the first part of what follows it."""
+        current = self._current()
+        one_word = start == self.pos - 1
+        if one_word and current.type is TokenType.IF:
+            self._reject_misspelled_keyword(start, ("else",))
+        if one_word and current.type in _BLOCK_KEYWORDS:
+            self._reject_misspelled_keyword(start, ("end",))
+            return
+        clause = self._line_reaches(0, _BLOCK_CLAUSES)
+        # `whlie (c) do` starts as a call.
+        if clause is not None and (
+            one_word
+            or (clause is current and self.tokens[start + 1].type is TokenType.LPAREN)
+        ):
+            self._reject_misspelled_keyword(
+                start, _BLOCK_CLAUSES[clause.type], certain=True
+            )
+        if one_word:
+            if current.type is TokenType.IDENTIFIER and self._peek(1).type in (
+                TokenType.ASSIGN,
+                TokenType.COLON,
+            ):
+                self._reject_misspelled_keyword(start, ("let", "var"))
+            self._reject_misspelled_keyword(start, _VALUE_STATEMENTS)
+        if misspelled_keyword(str(self.tokens[self.pos - 1].value), ("await",))[1]:
+            self._reject_misspelled_keyword(self.pos - 1, ("await",))
 
     def _reject_elif(self) -> None:
         """``elif c:`` (Python), ``elsif c then`` (Ruby): Geno writes ``else if``.
