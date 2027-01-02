@@ -296,6 +296,9 @@ class Identifier(Expression):
     _trait_result_promotion: Any = field(
         default=None, init=False, repr=False, compare=False
     )
+    # Set by ``geno.written_variables``: this read keeps a value that the
+    # variable may later change in place, so it takes a copy.
+    _reads_snapshot: bool = field(default=False, init=False, repr=False, compare=False)
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_identifier(self)
@@ -859,6 +862,9 @@ class LetStatement(Statement):
     name: str
     type_annotation: TypeAnnotation | None
     value: Expression
+    # Set by ``geno.written_variables``: the variable is written in place, so
+    # it must not share the value it is given.
+    _owns_value: bool = field(default=False, init=False, repr=False, compare=False)
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_let_statement(self)
@@ -871,6 +877,9 @@ class VarStatement(Statement):
     name: str
     type_annotation: TypeAnnotation | None
     value: Expression
+    # Set by ``geno.written_variables``: the variable is written in place, so
+    # it must not share the value it is given.
+    _owns_value: bool = field(default=False, init=False, repr=False, compare=False)
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_var_statement(self)
@@ -888,6 +897,10 @@ class TupleDestructureStatement(Statement):
     _name_locations: tuple[SourceLocation, ...] = field(
         default=(), init=False, repr=False, compare=False
     )
+    # The names that own their part, as ``VarStatement._owns_value``.
+    _owning_names: frozenset[str] = field(
+        default=frozenset(), init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_tuple_destructure(self)
@@ -901,6 +914,10 @@ class PatternDestructureStatement(Statement):
     type_annotation: TypeAnnotation
     value: Expression
     mutable: bool = False
+    # The names that own their part, as ``VarStatement._owns_value``.
+    _owning_names: frozenset[str] = field(
+        default=frozenset(), init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_pattern_destructure(self)
@@ -912,6 +929,9 @@ class AssignStatement(Statement):
 
     target: str
     value: Expression
+    # Set by ``geno.written_variables``: the variable is written in place, so
+    # it must not share the value it is given.
+    _owns_value: bool = field(default=False, init=False, repr=False, compare=False)
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_assign_statement(self)
@@ -936,6 +956,9 @@ class FieldAssignStatement(Statement):
     target: Expression
     field_name: str
     value: Expression
+    # Set by ``geno.written_variables``: the value could keep a part on the path
+    # to the field, so evaluate it before those parts are replaced by copies.
+    _value_first: bool = field(default=False, init=False, repr=False, compare=False)
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_field_assign_statement(self)

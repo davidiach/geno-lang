@@ -282,9 +282,8 @@ end func
         "2\n3\n([P(x: 1), P(x: 20)], P(x: 30))\n",
         id="tuple-element-on-the-path-only",
     ),
-    # Each part of the path is owned before the next index is evaluated, so
-    # an index that writes through the same path sees the parts already
-    # owned, as the interpreter and compiled JavaScript see them.
+    # An index that writes through the same path does not lose the write: the
+    # path is followed for the write after its indices are evaluated.
     pytest.param(
         """
 func main() -> Unit with io, mutation
@@ -297,7 +296,7 @@ func main() -> Unit with io, mutation
     print(rows)
 end func
 """,
-        "[[(P(x: 1), 0), (P(x: 99), 0)]]\n",
+        "[[(P(x: 5), 0), (P(x: 99), 0)]]\n",
         id="tuple-path-index-evaluated-in-order",
     ),
 ]

@@ -10,9 +10,13 @@ In Geno, value-typed containers (``List``, ``Map``, ``Tuple``, ``Option``,
 reference collections (``Array``, ``Vec``, ``MutableMap``, ``Set``) share
 identity and are never copied by ``_geno_deepcopy`` / ``_deepCopy``.
 
-A defensive copy at a binding, assignment, destructuring, field write, index
-write, or field default can be safely elided whenever any of the following
-holds:
+Where every field write starts at a variable, ``writes_change_one_variable`` is
+set and no value is copied deeply: the one-level copies that
+``written_variables`` marks in the tree are enough. The rest of this analysis
+serves the other programs, which write a field through the result of a call, as
+in ``xs.head().x = 1``. There a defensive copy at a binding, assignment,
+destructuring, field write, index write, or field default can be safely elided
+whenever any of the following holds:
 
 1. **Zero value-container writes in the compiled unit**: no
    ``FieldAssignStatement`` exists anywhere in the compiled program/project
@@ -68,7 +72,7 @@ from .ast_nodes import (
     TypeIdentifier,
     _public_ast_field_names,
 )
-from .mutation_ownership import owned_list_appends
+from .mutation_ownership import CollectionGrowth, owned_growth
 from .types import (
     AnyType,
     ArrayType,
@@ -94,6 +98,7 @@ from .types import (
     UserType,
     VecType,
 )
+from .written_variables import mark_reads
 
 # Built-in type names whose runtime values are either immutable scalars or
 # explicit reference collections (which _geno_deepcopy / _deepCopy return by
@@ -144,7 +149,10 @@ class CopyElisionPlan:
     type_aliases: dict[str, tuple[TypeAlias, ...]] = field(default_factory=dict)
     aliased_import_names: frozenset[str] = frozenset()
     pure_leaf_functions: frozenset[int] = frozenset()
-    owned_appends: dict[int, Expression] = field(default_factory=dict)
+    owned_growth: dict[int, CollectionGrowth] = field(default_factory=dict)
+    # Every write in place changes only what its own variable holds, by the
+    # copies that ``written_variables`` marked, so nothing else needs one.
+    writes_change_one_variable: bool = False
     _type_reach_cache: dict[Type, bool] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
@@ -179,51 +187,57 @@ class CopyElisionPlan:
         has_unknown_field_write = False
         has_untyped_index_writes = False
         mutated_user_types: set[str] = set()
-        owned_appends: dict[int, Expression] = {}
+        growth: dict[int, CollectionGrowth] = {}
 
-        for program in program_list:
-            for defn in program.definitions:
-                if isinstance(defn, FunctionDef) and defn.is_extern:
-                    # Host FFI functions could mutate a passed Python/JS container.
-                    has_field_writes = True
-                    has_unknown_field_write = True
-                    has_untyped_index_writes = True
-                    break
+        writes_change_one_variable = True
 
         get_fields = _public_ast_field_names
         prim_types = (str, int, float, bool, bytes, type(None))
-        stack: list[Any] = [program.definitions for program in program_list]
-        while stack:
-            node = stack.pop()
-            ntype = type(node)
-            if ntype in prim_types:
-                continue
-            if ntype is list or ntype is tuple:
-                stack.extend(node)
-                continue
-            if ntype is dict:
-                stack.extend(node.values())
-                continue
-            if ntype is FunctionDef:
-                owned_appends.update(owned_list_appends(node))
-            elif ntype is FieldAssignStatement:
+        for defn in (defn for program in program_list for defn in program.definitions):
+            if isinstance(defn, FunctionDef) and defn.is_extern:
+                # Host FFI functions could mutate a passed Python/JS container.
                 has_field_writes = True
-                target_type = getattr(node.target, "_resolved_type", None)
-                if isinstance(target_type, UserType):
-                    mutated_user_types.add(target_type.name)
-                else:
-                    has_unknown_field_write = True
-            elif ntype is IndexAssignStatement:
-                target_type = getattr(node.target, "_resolved_type", None)
-                if not isinstance(target_type, (ArrayType, VecType, MutableMapType)):
-                    has_untyped_index_writes = True
+                has_unknown_field_write = True
+                has_untyped_index_writes = True
+            field_writes: list[FieldAssignStatement] = []
+            stack: list[Any] = [defn]
+            while stack:
+                node = stack.pop()
+                ntype = type(node)
+                if ntype in prim_types:
+                    continue
+                if ntype is list or ntype is tuple:
+                    stack.extend(node)
+                    continue
+                if ntype is dict:
+                    stack.extend(node.values())
+                    continue
+                if ntype is FunctionDef:
+                    growth.update(owned_growth(node))
+                elif ntype is FieldAssignStatement:
+                    has_field_writes = True
+                    field_writes.append(node)
+                    target_type = getattr(node.target, "_resolved_type", None)
+                    if isinstance(target_type, UserType):
+                        mutated_user_types.add(target_type.name)
+                    else:
+                        has_unknown_field_write = True
+                elif ntype is IndexAssignStatement:
+                    target_type = getattr(node.target, "_resolved_type", None)
+                    if not isinstance(
+                        target_type, (ArrayType, VecType, MutableMapType)
+                    ):
+                        has_untyped_index_writes = True
+                        writes_change_one_variable = False
 
-            field_names = get_fields(ntype)
-            if field_names:
-                for fname in field_names:
-                    child = getattr(node, fname)
-                    if child is not None and type(child) not in prim_types:
-                        stack.append(child)
+                field_names = get_fields(ntype)
+                if field_names:
+                    for fname in field_names:
+                        child = getattr(node, fname)
+                        if child is not None and type(child) not in prim_types:
+                            stack.append(child)
+            if field_writes and not mark_reads(defn, field_writes):
+                writes_change_one_variable = False
 
         plan = cls(
             has_field_writes=has_field_writes,
@@ -234,9 +248,10 @@ class CopyElisionPlan:
             type_aliases={k: tuple(v) for k, v in type_aliases_map.items()},
             aliased_import_names=frozenset(aliased_import_names),
             pure_leaf_functions=frozenset(),
-            owned_appends=owned_appends,
+            owned_growth=growth,
+            writes_change_one_variable=writes_change_one_variable,
         )
-        if not has_field_writes and not has_untyped_index_writes:
+        if writes_change_one_variable:
             return plan
 
         pure_leaves: set[int] = set()
@@ -247,12 +262,15 @@ class CopyElisionPlan:
 
         return replace(plan, pure_leaf_functions=frozenset(pure_leaves))
 
-    def in_place_append_item(self, stmt: AssignStatement) -> Expression | None:
-        """A private list still needs its usual snapshot for mutable records."""
-        item = self.owned_appends.get(id(stmt))
-        if item is None or self.needs_copy(stmt.value, mutable_binding=True):
+    def in_place_growth(self, stmt: AssignStatement) -> CollectionGrowth | None:
+        """What *stmt* adds to a collection that it can change in place.
+
+        A private one still needs its usual snapshot for mutable records.
+        """
+        growth = self.owned_growth.get(id(stmt))
+        if growth is None or self.needs_copy(stmt.value, mutable_binding=True):
             return None
-        return item
+        return growth
 
     @property
     def has_any_value_writes(self) -> bool:
@@ -551,7 +569,7 @@ class CopyElisionPlan:
         mutable_binding: bool = False,
     ) -> bool:
         """Return True if a runtime deepcopy is required for *expr*."""
-        if not self.has_any_value_writes:
+        if self.writes_change_one_variable or not self.has_any_value_writes:
             return False
         if in_pure_leaf and not mutable_binding:
             return False

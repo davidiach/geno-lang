@@ -19,11 +19,20 @@ run unconditionally.
 
 import os
 import shutil
+from dataclasses import replace
+from functools import partial
 
 import pytest
 
+from geno.api import RunConfig, run
+from geno.ast_nodes import Identifier
+from geno.copy_elision import CopyElisionPlan
+from geno.interpreter import Interpreter, _unshared_part
+from geno.tests.fuzzing.aliasing import AliasingProgram
+
 # corpus and runner have no hypothesis dependency, so import them eagerly.
 from geno.tests.fuzzing.corpus import load_failure_corpus, load_seed_corpus
+from geno.tests.fuzzing.growing import GrowingProgram
 from geno.tests.fuzzing.runner import BackendResult, DiffResult, run_all_backends
 
 try:
@@ -77,6 +86,67 @@ if HYPOTHESIS_AVAILABLE:
             assert result.match, (
                 f"Divergence detected:\n{result.error}\n\nSource:\n{program.source}"
             )
+
+
+@pytest.mark.slow
+def test_a_write_changes_one_variable_in_random_aliasing_programs(monkeypatch):
+    """Sharing values gives what copying them gives.
+
+    Every other program has no place that shows later writes. There a field
+    write means the same as giving the variable a changed copy, which needs no
+    other copy, so the interpreter that does so is the reference. For the rest
+    it is the one that copies every binding deeply.
+    """
+    shared_plan = CopyElisionPlan.__dict__["analyze"].__func__
+
+    def copy_everything(cls, programs):
+        return replace(shared_plan(cls, programs), writes_change_one_variable=False)
+
+    write_path = Interpreter._own_write_path
+
+    def write_to_a_copy(self, expr, env, indices):
+        if not isinstance(expr, Identifier):
+            return write_path(self, expr, env, indices)
+        value = _unshared_part(env.lookup(expr.name))
+        env.assign(expr.name, value)
+        return value, partial(env.assign, expr.name)
+
+    compared = 0
+    for seed in range(16 if not IS_DEEP else 400):
+        live = seed % 2 == 1
+        source = AliasingProgram(seed, live).source()
+        with monkeypatch.context() as patch:
+            if live:
+                patch.setattr(CopyElisionPlan, "analyze", classmethod(copy_everything))
+            else:
+                patch.setattr(Interpreter, "_own_write_path", write_to_a_copy)
+            copied = run(source, config=RunConfig(capabilities={"print"}))
+        if not copied.ok:
+            # A few programs index an empty list or print too much.
+            message = copied.diagnostics[0].message
+            assert "out of bounds" in message or "Output limit" in message, source
+            continue
+        compared += 1
+        result = run_all_backends(
+            source,
+            oracle=copied.output,
+            max_steps=None,
+            include_js=HAS_NODE,
+            require_js=REQUIRE_NODE,
+        )
+        assert result.match, f"Seed {seed}:\n{result.error}\n\nSource:\n{source}"
+    assert compared > 8
+
+
+@pytest.mark.slow
+def test_a_kept_collection_never_grows_in_random_programs():
+    """The interpreter copies what it adds to, so it is the reference."""
+    for seed in range(16 if not IS_DEEP else 400):
+        source = GrowingProgram(seed).source()
+        result = run_all_backends(
+            source, max_steps=None, include_js=HAS_NODE, require_js=REQUIRE_NODE
+        )
+        assert result.match, f"Seed {seed}:\n{result.error}\n\nSource:\n{source}"
 
 
 @pytest.mark.slow
