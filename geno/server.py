@@ -22,11 +22,12 @@ import threading
 import time
 import traceback
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from multiprocessing.connection import Connection
+from multiprocessing.connection import wait as wait_for_connections
 from multiprocessing.process import BaseProcess
 from multiprocessing.reduction import ForkingPickler
 from socketserver import TCPServer
@@ -257,6 +258,10 @@ class RequestError(ValueError):
 
 class ResponseTooLarge(RuntimeError):
     """Raised before headers are sent when a JSON response exceeds its bound."""
+
+
+class _ClientGone(Exception):
+    """The client closed its connection before the result was ready."""
 
 
 class _HeaderBudgetReader:
@@ -1292,6 +1297,45 @@ def _load_json_body(handler: BaseHTTPRequestHandler) -> dict:
     return payload
 
 
+class _BodyReaders:
+    """The connections whose request body is still arriving, a bounded number.
+
+    A new one takes the place of the one that has been sending the longest, so
+    clients that stall cannot keep the others out.
+    """
+
+    def __init__(self, limit: int) -> None:
+        self._limit = limit
+        self._lock = threading.Lock()
+        self._connections: dict[Any, None] = {}
+
+    def enter(self, connection: Any) -> None:
+        longest = None
+        with self._lock:
+            if len(self._connections) >= self._limit:
+                longest = next(iter(self._connections))
+                del self._connections[longest]
+            self._connections[connection] = None
+        if longest is None:
+            return
+        # Ends its read and leaves it able to send the response. Not on Windows,
+        # where a read can go on waiting, and not with ssl, which would send the
+        # response as plain text.
+        both = os.name == "nt" or isinstance(longest, ssl.SSLSocket)
+        try:
+            longest.shutdown(socket.SHUT_RDWR if both else socket.SHUT_RD)
+        except OSError:
+            pass
+
+    def leave(self, connection: Any) -> bool:
+        """Whether *connection* kept its place until now."""
+        with self._lock:
+            if connection not in self._connections:
+                return False
+            del self._connections[connection]
+            return True
+
+
 def _ensure_json_nesting_within_limit(body: str) -> None:
     """Reject deeply nested JSON without relying on Python recursion limits."""
     depth = 0
@@ -1812,9 +1856,33 @@ def _recv_worker_message(
     parent_conn: Connection,
     worker: BaseProcess,
     timeout: float,
+    client: socket.socket | None = None,
 ) -> tuple[str, Any] | None:
-    """Receive one worker message or return None when no message arrives."""
-    if not parent_conn.poll(timeout=timeout):
+    """Receive one worker message or return None when no message arrives.
+
+    Returns ``("client_gone", None)`` when *client* closes its connection first.
+    """
+    if client is None:
+        arrived = parent_conn.poll(timeout=timeout)
+    else:
+        arrived = False
+        deadline = time.monotonic() + timeout
+        watched: list[Any] = [parent_conn, client]
+        while ready := wait_for_connections(
+            watched, max(deadline - time.monotonic(), 0.0)
+        ):
+            arrived = parent_conn in ready
+            if arrived:
+                break
+            try:
+                unread = client.recv(1, socket.MSG_PEEK)
+            except OSError:
+                unread = b""
+            if not unread:
+                return "client_gone", None
+            # Unread input keeps the socket readable, which hides its end.
+            watched = [parent_conn]
+    if not arrived:
         return None
     try:
         return cast(tuple[str, Any], parent_conn.recv())
@@ -1838,8 +1906,13 @@ def _execute_worker_with_wall_timeout(
     *,
     startup_grace: float = WORKER_STARTUP_GRACE_SECONDS,
     worker_owner: _BoundedThreadingHTTPServer | None = None,
+    client: socket.socket | None = None,
 ):
-    """Run a worker with separate startup and execution timeout budgets."""
+    """Run a worker with separate startup and execution timeout budgets.
+
+    The worker also ends, as ``client_gone``, when *client* closes the
+    connection that waits for its result.
+    """
     parent_conn = None
     child_conn = None
     worker = None
@@ -1877,7 +1950,7 @@ def _execute_worker_with_wall_timeout(
     child_conn.close()
     try:
         startup_message = _recv_worker_message(
-            cast(Connection, parent_conn), worker, startup_grace
+            cast(Connection, parent_conn), worker, startup_grace, client
         )
         if startup_message is None:
             if not worker.is_alive():
@@ -1885,6 +1958,8 @@ def _execute_worker_with_wall_timeout(
                 return _worker_exit_error(worker)
             _stop_worker(worker)
             return "startup_timeout", None
+        if startup_message[0] == "client_gone":
+            return startup_message  # The worker ends below.
         if startup_message[0] != _WORKER_READY:
             worker.join(timeout=1.0)
             if worker.is_alive():
@@ -1892,8 +1967,10 @@ def _execute_worker_with_wall_timeout(
             return startup_message
 
         result = _recv_worker_message(
-            cast(Connection, parent_conn), worker, wall_timeout
+            cast(Connection, parent_conn), worker, wall_timeout, client
         )
+        if result is not None and result[0] == "client_gone":
+            return result
         if result is not None:
             worker.join(timeout=1.0)
             if worker.is_alive():
@@ -1933,6 +2010,7 @@ def _execute_run_with_wall_timeout(
     runner=run,
     *,
     worker_owner: _BoundedThreadingHTTPServer | None = None,
+    client: socket.socket | None = None,
 ):
     """Run geno.run() in a killable child process with a hard wall-clock timeout."""
     started_at = time.monotonic()
@@ -1941,6 +2019,7 @@ def _execute_run_with_wall_timeout(
         (source, _subprocess_run_config(config), filename, runner),
         wall_timeout,
         worker_owner=worker_owner,
+        client=client,
     )
     if status == "cpu_limit":
         # The kernel ended the worker, so report the limit in its place.
@@ -1964,6 +2043,7 @@ def _execute_constrain_with_wall_timeout(
     constrain=constrain_prefix,
     *,
     worker_owner: _BoundedThreadingHTTPServer | None = None,
+    client: socket.socket | None = None,
 ):
     """Run geno.constrain_prefix() in a killable child process with a hard timeout."""
     return _execute_worker_with_wall_timeout(
@@ -1971,6 +2051,7 @@ def _execute_constrain_with_wall_timeout(
         (prefix, constrain),
         wall_timeout,
         worker_owner=worker_owner,
+        client=client,
     )
 
 
@@ -2096,6 +2177,8 @@ def create_handler(
         "allowed_env_prefixes",
     )
     _request_semaphore = threading.BoundedSemaphore(MAX_CONCURRENT_REQUESTS)
+    # The other connections are for running requests and for health checks.
+    _body_readers = _BodyReaders(max(MAX_CONNECTIONS // 2, 1))
     _rate_limiter: _RateLimiter | None = (
         _RateLimiter(
             rate_limit_requests,
@@ -2173,6 +2256,8 @@ def create_handler(
         return False
 
     def _record_worker_outcome(status: str, payload: Any) -> None:
+        if status == "client_gone":
+            return  # Says nothing about the worker.
         execution_error = (
             isinstance(payload, dict) and payload.get("phase") == "execution"
         )
@@ -2505,22 +2590,21 @@ def create_handler(
                     )
                     return
 
-                # --- Concurrency cap ---
-                if not _request_semaphore.acquire(blocking=False):
-                    http_status = HTTPStatus.SERVICE_UNAVAILABLE
-                    outcome = "concurrency_rejected"
-                    _json_response(
-                        self,
-                        http_status,
-                        {"error": "Too many concurrent requests"},
-                        request_id=request_id,
-                        before_send=record_request,
-                    )
-                    return
-                semaphore_acquired = True
-
+                # --- Request body, before it can hold an execution slot ---
+                _body_readers.enter(self.connection)
+                kept_place = True
                 try:
-                    payload = _load_json_body(self)
+                    try:
+                        payload = _load_json_body(self)
+                    finally:
+                        kept_place = _body_readers.leave(self.connection)
+                    # Losing the place ended the read side of the connection,
+                    # and a TLS connection ends with a message, not a bare EOF.
+                    watched_client = (
+                        self.connection
+                        if kept_place and not isinstance(self.connection, ssl.SSLSocket)
+                        else None
+                    )
                     if self.path == "/run":
                         run_request = _parse_run_request_payload(
                             payload,
@@ -2535,16 +2619,36 @@ def create_handler(
                         constrain_request = _parse_constrain_request_payload(payload)
                         source_bytes = constrain_request.source_bytes
                 except RequestError as exc:
-                    http_status = HTTPStatus.BAD_REQUEST
-                    outcome = "bad_request"
+                    message = str(exc)
+                    if kept_place:
+                        http_status = HTTPStatus.BAD_REQUEST
+                        outcome = "bad_request"
+                    else:
+                        http_status = HTTPStatus.SERVICE_UNAVAILABLE
+                        outcome = "concurrency_rejected"
+                        message = "Too many requests are still being sent"
                     _json_response(
                         self,
                         http_status,
-                        {"error": str(exc)},
+                        {"error": message},
                         request_id=request_id,
                         before_send=record_request,
                     )
                     return
+
+                # --- Concurrency cap ---
+                if not _request_semaphore.acquire(blocking=False):
+                    http_status = HTTPStatus.SERVICE_UNAVAILABLE
+                    outcome = "concurrency_rejected"
+                    _json_response(
+                        self,
+                        http_status,
+                        {"error": "Too many concurrent requests"},
+                        request_id=request_id,
+                        before_send=record_request,
+                    )
+                    return
+                semaphore_acquired = True
 
                 try:
                     if self.path == "/constrain":
@@ -2561,8 +2665,11 @@ def create_handler(
                                 if isinstance(self.server, _BoundedThreadingHTTPServer)
                                 else None
                             ),
+                            client=watched_client,
                         )
                         _record_worker_outcome(status, payload)
+                        if status == "client_gone":
+                            raise _ClientGone
                         constrain_elapsed_ms = (
                             time.monotonic() - constrain_started_at
                         ) * 1000
@@ -2668,8 +2775,11 @@ def create_handler(
                                 if isinstance(self.server, _BoundedThreadingHTTPServer)
                                 else None
                             ),
+                            client=watched_client,
                         )
                         _record_worker_outcome(status, payload)
+                        if status == "client_gone":
+                            raise _ClientGone
                         if status == "response_too_large":
                             collector.record(payload)
                             raise ResponseTooLarge("worker response exceeds limit")
@@ -2747,6 +2857,18 @@ def create_handler(
                                 request_id=request_id,
                                 before_send=record_request,
                             )
+                except _ClientGone:
+                    http_status = HTTPStatus.BAD_REQUEST
+                    outcome = "client_gone"
+                    # A client that closed only its own side can still read this.
+                    with suppress(ConnectionError):
+                        _json_response(
+                            self,
+                            http_status,
+                            {"error": "the client closed the connection"},
+                            request_id=request_id,
+                            before_send=record_request,
+                        )
                 except ResponseTooLarge:
                     logger.warning(
                         "Response exceeded configured limit request_id=%s path=%s",

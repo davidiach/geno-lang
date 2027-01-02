@@ -1221,6 +1221,14 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   server that kept sending a few bytes held the run for as long as it liked
   (21 s with `--timeout 3`), and reading or writing a FIFO that has no other end
   never returned. A FIFO with another end works as before.
+- `geno serve` no longer spends an execution slot on a request that is still
+  being sent. With `GENO_MAX_CONCURRENT_REQUESTS=3`, three clients that sent
+  the first byte of a body and stopped had every other request answered with
+  503 for 30 seconds. Connections that are sending a body have a limit of their
+  own, half of `GENO_MAX_CONNECTIONS`, at which a new one replaces the oldest.
+  A malformed request is now answered with 400 also when all slots are busy.
+- `geno serve` stops the worker of a client that has closed its connection. It
+  used to run to its end or its timeout and keep the slot.
 - Ending `geno run` with SIGTERM, SIGHUP or SIGKILL left its sandbox worker
   running, past `--timeout` and without limit for a program that loops. The
   worker now ends with the command, and by its own timer two seconds after the
