@@ -2991,7 +2991,7 @@ class JSCompiler(BaseCompiler):
         """JavaScript for ``to_string`` of *value*, of the static type *type_*."""
         type_ = self._static_type(type_)
         if isinstance(type_, (IntType, FloatType)):
-            return self._display_text(value, type_)
+            return f"_numberText({self._display_text(value, type_)})"
         return (
             f"{self._builtin_reference('to_string')}"
             f"({value}{self._shape_argument(type_)})"

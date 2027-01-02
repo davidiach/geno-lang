@@ -2441,6 +2441,13 @@ function to_string(x, shape = null) {
     return result;
 }
 
+// The text that `to_string` gives for a number, if it is within the limit. One
+// character of it is one code point.
+function _numberText(text) {
+    if (text.length > _MAX_COLLECTION_SIZE) _checkStringResultSize("to_string", text.length);
+    return text;
+}
+
 function float_to_int(x) { return _intFromRoundedFloat(_GENO_MATH.trunc(x), "float_to_int result"); }
 function int_to_float(x) { return x; }
 

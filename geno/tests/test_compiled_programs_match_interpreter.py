@@ -32,6 +32,7 @@ from geno.parser import Parser
 from geno.server import _bounded_json_response_body
 from geno.symbol_table import SymbolTableBuilder
 from geno.tests.test_js_compiler import run_js_runtime_script
+from geno.tests.test_limits_at_creation import _run_javascript, _run_python
 from geno.tests.test_runtime_diagnostics_parity import (
     NODE,
     _geno,
@@ -864,6 +865,47 @@ def test_the_compiled_runtimes_know_every_capability() -> None:
     assert sorted(re.findall(r'"(\w+)"', declared.split("];")[0])) == sorted(
         KNOWN_CAPABILITIES
     )
+
+
+@pytest.mark.parametrize(
+    ("call", "size"),
+    [
+        ("to_string(12345)", 5),
+        ("(-12.5).to_string()", 5),
+        ("to_string(1000.0)", 6),
+        ("12345 |> to_string", 5),
+        ("[1, 12345].map(to_string)", 5),
+        ("list_map([1.0, 1.125], to_string)", 5),
+        ("[12345].map(fn(x) -> to_string(x))", 5),
+        ("list_group_by([12345], to_string)", 5),
+        ("Some(12345).option_map(to_string)", 5),
+        ("result_map(worked, to_string)", 5),
+        ("result_map_err(failed, to_string)", 5),
+        ("{1: 1.125}.map_map_values(to_string)", 5),
+    ],
+)
+def test_the_text_of_a_number_is_held_to_the_size_limit(
+    call: str, size: int, tmp_path: Path
+) -> None:
+    source = f"""@untested("stopped by a limit")
+func main() -> Unit
+  let worked: Result[Int, Int] = Ok(12345)
+  let failed: Result[Int, Int] = Err(12345)
+  let made = {call}
+end func
+"""
+    for limit, messages in (
+        (size, []),
+        (size - 1, [f"to_string: String size exceeds limit ({size} > {size - 1})"]),
+    ):
+        result = run(source, RunConfig(max_collection_size=limit))
+        assert [d.message for d in result.diagnostics] == messages
+        ran = [_run_python(source, tmp_path, limit)]
+        if NODE is not None:
+            ran.append(_run_javascript(source, tmp_path, limit))
+        for done in ran:
+            assert done.returncode == len(messages)
+            assert all(message in done.stderr for message in messages), done.stderr
 
 
 # ---------------------------------------------------------------------------

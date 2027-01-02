@@ -1195,6 +1195,8 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   last digit than Python for about one power in sixteen; about one in 1,500 is
   left, where the C library that Python uses does not return the nearest Float.
   Only a program that raises Floats to a power carries the code.
+- When a limit on the size of text stops `to_string` in compiled JavaScript, the
+  message starts with `to_string: `, as on the other backends.
 
 #### Examples, tests and documentation
 
