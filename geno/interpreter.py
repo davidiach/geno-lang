@@ -252,6 +252,15 @@ _NEW_PARTS_BUILTINS = frozenset(
     }
 )
 
+# These pair up what the program passed in.
+_PAIRS_BUILTINS = frozenset(
+    {"enumerate", "list_enumerate", "list_zip", "map_entries", "zip"}
+)
+_RESULT_PARTS = {
+    **dict.fromkeys(_NEW_PARTS_BUILTINS, "new"),
+    **dict.fromkeys(_PAIRS_BUILTINS, "pairs"),
+}
+
 # What the collection limits call a value of each sized type.
 _SIZED_KINDS: dict[type, str] = {
     int: "Int",
@@ -1515,7 +1524,7 @@ class Interpreter:
                 func,
                 arity,
                 resolved_param_names.copy(),
-                "new" if name in _NEW_PARTS_BUILTINS else "program",
+                _RESULT_PARTS.get(name, "program"),
             )
             self._builtin_functions[name] = builtin
             self.global_env.bind(name, builtin)
@@ -1688,6 +1697,7 @@ class Interpreter:
                     items.append(item)
                     break
             else:
+                self._check_collection_size("Tuple", 2, None)
                 groups.append((k, [item]))
         return groups
 
@@ -3561,6 +3571,8 @@ class Interpreter:
                 self._check_collection_limits([result], location)
             else:
                 self._check_value_size(result, location)
+                if func.result_parts == "pairs" and result:
+                    self._check_value_size(result[0], location)
                 if type(result) is ConstructorValue:
                     for part in result.fields.values():
                         self._check_value_size(part, location)

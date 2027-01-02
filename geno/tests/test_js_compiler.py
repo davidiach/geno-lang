@@ -3273,7 +3273,7 @@ console.log(rows.length);
 console.log(Array.from(rows[0][0]).length);
 console.log(rows[0][0].codePointAt(0));
 console.log(rowsWithHeaders.length);
-console.log(map_entries(rowsWithHeaders[0]).length);
+console.log(map_keys(rowsWithHeaders[0]).length);
 console.log(Array.from(headerValue).length);
 console.log(headerValue.codePointAt(0));
 """

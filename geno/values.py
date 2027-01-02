@@ -379,8 +379,9 @@ class BuiltinFunction:
     arity: int
     param_names: list[str]
     # Who made what a result holds, for the collection limits: a "host"
-    # (walked, and so are its arguments), the builtin itself ("new", walked),
-    # or the "program", which passed it in and was checked as it made it.
+    # (walked, and so are its arguments), the builtin itself ("new", walked, or
+    # "pairs", a list of tuples of two), or the "program", which passed it in
+    # and was checked as it made it.
     result_parts: str = "host"
 
     def __repr__(self) -> str:

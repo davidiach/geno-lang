@@ -674,7 +674,8 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   building a list with `fold`, no longer costs the size of the whole value at
   each step. `add`, `subtract` and `multiply` now enforce the integer limit in
   compiled Python wherever they are called; a result was only checked once it
-  was put in a list or a tuple.
+  was put in a list or a tuple. So do `zip`, `m.entries()`, `list_group_by`
+  and `split_once` for the pairs they make, on both, under a limit of one.
 - One field assignment in a program no longer makes its other bindings, arguments
   and stores copy everything they hold. On every backend a write copies only the
   parts on its path, and the record that a `var` holds is copied, one level deep,

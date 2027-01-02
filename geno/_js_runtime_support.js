@@ -384,6 +384,12 @@ function _checkCollectionKind(kind, size) {
     }
 }
 
+// The pairs themselves, unless the limit is below the two values of a pair.
+function _checkedPairs(pairs) {
+    if (pairs.length > 0) _checkCollectionKind("Tuple", 2);
+    return pairs;
+}
+
 class _GenoFString {
     constructor() {
         this.text = "";
@@ -2019,6 +2025,7 @@ function split_once(s, sep) {
     if (sep === "") throw new Error("split_once: delimiter cannot be empty");
     const idx = s.indexOf(sep);
     if (idx === -1) return None_;
+    _checkCollectionKind("Tuple", 2);
     return Some([s.slice(0, idx), s.slice(idx + sep.length)]);
 }
 
@@ -4802,6 +4809,7 @@ function http_request(method, url, headers, body) {
     const responseHeaderEntries = _normalizeHttpHeaderEntries(r.headers);
     _checkStringResultSize("http_request", _stringLength(r.body));
     _checkCollectionKind("List", responseHeaderEntries.length);
+    _checkedPairs(responseHeaderEntries);
     for (const [key, value] of responseHeaderEntries) {
         _checkStringResultSize("http_request", _stringLength(key));
         _checkStringResultSize("http_request", _stringLength(String(value)));
@@ -7223,12 +7231,12 @@ function zip(list1, list2) {
     for (let i = 0; i < len; i++) {
         result.push([list1[i], list2[i]]);
     }
-    return result;
+    return _checkedPairs(result);
 }
 
 function enumerate(lst) {
     if (lst.length > 0) _checkIntegerBits(lst.length - 1);
-    return lst.map((v, i) => [i, v]);
+    return _checkedPairs(lst.map((v, i) => [i, v]));
 }
 
 function flat_map(lst, fn) {
@@ -7336,6 +7344,7 @@ function string_split_once(text, delimiter) {
     if (delimiter === "") throw new Error("string_split_once: delimiter cannot be empty");
     const idx = text.indexOf(delimiter);
     if (idx === -1) return None_;
+    _checkCollectionKind("Tuple", 2);
     return Some([text.slice(0, idx), text.slice(idx + delimiter.length)]);
 }
 
@@ -7619,7 +7628,7 @@ function map_map_values(m, f) {
 }
 function map_entries(m) {
     _checkCollectionKind("List", m.size);
-    return Array.from(m.entries()).map(([k, v]) => [k, v]);
+    return _checkedPairs(Array.from(m.entries()).map(([k, v]) => [k, v]));
 }
 function map_from_entries(entries) {
     const m = new _GENO_MAP();
@@ -7636,7 +7645,7 @@ function list_zip(xs, ys) {
     const result = [];
     const len = _GENO_MATH.min(xs.length, ys.length);
     for (let i = 0; i < len; i++) result.push([xs[i], ys[i]]);
-    return result;
+    return _checkedPairs(result);
 }
 function list_enumerate(xs) {
     return enumerate(xs);
@@ -7707,6 +7716,7 @@ function list_group_by(xs, key_fn) {
             }
         }
         if (bucket === null) {
+            _checkCollectionKind("Tuple", 2);
             bucket = [k, []];
             groups.push(bucket);
         }

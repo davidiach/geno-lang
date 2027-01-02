@@ -210,18 +210,44 @@ runpy.run_path(sys.argv[1], limits, "__main__")
 """
 
 
-@pytest.mark.parametrize("case", OVER_THE_LIMIT)
-def test_compiled_python_cannot_make_it_either(case: str, tmp_path: Path) -> None:
-    setup, step, message = OVER_THE_LIMIT[case]
-    code = compile_to_python(PROGRAM.replace("{SETUP}", setup).replace("{STEP}", step))
+def _run_python(
+    source: str, tmp_path: Path, size_limit: int = SIZE_LIMIT
+) -> subprocess.CompletedProcess[str]:
+    code = compile_to_python(source)
     assert isinstance(code, str)
     program = tmp_path / "program.py"
     program.write_text(code, encoding="utf-8")
-    ran = subprocess.run(
-        [sys.executable, "-c", PYTHON_RUNNER % (SIZE_LIMIT, BITS_LIMIT), program],
+    return subprocess.run(
+        [sys.executable, "-c", PYTHON_RUNNER % (size_limit, BITS_LIMIT), program],
         capture_output=True,
         text=True,
         timeout=GENERATED_PROGRAM_TIMEOUT,
+    )
+
+
+def _run_javascript(
+    source: str, tmp_path: Path, size_limit: int = SIZE_LIMIT
+) -> subprocess.CompletedProcess[str]:
+    code = compile_to_js(source)
+    assert isinstance(code, str)
+    program = tmp_path / "program.js"
+    program.write_text(
+        f"globalThis.__GENO_MAX_COLLECTION_SIZE = {size_limit};\n{code}",
+        encoding="utf-8",
+    )
+    return subprocess.run(
+        ["node", program],
+        capture_output=True,
+        text=True,
+        timeout=GENERATED_PROGRAM_TIMEOUT,
+    )
+
+
+@pytest.mark.parametrize("case", OVER_THE_LIMIT)
+def test_compiled_python_cannot_make_it_either(case: str, tmp_path: Path) -> None:
+    setup, step, message = OVER_THE_LIMIT[case]
+    ran = _run_python(
+        PROGRAM.replace("{SETUP}", setup).replace("{STEP}", step), tmp_path
     )
 
     assert ran.returncode == 1
@@ -234,22 +260,59 @@ def test_compiled_python_cannot_make_it_either(case: str, tmp_path: Path) -> Non
 )
 def test_compiled_javascript_cannot_make_it_either(case: str, tmp_path: Path) -> None:
     setup, step, message = OVER_THE_LIMIT[case]
-    code = compile_to_js(PROGRAM.replace("{SETUP}", setup).replace("{STEP}", step))
-    assert isinstance(code, str)
-    program = tmp_path / "program.js"
-    program.write_text(
-        f"globalThis.__GENO_MAX_COLLECTION_SIZE = {SIZE_LIMIT};\n{code}",
-        encoding="utf-8",
-    )
-    ran = subprocess.run(
-        ["node", program],
-        capture_output=True,
-        text=True,
-        timeout=GENERATED_PROGRAM_TIMEOUT,
+    ran = _run_javascript(
+        PROGRAM.replace("{SETUP}", setup).replace("{STEP}", step), tmp_path
     )
 
     assert ran.returncode == 1
     assert message in ran.stderr
+
+
+# A pair is a tuple of two, more than a limit of one, and no part of it is.
+MAKES_PAIRS = {
+    "enumerate": ("enumerate([1])", "enumerate([1][1:])"),
+    "list_enumerate": ("list_enumerate([1])", "list_enumerate([1][1:])"),
+    "zip": ("zip([1], [2])", "zip([1], [2][1:])"),
+    "list_zip": ("list_zip([1], [2])", "list_zip([1], [2][1:])"),
+    "map_entries": ("{1: 2}.entries()", "{1: 2}.remove(1).entries()"),
+    "list_group_by": (
+        "list_group_by([1], fn(x: Int) -> x)",
+        "list_group_by([1][1:], fn(x: Int) -> x)",
+    ),
+    "split_once": ('split_once("a", "a")', 'split_once("a", "b")'),
+    "string_split_once": (
+        'string_split_once("a", "a")',
+        'string_split_once("a", "b")',
+    ),
+}
+
+MAKES_ONE = """
+@untested("stopped by a limit")
+func main() -> Unit
+    let made = {CALL}
+end func
+"""
+
+
+@pytest.mark.parametrize("case", MAKES_PAIRS)
+def test_a_builtin_cannot_make_a_pair_over_the_limit(case: str, tmp_path: Path) -> None:
+    makes_one, makes_none = MAKES_PAIRS[case]
+    message = "Tuple size exceeds limit (2 > 1)"
+
+    def run(call: str) -> list[str]:
+        """What each backend refused the call with."""
+        source = MAKES_ONE.replace("{CALL}", call)
+        config = geno.RunConfig(max_collection_size=1)
+        result = geno.run(source, config=config)
+        ran = (_run_python(source, tmp_path, 1), _run_javascript(source, tmp_path, 1))
+        assert [done.returncode for done in ran] == [int(not result.ok)] * 2
+        return [
+            " ".join(error.message for error in result.diagnostics),
+            *(done.stderr for done in ran),
+        ]
+
+    assert all(message in refused for refused in run(makes_one))
+    assert run(makes_none) == ["", "", ""]
 
 
 def _interpreter(source: str, size_limit: int = 5) -> Interpreter:

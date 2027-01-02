@@ -1177,6 +1177,7 @@ def split_once(s: str, sep: str) -> Any:
         raise RuntimeError("split_once: delimiter cannot be empty")
     if sep in s:
         parts = s.split(sep, 1)
+        _check_collection_kind("Tuple", 2)
         return Some((parts[0], parts[1]))
     return None_
 
@@ -2007,6 +2008,13 @@ def _check_collection_kind(kind: str, size: int) -> None:
         raise RuntimeError(
             f"{kind} size exceeds limit ({_geno_scalar_text(size)} > {_MAX_COLLECTION_SIZE})"
         )
+
+
+def _checked_pairs(pairs: list) -> list:
+    """Return *pairs*, unless the limit is below the two values of a pair."""
+    if pairs:
+        _check_collection_kind("Tuple", 2)
+    return pairs
 
 
 class _GenoFString:
@@ -6057,7 +6065,7 @@ def toml_parse(text: str):
 
 def zip(list1, list2):
     """Combine two lists pairwise into a list of tuples."""
-    return [(a, b) for a, b in _builtin_zip(list1, list2)]
+    return _checked_pairs([(a, b) for a, b in _builtin_zip(list1, list2)])
 
 
 def enumerate(lst):
@@ -6069,7 +6077,7 @@ def _enumerated(items: list) -> list:
     pairs = [(i, v) for i, v in _builtin_enumerate(items)]
     if pairs:
         _check_value_size(pairs[-1][0])
-    return pairs
+    return _checked_pairs(pairs)
 
 
 def flat_map(lst, fn):
@@ -6250,6 +6258,7 @@ def string_split_once(text, delimiter):
         raise RuntimeError("string_split_once: delimiter cannot be empty")
     if delimiter in text:
         parts = text.split(delimiter, 1)
+        _check_collection_kind("Tuple", 2)
         return Some((parts[0], parts[1]))
     return None_
 
@@ -6881,7 +6890,7 @@ def map_map_values(m, f):
 
 def map_entries(m):
     _check_collection_kind("List", len(m))
-    return [(k, v) for k, v in m.items()]
+    return _checked_pairs([(k, v) for k, v in m.items()])
 
 
 def map_from_entries(entries):
@@ -6898,7 +6907,7 @@ def map_from_entries(entries):
 
 
 def list_zip(xs, ys):
-    return [(a, b) for a, b in _builtin_zip(xs, ys)]
+    return _checked_pairs([(a, b) for a, b in _builtin_zip(xs, ys)])
 
 
 def list_enumerate(xs):
@@ -6990,6 +6999,7 @@ def list_group_by(xs, key_fn):
                 items.append(x)
                 break
         else:
+            _check_collection_kind("Tuple", 2)
             groups.append((k, [x]))
     return groups
 
