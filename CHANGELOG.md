@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A lambda without parameter types works wherever its type is known. That was
+  the case only for the value itself of an annotated `let`, a `return` or a
+  call. The expected type now reaches lambdas inside list, map, tuple and
+  constructor literals, comprehensions, `if` and `match` branches and other
+  lambdas (`let add: (Int) -> (Int) -> Int = fn(a) -> fn(b) -> a + b`), and
+  those in assignments, `with` updates, parameter defaults, arguments of trait
+  methods and `example` inputs.
 - `[]`, `{}`, `None`, `Ok(0)` and nullary constructors work as the start value
   of a `fold` whose result has a known type: in a function that returns
   `List[Int]`, `xs.fold([], fn(acc, x) -> acc + [x])` types `acc`. Every

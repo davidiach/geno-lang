@@ -16,7 +16,7 @@ from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
-from itertools import zip_longest
+from itertools import cycle, repeat, zip_longest
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -207,6 +207,12 @@ _LEAF_EXPRS = frozenset(
         BooleanLiteral,
         TypeIdentifier,
     }
+)
+
+# What these make has parts that take the type the whole has in its place.
+# (A tuple and a constructor call check theirs in the order of a call.)
+_CONTEXT_EXPRS = frozenset(
+    {ListLiteral, MapLiteral, ListComprehension, MatchExpr, LambdaExpr}
 )
 
 _ANY_TYPE = AnyType()
@@ -702,6 +708,30 @@ def _block_returns(statements: list[Statement]) -> Iterator[ReturnStatement]:
         elif isinstance(stmt, MatchStatement):
             for arm in stmt.arms:
                 yield from _block_returns(arm.body)
+
+
+def _made_from(expr: Expression) -> Sequence[Expression]:
+    """The expressions that give the parts of the value *expr* makes.
+
+    They are the elements of a literal, a constructor's arguments, and what a
+    branch, a lambda or a comprehension gives.
+    """
+    if isinstance(expr, (ListLiteral, TupleExpr)):
+        return expr.elements
+    if isinstance(expr, ConstructorCall):
+        return expr.arguments
+    if isinstance(expr, MapLiteral):
+        return [part for entry in expr.entries for part in (entry.key, entry.value)]
+    if isinstance(expr, ListComprehension):
+        return [expr.element_expr]
+    if isinstance(expr, MatchExpr):
+        returned = _block_returns([stmt for arm in expr.arms for stmt in arm.body])
+        return [stmt.value for stmt in returned]
+    if isinstance(expr, LambdaExpr):
+        if expr.body is not None:
+            return [expr.body]
+        return [stmt.value for stmt in _block_returns(expr.block_body or [])]
+    return ()
 
 
 def _mentions(root: object, name: str) -> int:
@@ -3838,9 +3868,8 @@ class TypeChecker(ExhaustivenessMixin):
                             else field_type
                         )
                         if not validate_effects:
-                            self._prime(default_expr, expected_field_type)
-                            actual = self._check_expression(
-                                default_expr, self.global_env
+                            actual = self._check_as(
+                                default_expr, expected_field_type, self.global_env
                             )
                             if not self._types_strictly_compatible(
                                 expected_field_type, actual
@@ -4707,10 +4736,10 @@ class TypeChecker(ExhaustivenessMixin):
         # Type-check default value expressions
         for param in defn.params:
             if param.default_value is not None:
-                default_type = self._check_expression(
-                    param.default_value, self.global_env
-                )
                 expected_type = self._resolve_type(param.param_type)
+                default_type = self._check_as(
+                    param.default_value, expected_type, self.global_env
+                )
                 self._record_expected_runtime_type(param.default_value, expected_type)
                 if not self._types_strictly_compatible(expected_type, default_type):
                     self._error(
@@ -6157,6 +6186,11 @@ class TypeChecker(ExhaustivenessMixin):
         for ex in defn.specs.examples:
             example_subs = {} if type_params else None
             # Check input expression type
+            if total_count > 1 and isinstance(ex.input_expr, TupleExpr):
+                written = len(ex.input_expr.elements)
+                ex.input_expr._context_type = TupleType(tuple(param_types[:written]))
+            elif total_count:
+                ex.input_expr._context_type = param_types[0]
             input_type = self._check_expression(ex.input_expr, self.global_env)
 
             if total_count == 0:
@@ -6251,6 +6285,7 @@ class TypeChecker(ExhaustivenessMixin):
             # expression is checked, so `-> panics` is never offered E301's
             # "Did you mean 'panic'?" fix.
             if ex.output_expr is not None and not self._report_example_panic_form(ex):
+                ex.output_expr._context_type = shown(return_type)
                 output_type = self._check_expression(ex.output_expr, self.global_env)
                 if not example_compatible(return_type, output_type):  # type: ignore[arg-type]
                     self._error(
@@ -6565,7 +6600,7 @@ class TypeChecker(ExhaustivenessMixin):
         """Type check a let statement."""
         errors_before = len(self.errors)
         if stmt.type_annotation is not None:
-            self._prime(stmt.value, self._resolve_type(stmt.type_annotation))
+            stmt.value._context_type = self._resolve_type(stmt.type_annotation)
         actual_type = self._check_expression(stmt.value, env)
 
         if stmt.type_annotation is not None:
@@ -6659,7 +6694,7 @@ class TypeChecker(ExhaustivenessMixin):
         """Type check a var statement."""
         errors_before = len(self.errors)
         if stmt.type_annotation is not None:
-            self._prime(stmt.value, self._resolve_type(stmt.type_annotation))
+            stmt.value._context_type = self._resolve_type(stmt.type_annotation)
         actual_type = self._check_expression(stmt.value, env)
 
         if stmt.type_annotation is not None:
@@ -6713,7 +6748,7 @@ class TypeChecker(ExhaustivenessMixin):
             declared_type = actual_type
         else:
             declared_type = self._resolve_type(stmt.type_annotation)
-            actual_type = self._check_expression(stmt.value, env)
+            actual_type = self._check_as(stmt.value, declared_type, env)
         self._record_expected_runtime_type(stmt.value, declared_type)
 
         if not self._types_strictly_compatible(declared_type, actual_type):
@@ -6774,7 +6809,7 @@ class TypeChecker(ExhaustivenessMixin):
             declared_type = actual_type
         else:
             declared_type = self._resolve_type(stmt.type_annotation)
-            actual_type = self._check_expression(stmt.value, env)
+            actual_type = self._check_as(stmt.value, declared_type, env)
         self._record_expected_runtime_type(stmt.value, declared_type)
 
         if not self._types_strictly_compatible(declared_type, actual_type):
@@ -6921,7 +6956,7 @@ class TypeChecker(ExhaustivenessMixin):
                 locality=self._binding_locality(stmt.target, env),
             ),
         )
-        value_type = self._check_expression(stmt.value, env)
+        value_type = self._check_as(stmt.value, var_type, env)
         stmt._expected_runtime_type = var_type
         self._record_expected_runtime_type(stmt.value, var_type)
         if not self._types_strictly_compatible(
@@ -7073,6 +7108,10 @@ class TypeChecker(ExhaustivenessMixin):
         target_type = self._check_expression(stmt.target, env)
         classification = self._classify_container_write(stmt.target, env)
         index_type = self._check_expression(stmt.index, env)
+        if isinstance(target_type, (ArrayType, VecType)):
+            stmt.value._context_type = target_type.element_type
+        elif isinstance(target_type, MutableMapType):
+            stmt.value._context_type = target_type.value_type
         value_type = self._check_expression(stmt.value, env)
 
         root_name = self._assignment_root_name(stmt.target)
@@ -7219,12 +7258,13 @@ class TypeChecker(ExhaustivenessMixin):
 
         if root_name is not None:
             self._record_captured_binding(root_name, env, require_mutable=True)
-        value_type = self._check_expression(stmt.value, env)
-
         field_types, missing_variants = self._resolved_variant_field_types(
             target_type,
             stmt.field_name,
         )
+        if field_types:
+            stmt.value._context_type = field_types[0][1]
+        value_type = self._check_expression(stmt.value, env)
         variant_count = len(field_types) + len(missing_variants)
         if missing_variants and variant_count > 1:
             self._error(
@@ -7495,7 +7535,7 @@ class TypeChecker(ExhaustivenessMixin):
             return
 
         if self._lambda_return_types is None:
-            self._prime(stmt.value, self.current_return_type)
+            stmt.value._context_type = self.current_return_type
         value_type = self._check_expression(stmt.value, env)
         if self._lambda_return_types is not None:
             # Collecting return types for block lambda inference
@@ -7707,36 +7747,12 @@ class TypeChecker(ExhaustivenessMixin):
 
         if type(expr) in _LEAF_EXPRS:
             return  # no part of it has a type of its own
-        if isinstance(expr, ListLiteral) and isinstance(expected, ListType):
-            for element in expr.elements:
-                self._record_expected_runtime_type(element, expected.element_type)
-            return
-
-        if isinstance(expr, MapLiteral) and isinstance(expected, MapType):
-            for entry in expr.entries:
-                self._record_expected_runtime_type(entry.key, expected.key_type)
-                self._record_expected_runtime_type(entry.value, expected.value_type)
-            return
-
-        if isinstance(expr, TupleExpr) and isinstance(expected, TupleType):
-            for element, element_type in zip(expr.elements, expected.element_types):
-                self._record_expected_runtime_type(element, element_type)
-            return
-
-        if isinstance(expr, ListComprehension) and isinstance(expected, ListType):
-            self._record_expected_runtime_type(expr.element_expr, expected.element_type)
-            return
-
+        for part, part_type in self._parts(expr, expected):
+            self._record_expected_runtime_type(part, part_type)
         if isinstance(expr, LambdaExpr) and isinstance(expected, FuncType):
             # A lambda typed `(Int) -> Float` returns a Float (#137).
-            if expr.body is not None:
-                self._record_expected_runtime_type(expr.body, expected.return_type)
-            elif expr.block_body:
-                for return_stmt in _block_returns(expr.block_body):
-                    return_stmt._expected_runtime_type = expected.return_type
-                    self._record_expected_runtime_type(
-                        return_stmt.value, expected.return_type
-                    )
+            for return_stmt in _block_returns(expr.block_body or []):
+                return_stmt._expected_runtime_type = expected.return_type
             return
 
         if isinstance(expr, FunctionCall):
@@ -7766,56 +7782,6 @@ class TypeChecker(ExhaustivenessMixin):
         if isinstance(expr, Pipeline):
             self._settle_pipeline(expr, len(expr.stages), expected)
             return
-        if isinstance(expr, MatchExpr):
-            for arm in expr.arms:
-                if len(arm.body) == 1 and isinstance(arm.body[0], ReturnStatement):
-                    self._record_expected_runtime_type(arm.body[0].value, expected)
-            return
-
-        if isinstance(expr, ConstructorCall):
-            if isinstance(expected, OptionType) and expr.constructor == "Some":
-                if expr.arguments:
-                    self._record_expected_runtime_type(
-                        expr.arguments[0], expected.value_type
-                    )
-                return
-            if isinstance(expected, ResultType) and expr.arguments:
-                if expr.constructor == "Ok":
-                    self._record_expected_runtime_type(
-                        expr.arguments[0], expected.ok_type
-                    )
-                elif expr.constructor == "Err":
-                    self._record_expected_runtime_type(
-                        expr.arguments[0], expected.err_type
-                    )
-                return
-            if isinstance(expected, UserType):
-                type_info = self._user_type_info(expected)
-                if type_info is None:
-                    return
-                fields = type_info.variants.get(expr.constructor)
-                if fields is None:
-                    return
-                substitutions = dict(zip(type_info.type_params, expected.type_args))
-                if expr.argument_names is not None and expr.argument_order is None:
-                    return
-                field_arguments: list[Expression | None] = (
-                    list(expr.arguments)
-                    if expr.argument_order is None
-                    else [
-                        None if index == -1 else expr.arguments[index]
-                        for index in expr.argument_order
-                    ]
-                )
-                for argument, (_name, field_type) in zip(field_arguments, fields):
-                    if argument is None:
-                        continue
-                    self._record_expected_runtime_type(
-                        argument,
-                        self._substitute_type_vars(field_type, substitutions),
-                    )
-            return
-
         if isinstance(expr, WithExpr) and isinstance(expected, UserType):
             type_info = self._user_type_info(expected)
             if type_info is None:
@@ -7833,6 +7799,70 @@ class TypeChecker(ExhaustivenessMixin):
             return
 
         self._settle_operands(expr, expected)
+
+    def _parts(
+        self, expr: Expression, expected: Type
+    ) -> Iterable[tuple[Expression, Type]]:
+        """What *expr* makes its value from (``_made_from``), if it is *expected*.
+
+        Each part comes with the type it then has.
+        """
+        if type(expr) is ConstructorCall:
+            return self._constructor_parts(cast(ConstructorCall, expr), expected)
+        types: Iterable[Type] = ()
+        if type(expr) is MatchExpr:
+            types = repeat(expected)
+        elif isinstance(expected, ListType):
+            if type(expr) in (ListLiteral, ListComprehension):
+                types = repeat(expected.element_type)
+        elif isinstance(expected, TupleType):
+            if type(expr) is TupleExpr:
+                types = expected.element_types
+        elif isinstance(expected, MapType):
+            if type(expr) is MapLiteral:
+                types = cycle((expected.key_type, expected.value_type))
+        elif isinstance(expected, FuncType):
+            if type(expr) is LambdaExpr:
+                types = repeat(expected.return_type)
+        else:
+            return ()
+        return zip(_made_from(expr), types)
+
+    def _constructor_parts(
+        self, expr: ConstructorCall, expected: Type
+    ) -> Iterable[tuple[Expression, Type]]:
+        """The arguments of a constructor call of type *expected*."""
+        if expr.argument_names is not None and expr.argument_order is None:
+            return ()
+        known = self._constructed_type(expected)
+        if known is None:
+            return ()
+        info, type_arguments = known
+        fields = info.variants.get(expr._resolved_constructor or expr.constructor)
+        if fields is None:
+            return ()
+        order = expr.argument_order or range(len(expr.arguments))
+        return [
+            (expr.arguments[index], self._substitute_type_vars(type_, type_arguments))
+            for index, (_, type_) in zip(order, fields)
+            if index != -1
+        ]
+
+    def _constructed_type(
+        self, type_: Type
+    ) -> tuple[TypeDefInfo, dict[str, Type]] | None:
+        """The definition of a type with constructors, and its type arguments."""
+        if isinstance(type_, OptionType):
+            return self.type_defs["Option"], {"T": type_.value_type}
+        if isinstance(type_, ResultType):
+            return self.type_defs["Result"], {
+                "T": type_.ok_type,
+                "E": type_.err_type,
+            }
+        info = self._user_type_info(type_) if isinstance(type_, UserType) else None
+        if info is None:
+            return None
+        return info, dict(zip(info.type_params, cast(UserType, type_).type_args))
 
     def _generic_target(
         self, expr: Expression, env: TypeEnv
@@ -8248,11 +8278,19 @@ class TypeChecker(ExhaustivenessMixin):
                 # Computed callees and initializer checks can themselves
                 # perform inference, rewrite nodes or produce diagnostics.
                 self._effect_reads = None
+        if expr._context_type is not None and type(expr) in _CONTEXT_EXPRS:
+            for part, type_ in self._parts(expr, expr._context_type):
+                part._context_type = type_
         result = self._check_expression_inner(expr, env)
         if type(expr) not in _LEAF_EXPRS:
             result = self._bounded_type(result, expr.location)
         expr._resolved_type = result
         return result
+
+    def _check_as(self, expr: Expression, expected: Type, env: TypeEnv) -> Type:
+        """Type check *expr* where a value of type *expected* is wanted."""
+        expr._context_type = expected
+        return self._check_expression(expr, env)
 
     def _bounded_type(self, type_: Type, location: SourceLocation) -> Type:
         """*type_*, or the error type where it is too large to write out.
@@ -9274,6 +9312,8 @@ class TypeChecker(ExhaustivenessMixin):
             return self._check_slice(expr, env)
         if expr.operator == FORMAT_OPERATOR:
             return self._check_format_spec(expr, env)
+        if expr.operator == "+" and isinstance(expr._context_type, ListType):
+            expr.left._context_type = expr.right._context_type = expr._context_type
         left_type = self._check_expression(expr.left, env)
         right_type = self._check_expression(expr.right, env)
         if isinstance(left_type, AsyncType) != isinstance(right_type, AsyncType) or (
@@ -9695,7 +9735,7 @@ class TypeChecker(ExhaustivenessMixin):
                         ErrorCode.TYPE_WRONG_ARITY,
                     )
                     continue
-                arg_type = self._check_expression(call_arg.value, env)
+                arg_type = self._check_as(call_arg.value, expected_type, env)
                 self._record_expected_runtime_type(call_arg.value, expected_type)
                 if not self._types_compatible(expected_type, arg_type):
                     self._error(
@@ -9915,10 +9955,9 @@ class TypeChecker(ExhaustivenessMixin):
                 maybe_arg, expected_type = named[i]
                 if maybe_arg is not None:
                     ca = maybe_arg
-                    self._prime(
-                        ca.value, self._apply_substitutions(expected_type, subs)
+                    arg_type = self._check_as(
+                        ca.value, self._apply_substitutions(expected_type, subs), env
                     )
-                    arg_type = self._check_expression(ca.value, env)
                     has_never_arg = has_never_arg or isinstance(arg_type, NeverType)
                     if self._has_type_vars(arg_type):
                         open_arguments.append((expected_type, ca.value.location))
@@ -9962,8 +10001,9 @@ class TypeChecker(ExhaustivenessMixin):
                 slots, func_type.return_type, expr._context_type, subs
             ):
                 arg, expected_type = positional[i]
-                self._prime(arg.value, self._apply_substitutions(expected_type, subs))
-                arg_type = self._check_expression(arg.value, env)
+                arg_type = self._check_as(
+                    arg.value, self._apply_substitutions(expected_type, subs), env
+                )
                 has_never_arg = has_never_arg or isinstance(arg_type, NeverType)
                 if self._has_type_vars(arg_type):
                     # Rename the argument's rigid variables so they cannot
@@ -11025,8 +11065,8 @@ class TypeChecker(ExhaustivenessMixin):
                     fixes,
                 )
                 continue
-            value_type = self._check_expression(value_expr, env)
             expected_type = all_fields[field_name]
+            value_type = self._check_as(value_expr, expected_type, env)
             self._record_expected_runtime_type(value_expr, expected_type)
             if not self._types_strictly_compatible(expected_type, value_type):
                 self._error(
@@ -11343,12 +11383,10 @@ class TypeChecker(ExhaustivenessMixin):
                 continue
 
             param_index = i + shift
-            self._prime(
-                arg_expr,
-                self._apply_substitutions(func_type.param_types[param_index], subs),
-            )
-            arg_type = self._check_expression(arg_expr, env)
             expected_type = func_type.param_types[param_index]
+            arg_type = self._check_as(
+                arg_expr, self._apply_substitutions(expected_type, subs), env
+            )
             if self._has_type_vars(arg_type):
                 open_arguments.append((expected_type, arg_expr.location))
                 arg_type = self._freshen_type_vars(arg_type, f"__pipe{param_index}_")
@@ -11679,11 +11717,6 @@ class TypeChecker(ExhaustivenessMixin):
         annotation._inferred = expected
 
     @staticmethod
-    def _prime(value: Expression, expected: Type) -> None:
-        """Tell *value*, before it is checked, what type its place expects."""
-        value._context_type = expected
-
-    @staticmethod
     def _expected_function(value: LambdaExpr) -> FuncType | None:
         """The function type a lambda's place expects, if it can have it."""
         expected = value._context_type
@@ -11693,25 +11726,33 @@ class TypeChecker(ExhaustivenessMixin):
             return expected
         return None
 
-    @staticmethod
-    def _needs_context(value: Expression) -> bool:
-        """A lambda with an unannotated parameter waits for its context."""
-        return isinstance(value, LambdaExpr) and any(
+    @classmethod
+    def _needs_context(cls, value: Expression) -> bool:
+        """A lambda with an unannotated parameter waits for its context.
+
+        So does what gives one, as `Some(fn(x) -> x)` and `fn(a: Int) ->
+        fn(b) -> a + b` do.
+        """
+        if isinstance(value, LambdaExpr) and any(
             isinstance(param.param_type, InferredType) for param in value.params
-        )
+        ):
+            return True
+        return any(map(cls._needs_context, _made_from(value)))
 
     def _awaited_types(self, value: Expression, expected: Type) -> Iterator[Type]:
-        """The open types that *value* must know before it is checked.
+        """The types that the unannotated parameters in *value* have.
 
         *expected* is the type of its place.
         """
-        if not isinstance(value, LambdaExpr) or not isinstance(expected, FuncType):
-            return
-        for param, type_ in zip(value.params, expected.param_types):
-            if isinstance(param.param_type, InferredType) and self._has_type_vars(
-                type_
-            ):
-                yield type_
+        if isinstance(value, LambdaExpr) and isinstance(expected, FuncType):
+            for param, type_ in zip(value.params, expected.param_types):
+                if isinstance(param.param_type, InferredType):
+                    yield type_
+        elif not any(True for _ in self._parts(value, expected)):
+            yield expected  # a variable does not show the types of the parts
+        for part, type_ in self._parts(value, expected):
+            if self._needs_context(part):
+                yield from self._awaited_types(part, type_)
 
     def _arguments_in_order(
         self,
@@ -11854,7 +11895,17 @@ class TypeChecker(ExhaustivenessMixin):
                 ):
                     field_slots.append((i, field_name, field_type, arg))
 
-            for i, field_name, field_type, field_arg in field_slots:
+            # The expected type decides first: a constructor call of type
+            # `Box[Float]` has no other type, whatever its argument is.
+            wanted = self._context_fields(expr, type_info, ctor_name)
+            slots = [
+                (field_arg, field_type if wanted is None else wanted[i])
+                for i, _, field_type, field_arg in field_slots
+            ]
+            for index in self._arguments_in_order(
+                slots, _UNIT_TYPE, None, type_param_bindings
+            ):
+                i, field_name, field_type, field_arg = field_slots[index]
                 if field_arg is None:
                     default_expr = type_info.field_defaults.get((ctor_name, field_name))
                     default_type = (
@@ -11869,11 +11920,11 @@ class TypeChecker(ExhaustivenessMixin):
                             field_type, default_type, type_param_bindings
                         )
                     continue
-                self._prime(
+                arg_type = self._check_as(
                     field_arg,
-                    self._apply_substitutions(field_type, type_param_bindings),
+                    self._apply_substitutions(slots[index][1], type_param_bindings),
+                    env,
                 )
-                arg_type = self._check_expression(field_arg, env)
                 has_never_arg = has_never_arg or isinstance(arg_type, NeverType)
                 if self._has_type_vars(arg_type):
                     # Rename the argument's own type variables so they cannot
@@ -11991,12 +12042,39 @@ class TypeChecker(ExhaustivenessMixin):
         self.errors.extend(argument_errors)
         return AnyType()
 
+    def _context_fields(
+        self, expr: ConstructorCall, type_info: TypeDefInfo, constructor: str
+    ) -> list[Type] | None:
+        """The field types that the place of a constructor call expects.
+
+        Type variables of the place are not those of the constructor's type.
+        """
+        context = expr._context_type
+        known = None if context is None else self._constructed_type(context)
+        if known is None or known[0] is not type_info:
+            return None
+        type_arguments = {
+            name: self._freshen_type_vars(type_, "__context_")
+            for name, type_ in known[1].items()
+            if not isinstance(type_, TypeVar)
+        }
+        return [
+            self._substitute_type_vars(type_, type_arguments)
+            for _, type_ in type_info.variants[constructor]
+        ]
+
     def _check_tuple_expr(self, expr: TupleExpr, env: TypeEnv) -> Type:
         """Type check a tuple expression."""
         if not expr.elements:
             return UnitType()
 
-        elem_types = [self._check_expression(e, env) for e in expr.elements]
+        context = expr._context_type
+        if isinstance(context, TupleType) and len(context.element_types) == len(
+            expr.elements
+        ):
+            elem_types = self._check_tuple_elements(expr, context, env)
+        else:
+            elem_types = [self._check_expression(e, env) for e in expr.elements]
         if any(isinstance(t, NeverType) for t in elem_types):
             return NeverType()
         if sum(map(self._has_type_vars, elem_types)) > 1:
@@ -12008,6 +12086,25 @@ class TypeChecker(ExhaustivenessMixin):
                 for i, t in enumerate(elem_types)
             ]
         return TupleType(tuple(elem_types))
+
+    def _check_tuple_elements(
+        self, expr: TupleExpr, context: TupleType, env: TypeEnv
+    ) -> list[Type]:
+        """Check the elements of a tuple whose place expects *context*.
+
+        A type variable there, as in an example of a generic function, is
+        what an element before says, as in a call.
+        """
+        types = list(context.element_types)
+        slots = list(zip(expr.elements, types))
+        subs: dict[str, Type] = {}
+        for index in self._arguments_in_order(slots, _UNIT_TYPE, None, subs):
+            element, wanted = slots[index]
+            types[index] = self._check_as(
+                element, self._apply_substitutions(wanted, subs), env
+            )
+            self._match_variables(wanted, types[index], subs)
+        return types
 
     def _check_match_expr(self, expr: MatchExpr, env: TypeEnv) -> Type:
         """Type check a match expression."""
