@@ -309,7 +309,7 @@ class TypeParserMixin(ForeignSyntaxMixin):
             name = name_token.value
             type_params: list[TypeAnnotation] = []
             if (
-                self._check(TokenType.DOT)
+                self._current_type is TokenType.DOT
                 and self._peek(1).type is TokenType.TYPE_IDENTIFIER
             ):
                 self._advance()

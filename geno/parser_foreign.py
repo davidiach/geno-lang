@@ -680,8 +680,6 @@ class ForeignSyntaxMixin(ParserBase):
         type or a value.
         """
         member, prefix = self._current(), self.tokens[self.pos - 2]
-        if member.type is not TokenType.TYPE_IDENTIFIER:
-            return
         name = member.value
         if prefix.type is not TokenType.TYPE_IDENTIFIER:
             raise ParseError(
@@ -793,14 +791,10 @@ class ForeignSyntaxMixin(ParserBase):
     ) -> tuple[Fix, ...]:
         """``", ".join(xs)`` (Python) as ``xs.join(", ")``, for the error the
         checker gives; the call starts at token ``start`` and has been read."""
-        begin, end = self._token_start(self.tokens[start]), call._end
+        begin = self._token_start(self.tokens[start])
+        end = self._token_end(self.tokens[self.pos - 1])
         name = callee.name_location
-        if (
-            len(call.arguments) != 1
-            or not _is_plain(callee.target)
-            or end is None
-            or name is None
-        ):
+        if len(call.arguments) != 1 or not _is_plain(callee.target) or name is None:
             return ()
         argument = call.arguments[0]
         close = self.tokens[self.pos - 1].location

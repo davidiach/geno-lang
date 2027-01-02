@@ -269,7 +269,7 @@ class StatementParserMixin(ForeignSyntaxMixin):
     def _reject_annotation_in_body(self) -> None:
         """``@untested("...")`` where an ``example`` goes, inside the function."""
         at, name = self._current(), self._peek(1)
-        if at.type is not TokenType.AT or name.value not in ("untested", "no_example"):
+        if name.value not in ("untested", "no_example"):
             return
         self._reject_unclosed_block()
         raise ParseError(
@@ -326,7 +326,8 @@ class StatementParserMixin(ForeignSyntaxMixin):
         self._reject_semicolon()
         self._reject_foreign_statement_keyword()
         self._reject_elif()
-        self._reject_annotation_in_body()
+        if self._current_type is TokenType.AT:
+            self._reject_annotation_in_body()
         if self._check(TokenType.ASSERT):
             return self._parse_assert_statement()
         if self._check(TokenType.LET):

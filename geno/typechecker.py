@@ -11040,7 +11040,8 @@ class TypeChecker(ExhaustivenessMixin):
         start = end = None
         name, call, what = None, "the value", "This value is"
         if isinstance(value, FunctionCall):
-            start, end = value._start, value._end
+            start = value._start
+            end = _shifted(value._close, 1) if value._close is not None else None
             if isinstance(value.function, Identifier):
                 name = value._method_call or value.function.name
             call = f"{name}(...)" if name else "the call"

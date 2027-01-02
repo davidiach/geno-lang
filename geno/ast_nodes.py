@@ -450,11 +450,11 @@ class FunctionCall(Expression):
     _method_call: str | None = field(
         default=None, init=False, repr=False, compare=False
     )
-    # Where the text of the call starts and ends.
+    # Where the text of the call starts, and its closing parenthesis.
     _start: SourceLocation | None = field(
         default=None, init=False, repr=False, compare=False
     )
-    _end: SourceLocation | None = field(
+    _close: SourceLocation | None = field(
         default=None, init=False, repr=False, compare=False
     )
     # Set by the parser on Python's `", ".join(xs)`: the fix for the error that
