@@ -750,9 +750,60 @@ function _valuesEqual(a, b, nanFree = false) {
 
 const _MAP_MISSING = {};
 
-function _mapFindKey(m, key) {
+// The property of a Map that holds the index of its tuple, record and
+// constructor keys: from the text that decides their equality to the stored
+// key. The helpers below keep it up to date; its `size` shows a missed write.
+const _GENO_KEY_INDEX = Symbol("geno.keyIndex");
+// A smaller Map is scanned: that costs no more than writing the key's text.
+const _GENO_KEY_INDEX_SIZE = 8;
+
+// The text that decides whether `key` equals a stored key, or null: a number,
+// string or boolean needs none, and a key that holds a nan, a function or a
+// mutable collection has none, so it is compared with each stored key.
+function _mapKeyText(m, key) {
+    if (key === null || typeof key !== "object") return null;
+    if (m.size < _GENO_KEY_INDEX_SIZE && m[_GENO_KEY_INDEX] === undefined) return null;
+    const opaque = { found: false };
+    try {
+        const text = _setKey(key, opaque);
+        return opaque.found ? null : text;
+    } catch (_error) {
+        return null;  // Nested too deeply to write out.
+    }
+}
+
+function _mapKeyIndex(m) {
+    let index = m[_GENO_KEY_INDEX];
+    if (index === undefined || index.size !== m.size) {
+        index = { texts: new _GENO_MAP(), opaque: [], size: m.size };
+        m[_GENO_KEY_INDEX] = index;
+        for (const key of m.keys()) _mapIndexKey(index, key, _mapKeyText(m, key));
+    }
+    return index;
+}
+
+function _mapIndexKey(index, key, text) {
+    if (text !== null) index.texts.set(text, key);
+    else if (key !== null && typeof key === "object") index.opaque.push(key);
+}
+
+function _mapFindKey(m, key, text = _mapKeyText(m, key)) {
     if (m.has(key)) return key;
-    for (const existingKey of m.keys()) {
+    if (key === null || key === undefined) {
+        // The two spellings of Unit (see _valuesEqual).
+        const other = key === null ? undefined : null;
+        return m.has(other) ? other : _MAP_MISSING;
+    }
+    // Map.has settles numbers, strings, booleans and functions.
+    if (typeof key !== "object") return _MAP_MISSING;
+    let candidates = m.keys();
+    if (text !== null) {
+        const index = _mapKeyIndex(m);
+        const existingKey = index.texts.get(text);
+        if (existingKey !== undefined) return existingKey;
+        candidates = index.opaque;
+    }
+    for (const existingKey of candidates) {
         if (_valuesEqual(existingKey, key)) return existingKey;
     }
     return _MAP_MISSING;
@@ -763,22 +814,50 @@ function _mapGetValue(m, key) {
     return existingKey === _MAP_MISSING ? _MAP_MISSING : m.get(existingKey);
 }
 
-function _mapSet(m, key, value) {
-    const existingKey = _mapFindKey(m, key);
-    // Preserve insertion order and the canonical stored key on updates.
-    if (existingKey !== _MAP_MISSING) m.set(existingKey, value);
-    else m.set(key, value);
+// Store `value` under `key`. `kind` names the collection for its size limit.
+function _mapSet(m, key, value, kind = null) {
+    const text = _mapKeyText(m, key);
+    const existingKey = _mapFindKey(m, key, text);
+    if (existingKey !== _MAP_MISSING) {
+        // Preserve insertion order and the canonical stored key on updates.
+        m.set(existingKey, value);
+        return m;
+    }
+    if (kind !== null) _checkCollectionKind(kind, m.size + 1);
+    m.set(key, value);
+    const index = m[_GENO_KEY_INDEX];
+    if (index !== undefined) {
+        _mapIndexKey(index, key, text);
+        index.size += 1;
+    }
     return m;
 }
 
 function _mapDelete(m, key) {
-    const existingKey = _mapFindKey(m, key);
-    if (existingKey !== _MAP_MISSING) m.delete(existingKey);
+    const text = _mapKeyText(m, key);
+    const existingKey = _mapFindKey(m, key, text);
+    if (existingKey === _MAP_MISSING) return;
+    m.delete(existingKey);
+    const index = m[_GENO_KEY_INDEX];
+    if (index === undefined) return;
+    if (text !== null && index.texts.get(text) === existingKey) {
+        index.texts.delete(text);
+        index.size -= 1;
+    } else {
+        m[_GENO_KEY_INDEX] = undefined;
+    }
 }
 
 function _mapClone(m) {
-    const result = new _GENO_MAP();
-    for (const [key, value] of m) _mapSet(result, key, value);
+    const result = new _GENO_MAP(m);
+    const index = m[_GENO_KEY_INDEX];
+    if (index !== undefined && index.size === m.size) {
+        result[_GENO_KEY_INDEX] = {
+            texts: new _GENO_MAP(index.texts),
+            opaque: index.opaque.slice(),
+            size: index.size,
+        };
+    }
     return result;
 }
 
@@ -1553,10 +1632,7 @@ function _safe_index_set(target, index, value) {
         return;
     }
     if (target instanceof GenoMutableMap) {
-        if (_mapFindKey(target._data, index) === _MAP_MISSING) {
-            _checkCollectionKind("MutableMap", target._data.size + 1);
-        }
-        _mapSet(target._data, _deepCopy(index), value);
+        _mapSet(target._data, _deepCopy(index), value, "MutableMap");
         return;
     }
     if (Array.isArray(target)) {
@@ -1567,10 +1643,7 @@ function _safe_index_set(target, index, value) {
         return;
     }
     if (target instanceof _GENO_MAP) {
-        if (_mapFindKey(target, index) === _MAP_MISSING) {
-            _checkCollectionKind("Map", target.size + 1);
-        }
-        _mapSet(target, _deepCopy(index), value);
+        _mapSet(target, _deepCopy(index), value, "Map");
         return;
     }
     throw new Error("Cannot assign to index of " + typeof target);
@@ -2919,10 +2992,7 @@ function mutable_map_new() {
 
 function mutable_map_set(m, key, value) {
     if (!(m instanceof GenoMutableMap)) throw new Error("mutable_map_set expects MutableMap");
-    if (_mapFindKey(m._data, key) === _MAP_MISSING) {
-        _checkCollectionKind("MutableMap", m._data.size + 1);
-    }
-    _mapSet(m._data, _deepCopy(key), _deepCopy(value));
+    _mapSet(m._data, _deepCopy(key), _deepCopy(value), "MutableMap");
     return null;
 }
 
@@ -3030,17 +3100,29 @@ class GenoSet {
     get size() { return this._data.size; }
 }
 
-function _setKey(item) {
+// The canonical text of a hashable value: equal values, and no others, share
+// it. Sets `opaque.found`, when given, where the text does not tell values
+// apart as _valuesEqual does.
+function _setKey(item, opaque = null) {
     // Unit is `null`, but a function that ends without a `return` yields
     // `undefined`: normalize both to `null` so Set matches `_valuesEqual`.
     // JSON writes inf, -inf and nan as null too: wrap their names.
     return _GENO_JSON.stringify(item, (_key, value) => {
         if (value === undefined) return null;
         if (typeof value === "number" && !_GENO_NUMBER.isFinite(value)) {
+            if (opaque !== null && _GENO_NUMBER.isNaN(value)) opaque.found = true;
             return { float: _GENO_STRING(value) };
         }
+        if (opaque !== null && !_hasKeyText(value)) opaque.found = true;
         return value;
     });
+}
+
+function _hasKeyText(value) {
+    if (value === null || typeof value !== "object") {
+        return typeof value !== "function" && typeof value !== "bigint";
+    }
+    return Array.isArray(value) || isConstructor(value) || value instanceof globalThis.Uint8Array;
 }
 
 function set_new() {
@@ -6768,10 +6850,7 @@ function csv_parse_with_headers(text) {
             _checkStringResultSize("csv_parse_with_headers", _stringLength(headers[j]));
             const value = j < row.length ? row[j] : "";
             _checkStringResultSize("csv_parse_with_headers", _stringLength(value));
-            if (_mapFindKey(obj, headers[j]) === _MAP_MISSING) {
-                _checkCollectionKind("Map", obj.size + 1);
-            }
-            _mapSet(obj, headers[j], value);
+            _mapSet(obj, headers[j], value, "Map");
         }
         _checkCollectionKind("List", result.length + 1);
         result.push(obj);
@@ -7333,10 +7412,7 @@ function map_from_list(pairs) {
         if (!Array.isArray(pair) || pair.length !== 2) {
             throw new Error("map_from_list: each element must be a (key, value) pair");
         }
-        if (_mapFindKey(m, pair[0]) === _MAP_MISSING) {
-            _checkCollectionKind("Map", m.size + 1);
-        }
-        _mapSet(m, pair[0], pair[1]);
+        _mapSet(m, pair[0], pair[1], "Map");
     }
     return m;
 }
@@ -7345,10 +7421,7 @@ function _mapLiteral(pairs) {
     // program may redefine.
     const m = new _GENO_MAP();
     for (const pair of pairs) {
-        if (_mapFindKey(m, pair[0]) === _MAP_MISSING) {
-            _checkCollectionKind("Map", m.size + 1);
-        }
-        _mapSet(m, pair[0], pair[1]);
+        _mapSet(m, pair[0], pair[1], "Map");
     }
     return m;
 }
@@ -7382,10 +7455,7 @@ function map_from_entries(entries) {
         if (!Array.isArray(entry) || entry.length !== 2) {
             throw new Error("map_from_entries: each element must be a (key, value) pair");
         }
-        if (_mapFindKey(m, entry[0]) === _MAP_MISSING) {
-            _checkCollectionKind("Map", m.size + 1);
-        }
-        _mapSet(m, entry[0], entry[1]);
+        _mapSet(m, entry[0], entry[1], "Map");
     }
     return m;
 }

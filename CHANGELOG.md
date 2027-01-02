@@ -721,6 +721,11 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 - `csv_parse` and `csv_parse_with_headers` take linear time in the length of a
   field in compiled JavaScript. A field of 40,000 characters took over ten
   seconds.
+- Compiled JavaScript finds a `Map` or `MutableMap` key without comparing it
+  with every other key. Each new or missing key cost a walk over the whole
+  map, and `m.insert(k, v)` cost one walk per entry, so a loop that inserted
+  2,000 keys took 25 seconds. Tuple, record and constructor keys are found the
+  same way; only a key that holds a `nan` is still compared with each one.
 - `json_stringify` writes a key that occurs twice in a `JsonObject` once in
   compiled JavaScript, with the last value, as the other backends do.
 - JSON text escapes U+007F as `\u007f` in compiled JavaScript, as the other
