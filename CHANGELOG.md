@@ -821,6 +821,27 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 - `csv_parse` and `csv_parse_with_headers` take linear time in the length of a
   field in compiled JavaScript. A field of 40,000 characters took over ten
   seconds.
+- Compiled JavaScript finds a `Map` or `MutableMap` key without comparing it
+  with every other key. Each new or missing key cost a walk over the whole
+  map, and `m.insert(k, v)` cost one walk per entry, so a loop that inserted
+  2,000 keys took 12 seconds. Tuple, record and constructor keys are found the
+  same way; only a key that holds a `nan` is still compared with each one.
+- Strings in compiled JavaScript cost what an operation touches, not their
+  whole length. `s[i]`, `s.length()`, slices, `substring`, `+`, `+=`, f-strings
+  and comparisons each copied the whole text, so a loop over the characters of
+  a 30,000-character string took 5 seconds. Positions still count code
+  points. An f-string over the collection limit reports its real size, as on
+  the other backends.
+- `Int` arithmetic in compiled JavaScript no longer converts each operand to a
+  `BigInt` and back when the operands and the result are safe integers, and an
+  `Int` literal is no longer walked like a collection: `fib(32)` takes 0.1
+  seconds instead of 1.1. An overflow is still an error.
+- Compiled JavaScript, ES modules and browser builds carry only the runtime
+  functions that the program uses. Nearly the whole runtime was kept, so a
+  `main` that returns 1 compiled to 268 KB; it is now 31 KB, and 9 KB
+  compressed. A page whose program reads no keys no longer stops the browser
+  from handling them. Code appended to a compiled file by hand can use a
+  runtime function only if the program uses it too.
 - `json_stringify` writes a key that occurs twice in a `JsonObject` once in
   compiled JavaScript, with the last value, as the other backends do.
 - JSON text escapes U+007F as `\u007f` in compiled JavaScript, as the other
