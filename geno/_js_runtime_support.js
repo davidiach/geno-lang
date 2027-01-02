@@ -23,6 +23,9 @@ const _MAX_INTEGER_BITS = (
 ) ? globalThis.__GENO_MAX_INTEGER_BITS : 33219;
 const _MAX_SAFE_JS_INT = _GENO_NUMBER.MAX_SAFE_INTEGER;
 const _MIN_SAFE_JS_INT = _GENO_NUMBER.MIN_SAFE_INTEGER;
+// Every safe integer meets the integer limit, so arithmetic on safe integers
+// with a safe result is exact as written and needs no BigInt or check.
+const _SAFE_JS_INTS_FIT = _MAX_INTEGER_BITS > 53;
 const _MAX_SAFE_JS_BIGINT = BigInt(_MAX_SAFE_JS_INT);
 const _MIN_SAFE_JS_BIGINT = BigInt(_MIN_SAFE_JS_INT);
 
@@ -45,13 +48,130 @@ function _stringCodePoints(text) {
     return Array.from(text);
 }
 
+// A String counts and indexes code points, a JavaScript string code units. They
+// are the same unless the text holds a surrogate pair, so a long text is
+// searched for one once, and the texts used last are remembered: their size in
+// code points and, for a text with pairs, `marks`: where every
+// _GENO_TEXT_BLOCK-th code point starts, as far as one was needed.
+const _GENO_SURROGATE_PAIR = /[\ud800-\udbff][\udc00-\udfff]/;
+const _GENO_TEXT_BLOCK = 64;
+const _GENO_MEASURED_TEXTS = 4;
+const _GENO_MEASURED = [];
+let _geno_measured_uses = 0;
+
+function _isSurrogatePairAt(text, offset) {
+    return (text.charCodeAt(offset) & 0xfc00) === 0xd800
+        && (text.charCodeAt(offset + 1) & 0xfc00) === 0xdc00;
+}
+
+// The code unit `count` code points after code unit `offset`.
+function _skipCodePoints(text, offset, count) {
+    for (; count > 0; count -= 1) offset += _isSurrogatePairAt(text, offset) ? 2 : 1;
+    return offset;
+}
+
+// The number of code points that start before code unit `end`.
+function _countCodePoints(text, end) {
+    let size = 0;
+    for (let offset = 0; offset < end; size += 1) {
+        offset += _isSurrogatePairAt(text, offset) ? 2 : 1;
+    }
+    return size;
+}
+
+// What is remembered of `text`, or null.
+function _rememberedText(text) {
+    for (const entry of _GENO_MEASURED) {
+        if (entry.text === text) {
+            entry.used = _geno_measured_uses += 1;
+            return entry;
+        }
+    }
+    return null;
+}
+
+// Remember `text` in the place of the text used least recently.
+function _rememberText(text, size) {
+    const entry = { text, size, marks: [0], used: _geno_measured_uses += 1 };
+    let place = _GENO_MEASURED.length;
+    if (place === _GENO_MEASURED_TEXTS) {
+        place = 0;
+        for (let i = 1; i < _GENO_MEASURED_TEXTS; i++) {
+            if (_GENO_MEASURED[i].used < _GENO_MEASURED[place].used) place = i;
+        }
+    }
+    _GENO_MEASURED[place] = entry;
+    return entry;
+}
+
 function _stringLength(text) {
-    return _stringCodePoints(text).length;
+    const entry = text.length > _GENO_TEXT_BLOCK ? _rememberedText(text) : null;
+    if (entry !== null) return entry.size;
+    const size = _GENO_SURROGATE_PAIR.test(text) ? _countCodePoints(text, text.length) : text.length;
+    if (text.length > _GENO_TEXT_BLOCK) _rememberText(text, size);
+    return size;
+}
+
+// The code unit at which code point `index` starts, for 0 <= index <= length.
+function _stringOffset(text, index) {
+    if (_stringLength(text) === text.length) return index;
+    if (text.length <= _GENO_TEXT_BLOCK) return _skipCodePoints(text, 0, index);
+    const marks = _rememberedText(text).marks;
+    const block = _GENO_MATH.floor(index / _GENO_TEXT_BLOCK);
+    while (marks.length <= block) {
+        marks.push(_skipCodePoints(text, marks[marks.length - 1], _GENO_TEXT_BLOCK));
+    }
+    return _skipCodePoints(text, marks[block], index % _GENO_TEXT_BLOCK);
+}
+
+// The code points from `start` up to `stop`, each between 0 and the length.
+function _stringSlice(text, start, stop) {
+    if (start >= stop) return "";
+    const part = text.slice(_stringOffset(text, start), _stringOffset(text, stop));
+    if (part.length > _GENO_TEXT_BLOCK && part !== text) _rememberText(part, stop - start);
+    return part;
+}
+
+// The length of `text` if it is short or remembered, else -1.
+function _knownStringLength(text) {
+    if (text.length <= _GENO_TEXT_BLOCK) return _stringLength(text);
+    const entry = _rememberedText(text);
+    return entry === null ? -1 : entry.size;
+}
+
+// `left + right` within the size limit. The length follows from theirs, so a
+// text built in a loop is not read again at each step.
+function _joinText(left, right) {
+    const text = left + right;
+    if (text.length > _GENO_TEXT_BLOCK && left !== "" && right !== "") {
+        const leftSize = _knownStringLength(left);
+        const rightSize = _knownStringLength(right);
+        if (leftSize >= 0 && rightSize >= 0) {
+            // A high surrogate and a low one become one character.
+            const merged = (right.charCodeAt(0) & 0xfc00) === 0xdc00
+                && (left.charCodeAt(left.length - 1) & 0xfc00) === 0xd800;
+            const size = leftSize + rightSize - (merged ? 1 : 0);
+            const entry = merged ? null : _rememberedText(left);
+            if (entry === null) {
+                _rememberText(text, size);
+            } else {
+                // The marks of `left` hold for `text` too.
+                entry.text = text;
+                entry.size = size;
+            }
+        }
+    }
+    _checkTextSize(text);
+    return text;
+}
+
+// A text has at most as many code points as code units.
+function _checkTextSize(text, kind = "String") {
+    if (text.length > _MAX_COLLECTION_SIZE) _checkCollectionKind(kind, _stringLength(text));
 }
 
 function _stringCharAt(text, index) {
-    const chars = _stringCodePoints(text);
-    return (index >= 0 && index < chars.length) ? chars[index] : "";
+    return (index >= 0 && index < _stringLength(text)) ? _stringSlice(text, index, index + 1) : "";
 }
 
 function _stringSubstring(text, start, stop, funcName = "substring") {
@@ -62,20 +182,23 @@ function _stringSubstring(text, start, stop, funcName = "substring") {
     }
     _requireInt(funcName, start, "start");
     _requireInt(funcName, stop, "stop");
-    const chars = _stringCodePoints(text);
-    start = _GENO_MATH.max(0, start);
-    stop = _GENO_MATH.min(chars.length, stop);
-    return chars.slice(start, stop).join("");
+    const size = _stringLength(text);
+    // A negative stop counts from the end.
+    if (stop < 0) stop += size;
+    return _stringSlice(text, _GENO_MATH.max(0, start), _GENO_MATH.min(size, stop));
+}
+
+// The code point index of code unit `offset`, or -1 for -1.
+function _stringPosition(text, offset) {
+    return offset <= 0 || _stringLength(text) === text.length ? offset : _countCodePoints(text, offset);
 }
 
 function _stringIndexOf(text, sub) {
-    const codeUnitIndex = text.indexOf(sub);
-    return codeUnitIndex === -1 ? -1 : _stringLength(text.slice(0, codeUnitIndex));
+    return _stringPosition(text, text.indexOf(sub));
 }
 
 function _stringLastIndexOf(text, sub) {
-    const codeUnitIndex = text.lastIndexOf(sub);
-    return codeUnitIndex === -1 ? -1 : _stringLength(text.slice(0, codeUnitIndex));
+    return _stringPosition(text, text.lastIndexOf(sub));
 }
 
 function _stringPad(text, width, fill_char, left) {
@@ -171,13 +294,21 @@ function _checkedPythonCase(funcName, text, upper) {
 }
 
 function _checkCollectionSize(result, kindOverride = null) {
+    if (typeof result === "string") _checkTextSize(result, kindOverride || "String");
+    else if (typeof result === "number") {
+        if (_GENO_NUMBER.isInteger(result)) _checkIntegerBits(result);
+    } else if (result !== null && typeof result === "object") _checkNestedSizes(result, kindOverride);
+    return result;
+}
+
+function _checkNestedSizes(result, kindOverride) {
     const stack = [{ value: result, kindOverride }];
     const seen = new _GENO_SET();
     while (stack.length > 0) {
         const item = stack.pop();
         const value = item.value;
         if (typeof value === 'string') {
-            _checkCollectionKind(item.kindOverride || "String", _stringLength(value));
+            _checkTextSize(value, item.kindOverride || "String");
             continue;
         }
         if (value instanceof globalThis.Uint8Array) {
@@ -234,7 +365,6 @@ function _checkCollectionSize(result, kindOverride = null) {
             }
         }
     }
-    return result;
 }
 
 function _checkCollectionKind(kind, size) {
@@ -245,24 +375,16 @@ function _checkCollectionKind(kind, size) {
 
 class _GenoFString {
     constructor() {
-        this.parts = [];
-        this.size = 0;
+        this.text = "";
         this.active = new _GENO_SET();
     }
 
     append(part) {
-        let size = this.size;
-        // Match Python's Unicode code-point limit without allocating an array.
-        for (const _character of part) {
-            size += 1;
-            _checkCollectionKind("String", size);
-        }
-        this.size = size;
-        if (part) this.parts.push(part);
+        this.text = _joinText(this.text, part);
     }
 
     finish() {
-        return this.parts.join("");
+        return this.text;
     }
 
     appendQuoted(value) {
@@ -471,12 +593,17 @@ function _safeIntRangeError(context) {
     return new Error(`${context} exceeds JavaScript safe integer range`);
 }
 
+function _isFittingInt(value) {
+    return _SAFE_JS_INTS_FIT && _GENO_NUMBER.isSafeInteger(value);
+}
+
 function _integerBitLength(value) {
     if (value === 0) return 0;
     return _GENO_MATH.floor(_GENO_MATH.log2(_GENO_MATH.abs(value))) + 1;
 }
 
 function _checkIntegerBits(value) {
+    if (_isFittingInt(value)) return value;
     const bits = _integerBitLength(value);
     if (bits > _MAX_INTEGER_BITS) {
         throw new Error(`Integer exceeds maximum size (${bits} bits)`);
@@ -676,7 +803,7 @@ function _valuesEqual(a, b, nanFree = false) {
     if (a === undefined) a = null;
     if (b === undefined) b = null;
     if (a === null || b === null) return a === b;
-    if (typeof a !== typeof b) return false;
+    if (typeof a !== typeof b || typeof a !== 'object') return false;
     if (a instanceof GenoArray && b instanceof GenoArray) {
         if (a.length !== b.length) return false;
         for (let i = 0; i < a.length; i++) {
@@ -750,9 +877,60 @@ function _valuesEqual(a, b, nanFree = false) {
 
 const _MAP_MISSING = {};
 
-function _mapFindKey(m, key) {
+// The property of a Map that holds the index of its tuple, record and
+// constructor keys: from the text that decides their equality to the stored
+// key. The helpers below keep it up to date; its `size` shows a missed write.
+const _GENO_KEY_INDEX = Symbol("geno.keyIndex");
+// A smaller Map is scanned: that costs no more than writing the key's text.
+const _GENO_KEY_INDEX_SIZE = 8;
+
+// The text that decides whether `key` equals a stored key, or null: a number,
+// string or boolean needs none, and a key that holds a nan, a function or a
+// mutable collection has none, so it is compared with each stored key.
+function _mapKeyText(m, key) {
+    if (key === null || typeof key !== "object") return null;
+    if (m.size < _GENO_KEY_INDEX_SIZE && m[_GENO_KEY_INDEX] === undefined) return null;
+    const opaque = { found: false };
+    try {
+        const text = _setKey(key, opaque);
+        return opaque.found ? null : text;
+    } catch (_error) {
+        return null;  // Nested too deeply to write out.
+    }
+}
+
+function _mapKeyIndex(m) {
+    let index = m[_GENO_KEY_INDEX];
+    if (index === undefined || index.size !== m.size) {
+        index = { texts: new _GENO_MAP(), opaque: [], size: m.size };
+        m[_GENO_KEY_INDEX] = index;
+        for (const key of m.keys()) _mapIndexKey(index, key, _mapKeyText(m, key));
+    }
+    return index;
+}
+
+function _mapIndexKey(index, key, text) {
+    if (text !== null) index.texts.set(text, key);
+    else if (key !== null && typeof key === "object") index.opaque.push(key);
+}
+
+function _mapFindKey(m, key, text = _mapKeyText(m, key)) {
     if (m.has(key)) return key;
-    for (const existingKey of m.keys()) {
+    if (key === null || key === undefined) {
+        // The two spellings of Unit (see _valuesEqual).
+        const other = key === null ? undefined : null;
+        return m.has(other) ? other : _MAP_MISSING;
+    }
+    // Map.has settles numbers, strings, booleans and functions.
+    if (typeof key !== "object") return _MAP_MISSING;
+    let candidates = m.keys();
+    if (text !== null) {
+        const index = _mapKeyIndex(m);
+        const existingKey = index.texts.get(text);
+        if (existingKey !== undefined) return existingKey;
+        candidates = index.opaque;
+    }
+    for (const existingKey of candidates) {
         if (_valuesEqual(existingKey, key)) return existingKey;
     }
     return _MAP_MISSING;
@@ -763,36 +941,64 @@ function _mapGetValue(m, key) {
     return existingKey === _MAP_MISSING ? _MAP_MISSING : m.get(existingKey);
 }
 
-function _mapSet(m, key, value) {
-    const existingKey = _mapFindKey(m, key);
-    // Preserve insertion order and the canonical stored key on updates.
-    if (existingKey !== _MAP_MISSING) m.set(existingKey, value);
-    else m.set(key, value);
+// Store `value` under `key`. `kind` names the collection for its size limit.
+function _mapSet(m, key, value, kind = null) {
+    const text = _mapKeyText(m, key);
+    const existingKey = _mapFindKey(m, key, text);
+    if (existingKey !== _MAP_MISSING) {
+        // Preserve insertion order and the canonical stored key on updates.
+        m.set(existingKey, value);
+        return m;
+    }
+    if (kind !== null) _checkCollectionKind(kind, m.size + 1);
+    m.set(key, value);
+    const index = m[_GENO_KEY_INDEX];
+    if (index !== undefined) {
+        _mapIndexKey(index, key, text);
+        index.size += 1;
+    }
     return m;
 }
 
 function _mapDelete(m, key) {
-    const existingKey = _mapFindKey(m, key);
-    if (existingKey !== _MAP_MISSING) m.delete(existingKey);
+    const text = _mapKeyText(m, key);
+    const existingKey = _mapFindKey(m, key, text);
+    if (existingKey === _MAP_MISSING) return;
+    m.delete(existingKey);
+    const index = m[_GENO_KEY_INDEX];
+    if (index === undefined) return;
+    if (text !== null && index.texts.get(text) === existingKey) {
+        index.texts.delete(text);
+        index.size -= 1;
+    } else {
+        m[_GENO_KEY_INDEX] = undefined;
+    }
 }
 
 function _mapClone(m) {
-    const result = new _GENO_MAP();
-    for (const [key, value] of m) _mapSet(result, key, value);
+    const result = new _GENO_MAP(m);
+    const index = m[_GENO_KEY_INDEX];
+    if (index !== undefined && index.size === m.size) {
+        result[_GENO_KEY_INDEX] = {
+            texts: new _GENO_MAP(index.texts),
+            opaque: index.opaque.slice(),
+            size: index.size,
+        };
+    }
     return result;
 }
 
+// Code point order. Code units order alike, except that a surrogate pair stands
+// for a character after every single one.
 function _comparePythonStrings(left, right) {
-    const leftChars = _stringCodePoints(left);
-    const rightChars = _stringCodePoints(right);
-    const len = _GENO_MATH.min(leftChars.length, rightChars.length);
-    for (let i = 0; i < len; i += 1) {
-        const leftCp = leftChars[i].codePointAt(0);
-        const rightCp = rightChars[i].codePointAt(0);
-        if (leftCp < rightCp) return -1;
-        if (leftCp > rightCp) return 1;
-    }
-    return leftChars.length - rightChars.length;
+    if (left === right) return 0;
+    const len = _GENO_MATH.min(left.length, right.length);
+    let i = 0;
+    while (i < len && left.charCodeAt(i) === right.charCodeAt(i)) i += 1;
+    if (i === len) return left.length - right.length;
+    // The texts may differ in the second half of a pair.
+    if (i > 0 && (_isSurrogatePairAt(left, i - 1) || _isSurrogatePairAt(right, i - 1))) i -= 1;
+    return left.codePointAt(i) - right.codePointAt(i);
 }
 
 function _genoSortKey(value, seen) {
@@ -1209,6 +1415,7 @@ function _divZero() { throw new Error("Division by zero"); }
 
 function _safe_div(a, b) {
     if (b === 0) throw new Error("Division by zero");
+    if (_isFittingInt(a) && _isFittingInt(b)) return (a - a % b) / b + 0;
     if (_GENO_NUMBER.isInteger(a) && _GENO_NUMBER.isInteger(b)) {
         const quotient = _toSafeJsBigInt(a, "Integer division operand")
             / _toSafeJsBigInt(b, "Integer division operand");
@@ -1219,6 +1426,7 @@ function _safe_div(a, b) {
 
 function _safe_mod(a, b) {
     if (b === 0) throw new Error("Division by zero");
+    if (_isFittingInt(a) && _isFittingInt(b)) return a % b + 0;
     if (_GENO_NUMBER.isInteger(a) && _GENO_NUMBER.isInteger(b)) {
         const remainder = _toSafeJsBigInt(a, "Modulo operand")
             % _toSafeJsBigInt(b, "Modulo operand");
@@ -1246,6 +1454,10 @@ function _float_power(a, b) {
 }
 
 function _safe_add(a, b) {
+    if (_isFittingInt(a) && _isFittingInt(b)) {
+        const result = a + b;
+        if (_isFittingInt(result)) return result + 0;
+    }
     if (_GENO_NUMBER.isInteger(a) && _GENO_NUMBER.isInteger(b)) {
         const result = _toSafeJsBigInt(a, "Addition operand")
             + _toSafeJsBigInt(b, "Addition operand");
@@ -1256,12 +1468,17 @@ function _safe_add(a, b) {
     if (a instanceof globalThis.Uint8Array && b instanceof globalThis.Uint8Array) {
         return bytes_concat(a, b);
     }
+    if (typeof a === 'string' && typeof b === 'string') return _joinText(a, b);
     const result = a + b;
-    if (typeof result === 'string' || Array.isArray(result)) _checkCollectionSize(result);
+    if (typeof result === 'string') _checkTextSize(result);
     return result;
 }
 
 function _safe_sub(a, b) {
+    if (_isFittingInt(a) && _isFittingInt(b)) {
+        const result = a - b;
+        if (_isFittingInt(result)) return result + 0;
+    }
     if (_GENO_NUMBER.isInteger(a) && _GENO_NUMBER.isInteger(b)) {
         const result = _toSafeJsBigInt(a, "Subtraction operand")
             - _toSafeJsBigInt(b, "Subtraction operand");
@@ -1271,6 +1488,10 @@ function _safe_sub(a, b) {
 }
 
 function _safe_mul(a, b) {
+    if (_isFittingInt(a) && _isFittingInt(b)) {
+        const result = a * b;
+        if (_isFittingInt(result)) return result + 0;
+    }
     if (_GENO_NUMBER.isInteger(a) && _GENO_NUMBER.isInteger(b)) {
         const result = _toSafeJsBigInt(a, "Multiplication operand")
             * _toSafeJsBigInt(b, "Multiplication operand");
@@ -1302,6 +1523,17 @@ function _checkPowerNumberResult(result) {
     return result;
 }
 
+// The power by exact multiplications, or null once one is not a safe integer.
+function _safeIntPower(base, exponent) {
+    let result = 1;
+    for (let rest = exponent; rest > 0; rest = _GENO_MATH.floor(rest / 2)) {
+        if (rest % 2 === 1) result *= base;
+        if (rest > 1) base *= base;
+        if (!_isFittingInt(result) || !_isFittingInt(base)) return null;
+    }
+    return result + 0;
+}
+
 function _safe_power(a, b) {
     if (typeof b === 'number' && b < 0) {
         if (a === 0) _divZero();
@@ -1310,6 +1542,8 @@ function _safe_power(a, b) {
     if (_GENO_NUMBER.isInteger(a) && _GENO_NUMBER.isInteger(b)) {
         // Only -1, 0 and 1 have small powers of every exponent.
         if (_GENO_MATH.abs(a) > 1 && b > _MAX_INTEGER_BITS) throw new Error("Exponent too large (" + b + " bits)");
+        const exact = _isFittingInt(a) && _isFittingInt(b) ? _safeIntPower(a, b) : null;
+        if (exact !== null) return exact;
         const result = _toSafeJsBigInt(a, "Exponentiation operand")
             ** _toSafeJsBigInt(b, "Exponentiation operand");
         return _fromSafeJsBigInt(result, "Exponentiation result");
@@ -1317,9 +1551,15 @@ function _safe_power(a, b) {
     return _checkPowerNumberResult(a ** b);
 }
 
+function _isInt32(value) { return value === (value | 0); }
+
 function _safe_lshift(a, b) {
     if (typeof b === 'number' && b < 0) throw new Error("Negative shift count");
     if (typeof b === 'number' && b > _MAX_INTEGER_BITS) throw new Error("Left shift amount too large (" + b + " bits)");
+    if (_isFittingInt(a) && b < 31 && _isInt32(b)) {
+        const result = a * (1 << b);
+        if (_isFittingInt(result)) return result + 0;
+    }
     const result = _toSafeJsBigInt(a, "Left shift operand")
         << _toSafeJsBigInt(b, "Left shift amount");
     return _fromSafeJsBigInt(result, "Left shift result");
@@ -1328,35 +1568,41 @@ function _safe_lshift(a, b) {
 function _safe_rshift(a, b) {
     if (typeof b === 'number' && b < 0) throw new Error("Negative shift count");
     if (typeof b === 'number' && b > _MAX_INTEGER_BITS) throw new Error("Right shift amount too large (" + b + " bits)");
+    if (_SAFE_JS_INTS_FIT && _isInt32(a) && b < 32 && _isInt32(b)) return a >> b;
     const result = _toSafeJsBigInt(a, "Right shift operand")
         >> _toSafeJsBigInt(b, "Right shift amount");
     return _fromSafeJsBigInt(result, "Right shift result");
 }
 
 function _safe_bitor(a, b) {
+    if (_SAFE_JS_INTS_FIT && _isInt32(a) && _isInt32(b)) return a | b;
     const result = _toSafeJsBigInt(a, "Bitwise or operand")
         | _toSafeJsBigInt(b, "Bitwise or operand");
     return _fromSafeJsBigInt(result, "Bitwise or result");
 }
 
 function _safe_bitand(a, b) {
+    if (_SAFE_JS_INTS_FIT && _isInt32(a) && _isInt32(b)) return a & b;
     const result = _toSafeJsBigInt(a, "Bitwise and operand")
         & _toSafeJsBigInt(b, "Bitwise and operand");
     return _fromSafeJsBigInt(result, "Bitwise and result");
 }
 
 function _safe_bitxor(a, b) {
+    if (_SAFE_JS_INTS_FIT && _isInt32(a) && _isInt32(b)) return a ^ b;
     const result = _toSafeJsBigInt(a, "Bitwise xor operand")
         ^ _toSafeJsBigInt(b, "Bitwise xor operand");
     return _fromSafeJsBigInt(result, "Bitwise xor result");
 }
 
 function _safe_bitnot(a) {
+    if (_SAFE_JS_INTS_FIT && _isInt32(a)) return ~a;
     const result = ~_toSafeJsBigInt(a, "Bitwise not operand");
     return _fromSafeJsBigInt(result, "Bitwise not result");
 }
 
 function _safe_neg(a) {
+    if (_isFittingInt(a)) return -a + 0;
     if (_GENO_NUMBER.isInteger(a)) {
         return _fromSafeJsBigInt(-_toSafeJsBigInt(a, "Negation operand"), "Negation result");
     }
@@ -1382,10 +1628,10 @@ function _safe_index(target, index, showKey = _stringifyValue) {
     }
     if (typeof target === 'string') {
         if (!_GENO_NUMBER.isInteger(index)) throw new Error("String index must be integer");
-        const chars = _stringCodePoints(target);
-        const position = index < 0 ? index + chars.length : index;
-        if (position < 0 || position >= chars.length) throw new Error("Index " + index + " out of bounds for string of length " + chars.length);
-        return chars[position];
+        const size = _stringLength(target);
+        const position = index < 0 ? index + size : index;
+        if (position < 0 || position >= size) throw new Error("Index " + index + " out of bounds for string of length " + size);
+        return size === target.length ? target[position] : _stringSlice(target, position, position + 1);
     }
     if (target instanceof globalThis.Uint8Array) {
         if (!_GENO_NUMBER.isInteger(index)) throw new Error("Bytes index must be integer");
@@ -1504,9 +1750,9 @@ function _genoFormatSpec(value, kind, fill, align, sign, zero, width, comma, pre
     } else {
         if (typeof value !== "string") throw new Error("Format spec needs a String here");
         numeric = false;
-        body = precision === null ? value : _stringCodePoints(value).slice(0, precision).join("");
+        body = precision === null ? value : _stringSlice(value, 0, _GENO_MATH.min(precision, _stringLength(value)));
     }
-    const length = _stringCodePoints(prefix + body).length;
+    const length = _stringLength(prefix + body);
     if (length >= width) return prefix + body;
     const missing = width - length;
     if (zero) return prefix + "0".repeat(missing) + body;
@@ -1529,7 +1775,13 @@ function _genoSlice(target, start, stop) {
     }
     if (Array.isArray(target)) return target.slice(start, stop);
     if (typeof target === 'string') {
-        return _stringCodePoints(target).slice(start, stop).join("");
+        const size = _stringLength(target);
+        const position = bound => bound < 0 ? _GENO_MATH.max(bound + size, 0) : _GENO_MATH.min(bound, size);
+        return _stringSlice(
+            target,
+            start === undefined ? 0 : position(start),
+            stop === undefined ? size : position(stop),
+        );
     }
     if (target instanceof globalThis.Uint8Array) {
         return target.slice(start, stop);
@@ -1553,10 +1805,7 @@ function _safe_index_set(target, index, value) {
         return;
     }
     if (target instanceof GenoMutableMap) {
-        if (_mapFindKey(target._data, index) === _MAP_MISSING) {
-            _checkCollectionKind("MutableMap", target._data.size + 1);
-        }
-        _mapSet(target._data, _deepCopy(index), value);
+        _mapSet(target._data, _deepCopy(index), value, "MutableMap");
         return;
     }
     if (Array.isArray(target)) {
@@ -1567,10 +1816,7 @@ function _safe_index_set(target, index, value) {
         return;
     }
     if (target instanceof _GENO_MAP) {
-        if (_mapFindKey(target, index) === _MAP_MISSING) {
-            _checkCollectionKind("Map", target.size + 1);
-        }
-        _mapSet(target, _deepCopy(index), value);
+        _mapSet(target, _deepCopy(index), value, "Map");
         return;
     }
     throw new Error("Cannot assign to index of " + typeof target);
@@ -1955,8 +2201,7 @@ class _GenoTailCall {
 // plain Errors recognized by their fixed messages, so a panic whose own text
 // reads like one ("List size exceeds limit") carries the mark to stay a
 // panic. Only the panicking builtins and compiler-emitted panics set it, as
-// in compiled Python. (Section names are scanned for tree shaking, so this
-// comment names no builtin.)
+// in compiled Python.
 function _genoPanicError(message) {
     return Object.defineProperty(new Error(message), "_genoPanic", { value: true });
 }
@@ -2012,10 +2257,6 @@ function unwrap_or(opt, def) {
 // (geno/runtime_report.py ARGUMENT_DISPLAY_LIMIT; a test pins the copies).
 const _GENO_ARGUMENT_DISPLAY_LIMIT = 64;
 
-// Prelude tree-shaking treats every line-leading declaration as a name this
-// section defines, so the locals below have names no other section uses;
-// otherwise every program would pull the section in.
-
 class _GenoDisplayLimitReached {}
 
 // The f-string writer with a display budget instead of the collection
@@ -2025,11 +2266,12 @@ class _GenoBoundedDisplay extends _GenoFString {
     constructor(displayLimit) {
         super();
         this.displayLimit = displayLimit;
+        this.size = 0;
     }
 
     append(part) {
-        for (const _character of part) this.size += 1;
-        if (part) this.parts.push(part);
+        this.size += _stringLength(part);
+        this.text += part;
         if (this.size > this.displayLimit) throw new _GenoDisplayLimitReached();
     }
 
@@ -2057,8 +2299,7 @@ function _formatValueBounded(value, displayLimit, shape = null) {
         if (!(e instanceof _GenoDisplayLimitReached)) throw e;
     }
     if (_boundedWriter.size <= displayLimit) return _boundedWriter.finish();
-    return _stringCodePoints(_boundedWriter.finish())
-        .slice(0, _GENO_MATH.max(displayLimit - 3, 0)).join("") + "...";
+    return _stringSlice(_boundedWriter.finish(), 0, _GENO_MATH.max(displayLimit - 3, 0)) + "...";
 }
 
 // Copy of geno/runtime_report.py contract_message (a test pins it).
@@ -2149,9 +2390,7 @@ function _genoRestack(error) {
 // data: anything malformed throws, and the report is then the message line
 // alone. These copies of geno/runtime_report.py's constants and text layout
 // keep compiled output standalone; geno/tests/test_runtime_report_parity.py
-// pins that they agree. Locals have names no other section uses, because the
-// prelude tree-shaker reads every line-leading declaration as a name the
-// section defines.
+// pins that they agree.
 
 const _GENO_STACK_HEAD = 10;
 const _GENO_STACK_TAIL = 10;
@@ -2669,10 +2908,6 @@ function random_float() {
 }
 
 // =============================================================================
-// Predicates
-// =============================================================================
-
-// =============================================================================
 // Array Helpers
 // =============================================================================
 
@@ -2919,10 +3154,7 @@ function mutable_map_new() {
 
 function mutable_map_set(m, key, value) {
     if (!(m instanceof GenoMutableMap)) throw new Error("mutable_map_set expects MutableMap");
-    if (_mapFindKey(m._data, key) === _MAP_MISSING) {
-        _checkCollectionKind("MutableMap", m._data.size + 1);
-    }
-    _mapSet(m._data, _deepCopy(key), _deepCopy(value));
+    _mapSet(m._data, _deepCopy(key), _deepCopy(value), "MutableMap");
     return null;
 }
 
@@ -3030,17 +3262,29 @@ class GenoSet {
     get size() { return this._data.size; }
 }
 
-function _setKey(item) {
+// The canonical text of a hashable value: equal values, and no others, share
+// it. Sets `opaque.found`, when given, where the text does not tell values
+// apart as _valuesEqual does.
+function _setKey(item, opaque = null) {
     // Unit is `null`, but a function that ends without a `return` yields
     // `undefined`: normalize both to `null` so Set matches `_valuesEqual`.
     // JSON writes inf, -inf and nan as null too: wrap their names.
     return _GENO_JSON.stringify(item, (_key, value) => {
         if (value === undefined) return null;
         if (typeof value === "number" && !_GENO_NUMBER.isFinite(value)) {
+            if (opaque !== null && _GENO_NUMBER.isNaN(value)) opaque.found = true;
             return { float: _GENO_STRING(value) };
         }
+        if (opaque !== null && !_hasKeyText(value)) opaque.found = true;
         return value;
     });
+}
+
+function _hasKeyText(value) {
+    if (value === null || typeof value !== "object") {
+        return typeof value !== "function" && typeof value !== "bigint";
+    }
+    return Array.isArray(value) || isConstructor(value) || value instanceof globalThis.Uint8Array;
 }
 
 function set_new() {
@@ -6781,10 +7025,7 @@ function csv_parse_with_headers(text) {
             _checkStringResultSize("csv_parse_with_headers", _stringLength(headers[j]));
             const value = j < row.length ? row[j] : "";
             _checkStringResultSize("csv_parse_with_headers", _stringLength(value));
-            if (_mapFindKey(obj, headers[j]) === _MAP_MISSING) {
-                _checkCollectionKind("Map", obj.size + 1);
-            }
-            _mapSet(obj, headers[j], value);
+            _mapSet(obj, headers[j], value, "Map");
         }
         _checkCollectionKind("List", result.length + 1);
         result.push(obj);
@@ -7348,10 +7589,7 @@ function map_from_list(pairs) {
         if (!Array.isArray(pair) || pair.length !== 2) {
             throw new Error("map_from_list: each element must be a (key, value) pair");
         }
-        if (_mapFindKey(m, pair[0]) === _MAP_MISSING) {
-            _checkCollectionKind("Map", m.size + 1);
-        }
-        _mapSet(m, pair[0], pair[1]);
+        _mapSet(m, pair[0], pair[1], "Map");
     }
     return m;
 }
@@ -7360,10 +7598,7 @@ function _mapLiteral(pairs) {
     // program may redefine.
     const m = new _GENO_MAP();
     for (const pair of pairs) {
-        if (_mapFindKey(m, pair[0]) === _MAP_MISSING) {
-            _checkCollectionKind("Map", m.size + 1);
-        }
-        _mapSet(m, pair[0], pair[1]);
+        _mapSet(m, pair[0], pair[1], "Map");
     }
     return m;
 }
@@ -7397,10 +7632,7 @@ function map_from_entries(entries) {
         if (!Array.isArray(entry) || entry.length !== 2) {
             throw new Error("map_from_entries: each element must be a (key, value) pair");
         }
-        if (_mapFindKey(m, entry[0]) === _MAP_MISSING) {
-            _checkCollectionKind("Map", m.size + 1);
-        }
-        _mapSet(m, entry[0], entry[1]);
+        _mapSet(m, entry[0], entry[1], "Map");
     }
     return m;
 }
