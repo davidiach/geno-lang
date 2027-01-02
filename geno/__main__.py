@@ -24,7 +24,9 @@ from collections.abc import Sequence
 from typing import Any, NoReturn, cast
 
 from .capabilities import (
+    ALLOW_ENV_HELP,
     CapabilityParseError,
+    isolated_cap_help,
     isolated_env_name_error,
     isolated_run_cap_help,
     normalize_capability_values,
@@ -175,6 +177,38 @@ def _positive_float_arg(value: str) -> float:
     if not math.isfinite(parsed) or parsed <= 0:
         raise argparse.ArgumentTypeError("must be a positive number")
     return parsed
+
+
+def _add_grant_options(
+    parser: argparse.ArgumentParser, cap_help: str, allow_env_help: str
+) -> None:
+    parser.add_argument(
+        "--cap",
+        action="append",
+        dest="capabilities",
+        metavar="CAPABILITY",
+        help=cap_help,
+    )
+    parser.add_argument(
+        "--allow-env",
+        action="append",
+        dest="allow_env",
+        metavar="NAME",
+        type=_allow_env_name_arg,
+        help=allow_env_help,
+    )
+
+
+def _granted_capabilities(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> set[str] | None:
+    """The ``--cap`` grant, which may be comma-separated, or None without one."""
+    if not args.capabilities:
+        return None
+    try:
+        return normalize_capability_values(args.capabilities, allow_comma=True)
+    except CapabilityParseError as exc:
+        parser.error(str(exc))
 
 
 class _PlacedArgument(str):
@@ -339,25 +373,13 @@ def build_parser() -> _ArgumentParser:
         choices=["python-cli", "node-cli", "browser", "python-hosted"],
         help="Target platform for availability checking",
     )
-    run_parser.add_argument(
-        "--cap",
-        action="append",
-        dest="capabilities",
-        metavar="CAPABILITY",
-        help=isolated_run_cap_help(),
-    )
-    run_parser.add_argument(
-        "--allow-env",
-        action="append",
-        dest="allow_env",
-        metavar="NAME",
-        type=_allow_env_name_arg,
-        help=(
-            "Let an isolated run granted --cap env read environment variable "
-            "NAME with env_get/env_get_or (exact name, repeatable; default: "
-            "none). cli_args() needs no allowed name. Default process-isolated "
-            "mode only."
-        ),
+    _add_grant_options(
+        run_parser,
+        isolated_run_cap_help(),
+        "Let an isolated run granted --cap env read environment variable "
+        "NAME with env_get/env_get_or (exact name, repeatable; default: "
+        "none). cli_args() needs no allowed name. Default process-isolated "
+        "mode only.",
     )
     run_parser.add_argument(
         "--json",
@@ -512,6 +534,14 @@ def build_parser() -> _ArgumentParser:
             "compiled Python, compiled JavaScript (needs node), or all three "
             "with their outcomes compared"
         ),
+    )
+    _add_grant_options(
+        test_parser,
+        isolated_cap_help(
+            "for the examples and test blocks, on every backend. Property checks "
+            "get none"
+        ),
+        ALLOW_ENV_HELP,
     )
     test_parser.add_argument(
         "--timeout",
@@ -701,6 +731,11 @@ def build_parser() -> _ArgumentParser:
         action="store_true",
         help="Run changes with the direct interpreter instead of the default process sandbox",
     )
+    _add_grant_options(
+        watch_parser,
+        "Grant a capability, as in geno run, or with --test as in geno test",
+        ALLOW_ENV_HELP,
+    )
 
     # Dev server command
     dev_parser = subparsers.add_parser(
@@ -738,7 +773,10 @@ def build_parser() -> _ArgumentParser:
     )
 
     # REPL command (or default)
-    subparsers.add_parser("repl", help="Start interactive REPL")
+    repl_parser = subparsers.add_parser("repl", help="Start interactive REPL")
+    _add_grant_options(
+        repl_parser, isolated_cap_help("for the session"), ALLOW_ENV_HELP
+    )
 
     # Hosted runtime command (cloud execution API — NOT for local app serving)
     # To run a local app with http_listen/http_route, use:
@@ -808,16 +846,7 @@ def dispatch_args(
         _refuse_unknown_arguments(parser, args.command, extra)
 
     if args.command == "run":
-        # Support comma-separated capabilities: --cap fs,print,env
-        caps = None
-        if args.capabilities:
-            try:
-                caps = normalize_capability_values(
-                    args.capabilities,
-                    allow_comma=True,
-                )
-            except CapabilityParseError as exc:
-                parser.error(str(exc))
+        caps = _granted_capabilities(parser, args)
         run_file = _command("run_file")
         run_status = run_file(
             args.file,
@@ -910,6 +939,8 @@ def dispatch_args(
             trials=args.trials,
             seed=args.seed,
             backend=args.backend,
+            capabilities=_granted_capabilities(parser, args),
+            allow_env=args.allow_env,
         )
     elif args.command == "fmt":
         format_files = _command("format_files")
@@ -944,14 +975,7 @@ def dispatch_args(
         start_mcp = _command("start_mcp")
         start_mcp(root=args.root, read_only=args.read_only)
     elif args.command == "serve":
-        try:
-            allowed_capabilities = (
-                normalize_capability_values(args.capabilities, allow_comma=True)
-                if args.capabilities
-                else None
-            )
-        except CapabilityParseError as exc:
-            parser.error(str(exc))
+        allowed_capabilities = _granted_capabilities(parser, args)
         serve_runtime = _command("serve_runtime")
         serve_runtime(
             host=args.host,
@@ -969,11 +993,18 @@ def dispatch_args(
             filter_pattern=args.filter,
             verbose=args.verbose,
             unsafe=args.unsafe,
+            capabilities=_granted_capabilities(parser, args),
+            allow_env=args.allow_env,
         )
     elif args.command == "doc":
         generate_docs = _command("generate_docs")
         generate_docs(args.path, args.output, args.title)
-    elif args.command == "repl" or args.command is None:
+    elif args.command == "repl":
+        start_repl = _command("start_repl")
+        start_repl(
+            capabilities=_granted_capabilities(parser, args), allow_env=args.allow_env
+        )
+    elif args.command is None:
         _command("start_repl")()
     else:
         parser.print_help()

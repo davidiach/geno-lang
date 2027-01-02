@@ -245,6 +245,10 @@ geno run myfile.geno --cap env,print --allow-env HOME
 geno run myfile.geno --cap print,fs,env -- input.csv
 ```
 
+`geno test`, `geno watch` and `geno repl` take the same `--cap` and
+`--allow-env`. The examples of a function that matches a regular expression pass
+with `geno test . --cap regex`.
+
 The sandbox never grants `process` or `serve`, and does not grant `stdin` (or
 `http` on Windows) yet. For trusted code only, `geno run --unsafe --cap ...`
 runs the program in the interpreter without process isolation, where they

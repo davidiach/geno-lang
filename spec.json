@@ -574,8 +574,8 @@
       "cli": "Default `geno run` (process-isolated lane): `clock`, `print` and `random` without --cap, and exactly the --cap list otherwise, for examples and `main`; a capability the lane cannot grant (`isolated_run.refused`, `isolated_run.unavailable`, and `isolated_run.unavailable_on_windows` on Windows) is refused before launch. `geno run --unsafe`: `clock`, `print` and `random` without --cap, and exactly the --cap list otherwise. `geno run --json`: no gated builtins without --cap, and exactly the --cap list otherwise; it refuses `ffi`",
       "compiled_programs": "`geno compile` output, Python or JavaScript, grants no gated builtins without --cap, and exactly the --cap list otherwise; JavaScript run outside Node has no --cap and grants no gated builtins",
       "browser_builds": "Browser builds from `geno build` and `geno dev` take no --cap: every page grants the browser target profile's capabilities, `clock`, `http`, `print`, `random` and `regex`",
-      "geno_test": "`geno test` runs examples and test blocks with `clock`, `print` and `random`; it takes no --cap",
-      "repl": "`geno repl` evaluates input with `clock`, `print` and `random`; it takes no --cap",
+      "geno_test": "`geno test`: `clock`, `print` and `random` without --cap, and exactly the --cap list otherwise, for examples and test blocks on every backend; it takes the capabilities that default `geno run` takes and refuses the others, and --allow-env names the variables an `env` grant may read. Property checks (`--properties`) get no capability",
+      "repl": "`geno repl`: `clock`, `print` and `random` without --cap, and exactly the --cap list otherwise, with the capabilities and --allow-env rule of `geno test`",
       "hosted_server": "A /run request that omits capabilities gets the server's default request set: no gated builtins unless the embedding configures `default_request_capabilities` (a subset of the allowed set); a request may list only allowed capabilities. The server refuses to start with `ffi` allowed"
     },
     "default_grants": {

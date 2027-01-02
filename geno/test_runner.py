@@ -14,7 +14,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, List, Mapping
 
-from ._serve import install_clock_callbacks
 from .ast_nodes import ExampleClause, FunctionDef, TestBlock
 from .diagnostics import GenoStack, format_labeled_error, location_to_dict
 from .execution_limits import (
@@ -29,6 +28,7 @@ from .harness import (
     example_call_args,
     extract_harnesses,
 )
+from .host_grant import HostGrant
 from .project_graph import SkippedFiles, find_skipped_files
 from .project_resolution import describe_project_resolution_error
 from .sandbox import SandboxConfig
@@ -862,14 +862,17 @@ def run_test_suite(
     sandbox_config: SandboxConfig | None = None,
     properties: PropertyConfig | None = None,
     backend: str = INTERPRETER_BACKEND,
+    grant: HostGrant | None = None,
 ) -> SuiteResult:
     """Run tests on a list of files and return aggregated results.
 
     With *properties*, each file's eligible functions are also property
     checked after its examples and test blocks (``geno test --properties``).
     *backend* ``"python"`` or ``"js"`` runs the examples and test blocks in
-    compiled code instead (``geno.compiled_tests``).
+    compiled code instead (``geno.compiled_tests``). *grant* is what ``--cap``
+    grants them, on every backend; property checks never get a capability.
     """
+    grant = grant or HostGrant.default()
     property_config = _suite_property_config(properties, filter_pattern)
     suite = SuiteResult(
         property_config=property_config, backend=backend, filter_pattern=filter_pattern
@@ -887,6 +890,7 @@ def run_test_suite(
                     target=target,
                     timeout=sandbox_config.timeout,
                     entry_only=True,
+                    grant=grant,
                 )
             )
         return suite
@@ -898,6 +902,7 @@ def run_test_suite(
             target=target,
             sandbox_config=sandbox_config,
             properties=property_config,
+            grant=grant,
         )
         suite.file_results.append(result)
 
@@ -911,6 +916,7 @@ def run_project_test_suite(
     sandbox_config: SandboxConfig | None = None,
     properties: PropertyConfig | None = None,
     backend: str = INTERPRETER_BACKEND,
+    grant: HostGrant | None = None,
 ) -> SuiteResult:
     """Run tests using ProjectGraph.
 
@@ -923,9 +929,10 @@ def run_project_test_suite(
     checked, with that module's checker, after its examples and test blocks.
     Standard-library and dependency-package modules are not: their examples
     run, but their properties are not the project's to fix.
+
+    *grant* is as in ``run_test_suite``.
     """
     from .dependency_graph import DependencyGraphError
-    from .interpreter import Interpreter
     from .lexer import LexerError
     from .parser import ParseError, ParseErrors
     from .project_graph import ProjectGraphError
@@ -941,6 +948,7 @@ def run_project_test_suite(
     from .values import GenoRuntimeError
 
     sandbox_config = sandbox_config or default_test_sandbox_config()
+    grant = grant or HostGrant.default()
     property_config = _suite_property_config(properties, filter_pattern)
     skipped = find_skipped_files(project_path)
     if backend != INTERPRETER_BACKEND:
@@ -956,6 +964,7 @@ def run_project_test_suite(
                 filter_pattern=filter_pattern,
                 target=target,
                 timeout=sandbox_config.timeout,
+                grant=grant,
             ),
         )
 
@@ -1025,6 +1034,7 @@ def run_project_test_suite(
     all_programs = []
     suite_steps = 0
     suite_output_length = 0
+    host_table = grant.host_table(project_path, context.project.root)
     for mod_name in dg.sorted_modules:
         program = dg.parsed[mod_name]
         # Loading every module into one global environment lets later modules
@@ -1032,8 +1042,7 @@ def run_project_test_suite(
         # Load the module under test as the entry module instead; its imports
         # still resolve through their own lexical environments. Carry counters
         # forward so isolation does not grant each module a fresh suite budget.
-        interp = Interpreter(check_examples=False, sandbox_config=sandbox_config)
-        install_clock_callbacks(interp)
+        interp = grant.interpreter(sandbox_config, host_table)
         interp.steps = suite_steps
         interp._output_length = suite_output_length
         try:
@@ -1130,6 +1139,7 @@ def _test_file(
     target: str | None = None,
     sandbox_config: SandboxConfig | None = None,
     properties: PropertyConfig | None = None,
+    grant: HostGrant | None = None,
 ) -> FileTestResult:
     """Run tests for a single file using the interpreter's example verification.
 
@@ -1140,7 +1150,6 @@ def _test_file(
     import time
 
     from .dependency_graph import DependencyGraphError
-    from .interpreter import Interpreter
     from .lexer import LexerError
     from .parser import ParseError, ParseErrors
     from .project_graph import ProjectGraphError
@@ -1153,6 +1162,7 @@ def _test_file(
     from .typechecker import TypeChecker
 
     sandbox_config = sandbox_config or default_test_sandbox_config()
+    grant = grant or HostGrant.default()
 
     file_start = time.monotonic()
 
@@ -1234,8 +1244,9 @@ def _test_file(
         # A file with no examples and no test blocks is not loaded at all.
         if total_examples > 0 or len(test_blocks) > 0:
             # Load into interpreter (don't auto-verify — we verify per-function)
-            interp = Interpreter(check_examples=False, sandbox_config=sandbox_config)
-            install_clock_callbacks(interp)
+            interp = grant.interpreter(
+                sandbox_config, grant.host_table(filepath, context.project.root)
+            )
             # Match project-mode tests: register definitions without running main().
             interp.run(program, modules=parsed_modules, execute_main=False)
 

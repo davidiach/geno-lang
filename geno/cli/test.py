@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Collection
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -17,6 +18,7 @@ from ._util import print_skipped_files
 if TYPE_CHECKING:
     # The property-check engine is imported only under --properties.
     from ..harness import SpecViolation
+    from ..host_grant import HostGrant
     from ..property_check import PropertyConfig, PropertyResult
     from ..test_runner import SuiteResult
 
@@ -32,6 +34,7 @@ def _run_test_suite_once(
     sandbox_config=None,
     properties: PropertyConfig | None = None,
     backend: str = "interpreter",
+    grant: HostGrant | None = None,
 ):
     """Run tests once and return the suite result.
 
@@ -60,6 +63,7 @@ def _run_test_suite_once(
                 target_name=target_name,
                 sandbox_config=sandbox_config,
                 backend=name,
+                grant=grant,
             )[0]
             for name in REAL_BACKENDS
         }
@@ -90,6 +94,7 @@ def _run_test_suite_once(
             sandbox_config=sandbox_config,
             properties=properties,
             backend=backend,
+            grant=grant,
         )
     else:
         files = discover_files(target)
@@ -102,6 +107,7 @@ def _run_test_suite_once(
             sandbox_config=sandbox_config,
             properties=properties,
             backend=backend,
+            grant=grant,
         )
 
     elapsed = time.monotonic() - start
@@ -376,6 +382,8 @@ def run_tests(
     trials: int | None = None,
     seed: int | None = None,
     backend: str = "interpreter",
+    capabilities: Collection[str] | None = None,
+    allow_env: Collection[str] | None = None,
 ):
     """Run example-based tests on Geno files.
 
@@ -387,7 +395,12 @@ def run_tests(
     the interpreter, compiled Python, compiled JavaScript, or ``all`` three
     with their outcomes compared (proposal 0024). Property checks run on the
     interpreter only.
+
+    *capabilities* (``--cap``) is the exact grant of the examples and test
+    blocks on every backend, or ``None`` for the default one, and *allow_env*
+    (``--allow-env``) the environment variables they may read.
     """
+    from ..host_grant import GrantError, HostGrant
     from ..test_runner import default_test_sandbox_config
 
     if timeout is None:
@@ -444,6 +457,15 @@ def run_tests(
         _json_error_result("Error: --json cannot be combined with --watch")
         sys.exit(1)
 
+    try:
+        grant = HostGrant.from_options("geno test", capabilities, allow_env)
+    except GrantError as e:
+        if json_output:
+            _json_error_result(f"Error: {e}")
+        else:
+            print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
     target = Path(path)
     if not target.exists():
         if json_output:
@@ -473,6 +495,7 @@ def run_tests(
             sandbox_config=sandbox_config,
             properties=property_config,
             backend=backend,
+            grant=grant,
         )
         return
 
@@ -484,6 +507,7 @@ def run_tests(
             sandbox_config=sandbox_config,
             properties=property_config,
             backend=backend,
+            grant=grant,
         )
     except Exception as e:
         message = str(e) if isinstance(e, NoTestFilesError) else f"Project Error: {e}"
@@ -531,6 +555,7 @@ def _run_tests_watch(
     sandbox_config=None,
     properties: PropertyConfig | None = None,
     backend: str = "interpreter",
+    grant: HostGrant | None = None,
 ):
     """Watch for file changes and re-run tests (and property checks)."""
     import time
@@ -563,6 +588,7 @@ def _run_tests_watch(
                 sandbox_config=sandbox_config,
                 properties=properties,
                 backend=backend,
+                grant=grant,
             )
             _print_test_results(suite_result, elapsed, verbose=verbose)
         except Exception as e:
@@ -584,6 +610,7 @@ def _run_tests_watch(
                         sandbox_config=sandbox_config,
                         properties=properties,
                         backend=backend,
+                        grant=grant,
                     )
                     _print_test_results(suite_result, elapsed, verbose=verbose)
                 except Exception as e:

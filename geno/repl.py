@@ -19,7 +19,6 @@ from pathlib import Path
 from typing import Any, cast
 
 from . import __version__
-from ._serve import install_clock_callbacks
 from .ast_nodes import (
     Expression,
     FunctionDef,
@@ -28,7 +27,8 @@ from .ast_nodes import (
     ReturnStatement,
     TestBlock,
 )
-from .builtin_registry import DEFAULT_ALLOWED_CAPABILITIES, all_builtin_names
+from .builtin_registry import all_builtin_names
+from .host_grant import HostGrant
 from .interpreter import Interpreter
 from .interpreter import RuntimeError as GenoRuntimeError
 from .lexer import Lexer, LexerError
@@ -216,22 +216,23 @@ class REPL:
         "test",
     }
 
-    def __init__(self):
-        from .sandbox import SandboxConfig
-
-        # Timeout protects against accidental infinite loops in interactive use.
-        # The REPL is a local/trusted surface -- it is NOT a production sandbox.
-        self.interpreter = Interpreter(
-            check_examples=False,
-            sandbox_config=SandboxConfig(timeout=30.0),
-            capabilities=DEFAULT_ALLOWED_CAPABILITIES,
-        )
-        install_clock_callbacks(self.interpreter)
+    def __init__(self, grant: HostGrant | None = None) -> None:
+        self._grant = grant or HostGrant.default()
+        self.interpreter = self._new_interpreter()
         self.type_checker = TypeChecker()
         self.running = True
         self.history: list[str] = []
         self.accumulated_source: list[str] = []
         self._setup_readline()
+
+    def _new_interpreter(self) -> Interpreter:
+        from .sandbox import SandboxConfig
+
+        # Timeout protects against accidental infinite loops in interactive use.
+        # The REPL is a local/trusted surface -- it is NOT a production sandbox.
+        return self._grant.interpreter(
+            SandboxConfig(timeout=30.0), self._grant.host_table(Path.cwd() / "<repl>")
+        )
 
     def _setup_readline(self) -> None:
         """Configure readline for tab completion and persistent history."""
@@ -533,14 +534,7 @@ class REPL:
             print(HELP_TEXT)
 
         elif command == ":clear":
-            from .sandbox import SandboxConfig
-
-            self.interpreter = Interpreter(
-                check_examples=False,
-                sandbox_config=SandboxConfig(timeout=30.0),
-                capabilities=DEFAULT_ALLOWED_CAPABILITIES,
-            )
-            install_clock_callbacks(self.interpreter)
+            self.interpreter = self._new_interpreter()
             self.type_checker = TypeChecker()
             print("Environment cleared.")
 
@@ -798,9 +792,9 @@ class REPL:
             print(f"{prefix}{node!r}")
 
 
-def run_repl() -> None:
-    """Entry point for the REPL."""
-    repl = REPL()
+def run_repl(grant: HostGrant | None = None) -> None:
+    """Entry point for the REPL. *grant* is what ``--cap`` gives its inputs."""
+    repl = REPL(grant)
     repl.run()
 
 

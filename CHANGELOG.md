@@ -103,6 +103,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `xs.length` without `()`, the missing `import Math`, and JavaScript and
   Python names such as `substr`, `charAt`, `index`, `flatMap`, `every`,
   `some`, `foldLeft` and `unwrapOr` carry a fix.
+- `geno test`, `geno watch` and `geno repl` take `--cap` and `--allow-env`, with
+  the meaning they have in `geno run`: the grant is exactly the list, and
+  `env_get` reads only the named variables. In `geno test` it holds on every
+  `--backend`. Examples of a function that uses `regex`, `fs`, `env` or `http`
+  could only be marked `@untested`. Without `--cap` the grant stays `print`,
+  `clock` and `random`. `process`, `serve`, `stdin` and `ffi` are refused, as in
+  the default `geno run` ([capability
+  reference](docs/reference/capabilities.md#tests-and-the-repl-geno-test-geno-watch-geno-repl)).
 
 ### Changed
 
