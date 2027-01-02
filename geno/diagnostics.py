@@ -95,6 +95,8 @@ class ErrorCode(Enum):
     WARN_NOT_AWAITED = "W306"  # an async call that nothing awaits
     WARN_INT_DIVISION = "W307"  # Int / Int drops a fraction a Float would hold
     WARN_UNREACHABLE_ARM = "W308"  # earlier arms of the match take every value
+    WARN_REFUSED_PATTERN = "W309"  # a literal regex the runtime always refuses
+    WARN_UNFILLED_HOLE = "W310"  # ?name: Type stops the program that reaches it
 
     # Runtime errors (4xx)
     RUNTIME_DIVISION_BY_ZERO = "E400"

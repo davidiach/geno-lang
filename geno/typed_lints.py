@@ -10,7 +10,9 @@ than it seems to, without an error at run time:
 - **W307**: ``Int / Int`` whose whole result is then used as a Float, as in
   ``return xs.sum() / xs.length()`` from a function that returns a Float;
 - **W308**: a ``match`` arm that never runs, because the arms before it take
-  every value it is for, as after ``| red ->``, a variable and not ``Red``.
+  every value it is for, as after ``| red ->``, a variable and not ``Red``;
+- **W309**: a regular expression in the source that the runtime never accepts;
+- **W310**: a typed hole, ``?todo: Int``, which stops the program there.
 
 The type checker leaves the types on the tree, with what the lints need from a
 scope: ``ExpressionStatement._unused`` and ``_unreachable_arms`` of a match. So the lints read the tree once it is
@@ -35,6 +37,7 @@ from .ast_nodes import (
     ExpressionStatement,
     FieldAccess,
     FloatLiteral,
+    ForStatement,
     FStringExpr,
     FunctionCall,
     FunctionDef,
@@ -51,6 +54,7 @@ from .ast_nodes import (
     MatchExpr,
     MatchStatement,
     ModuleConstant,
+    Parameter,
     Pipeline,
     PipelineStage,
     Program,
@@ -60,9 +64,11 @@ from .ast_nodes import (
     Statement,
     StringLiteral,
     TestBlock,
+    TupleDestructureStatement,
     TupleExpr,
     TypeAnnotation,
     TypeDef,
+    TypedHole,
     TypeIdentifier,
     UnaryOp,
     UnreachableArm,
@@ -112,6 +118,8 @@ _WIDENING_OPERATORS = frozenset(
 _NUMBER_BUILTINS = frozenset({"add", "clamp", "max", "min", "multiply", "subtract"})
 
 _SCALAR_TYPES = (IntType, FloatType, BoolType, StringType)
+
+_PATTERN_BUILTINS = frozenset({"regex_find_all", "regex_match", "regex_replace"})
 
 # These do nothing but make their own value, whatever their operands do.
 _PLAIN_EXPRESSIONS: frozenset[type] = frozenset(
@@ -464,6 +472,7 @@ class _Linter:
         self._program = program
         self._source = source
         self._source_text: _SourceText | None = None
+        self._definition: Any = None  # the one being walked
         self._bodies: list[_Body] = []
         # The last statement of each block, by id.
         self._block_ends: set[int] = set()
@@ -474,6 +483,7 @@ class _Linter:
 
     def run(self) -> list[Diagnostic]:
         for defn in self._program.definitions:
+            self._definition = defn
             if isinstance(defn, FunctionDef):
                 self._function(defn)
             elif isinstance(defn, ImplDef):
@@ -597,6 +607,63 @@ class _Linter:
             for argument in node.arguments:
                 if type(argument.value._resolved_type) is IntType:
                     self._widened(argument.value)
+        elif builtin in _PATTERN_BUILTINS:
+            self._regex(node)
+
+    def _regex(self, call: FunctionCall) -> None:
+        """Ask the runtime's own validator about a pattern the source holds."""
+        pattern = next(
+            (
+                argument.value
+                for position, argument in enumerate(call.arguments)
+                if argument.name == "pattern"
+                or (argument.name is None and not position)
+            ),
+            None,
+        )
+        if isinstance(pattern, Identifier):
+            pattern = self._named_text(pattern.name)
+        if not isinstance(pattern, StringLiteral):
+            return
+        problem = _pattern_problem(pattern.value, str(call._resolved_builtin_name))
+        if problem is not None:
+            self._warn(
+                ErrorCode.WARN_REFUSED_PATTERN,
+                f"This pattern stops the program when it is used: {problem}",
+                pattern.location,
+            )
+
+    def _named_text(self, name: str) -> Expression | None:
+        """The text that *name* always stands for: a ``let`` or a constant."""
+        bound: list[Any] = []
+        for node in _nodes([self._definition]):
+            if isinstance(
+                node, (LetStatement, VarStatement, VariablePattern, Parameter)
+            ):
+                if node.name == name:
+                    bound.append(node)
+            elif isinstance(node, (ForStatement, ListComprehension)):
+                if node.variable == name:
+                    bound.append(node)
+            elif isinstance(node, TupleDestructureStatement) and name in node.names:
+                bound.append(node)
+        if not bound:
+            bound = [
+                defn
+                for defn in self._program.definitions
+                if isinstance(defn, ModuleConstant) and defn.name == name
+            ]
+        if len(bound) != 1 or not isinstance(bound[0], (LetStatement, ModuleConstant)):
+            return None
+        return bound[0].value
+
+    def _hole(self, node: TypedHole, body: _Body) -> None:
+        self._warn(
+            ErrorCode.WARN_UNFILLED_HOLE,
+            f"The typed hole '?{node.name}' is not filled in: the program stops when "
+            f"it gets here. Write a value of type {node._resolved_type} in its place",
+            node.location,
+        )
 
     def _pipeline(self, node: Pipeline, body: _Body) -> None:
         first = node.stages[0]
@@ -962,6 +1029,20 @@ class _Linter:
         return (Fix("Assign with '='", (text.edit(start, start + 2, "="),)),)
 
 
+def _pattern_problem(pattern: str, builtin: str) -> str | None:
+    """Why the runtime refuses *pattern* whatever the text is, in its words."""
+    from ._runtime_support import _compile_regex, _validate_regex_pattern
+
+    try:
+        _validate_regex_pattern(pattern, builtin)
+        _compile_regex(pattern)
+    except RuntimeError as error:
+        return str(error)
+    except (re.error, OverflowError) as error:
+        return f"{builtin}: invalid pattern: {error}"
+    return None
+
+
 def _rounds_down(product: BinaryOp) -> bool:
     """``n / 10 * 10``: the multiple of 10 at or below ``n``."""
     for quotient, factor in (
@@ -1208,11 +1289,12 @@ _HANDLERS: dict[type, Callable[[_Linter, Any, _Body], None]] = {
     MatchExpr: _Linter._match,
     MatchStatement: _Linter._match,
     Pipeline: _Linter._pipeline,
+    TypedHole: _Linter._hole,
     UnaryOp: _Linter._negation,
     VarStatement: _Linter._async_binding,
 }
 
 
 def typed_lint_warnings(program: Program, source: str | None) -> list[Diagnostic]:
-    """W304 to W308 for one module that the type checker has checked."""
+    """W304 to W310 for one module that the type checker has checked."""
     return _Linter(program, source).run()

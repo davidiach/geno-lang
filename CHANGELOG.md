@@ -82,6 +82,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `| value when value == limit ->` where the name is a constant or a local.
   `if let n = option then`, which is always true, warns too. A last `| _ ->`
   beside arms that name every case does not.
+- W309 warns about a regular expression written in the source that the runtime
+  always refuses (`"\\d+"`, `"[0-9]+-[0-9]+"`, `"x$"`), with the reason the
+  program would stop with, also when a `let` or a constant holds it. W310 warns
+  about a typed hole (`?todo: Int`) that is not filled in.
 - Other languages' type names name the Geno type. `Integer`, `Long`,
   `Boolean`, `Double`, `Char`, `Str`, `Void`, `Dict`, `HashMap`, `HashSet`,
   `Vector`, `ArrayList` and `Maybe` carry a fix to `Int`, `Bool`, `Float`,

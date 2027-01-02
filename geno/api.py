@@ -1513,7 +1513,7 @@ def _redeclared_var_warnings(
     source: str | None = None,
     module_sources: Mapping[str, str] | None = None,
 ) -> list[Diagnostic]:
-    """W300-W302 warnings for the entrypoint and the caller's own modules.
+    """The W3xx warnings for the entrypoint and the caller's own modules.
 
     ``lint_modules`` names the modules to report on. When it is None, every
     supplied module is reported except an unmodified shipped standard-library

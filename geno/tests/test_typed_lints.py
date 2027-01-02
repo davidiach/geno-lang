@@ -27,7 +27,7 @@ from geno.tokens import SourceLocation
 from geno.typechecker import TypeChecker
 from geno.types import BoolType, IntType, ListType, OptionType, TupleType, Type
 
-_NEW_CODES = frozenset({"W304", "W305", "W306", "W307", "W308"})
+_NEW_CODES = frozenset({"W304", "W305", "W306", "W307", "W308", "W309", "W310"})
 
 
 def _warnings(source: str) -> list[Diagnostic]:
@@ -654,6 +654,69 @@ def test_a_large_match_is_checked_quickly() -> None:
         checker._find_unreachable_arms(TupleType((IntType(), IntType())), arms)
     )
     assert time.perf_counter() - start < 5
+
+
+# --- W309: a regular expression the runtime refuses ---------------------------
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    ["\\\\d+", "[0-9]+-[0-9]+", "x$", "(", "[a-z]+=[0-9]+", "(a+)+", "a" * 1001],
+)
+def test_a_refused_pattern_is_reported_in_the_words_of_the_runtime(
+    pattern: str,
+) -> None:
+    source = _main(f'print(regex_find_all("{pattern}", "abc"))', "io, regex")
+    warning = _one(source, ErrorCode.WARN_REFUSED_PATTERN)
+    result = geno.run(
+        source, config=geno.RunConfig(capabilities=["print", "regex"], timeout=10)
+    )
+    assert not result.ok
+    (failure,) = [d for d in result.diagnostics if d.severity is Severity.ERROR]
+    reason = warning.message.partition("when it is used: ")[2]
+    assert reason.startswith("regex_find_all: ")
+    assert failure.message == reason
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        'print(regex_replace(text: "a", pattern: "(", replacement: "b"))',
+        'let pattern = "("\nprint(regex_match(pattern, "a"))',
+        'print(["a"].map(fn(s) -> s).length())\nprint(regex_match(PATTERN, "a"))',
+    ],
+)
+def test_a_refused_pattern_is_found_by_name(body: str) -> None:
+    source = 'let constant = "("\n\n' + _main(body, "io, regex")
+    _one(source.replace("PATTERN", "constant"), ErrorCode.WARN_REFUSED_PATTERN)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        'print(regex_match("[0-9]+", "a1"))',
+        'var pattern = "("\npattern = "a"\nprint(regex_match(pattern, "a"))',
+        'print(["(", "a"].filter(fn(pattern) -> pattern != "("))',
+        'let pattern = "("\nif true then\n    let pattern = "a"\n'
+        '    print(regex_match(pattern, "a"))\nend if',
+    ],
+)
+def test_a_pattern_that_may_work_does_not_warn(body: str) -> None:
+    assert _warnings(_main(body, "io, regex")) == []
+
+
+# --- W310: a typed hole --------------------------------------------------------
+
+
+def test_an_unfilled_hole_warns() -> None:
+    source = _main("let total: Int = ?count: Int\nprint(total)")
+    warning = _one(source, ErrorCode.WARN_UNFILLED_HOLE)
+    assert warning.location is not None
+    assert (warning.location.line, warning.location.column) == (2, 22)
+    assert warning.message == (
+        "The typed hole '?count' is not filled in: the program stops when it gets "
+        "here. Write a value of type Int in its place"
+    )
 
 
 # --- Every surface -----------------------------------------------------------
