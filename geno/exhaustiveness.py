@@ -24,6 +24,7 @@ from .ast_nodes import (
     WildcardPattern,
 )
 from .diagnostics import ErrorCode, Fix, TextEdit
+from .execution_limits import check_front_end_deadline
 from .tokens import SourceLocation
 from .types import (
     AnyType,
@@ -406,6 +407,7 @@ class ExhaustivenessMixin:
         limit: int = 3,
     ) -> list[list[str]]:
         """Return example missing pattern vectors for the given pattern matrix."""
+        check_front_end_deadline()
         if not types:
             return [] if rows else [[]]
         if self._element_case_splits is not None:

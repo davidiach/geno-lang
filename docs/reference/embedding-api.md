@@ -109,7 +109,7 @@ print(result.allowed_next.unfinished_token)  # True
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `timeout` | `float \| None` | `5.0` | Cooperative execution deadline. `None` = no limit. |
+| `timeout` | `float \| None` | `5.0` | Cooperative deadline for the whole run, parsing and checking included. `None` = no limit. |
 | `max_steps` | `int \| None` | `20_000_000` | Maximum interpreter steps. Explicit `None` disables the cooperative step limit. |
 | `max_recursion_depth` | `int` | `10_000` | Maximum Geno call depth. A deep limit runs the program on a thread with a large enough stack before Python 3.12. |
 | `max_output_length` | `int` | `100_000` | Maximum characters of print output. |

@@ -114,6 +114,7 @@ from .builtin_registry import MUTATED_ARGUMENTS, VALID_EFFECTS, source_builtin_s
 from .constructor_args import constructor_argument_order
 from .diagnostics import ErrorCode, Fix, TextEdit, insert_fix, replace_fix
 from .entrypoint import find_entrypoint_main
+from .execution_limits import check_front_end_deadline
 from .exhaustiveness import ExhaustivenessMixin
 from .extern import ExternCodec, ExternShapeBuilder, ExternTypeError
 from .float_promotion import Variants, float_shape, promotion_shape
@@ -156,6 +157,8 @@ from .typechecker_calls import CallParameterInfo, resolve_call_parameter_info
 from .types import (
     _SIMPLE_LEAF_TYPES,
     BUILTIN_BOUNDS,
+    MAX_TYPE_LEVELS,
+    MAX_TYPE_PARTS,
     AnyType,
     ArrayType,
     AsyncType,
@@ -187,10 +190,10 @@ from .types import (
     UnitType,
     UserType,
     VecType,
-    any_child,
     close_bounds,
     map_type,
     type_children,
+    type_facts,
 )
 
 _NON_TV_LEAF_TYPES = _SIMPLE_LEAF_TYPES | frozenset({AnyType, TypeParam})
@@ -5572,6 +5575,7 @@ class TypeChecker(ExhaustivenessMixin):
 
     def _infer_stmt_effects(self, stmt: Statement, env: TypeEnv) -> set[str]:
         """Infer effects from a single statement."""
+        check_front_end_deadline()
         effects: set[str] = set()
 
         if isinstance(stmt, ExpressionStatement):
@@ -8200,6 +8204,7 @@ class TypeChecker(ExhaustivenessMixin):
 
     def _check_expression(self, expr: Expression, env: TypeEnv) -> Type:
         """Type check an expression and return its type."""
+        check_front_end_deadline()
         if self._effect_reads is not None:
             if type(expr) is Identifier:
                 self._effect_reads.add(expr.name)
@@ -8207,9 +8212,39 @@ class TypeChecker(ExhaustivenessMixin):
                 # Computed callees and initializer checks can themselves
                 # perform inference, rewrite nodes or produce diagnostics.
                 self._effect_reads = None
-        result = self._check_expression_inner(expr, env)
+        result = self._bounded_type(
+            self._check_expression_inner(expr, env), expr.location
+        )
         expr._resolved_type = result
         return result
+
+    def _bounded_type(self, type_: Type, location: SourceLocation) -> Type:
+        """*type_*, or the error type where it is too large to write out.
+
+        Each `let b = (a, a)` doubles a type, so a few lines make one that no
+        message, and nothing else that walks it, could get through.
+        """
+        if type(type_) in _SIMPLE_LEAF_TYPES or (
+            isinstance(type_, UserType) and not type_.type_args
+        ):
+            return type_
+        facts = type_facts(type_)
+        if facts.parts <= MAX_TYPE_PARTS and facts.levels <= MAX_TYPE_LEVELS:
+            return type_
+        if facts.has_any and self.errors:
+            return _ANY_TYPE  # one with a part that has an error in it
+        self._error(
+            f"This type is too large: written out, {type_} has "
+            + (
+                f"more than {MAX_TYPE_PARTS} parts"
+                if facts.parts > MAX_TYPE_PARTS
+                else f"more than {MAX_TYPE_LEVELS} levels"
+            )
+            + ". Give a part of it a name, as in type Pair = Pair(first: Int, "
+            "second: Int)",
+            location,
+        )
+        return _ANY_TYPE
 
     def _check_expression_inner(self, expr: Expression, env: TypeEnv) -> Type:
         """Inner dispatch for expression type checking."""
@@ -11073,8 +11108,10 @@ class TypeChecker(ExhaustivenessMixin):
     def _check_pipeline(self, expr: Pipeline, env: TypeEnv) -> Type:
         """Type check a pipeline expression."""
         current_type = self._check_expression(expr.initial, env)
-        for index in range(len(expr.stages)):
-            current_type = self._check_stage(expr, index, current_type, env)
+        for index, stage in enumerate(expr.stages):
+            current_type = self._bounded_type(
+                self._check_stage(expr, index, current_type, env), stage.location
+            )
         return current_type
 
     def _check_stage(
@@ -12226,8 +12263,9 @@ class TypeChecker(ExhaustivenessMixin):
             return cached
         errors_before = len(self.errors)
         try:
-            resolved = self._resolve_known_type(
-                type_annot, type_params or [], cache_key
+            resolved = self._bounded_type(
+                self._resolve_known_type(type_annot, type_params or [], cache_key),
+                type_annot.location,
             )
         except TypeError as error:
             self.errors.append(error)
@@ -12502,15 +12540,10 @@ class TypeChecker(ExhaustivenessMixin):
 
     def _substitute_type_vars(self, t: Type, subs: dict[str, Type]) -> Type:
         """Replace TypeVars in a type according to a substitution map."""
-        if not subs:
-            return t
-        cls = type(t)
-        if cls in _NON_TV_LEAF_TYPES:
+        if not subs or not self._has_type_vars(t):
             return t
         if isinstance(t, TypeVar):
             return subs.get(t.name, t)
-        if isinstance(t, UserType) and not t.type_args:
-            return t
         return map_type(t, lambda c: self._substitute_type_vars(c, subs))
 
     def _types_compatible(self, expected: Type, actual: Type) -> bool:
@@ -12538,6 +12571,24 @@ class TypeChecker(ExhaustivenessMixin):
 
         return False
 
+    @staticmethod
+    def _effects_fit(expected: FuncType, actual: FuncType) -> bool:
+        """Whether *actual* performs no effect that *expected* does not.
+
+        A polymorphic function also has its callback's effects, which a caller
+        through a polymorphic expected type is charged for anyway.
+        """
+        effects = actual.effects
+        if actual.effect_polymorphic and not expected.effect_polymorphic:
+            effects = effects.union(
+                *(
+                    param.effects
+                    for param in expected.param_types
+                    if isinstance(param, FuncType)
+                )
+            )
+        return effects <= expected.effects
+
     def _types_structurally_compatible(
         self,
         expected: Type,
@@ -12545,8 +12596,11 @@ class TypeChecker(ExhaustivenessMixin):
         *,
         allow_typevar_wildcards: bool,
         in_recovery: bool = True,
+        mutual: bool = False,
     ) -> bool:
         """Structural type compatibility with configurable TypeVar handling.
+
+        With ``mutual``, each type must also fit where the other is expected.
 
         ``in_recovery`` controls whether ``AnyType`` is treated as universally
         compatible.  The current default (``True``) preserves the long-standing
@@ -12557,13 +12611,13 @@ class TypeChecker(ExhaustivenessMixin):
         the flag here (and in ``_types_compatible_with_subs``) gives that work
         a single gated seam rather than having to audit every producer.
         """
-        if expected is actual and type(expected) in _SIMPLE_LEAF_TYPES:
+        if expected is actual and (in_recovery or not self._contains_any(expected)):
             return True
         if isinstance(expected, AnyType) or isinstance(actual, AnyType):
             return in_recovery
         # NeverType (bottom) is assignable to any type — a divergent
         # expression can appear wherever a value is expected.
-        if isinstance(actual, NeverType):
+        if isinstance(actual, NeverType) and not mutual:
             return True
         if isinstance(expected, TypeVar) or isinstance(actual, TypeVar):
             if allow_typevar_wildcards:
@@ -12579,6 +12633,7 @@ class TypeChecker(ExhaustivenessMixin):
                 actual_inner,
                 allow_typevar_wildcards=allow_typevar_wildcards,
                 in_recovery=in_recovery,
+                mutual=mutual,
             )
 
         def matches_invariant(expected_inner: Type, actual_inner: Type) -> bool:
@@ -12586,14 +12641,22 @@ class TypeChecker(ExhaustivenessMixin):
             types, where covariant Int→Float promotion would be unsound
             (the same slot is used for reads and writes).
             """
-            return matches(expected_inner, actual_inner) and matches(
-                actual_inner, expected_inner
+            return self._types_structurally_compatible(
+                expected_inner,
+                actual_inner,
+                allow_typevar_wildcards=allow_typevar_wildcards,
+                in_recovery=in_recovery,
+                mutual=True,
             )
 
         # Same type class
         if type(expected) != type(actual):
             # Int/Float coercion
-            return isinstance(expected, FloatType) and isinstance(actual, IntType)
+            return (
+                isinstance(expected, FloatType)
+                and isinstance(actual, IntType)
+                and not mutual
+            )
 
         # Recursive checks for compound types
         if isinstance(expected, ListType) and isinstance(actual, ListType):
@@ -12622,18 +12685,9 @@ class TypeChecker(ExhaustivenessMixin):
             ret_ok = matches(expected.return_type, actual.return_type)
             # Effect subtyping: actual effects must be a subset of expected effects
             # (a function that does less is acceptable where more is expected)
-            # A polymorphic function also has its callback's effects, which a
-            # caller through a polymorphic expected type is charged for anyway.
-            actual_effects = actual.effects
-            if actual.effect_polymorphic and not expected.effect_polymorphic:
-                actual_effects = actual_effects | frozenset().union(
-                    *(
-                        param.effects
-                        for param in expected.param_types
-                        if isinstance(param, FuncType)
-                    )
-                )
-            effects_ok = actual_effects <= expected.effects
+            effects_ok = self._effects_fit(expected, actual) and (
+                not mutual or self._effects_fit(actual, expected)
+            )
             return params_ok and ret_ok and effects_ok
 
         if isinstance(expected, UserType) and isinstance(actual, UserType):
@@ -12702,56 +12756,50 @@ class TypeChecker(ExhaustivenessMixin):
         """Return True if the type contains any TypeVar."""
         if type(t) in _NON_TV_LEAF_TYPES:
             return False
-        if isinstance(t, TypeVar):
-            return True
-        if isinstance(t, UserType) and not t.type_args:
-            return False
-        return cast(bool, any_child(t, TypeChecker._has_type_vars))
+        facts = t.__dict__.get("_facts") or type_facts(t)
+        return bool(facts.variables)
 
     @staticmethod
     def _contains_any(t: Type) -> bool:
         """Return True if the type contains Any anywhere inside it."""
-        cls = type(t)
-        if cls is AnyType:
-            return True
-        if (
-            cls in _SIMPLE_LEAF_TYPES
-            or cls is TypeVar
-            or cls is TypeParam
-            or (isinstance(t, UserType) and not t.type_args)
-        ):
+        if type(t) in _SIMPLE_LEAF_TYPES:
             return False
-        return cast(bool, any_child(t, TypeChecker._contains_any))
+        return type_facts(t).has_any
 
     @staticmethod
     def _apply_substitutions(
-        t: Type, subs: dict[str, Type], seen: set[str] | None = None
+        t: Type, subs: dict[str, Type], settled: dict[str, Type] | None = None
     ) -> Type:
-        """Replace TypeVars in *t* using the substitution map."""
+        """Replace TypeVars in *t* using the substitution map.
+
+        ``settled`` holds the variables of this call that are worked out, so
+        one that occurs often is replaced by one shared type, and, as itself,
+        each that is being worked out, which ends a cycle.
+        """
         if not subs or type(t) in _NON_TV_LEAF_TYPES:
             return t
         if isinstance(t, TypeVar):
             replacement = subs.get(t.name)
-            if replacement is None:
-                return t
-            if seen is not None and t.name in seen:
-                return t
-            next_seen = {t.name} if seen is None else seen | {t.name}
-            return TypeChecker._apply_substitutions(replacement, subs, next_seen)
-        if isinstance(t, UserType) and not t.type_args:
+            if replacement is None or type(replacement) in _NON_TV_LEAF_TYPES:
+                return replacement or t
+            if settled is None:
+                settled = {}
+            if t.name not in settled:
+                settled[t.name] = t
+                settled[t.name] = TypeChecker._apply_substitutions(
+                    replacement, subs, settled
+                )
+            return settled[t.name]
+        if not TypeChecker._has_type_vars(t):
             return t
-        return map_type(t, lambda c: TypeChecker._apply_substitutions(c, subs, seen))
+        if settled is None:
+            settled = {}
+        return map_type(t, lambda c: TypeChecker._apply_substitutions(c, subs, settled))
 
     @staticmethod
     def _occurs_in(name: str, t: Type) -> bool:
         """Return True if the TypeVar *name* appears anywhere inside *t*."""
-        if type(t) in _NON_TV_LEAF_TYPES:
-            return False
-        if isinstance(t, TypeVar):
-            return cast(bool, t.name == name)
-        if isinstance(t, UserType) and not t.type_args:
-            return False
-        return cast(bool, any_child(t, lambda c: TypeChecker._occurs_in(name, c)))
+        return any(var.name == name for var in type_facts(t).variables)
 
     def _fresh_type_var(self, hint: str = "T") -> TypeVar:
         """Generate a unique fresh TypeVar for inference placeholders.
@@ -12770,31 +12818,18 @@ class TypeChecker(ExhaustivenessMixin):
         Seeding ``_freshen_type_vars`` with it renames only the type's rigid
         variables and keeps its placeholders unifiable.
         """
-        if type(t) in _NON_TV_LEAF_TYPES or (
-            isinstance(t, UserType) and not t.type_args
-        ):
-            return {}
-        mapping: dict[str, TypeVar] = {}
-        pending = [t]
-        while pending:
-            part = pending.pop()
-            if isinstance(part, TypeVar):
-                if _is_fresh_placeholder(part):
-                    mapping[part.name] = part
-                continue
-            parts = type_children(part)
-            if parts is not None:
-                pending.extend(parts[0])
-        return mapping
+        return {
+            var.name: var
+            for var in type_facts(t).variables
+            if _is_fresh_placeholder(var)
+        }
 
     @staticmethod
     def _freshen_type_vars(
         t: Type, prefix: str, mapping: dict[str, TypeVar] | None = None
     ) -> Type:
         """Rename TypeVars in *t* so they don't collide with outer substitutions."""
-        if type(t) in _NON_TV_LEAF_TYPES or (
-            isinstance(t, UserType) and not t.type_args
-        ):
+        if not TypeChecker._has_type_vars(t):
             return t
         if mapping is None:
             mapping = {}
@@ -12823,7 +12858,7 @@ class TypeChecker(ExhaustivenessMixin):
         ``in_recovery`` mirrors the flag on ``_types_structurally_compatible``
         (see that method's docstring).
         """
-        if expected is actual and type(expected) in _SIMPLE_LEAF_TYPES:
+        if expected is actual and not self._contains_any(expected):
             return True
         if subs:
             # Numeric generics use their common widened type regardless of
@@ -12840,8 +12875,14 @@ class TypeChecker(ExhaustivenessMixin):
                 return True
             expected = self._apply_substitutions(expected, subs)
             actual = self._apply_substitutions(actual, subs)
-            if expected is actual and type(expected) in _SIMPLE_LEAF_TYPES:
+            if expected is actual and not self._contains_any(expected):
                 return True
+            if (
+                type(expected) not in _SIMPLE_LEAF_TYPES
+                and type_facts(expected).parts + type_facts(actual).parts
+                > 2 * MAX_TYPE_PARTS
+            ):
+                return False  # chained arguments can double it each time
 
         if isinstance(expected, AnyType) or isinstance(actual, AnyType):
             if in_recovery and self._already_reported(actual):
@@ -12895,10 +12936,32 @@ class TypeChecker(ExhaustivenessMixin):
             )
 
         def matches_invariant(expected_inner: Type, actual_inner: Type) -> bool:
+            inner_class = type(expected_inner)
+            if inner_class in _SIMPLE_LEAF_TYPES or (
+                isinstance(expected_inner, UserType) and not expected_inner.type_args
+            ):
+                if inner_class is type(actual_inner):
+                    return bool(expected_inner == actual_inner)
+            if not self._has_type_vars(expected_inner) and not self._has_type_vars(
+                actual_inner
+            ):
+                return self._types_structurally_compatible(
+                    expected_inner,
+                    actual_inner,
+                    allow_typevar_wildcards=False,
+                    in_recovery=in_recovery,
+                    mutual=True,
+                )
             trial_subs = dict(subs)
             if not recurse(expected_inner, actual_inner, trial_subs):
                 return False
-            if not recurse(actual_inner, expected_inner, trial_subs):
+            # Two equal types fit each other. Checking the other way as well
+            # takes twice as long for each level they nest.
+            expected_inner = self._apply_substitutions(expected_inner, trial_subs)
+            actual_inner = self._apply_substitutions(actual_inner, trial_subs)
+            if expected_inner != actual_inner and not recurse(
+                actual_inner, expected_inner, trial_subs
+            ):
                 return False
             subs.clear()
             subs.update(trial_subs)
@@ -12942,20 +13005,7 @@ class TypeChecker(ExhaustivenessMixin):
                 recurse(a, e) for e, a in zip(expected.param_types, actual.param_types)
             )
             ret_ok = recurse(expected.return_type, actual.return_type)
-            # Effect subtyping: actual effects must be subset of expected
-            # A polymorphic function also has its callback's effects, which a
-            # caller through a polymorphic expected type is charged for anyway.
-            actual_effects = actual.effects
-            if actual.effect_polymorphic and not expected.effect_polymorphic:
-                actual_effects = actual_effects | frozenset().union(
-                    *(
-                        param.effects
-                        for param in expected.param_types
-                        if isinstance(param, FuncType)
-                    )
-                )
-            effects_ok = actual_effects <= expected.effects
-            return params_ok and ret_ok and effects_ok
+            return params_ok and ret_ok and self._effects_fit(expected, actual)
 
         if isinstance(expected, UserType) and isinstance(actual, UserType):
             if (

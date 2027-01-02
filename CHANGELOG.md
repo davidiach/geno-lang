@@ -354,6 +354,16 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 
 ### Fixed
 
+- A few lines of nested tuples or generic calls no longer hang the checker.
+  `let b = (a, a)`, `let c = (b, b)` and so on double the type each time, so 22
+  such lines took more than 20 seconds. Checking now takes time in proportion
+  to the program, and a type with more than 1,000 parts or 200 levels when
+  written out is an error that says to name a part of it. A message shows at
+  most about 40 parts of a type.
+- The `timeout` of `RunConfig`, of `POST /run` and of `geno run --unsafe` covers
+  parsing and checking the program too, and ends them with E501. It covered
+  the run alone, so a program that was slow to check held a server's worker for
+  the full 30 seconds.
 - `geno check --fix` no longer merges two variables. An assignment to a name
   that nothing declares (`ns = 0` beside `let n = 10`) was renamed to the
   nearest variable, so the fixed program checked and printed the wrong number;

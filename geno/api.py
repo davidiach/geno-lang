@@ -42,7 +42,9 @@ from .entrypoint import EntrypointResultKind, classify_entrypoint_result
 from .execution_limits import (
     DEFAULT_INTERPRETER_MAX_STEPS,
     DEFAULT_MAX_RECURSION_DEPTH,
+    FrontEndTimeout,
     deep_nesting_message,
+    front_end_deadline,
 )
 from .lexer import LexerError
 from .manifest import module_example_policy
@@ -131,7 +133,8 @@ class RunConfig:
     """Configuration for geno.run().
 
     Attributes:
-        timeout: Maximum wall-clock seconds for execution (None = no limit).
+        timeout: Maximum wall-clock seconds for the run, which includes
+            parsing and checking the program (None = no limit).
                  In the embedding API this is enforced cooperatively by the
                  interpreter; host callbacks are not preempted mid-call.
         max_steps: Maximum interpreter steps (None = no cooperative step limit).
@@ -900,6 +903,114 @@ def _remap_module_diagnostic_locations(
 # =============================================================================
 
 
+def _front_end_timeout_diagnostic(cfg: RunConfig) -> Diagnostic:
+    return Diagnostic(
+        code=ErrorCode.SANDBOX_TIMEOUT,
+        message=(
+            f"Execution timed out after {cfg.timeout} seconds, while the program "
+            "was being parsed and checked"
+        ),
+        severity=Severity.ERROR,
+    )
+
+
+def _run_front_end(
+    source: str,
+    filename: str,
+    cfg: RunConfig,
+    diagnostics: list[Diagnostic],
+    timing: Timing,
+    *,
+    module_name: str,
+    declared_entrypoint: bool,
+    module_policies: Mapping[str, str] | None,
+) -> tuple[Program, dict[str, Program]] | None:
+    """Parse and check *source* and its modules for ``run``.
+
+    Returns ``None`` when they have errors, which are then in *diagnostics*.
+    """
+    from .lexer import Lexer, LexerError
+    from .parser import ParseError, ParseErrors, Parser
+    from .target_profile import TargetProfile
+    from .types import TypeError as GenoTypeError
+    from .types import TypeErrors as GenoTypeErrors
+
+    # --- Lex ---
+    t_lex = time.perf_counter()
+    try:
+        lexer = Lexer(source, filename)
+        tokens = lexer.tokenize()
+    except LexerError as e:
+        timing.lex_ms = (time.perf_counter() - t_lex) * 1000
+        diagnostics.append(_make_diagnostic(e, ErrorCode.LEX_UNEXPECTED_CHAR))
+        return None
+    timing.lex_ms = (time.perf_counter() - t_lex) * 1000
+
+    # --- Parse ---
+    t_parse = time.perf_counter()
+    try:
+        parser = Parser(tokens, source)
+        program = parser.parse_program()
+    except ParseErrors as e:
+        timing.parse_ms = (time.perf_counter() - t_parse) * 1000
+        for err in e.errors:
+            diagnostics.append(_make_diagnostic(err, ErrorCode.PARSE_UNEXPECTED_TOKEN))
+        return None
+    except (ParseError, RecursionError) as e:
+        timing.parse_ms = (time.perf_counter() - t_parse) * 1000
+        diagnostics.append(
+            _make_diagnostic(e, ErrorCode.PARSE_UNEXPECTED_TOKEN)
+            if isinstance(e, ParseError)
+            else _make_config_diagnostic(_front_end_error_text(e, filename))
+        )
+        return None
+
+    # Parse module sources (if any)
+    module_sources = _with_stdlib_modules(program, cfg.modules)
+    try:
+        parsed_modules = _parse_modules(module_sources)
+    except (ValueError, RecursionError) as e:
+        timing.parse_ms = (time.perf_counter() - t_parse) * 1000
+        diagnostics.append(_make_config_diagnostic(_front_end_error_text(e, filename)))
+        return None
+    except SYNTAX_ERRORS as e:
+        timing.parse_ms = (time.perf_counter() - t_parse) * 1000
+        diagnostics.extend(_project_parse_diagnostics(e))
+        return None
+    timing.parse_ms = (time.perf_counter() - t_parse) * 1000
+
+    # --- Type Check ---
+    t_tc = time.perf_counter()
+    try:
+        target_profile = TargetProfile.load(cfg.target) if cfg.target else None
+        # Check the other modules' bodies too (not just the entrypoint), so
+        # type errors in them are caught before execution. A module that the
+        # entrypoint does not reach, such as its tests, may import it.
+        _check_modules(
+            {**parsed_modules, module_name: program},
+            target_profile,
+            cfg.example_policy,
+            module_policies,
+            entrypoint=module_name,
+            declared_entrypoint=declared_entrypoint,
+        )
+    except (ValueError, RuntimeError) as e:
+        timing.typecheck_ms = (time.perf_counter() - t_tc) * 1000
+        diagnostics.append(_make_config_diagnostic(_front_end_error_text(e, filename)))
+        return None
+    except GenoTypeErrors as e:
+        timing.typecheck_ms = (time.perf_counter() - t_tc) * 1000
+        for type_error in e.errors:
+            diagnostics.append(_make_diagnostic(type_error, ErrorCode.TYPE_MISMATCH))
+        return None
+    except GenoTypeError as e:
+        timing.typecheck_ms = (time.perf_counter() - t_tc) * 1000
+        diagnostics.append(_make_diagnostic(e, ErrorCode.TYPE_MISMATCH))
+        return None
+    timing.typecheck_ms = (time.perf_counter() - t_tc) * 1000
+    return program, parsed_modules
+
+
 def run(
     source: str,
     filename: Union[str, RunConfig] = "<api>",
@@ -909,6 +1020,7 @@ def run(
     _declared_entrypoint: bool = True,
     _module_policies: Mapping[str, str] | None = None,
     _dependencies: Collection[str] = (),
+    _started: float | None = None,
 ) -> RunResult:
     """
     Parse, type-check, and execute a Geno program.
@@ -926,9 +1038,9 @@ def run(
         compatibility. Prefer ``config=...`` or ``run(source, filename, config=...)``
         for new call sites.
     """
+    # The front end is loaded here so that its first import is not timed.
+    from . import parser, typechecker  # noqa: F401
     from .interpreter import Interpreter
-    from .lexer import Lexer, LexerError
-    from .parser import ParseError, ParseErrors, Parser
     from .sandbox import (
         RecursionLimitError,
         ResourceLimitExceeded,
@@ -937,9 +1049,6 @@ def run(
         StepLimitExceeded,
         TimeoutError,
     )
-    from .target_profile import TargetProfile
-    from .types import TypeError as GenoTypeError
-    from .types import TypeErrors as GenoTypeErrors
     from .values import RuntimeError as GenoRuntimeError
 
     resolved_filename = filename
@@ -956,109 +1065,30 @@ def run(
     cfg = replace(config) if config is not None else RunConfig()
     diagnostics: list[Diagnostic] = []
     timing = Timing()
-    t0 = time.perf_counter()
+    t0 = time.perf_counter() if _started is None else _started
+    deadline = None if cfg.timeout is None else t0 + cfg.timeout
 
-    # --- Lex ---
-    t_lex = time.perf_counter()
     try:
-        lexer = Lexer(source, resolved_filename)
-        tokens = lexer.tokenize()
-    except LexerError as e:
-        _finalize_timing(timing, "lex_ms", t_lex, t0)
-        diagnostics.append(_make_diagnostic(e, ErrorCode.LEX_UNEXPECTED_CHAR))
+        with front_end_deadline(deadline):
+            front_end = _run_front_end(
+                source,
+                resolved_filename,
+                cfg,
+                diagnostics,
+                timing,
+                module_name=_module_name or "",
+                declared_entrypoint=_declared_entrypoint,
+                module_policies=_module_policies,
+            )
+    except FrontEndTimeout:
+        diagnostics.append(_front_end_timeout_diagnostic(cfg))
+        front_end = None
+    if front_end is None:
+        timing.total_ms = (time.perf_counter() - t0) * 1000
         return _emit_monitoring_hook(
-            cfg,
-            RunResult(ok=False, diagnostics=diagnostics, timing=timing),
+            cfg, RunResult(ok=False, diagnostics=diagnostics, timing=timing)
         )
-    timing.lex_ms = (time.perf_counter() - t_lex) * 1000
-
-    # --- Parse ---
-    t_parse = time.perf_counter()
-    try:
-        parser = Parser(tokens, source)
-        program = parser.parse_program()
-    except ParseErrors as e:
-        _finalize_timing(timing, "parse_ms", t_parse, t0)
-        for err in e.errors:
-            diagnostics.append(_make_diagnostic(err, ErrorCode.PARSE_UNEXPECTED_TOKEN))
-        return _emit_monitoring_hook(
-            cfg,
-            RunResult(ok=False, diagnostics=diagnostics, timing=timing),
-        )
-    except (ParseError, RecursionError) as e:
-        _finalize_timing(timing, "parse_ms", t_parse, t0)
-        diagnostics.append(
-            _make_diagnostic(e, ErrorCode.PARSE_UNEXPECTED_TOKEN)
-            if isinstance(e, ParseError)
-            else _make_config_diagnostic(_front_end_error_text(e, resolved_filename))
-        )
-        return _emit_monitoring_hook(
-            cfg,
-            RunResult(ok=False, diagnostics=diagnostics, timing=timing),
-        )
-
-    # Parse module sources (if any)
-    module_sources = _with_stdlib_modules(program, cfg.modules)
-    try:
-        parsed_modules = _parse_modules(module_sources)
-    except (ValueError, RecursionError) as e:
-        _finalize_timing(timing, "parse_ms", t_parse, t0)
-        diagnostics.append(
-            _make_config_diagnostic(_front_end_error_text(e, resolved_filename))
-        )
-        return _emit_monitoring_hook(
-            cfg,
-            RunResult(ok=False, diagnostics=diagnostics, timing=timing),
-        )
-    except SYNTAX_ERRORS as e:
-        _finalize_timing(timing, "parse_ms", t_parse, t0)
-        diagnostics.extend(_project_parse_diagnostics(e))
-        return _emit_monitoring_hook(
-            cfg,
-            RunResult(ok=False, diagnostics=diagnostics, timing=timing),
-        )
-    timing.parse_ms = (time.perf_counter() - t_parse) * 1000
-
-    # --- Type Check ---
-    t_tc = time.perf_counter()
-    try:
-        target_profile = TargetProfile.load(cfg.target) if cfg.target else None
-        # Check the other modules' bodies too (not just the entrypoint), so
-        # type errors in them are caught before execution. A module that the
-        # entrypoint does not reach, such as its tests, may import it.
-        _check_modules(
-            {**parsed_modules, _module_name or "": program},
-            target_profile,
-            cfg.example_policy,
-            _module_policies,
-            entrypoint=_module_name or "",
-            declared_entrypoint=_declared_entrypoint,
-        )
-    except (ValueError, RuntimeError) as e:
-        _finalize_timing(timing, "typecheck_ms", t_tc, t0)
-        diagnostics.append(
-            _make_config_diagnostic(_front_end_error_text(e, resolved_filename))
-        )
-        return _emit_monitoring_hook(
-            cfg,
-            RunResult(ok=False, diagnostics=diagnostics, timing=timing),
-        )
-    except GenoTypeErrors as e:
-        _finalize_timing(timing, "typecheck_ms", t_tc, t0)
-        for type_error in e.errors:
-            diagnostics.append(_make_diagnostic(type_error, ErrorCode.TYPE_MISMATCH))
-        return _emit_monitoring_hook(
-            cfg,
-            RunResult(ok=False, diagnostics=diagnostics, timing=timing),
-        )
-    except GenoTypeError as e:
-        _finalize_timing(timing, "typecheck_ms", t_tc, t0)
-        diagnostics.append(_make_diagnostic(e, ErrorCode.TYPE_MISMATCH))
-        return _emit_monitoring_hook(
-            cfg,
-            RunResult(ok=False, diagnostics=diagnostics, timing=timing),
-        )
-    timing.typecheck_ms = (time.perf_counter() - t_tc) * 1000
+    program, parsed_modules = front_end
 
     # --- Execute ---
     t_run = time.perf_counter()
@@ -1090,9 +1120,13 @@ def run(
 
         _install_env_policy(interp, cfg)
 
-        result_raw = interp.run(
-            program, modules=parsed_modules, dependencies=_dependencies
-        )
+        # The time that parsing and checking took counts. A host callback may
+        # check another program, which has a deadline of its own or none.
+        interp._deadline = deadline
+        with front_end_deadline(None):
+            result_raw = interp.run(
+                program, modules=parsed_modules, dependencies=_dependencies
+            )
         output = interp.get_output()
         steps = interp.steps
 
@@ -1237,8 +1271,23 @@ def run_path(path: str, config: RunConfig | None = None) -> RunResult:
     project modules, but the resolved entrypoint source always comes from *path*.
     """
     cfg = config or RunConfig()
-    timing = Timing()
     t0 = time.perf_counter()
+    try:
+        with front_end_deadline(None if cfg.timeout is None else t0 + cfg.timeout):
+            return _run_path(path, cfg, t0)
+    except FrontEndTimeout:
+        return _emit_monitoring_hook(
+            cfg,
+            RunResult(
+                ok=False,
+                diagnostics=[_front_end_timeout_diagnostic(cfg)],
+                timing=Timing(total_ms=(time.perf_counter() - t0) * 1000),
+            ),
+        )
+
+
+def _run_path(path: str, cfg: RunConfig, t0: float) -> RunResult:
+    timing = Timing()
     in_memory: dict[str | Path, str] = {}
 
     try:
@@ -1345,6 +1394,7 @@ def run_path(path: str, config: RunConfig | None = None) -> RunResult:
         _declared_entrypoint=resolved.project.entrypoint is not None,
         _module_policies=resolved.dependency_example_policies,
         _dependencies=merged_inputs.dependencies,
+        _started=t0,
         filename=resolved.filename,
         config=replace(
             cfg,

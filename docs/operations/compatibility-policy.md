@@ -522,6 +522,7 @@ an edit:
 | a function that hides the effects of a trait method that an imported generic function runs for its type | declare the effects; `geno check --fix` adds them |
 | `main` with parameters in the module that a project without `entrypoint` runs; `geno check`, `test`, `compile` and `build` accepted it, and it could not be run | another name for the function |
 | a project module with both a function named like a builtin and one with `_g` added, such as `max` and `max_g`, as single files already refuse | another name for one of them |
+| a type with more than 1,000 parts or 200 levels when written out, such as a pair doubled nine times | a user-defined type for a part of it |
 
 An empty `GENO_PROCESS_EXECUTABLES` now allows no program. 0.7.0 treated it as
 unset, which the documentation did not say. Unset the variable to run without an
@@ -541,6 +542,8 @@ to choose another one.
 
 Scripts and hosts may notice these results:
 
+- the `timeout` of `RunConfig`, `POST /run` and `geno run --unsafe` covers
+  parsing and checking the program, not the run alone;
 - `geno serve`, `geno watch`, `geno dev` and `geno test --watch` end with the
   status of an interrupt (130 in a shell) on Ctrl+C, not 0. SIGTERM still ends
   `geno serve` with 0. Code that calls `geno.server.serve_forever` sees

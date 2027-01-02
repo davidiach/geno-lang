@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from typing import Iterator
 
 from .diagnostics import ErrorCode, Fix, TextEdit, replace_fix
+from .execution_limits import check_front_end_deadline
 from .tokens import (
     KEYWORDS,
     SourceLocation,
@@ -921,6 +922,7 @@ class Lexer:
                 end = ws.end()
                 newlines = source.count("\n", pos, end)
                 if newlines:
+                    check_front_end_deadline()
                     line += newlines
                     column = end - source.rfind("\n", pos, end)
                 else:

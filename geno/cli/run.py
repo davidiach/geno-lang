@@ -8,6 +8,7 @@ import shlex
 import signal
 import sys
 import threading
+import time
 import warnings
 from collections.abc import Collection, Iterator
 from contextlib import contextmanager
@@ -44,7 +45,9 @@ from ..capabilities import (
 from ..execution_limits import (
     DEFAULT_MAX_RECURSION_DEPTH,
     DEFAULT_PROCESS_MAX_MEMORY_BYTES,
+    FrontEndTimeout,
     deep_nesting_message,
+    front_end_deadline,
 )
 
 # A leaf module by design: the parent side of the process-isolated lane needs
@@ -1266,18 +1269,20 @@ def run_file(
 
     resolved_run = None
     try:
-        try:
-            resolved_run = _resolve_run_program(filename, target)
-        except FileNotFoundError:
-            raise
-        except OSError as e:
-            report_unreadable_source(e)
-        dg = resolved_run.dependency_graph
-        program = resolved_run.program
-        parsed_modules = resolved_run.parsed_modules
+        # A timeout that is not positive is refused below.
+        with front_end_deadline(time.perf_counter() + timeout if timeout > 0 else None):
+            try:
+                resolved_run = _resolve_run_program(filename, target)
+            except FileNotFoundError:
+                raise
+            except OSError as e:
+                report_unreadable_source(e)
+            dg = resolved_run.dependency_graph
+            program = resolved_run.program
+            parsed_modules = resolved_run.parsed_modules
 
-        # Type check all modules (not just the entrypoint)
-        _typecheck_run_graph(dg, resolved_run.check_targets)
+            # Type check all modules (not just the entrypoint)
+            _typecheck_run_graph(dg, resolved_run.check_targets)
 
         if run_mode == "unsafe":
             print_start_notice(resolved_run.start_notice)
@@ -1406,6 +1411,13 @@ def run_file(
         sys.exit(1)
     except SecurityViolation as e:
         print(f"Security Error: {e}", file=sys.stderr)
+        sys.exit(1)
+    except FrontEndTimeout:
+        print(
+            f"Limit Error: Execution timed out after {timeout} seconds, while the "
+            "program was being parsed and checked",
+            file=sys.stderr,
+        )
         sys.exit(1)
     except (TimeoutError, StepLimitExceeded) as e:
         # Interpreter limits carry the Geno stack they unwound (proposal 0018).
