@@ -23,9 +23,10 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Callable, Iterator, Mapping, NoReturn, cast
+from typing import Any, Callable, Collection, Iterator, Mapping, NoReturn, cast
 from urllib.parse import urlsplit
 
 from .lockfile import (
@@ -41,10 +42,12 @@ from .manifest import (
     Manifest,
     atomic_write_text,
     parse_manifest,
+    parse_manifest_text,
     read_manifest_bytes,
-    save_manifest,
     validate_dependency_name,
 )
+from .manifest_edit import remove_dependency, set_dependency
+from .project_graph import _parse_dependency_manifest
 from .workspace_boundary import project_ancestors
 
 
@@ -112,6 +115,8 @@ _TRANSACTION_ROOT_SUFFIXES = (
     _TRANSACTION_MANIFEST_BACKUP_SUFFIX,
 )
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+# What packages may pull in, so that the transaction journal keeps its bound.
+_MAX_NEEDED_PACKAGES = 256
 
 
 class PackageLockSetupError(RuntimeError):
@@ -380,15 +385,42 @@ class _PreparedCheckout:
 
 
 @dataclass
+class _Request:
+    """A dependency, and the package that asks for it (``None`` for geno.toml)."""
+
+    dep: Dependency
+    package: str | None = None
+
+    def __str__(self) -> str:
+        asker = f"package '{self.package}'" if self.package else "geno.toml"
+        ref = f"tag {self.dep.tag}" if self.dep.tag else f"branch {self.dep.branch}"
+        return f"{asker} asks for {self.dep.git} ({ref})"
+
+    def agrees_with(self, other: _Request) -> bool:
+        """Whether both ask for one ref of one repository, however it is spelled."""
+        first, second = self.dep, other.dep
+        return (
+            _same_git_url(first.git, second.git)
+            and first.tag == second.tag
+            and (first.tag is not None or first.branch == second.branch)
+        )
+
+
+@dataclass
 class _ManifestChange:
     """The geno.toml a transaction publishes together with its checkouts.
 
-    ``original`` is the file's bytes when ``manifest`` was derived from it.
+    ``original`` is the file's bytes when ``text`` was derived from it, and
+    ``manifest`` is what ``text`` says.
     """
 
-    manifest: Manifest
+    text: str
     path: Path
     original: bytes
+
+    @cached_property
+    def manifest(self) -> Manifest:
+        return parse_manifest_text(self.text.removeprefix("\ufeff"))
 
 
 def _remove_checkout_tree(path: Path) -> None:
@@ -539,8 +571,8 @@ def _manifest_is_unchanged(change: _ManifestChange) -> bool:
 
 def _manifest_changed_error(change: _ManifestChange) -> RuntimeError:
     return RuntimeError(
-        f"{change.path.name} changed while the dependency was being fetched, so "
-        "it was left as it is and nothing was installed. Run the command again."
+        f"{change.path.name} changed while the command ran, so it was left as it "
+        "is and nothing was changed. Run the command again."
     )
 
 
@@ -582,8 +614,7 @@ def _stage_manifest_change(
     # manifest is not, plus owner write, so both can always be replaced and
     # removed. Publication gives geno.toml back its exact permissions.
     mode = stat.S_IMODE(change.path.stat().st_mode) | stat.S_IWUSR
-    _write_file_durably(staged, b"", mode)
-    save_manifest(change.manifest, staged)
+    _write_file_durably(staged, change.text.encode("utf-8"), mode)
     # A copy, not a rename: geno.toml stays in place for readers until the
     # staged manifest replaces it in one step.
     _write_file_durably(backup, change.original, mode)
@@ -1137,15 +1168,16 @@ def _publish_transaction(
     _cleanup_transaction(transaction_root)
 
 
-def _remove_undeclared_dependencies(
-    manifest: Manifest, lockfile: Lockfile, modules_dir: Path
+def _remove_unneeded_dependencies(
+    needed: Collection[str], lockfile: Lockfile, modules_dir: Path, *, asked: bool
 ) -> None:
-    """Drop the dependencies in ``lockfile`` that geno.toml no longer declares.
+    """Drop what ``lockfile`` has and neither geno.toml nor a package needs.
 
     A package directory without a lock entry was not installed by Geno, and one
     whose contents changed holds someone's work, so both are left alone. A
     checkout goes before the caller saves the lockfile: if that is interrupted,
-    the entry is still there for the next install.
+    the entry is still there for the next install. What is removed is not
+    mentioned if it was ``asked`` for.
     """
 
     def is_as_installed(directory: Path, locked: LockedDependency) -> bool:
@@ -1154,13 +1186,9 @@ def _remove_undeclared_dependencies(
         except (OSError, RuntimeError):
             return False  # A tree that cannot be hashed was changed too.
 
-    declared = [
-        modules_dir / name
-        for name in manifest.dependencies
-        if (modules_dir / name).exists()
-    ]
+    declared = [modules_dir / name for name in needed if (modules_dir / name).exists()]
     for name in list(lockfile.dependencies):
-        if name in manifest.dependencies:
+        if name in needed:
             continue
         locked = lockfile.dependencies.pop(name)
         dep_dir = modules_dir / name
@@ -1172,25 +1200,189 @@ def _remove_undeclared_dependencies(
         )
         if installed and not is_as_installed(dep_dir, locked):
             _LOGGER.warning(
-                "Dependency '%s' is no longer declared in geno.toml, but %s has "
-                "changed since it was installed. Keeping the directory; delete it "
-                "if you do not need the changes.",
+                "Dependency '%s' is no longer declared in geno.toml or needed by a "
+                "package, but %s has changed since it was installed. Keeping the "
+                "directory; delete it if you do not need the changes.",
                 name,
                 dep_dir,
             )
             continue
-        _LOGGER.warning(
-            "Dependency '%s' is no longer declared in geno.toml. Removing it.", name
-        )
+        if not asked:
+            _LOGGER.warning(
+                "Dependency '%s' is no longer declared in geno.toml or needed by a "
+                "package. Removing it.",
+                name,
+            )
         if installed:
             _remove_checkout(dep_dir)
 
 
-def install(project_root: Path | None = None) -> list[str]:
-    """Install all dependencies declared in geno.toml.
+def _is_installed_as_locked(
+    dep: Dependency, dep_dir: Path, locked: LockedDependency | None
+) -> bool:
+    """Whether ``dep_dir`` holds the commit that geno.lock records for ``dep``."""
+    if locked is None or not _lock_matches_manifest(dep, locked):
+        return False
+    _validate_git_commit(locked.commit)
+    if not dep_dir.exists():
+        return False
+    if not locked.content_hash:
+        _LOGGER.warning(
+            "Dependency '%s' is from an old lockfile without "
+            "a content hash. Replacing it before backfilling.",
+            dep.name,
+        )
+        return False
+    # A v1 match is ambiguous by construction. Always stage the exact locked
+    # commit and migrate it to v2 instead of trusting the installed tree
+    # indefinitely.
+    if locked.content_hash_version != 2 or not _locked_content_hash_matches(
+        dep_dir, locked
+    ):
+        _LOGGER.warning(
+            "Dependency '%s' has an outdated or mismatched content hash. Replacing it.",
+            dep.name,
+        )
+        return False
+    try:
+        installed_commit = _git_head_commit(dep_dir)
+    except RuntimeError:
+        _LOGGER.warning(
+            "Dependency '%s' has unverifiable Git metadata. Replacing it.", dep.name
+        )
+        return False
+    if installed_commit.casefold() != locked.commit.casefold():
+        _LOGGER.warning(
+            "Dependency '%s' is not at the locked commit. Replacing it.", dep.name
+        )
+        return False
+    return True
 
-    A dependency that geno.toml no longer declares is removed from geno.lock
-    and geno_modules.
+
+def _check_request(
+    request: _Request, needed: Mapping[str, _Request], *, limit: int
+) -> bool:
+    """Whether the package of ``request`` is new, and not one of ``needed``."""
+    dep = request.dep
+    if dep.problem is not None:
+        raise ValueError(f"Package '{request.package}' cannot be used: {dep.problem}")
+    earlier = needed.get(dep.name)
+    if earlier is not None:
+        if not request.agrees_with(earlier):
+            raise ValueError(
+                f"Two requests for the package '{dep.name}' do not agree: {earlier}, "
+                f"and {request}. Only one version of a package can be installed, so "
+                "both must ask for the same one"
+            )
+        return False
+    if request.package is not None and len(needed) >= limit:
+        raise ValueError(f"The dependencies need more than {limit} packages")
+    ref = dep.tag or dep.branch
+    _validate_git_url(dep.git)
+    _validate_git_ref(ref, "git tag" if dep.tag else "git branch")
+    return True
+
+
+def _sync_packages(
+    root: Path,
+    manifest_change: _ManifestChange | None = None,
+    *,
+    updating: Callable[[str], bool] = lambda _name: False,
+    required: str | None = None,
+    removing: bool = False,
+) -> list[tuple[str, bool]]:
+    """Install what geno.toml declares and what those packages need in turn.
+
+    A package that is at the commit in geno.lock stays as it is, unless
+    ``updating`` says to fetch its ref again. With a ``manifest_change``,
+    geno.toml is replaced in the same transaction as the checkouts and the
+    lockfile. ``required`` names a package that must be among them, and
+    ``removing`` says that the change is there to remove one.
+
+    Returns each package that was fetched, and whether its commit is new.
+    """
+    manifest = (
+        manifest_change.manifest
+        if manifest_change is not None
+        else parse_manifest(root / "geno.toml")
+    )
+    lockfile = parse_lockfile(root / "geno.lock")
+    modules_dir = root / "geno_modules"
+
+    fetched: list[tuple[str, bool]] = []
+    prepared: list[_PreparedCheckout] = []
+    transaction_root: Path | None = None
+    needed: dict[str, _Request] = {}
+    requests = [_Request(dep) for dep in manifest.dependencies.values()]
+
+    try:
+        if modules_dir.exists() or modules_dir.is_symlink():
+            _ensure_modules_dir_safe(modules_dir)
+        # Grows by the dependencies of each package, whose own come last.
+        for request in requests:
+            if not _check_request(request, needed, limit=_MAX_NEEDED_PACKAGES):
+                continue
+            dep, name = request.dep, request.dep.name
+            needed[name] = request
+            tree = dep_dir = modules_dir / name
+            if dep_dir.exists() or dep_dir.is_symlink():
+                _ensure_dependency_dir_contained(dep_dir, modules_dir, name)
+            locked = lockfile.dependencies.get(name)
+            if updating(name) or not _is_installed_as_locked(dep, dep_dir, locked):
+                if transaction_root is None:
+                    transaction_root = _create_transaction_root(modules_dir)
+                checkout = _prepare_dependency_checkout(
+                    name=name,
+                    dep=dep,
+                    destination=dep_dir,
+                    transaction_root=transaction_root,
+                    locked=None if updating(name) else locked,
+                )
+                prepared.append(checkout)
+                fetched.append(
+                    (name, locked is None or checkout.locked.commit != locked.commit)
+                )
+                tree = checkout.staged
+            package_manifest = _parse_dependency_manifest(tree)
+            if package_manifest is not None:
+                requests.extend(
+                    _Request(needed_dep, name)
+                    for needed_dep in package_manifest.dependencies.values()
+                )
+        if required is not None and required not in needed:
+            raise KeyError(f"Dependency '{required}' not found in geno.toml")
+        if manifest_change is not None and not _manifest_is_unchanged(manifest_change):
+            raise _manifest_changed_error(manifest_change)
+        _remove_unneeded_dependencies(needed, lockfile, modules_dir, asked=removing)
+    except BaseException:
+        if transaction_root is not None:
+            _cleanup_transaction(transaction_root)
+        raise
+
+    if transaction_root is None:
+        if manifest_change is not None:
+            # Nothing was staged: every dependency already matches its lock
+            # entry and checkout, so one atomic write is the whole change.
+            if not _manifest_is_unchanged(manifest_change):
+                raise _manifest_changed_error(manifest_change)
+            atomic_write_text(manifest_change.path, manifest_change.text, newline="")
+        save_lockfile(lockfile, root / "geno.lock")
+    else:
+        _publish_transaction(
+            prepared,
+            lockfile,
+            root / "geno.lock",
+            transaction_root,
+            manifest_change,
+        )
+    return fetched
+
+
+def install(project_root: Path | None = None) -> list[str]:
+    """Install the dependencies declared in geno.toml, and theirs in turn.
+
+    A dependency that is no longer needed is removed from geno.lock and
+    geno_modules.
 
     Returns list of installed dependency names.
     """
@@ -1202,108 +1394,8 @@ def install(project_root: Path | None = None) -> list[str]:
 def _install_locked(
     root: Path, manifest_change: _ManifestChange | None = None
 ) -> list[str]:
-    """Install what geno.toml declares, or what ``manifest_change`` would declare.
-
-    With a ``manifest_change``, geno.toml is replaced as part of the same
-    transaction as the checkouts and the lockfile.
-    """
-    manifest = (
-        manifest_change.manifest
-        if manifest_change is not None
-        else parse_manifest(root / "geno.toml")
-    )
-    lockfile = parse_lockfile(root / "geno.lock")
-    modules_dir = root / "geno_modules"
-
-    installed: list[str] = []
-    prepared: list[_PreparedCheckout] = []
-    transaction_root: Path | None = None
-
-    try:
-        if modules_dir.exists() or modules_dir.is_symlink():
-            _ensure_modules_dir_safe(modules_dir)
-        for name, dep in manifest.dependencies.items():
-            ref = dep.tag or dep.branch
-            _validate_git_url(dep.git)
-            _validate_git_ref(ref, "git tag" if dep.tag else "git branch")
-            dep_dir = modules_dir / name
-            if dep_dir.exists() or dep_dir.is_symlink():
-                _ensure_dependency_dir_contained(dep_dir, modules_dir, name)
-            locked = lockfile.dependencies.get(name)
-            if _lock_matches_manifest(dep, locked):
-                assert locked is not None
-                _validate_git_commit(locked.commit)
-                if dep_dir.exists() and locked.content_hash:
-                    # A v1 match is ambiguous by construction. Always stage the
-                    # exact locked commit and migrate it to v2 instead of trusting
-                    # the installed tree indefinitely.
-                    if (
-                        locked.content_hash_version == 2
-                        and _locked_content_hash_matches(dep_dir, locked)
-                    ):
-                        try:
-                            installed_commit = _git_head_commit(dep_dir)
-                        except RuntimeError:
-                            _LOGGER.warning(
-                                "Dependency '%s' has unverifiable Git metadata. "
-                                "Replacing it.",
-                                name,
-                            )
-                        else:
-                            if installed_commit.casefold() == locked.commit.casefold():
-                                continue
-                            _LOGGER.warning(
-                                "Dependency '%s' is not at the locked commit. "
-                                "Replacing it.",
-                                name,
-                            )
-                    else:
-                        _LOGGER.warning(
-                            "Dependency '%s' has an outdated or mismatched "
-                            "content hash. Replacing it.",
-                            name,
-                        )
-                elif dep_dir.exists():
-                    _LOGGER.warning(
-                        "Dependency '%s' is from an old lockfile without "
-                        "a content hash. Replacing it before backfilling.",
-                        name,
-                    )
-            if transaction_root is None:
-                transaction_root = _create_transaction_root(modules_dir)
-            prepared.append(
-                _prepare_dependency_checkout(
-                    name=name,
-                    dep=dep,
-                    destination=dep_dir,
-                    transaction_root=transaction_root,
-                    locked=locked,
-                )
-            )
-            installed.append(name)
-        _remove_undeclared_dependencies(manifest, lockfile, modules_dir)
-    except BaseException:
-        if transaction_root is not None:
-            _cleanup_transaction(transaction_root)
-        raise
-
-    if transaction_root is None:
-        if manifest_change is not None:
-            # Nothing was staged: every declared dependency already matches its
-            # lock entry and checkout, so one atomic write is the whole change.
-            if not _manifest_is_unchanged(manifest_change):
-                raise _manifest_changed_error(manifest_change)
-            save_manifest(manifest_change.manifest, manifest_change.path)
-        save_lockfile(lockfile, root / "geno.lock")
-    else:
-        _publish_transaction(
-            prepared,
-            lockfile,
-            root / "geno.lock",
-            transaction_root,
-            manifest_change,
-        )
-    return installed
+    """Install what geno.toml declares, or what ``manifest_change`` would declare."""
+    return [name for name, _new in _sync_packages(root, manifest_change)]
 
 
 def add(
@@ -1312,16 +1404,19 @@ def add(
     branch: str = "main",
     tag: str | None = None,
     project_root: Path | None = None,
-) -> None:
-    """Add a dependency to geno.toml and install it."""
+) -> list[str]:
+    """Add a dependency to geno.toml and install it, with what it needs.
+
+    Returns list of installed dependency names.
+    """
     root = (project_root or find_project_root()).resolve()
     with _package_transaction_locks(root):
-        _add_locked(name, git_url, branch, tag, root)
+        return _add_locked(name, git_url, branch, tag, root)
 
 
 def _add_locked(
     name: str, git_url: str, branch: str, tag: str | None, root: Path
-) -> None:
+) -> list[str]:
     validate_dependency_name(name)
     _validate_git_url(git_url)
     _validate_git_ref(branch, "git branch")
@@ -1333,22 +1428,42 @@ def _add_locked(
     # Read the bytes first: if the file changes before it is parsed, the check
     # at publication sees the difference and refuses, instead of overwriting it.
     original = read_manifest_bytes(manifest_path)
-    manifest = parse_manifest(manifest_path)
-    manifest.dependencies[name] = Dependency(
-        name=name,
-        git=git_url,
-        branch=branch,
-        tag=tag,
+    parse_manifest(manifest_path)
+    text = set_dependency(
+        original.decode("utf-8"),
+        Dependency(name=name, git=git_url, branch=branch, tag=tag),
     )
     # geno.toml is not written here. The install transaction publishes it after
     # the journal that can restore it is durable, so neither a failure nor a
     # killed process leaves it declaring a dependency that was rolled back
     # (M-16, #251).
-    _install_locked(root, _ManifestChange(manifest, manifest_path, original))
+    return _install_locked(root, _ManifestChange(text, manifest_path, original))
+
+
+def remove(name: str, project_root: Path | None = None) -> list[str]:
+    """Remove a dependency from geno.toml, with what only it needed.
+
+    Returns list of dependency names that are no longer in geno.lock. ``name``
+    is not among them while another package needs it.
+    """
+    root = (project_root or find_project_root()).resolve()
+    with _package_transaction_locks(root):
+        return _remove_locked(name, root)
+
+
+def _remove_locked(name: str, root: Path) -> list[str]:
+    manifest_path = root / "geno.toml"
+    original = read_manifest_bytes(manifest_path)
+    if name not in parse_manifest(manifest_path).dependencies:
+        raise ValueError(f"geno.toml does not declare the dependency '{name}'")
+    text = remove_dependency(original.decode("utf-8"), name)
+    before = {name, *parse_lockfile(root / "geno.lock").dependencies}
+    _sync_packages(root, _ManifestChange(text, manifest_path, original), removing=True)
+    return sorted(before - set(parse_lockfile(root / "geno.lock").dependencies))
 
 
 def update(name: str | None = None, project_root: Path | None = None) -> list[str]:
-    """Update one or all dependencies to latest commits.
+    """Update one or all dependencies, direct or not, to latest commits.
 
     Returns list of updated dependency names.
     """
@@ -1358,59 +1473,17 @@ def update(name: str | None = None, project_root: Path | None = None) -> list[st
 
 
 def _update_locked(name: str | None, root: Path) -> list[str]:
-    manifest = parse_manifest(root / "geno.toml")
-    lockfile = parse_lockfile(root / "geno.lock")
-    modules_dir = root / "geno_modules"
-
-    if name:
-        if name not in manifest.dependencies:
-            raise KeyError(f"Dependency '{name}' not found in geno.toml")
-        targets = {name: manifest.dependencies[name]}
-    else:
-        targets = manifest.dependencies
-
-    updated: list[str] = []
-    prepared: list[_PreparedCheckout] = []
-    transaction_root: Path | None = None
-
-    try:
-        if modules_dir.exists() or modules_dir.is_symlink():
-            _ensure_modules_dir_safe(modules_dir)
-        for dep_name, dep in targets.items():
-            ref = dep.tag or dep.branch
-            _validate_git_url(dep.git)
-            _validate_git_ref(ref, "git tag" if dep.tag else "git branch")
-            dep_dir = modules_dir / dep_name
-            if dep_dir.exists() or dep_dir.is_symlink():
-                _ensure_dependency_dir_contained(dep_dir, modules_dir, dep_name)
-            if transaction_root is None:
-                transaction_root = _create_transaction_root(modules_dir)
-            checkout = _prepare_dependency_checkout(
-                name=dep_name,
-                dep=dep,
-                destination=dep_dir,
-                transaction_root=transaction_root,
-                locked=None,
-            )
-            prepared.append(checkout)
-            old_commit = (
-                lockfile.dependencies[dep_name].commit
-                if dep_name in lockfile.dependencies
-                else None
-            )
-            if old_commit is None or checkout.locked.commit != old_commit:
-                updated.append(dep_name)
-        _remove_undeclared_dependencies(manifest, lockfile, modules_dir)
-    except BaseException:
-        if transaction_root is not None:
-            _cleanup_transaction(transaction_root)
-        raise
-
-    if transaction_root is None:
-        save_lockfile(lockfile, root / "geno.lock")
-    else:
-        _publish_transaction(prepared, lockfile, root / "geno.lock", transaction_root)
-    return updated
+    if name is not None and not (
+        name in parse_manifest(root / "geno.toml").dependencies
+        or name in parse_lockfile(root / "geno.lock").dependencies
+    ):
+        raise KeyError(f"Dependency '{name}' not found in geno.toml")
+    fetched = _sync_packages(
+        root,
+        updating=lambda package: name is None or package == name,
+        required=name,
+    )
+    return [package for package, new in fetched if new]
 
 
 # ---------------------------------------------------------------------------
@@ -1494,6 +1567,15 @@ def _validate_git_url(url: str) -> None:
         invalid()
     validate_host(parsed.hostname)
     validate_path(parsed.path)
+
+
+def _same_git_url(first: str, second: str) -> bool:
+    """Whether two remotes differ at most in a final ``/`` or ``.git``."""
+
+    def spelled(url: str) -> str:
+        return url.rstrip("/").removesuffix(".git")
+
+    return spelled(first) == spelled(second)
 
 
 def _validate_git_ref(ref: str, kind: str = "git ref") -> None:

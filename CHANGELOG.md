@@ -55,6 +55,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `geno_doc` tools alongside `geno://targets` and `geno://stdlib` resources
   over stdio JSON-RPC 2.0, with workspace root confinement, opt-in file writes,
   and sandboxed test limits ([MCP reference](docs/reference/mcp.md)).
+- `geno remove NAME` takes a dependency out of `geno.toml`, `geno.lock` and
+  `geno_modules/`, with the packages that only it needed.
+  `geno add NAME URL --tag TAG` pins a tag, which only an edit of `geno.toml`
+  could do.
 - More habits from other languages get a diagnostic that names Geno's form,
   most with a fix that `geno check --fix` applies: a trailing `;`, `'text'`
   (double quotes), a backtick template (an f-string), `const` (`let`),
@@ -430,6 +434,19 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 - `geno run`, the embedding API and `geno serve` now verify the examples of
   `impl` methods, as `geno test` already did. A program with a false one stops
   with E409 before `main` runs.
+- An unknown key in a `[dependencies.NAME]` table of `geno.toml` is an error that
+  names it and the keys there are: `git`, `branch` and `tag`. Every other key was
+  ignored, so a commit pin such as `rev = "f19cda0"` installed the newest commit
+  of `main` without a message. Geno cannot pin a commit there: name a tag, and
+  commit `geno.lock`, which records the commit that was installed.
+- `geno add`, `install` and `update` install the dependencies of each package too
+  and record them in `geno.lock`, whose format is unchanged. They were neither
+  installed nor mentioned, and the project failed with `Unknown module` in a file
+  of the package. Two requests for one package with another URL, branch or tag
+  are an error that names both, also when one of them is the project's own.
+  `geno update NAME` accepts such a package. An import of a module from a package
+  that is not installed, or that only another package declares, says which
+  package it is and what to run.
 - `geno test --filter` exits 1 when the pattern matches no example, test block
   or property check, and says so, also in `--json` under `error`. It printed
   `0 passed, 0 failed` and exited 0, so a misspelled filter in CI passed without
@@ -1340,9 +1357,12 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   `geno.check_path` and `geno.run_path`. Both used to print a traceback.
 - `geno fmt --diff` and `geno migrate --diff` print patches that apply when the
   file has CRLF line endings, no final newline, or a form feed.
-- `geno add` keeps `geno.toml` readable when a string contains a control
-  character, and keeps keys that Geno does not read in `[exports]` and
-  `[dependencies.<name>]`. It still drops comments.
+- `geno add` changes only the text of the dependency in `geno.toml`. It wrote
+  the whole file anew, which dropped every comment, changed the order and
+  spacing, and could make a file with a control character in a string
+  unreadable. A file whose dependencies are one inline table
+  (`dependencies = { ... }`) is left as it is, with an error that says what to
+  write.
 - `geno init` escapes the folder name in `geno.toml`, so a name with a quote
   gives a project that checks, and rejects an empty name, which wrote the
   template into the current directory.
@@ -1412,6 +1432,9 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   names the file to fix.
 - `geno fmt`, `geno migrate` and the MCP format tool leave installed packages
   in `geno_modules` alone when given a directory.
+- A key or section of `geno.toml` that Geno does not know, such as
+  `entry = "App"` or `[check]`, gives a warning that names the one you may have
+  meant. It was ignored in silence.
 - The error for an import that a project does not have says why when the file
   exists: `files` in `geno.toml` does not list it, or its name must be
   `Lib.geno` instead of `lib.geno`.

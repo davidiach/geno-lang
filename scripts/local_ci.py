@@ -255,7 +255,7 @@ SUBSYSTEMS: tuple[Subsystem, ...] = (
             "geno/source_files.py",
             "geno/stdin_source.py",
             "geno/workspace_boundary.py",
-            "geno/manifest.py",
+            "geno/manifest*.py",
             "geno/lockfile.py",
             "geno/init.py",
             "geno/repl.py",

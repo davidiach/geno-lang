@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Dict, FrozenSet, List
 from .workspace_boundary import project_ancestors
 
 if TYPE_CHECKING:
-    from .manifest import Manifest
+    from .manifest import Dependency, Manifest
 
 _logger = logging.getLogger(__name__)
 
@@ -157,6 +157,69 @@ def _has_list_without(manifest_path: Path, module_file: Path) -> bool:
     return bool(listed) and module_file.resolve() not in listed
 
 
+def explain_missing_package(module: str, importer: Path) -> str | None:
+    """Say which package would give *importer* the module, if one of them would.
+
+    A package can need one that is not installed, and an application can import
+    only the packages that its own geno.toml declares."""
+    from .manifest import (
+        can_map_to_pascal,
+        kebab_to_pascal,
+        package_import_name,
+        parse_manifest,
+    )
+    from .module_resolver import _dependency_package_for_path
+    from .package_manager import find_package_owner_root
+
+    root = find_package_owner_root(importer)
+    if root is None:
+        return None
+    modules_dir = root / "geno_modules"
+
+    def declared_by(package: str) -> List[Dependency]:
+        manifest = _parse_dependency_manifest(modules_dir / package)
+        return list(manifest.dependencies.values()) if manifest is not None else []
+
+    package = _dependency_package_for_path(importer, root)
+    if package is not None:
+        missing = [
+            dep for dep in declared_by(package) if not (modules_dir / dep.name).is_dir()
+        ]
+        # The entry module of a name like `my_lib` is known only once installed.
+        for dep in sorted(missing, key=lambda dep: not can_map_to_pascal(dep.name)):
+            if package_import_name(dep.name, module) == module:
+                return (
+                    f"Package '{package}' needs the package '{dep.name}' "
+                    f"({dep.git}), which is not installed. Run 'geno install'"
+                )
+        return None
+
+    declared = parse_manifest(root / "geno.toml").dependencies
+    asking = [name for name in declared if (modules_dir / name).is_dir()]
+    for name in asking:
+        for dep in declared_by(name):
+            dep_dir = modules_dir / dep.name
+            if dep.name in asking or not dep_dir.is_dir():
+                continue
+            asking.append(dep.name)
+            entry = _resolve_dependency_entry(
+                dep_dir,
+                dep.name,
+                kebab_to_pascal(dep.name),
+                dep_manifest=_parse_dependency_manifest(dep_dir),
+            )
+            if entry and package_import_name(dep.name, entry.stem) == module:
+                ref = f" --tag {dep.tag}" if dep.tag else ""
+                if not dep.tag and dep.branch != "main":
+                    ref = f" --branch {dep.branch}"
+                return (
+                    f"The package '{dep.name}' has it, but only the package '{name}' "
+                    f"declares that. Run 'geno add {dep.name} {dep.git}{ref}' to "
+                    "import it here"
+                )
+    return None
+
+
 def explain_unknown_module(
     message: str,
     importer: str,
@@ -196,7 +259,8 @@ def explain_unknown_module(
         return message
     if siblings:
         return f"{message}. The file {siblings[0]} must be named {wanted}"
-    return message
+    explanation = explain_missing_package(unknown[1], Path(importer))
+    return f"{message}. {explanation}" if explanation else message
 
 
 @dataclass(frozen=True)
@@ -266,6 +330,9 @@ class ProjectGraph:
     example_policy: str = "all"
     # dep_name -> the packages its own manifest declares
     package_dependencies: Dict[str, List[str]] = field(default_factory=dict)
+    # Packages that only other packages declare -> the graph key of their entry
+    # module. The application cannot import it: no plain name belongs to it.
+    indirect_entries: Dict[str, str] = field(default_factory=dict)
     # Every module the application defines, also when ``files`` is narrowed
     application_modules: FrozenSet[str] = frozenset()
     # Old import name of a package (old_package_import_name) -> its import name
@@ -420,6 +487,7 @@ class ProjectGraph:
         # Resolve dependencies from geno_modules/
         resolved_deps: Dict[str, Path] = {}
         package_dependencies: Dict[str, List[str]] = {}
+        indirect_entries: Dict[str, str] = {}
         import_aliases: Dict[str, str] = {}
         geno_modules_dir = root / "geno_modules"
         if geno_modules_dir.is_symlink():
@@ -428,9 +496,13 @@ class ProjectGraph:
             )
         geno_modules_root = geno_modules_dir.resolve()
 
-        for dep_name, _dep_info in manifest.dependencies.items():
+        # Grows by the packages that each package declares in turn.
+        needed = list(manifest.dependencies)
+        for dep_name in needed:
             dep_dir = geno_modules_dir / dep_name
             if not dep_dir.is_dir():
+                if dep_name not in manifest.dependencies:
+                    continue  # An import that needs it is what reports it.
                 raise ProjectGraphError(
                     f"Dependency '{dep_name}' not found at {dep_dir}. "
                     f"Run 'geno install' to install dependencies."
@@ -449,12 +521,22 @@ class ProjectGraph:
             registered_stems: set[str] = set()
             registered_paths: set[Path] = set()
             if dep_entry is not None:
+                entry_name = old_package_import_name(dep_name, dep_entry.stem)
+                entry_key = None
+                if dep_name not in manifest.dependencies:
+                    entry_name = _validated_module_name(
+                        package_import_name(dep_name, dep_entry.stem),
+                        source=str(dep_entry),
+                    )
+                    entry_key = dependency_private_graph_name(dep_name, entry_name)
+                    indirect_entries[dep_name] = entry_key
                 resolved_files.append(
                     ResolvedFile(
-                        module_name=old_package_import_name(dep_name, dep_entry.stem),
+                        module_name=entry_name,
                         path=dep_entry,
                         is_dependency=True,
                         package_name=dep_name,
+                        graph_name=entry_key,
                     )
                 )
                 registered_stems.add(dep_entry.stem)
@@ -462,6 +544,9 @@ class ProjectGraph:
 
             if dep_manifest is not None:
                 package_dependencies[dep_name] = list(dep_manifest.dependencies)
+                needed.extend(
+                    name for name in dep_manifest.dependencies if name not in needed
+                )
                 for file_name in dep_manifest.files:
                     file_path = _file_entry_to_path(resolved_dep_dir, file_name)
                     resolved_file = _resolve_contained_path(file_path, resolved_dep_dir)
@@ -561,6 +646,7 @@ class ProjectGraph:
             dependencies=resolved_deps,
             example_policy=manifest.checks_examples,
             package_dependencies=package_dependencies,
+            indirect_entries=indirect_entries,
             application_modules=frozenset(
                 rf.module_name for rf in resolved_files if not rf.is_dependency
             ),
@@ -618,7 +704,7 @@ def _parse_dependency_manifest(dep_dir: Path) -> Manifest | None:
     try:
         from .manifest import parse_manifest
 
-        return parse_manifest(dep_manifest, allow_symlink=True)
+        return parse_manifest(dep_manifest, allow_symlink=True, is_package=True)
     except (OSError, ValueError, RuntimeError) as exc:
         # A corrupt dependency manifest otherwise surfaces as a misleading
         # 'module not found'; WARNING is visible via Python's default handler

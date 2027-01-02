@@ -10,6 +10,7 @@ Usage:
     geno constrain [prefix] # Inspect next-token constraints for a prefix
     geno install            # Install dependencies from geno.toml
     geno add <name> [url]   # Add a git dependency or curated package
+    geno remove <name>      # Remove a dependency
     geno update [name]      # Update dependencies
     geno lsp                # Start LSP server
     geno mcp                # Start MCP server over stdio
@@ -83,6 +84,7 @@ _LAZY_REEXPORTS = {
     "start_mcp": "geno.cli.mcp",
     "pkg_add": "geno.cli.pkg",
     "pkg_install": "geno.cli.pkg",
+    "pkg_remove": "geno.cli.pkg",
     "pkg_search": "geno.cli.pkg",
     "pkg_update": "geno.cli.pkg",
     "start_repl": "geno.cli.repl",
@@ -684,11 +686,18 @@ def build_parser() -> _ArgumentParser:
     add_parser.add_argument(
         "url", nargs="?", default=None, help="Git repository URL (optional if in index)"
     )
-    add_parser.add_argument(
+    add_ref = add_parser.add_mutually_exclusive_group()
+    add_ref.add_argument(
         "--branch",
         default=None,
         help="Git branch (default: package index tag, or main for URL installs)",
     )
+    add_ref.add_argument("--tag", default=None, help="Git tag, instead of a branch")
+
+    remove_parser = subparsers.add_parser(
+        "remove", help="Remove a dependency from geno.toml and uninstall it"
+    )
+    remove_parser.add_argument("name", help="Dependency name")
 
     search_parser = subparsers.add_parser("search", help="Search the package index")
     search_parser.add_argument("query", help="Search term")
@@ -996,7 +1005,10 @@ def dispatch_args(
         _command("pkg_install")()
     elif args.command == "add":
         pkg_add = _command("pkg_add")
-        pkg_add(args.name, args.url, branch=args.branch)
+        pkg_add(args.name, args.url, branch=args.branch, tag=args.tag)
+    elif args.command == "remove":
+        pkg_remove = _command("pkg_remove")
+        pkg_remove(args.name)
     elif args.command == "search":
         pkg_search = _command("pkg_search")
         pkg_search(args.query)

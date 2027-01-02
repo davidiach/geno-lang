@@ -509,7 +509,8 @@ class TestManifestPreserveUnknownKeys:
         path.write_text(
             '[exports]\nmodules = ["A"]\nnote = "public"\n\n'
             '[dependencies.dep]\ngit = "https://example.test/dep"\n'
-            'tag = "v1"\nbranch = "dev"\nowner = { team = "core" }\n'
+            'tag = "v1"\nbranch = "dev"\n\n'
+            '[checks]\nexamples = "off"\nowner = { team = "core" }\n'
         )
         before = parse_manifest(path)
         save_manifest(before, path)
