@@ -141,6 +141,23 @@ Report:
   incomplete
 - Geno pass@1 after autofix, and pass after repair when repair rounds ran
 
+The sample size of every test is the number of distinct problems, not of
+trials. Trials of one problem repeat each other's mistakes, so counting them as
+separate observations would make any difference significant once there are
+enough trials:
+
+- Pass rates, and their difference, are means over all trials.
+- McNemar's test, its contingency table and Cohen's g count each problem once
+  per language. A problem passes when more than half of its trials pass, so a
+  tie is a failure, in both languages alike. With one trial this is the trial's
+  own outcome.
+- In the chi-square test of error categories, the trials of a problem share
+  its weight of one.
+- Confidence intervals use the number of problems.
+
+`metrics.json` gives the number of problems as `n_problems` and of trials as
+`n_trials` or `n_evaluations`.
+
 ## Publication Gate
 
 Commit a result only when:

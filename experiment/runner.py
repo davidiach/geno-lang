@@ -767,7 +767,11 @@ class ExperimentRunner:
                     "  Relative improvement: "
                     + format_relative_change(comp["relative_improvement"])
                 )
-                lines.append(f"  McNemar's χ²: {comp['mcnemar_statistic']:.3f}")
+                lines.append(
+                    f"  McNemar's χ²: {comp['mcnemar_statistic']:.3f}"
+                    f" (p={comp['mcnemar_pvalue']:.4f},"
+                    f" {comp['n_problems']} problems, each counted once)"
+                )
 
             # Difficulty breakdown
             d_key = f"{model}_geno_by_difficulty"
