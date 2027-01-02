@@ -918,8 +918,8 @@ the other installed packages. Your project's modules are never among them: a
 
 A package can have dependencies of its own. `geno install` and `geno add`
 install those too and record them in `geno.lock`, and `geno update` updates
-them. Only the packages that declare one can import it; to import it in your
-project, add it to your own `geno.toml`. One version of a package is installed:
+them. Your project can import only the packages that its own `geno.toml`
+declares; add one of these there to import it. One version of a package is installed:
 if your project and a package, or two packages, ask for the same package with
 another URL, branch or tag, the command stops and names both.
 
