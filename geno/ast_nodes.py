@@ -983,6 +983,18 @@ class ContinueStatement(Statement):
         return visitor.visit_continue_statement(self)
 
 
+@dataclass(frozen=True)
+class UnusedValue:
+    """What the scope of an expression statement says about the value it drops."""
+
+    # The variable or field the value looks meant for: `xs` in `xs.append(1)`.
+    place: Expression | None
+    assignable: bool  # a `var`, or a field of one, so it can take the value
+    declared_by_let: bool
+    returnable: bool  # the enclosing function returns this type
+    propagates: bool  # `?` may pass the error of this Result on
+
+
 @dataclass
 class ExpressionStatement(Statement):
     """Expression as statement: f(x)"""
@@ -991,6 +1003,11 @@ class ExpressionStatement(Statement):
     # Set by the type checker when the expression has type Never, as in
     # `panic("...")`: control does not continue past the statement.
     _diverges: bool = field(default=False, init=False, repr=False, compare=False)
+    # Set by the typechecker when the expression has a value, for the warnings
+    # of ``typed_lints``.
+    _unused: UnusedValue | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_expression_statement(self)

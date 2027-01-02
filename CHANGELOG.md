@@ -59,6 +59,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - W303 warns about a statement after `return`, `break` or `continue` in the
   same block, which never runs. Comparing an Option or a Result with a plain
   value (`o == 5`) suggests `Some(5)` or `Ok(5)`.
+- W304 warns about a line that computes a value, does nothing else and drops
+  it: `xs.append(4)`, `xs.sort()`, `m.insert(k, v)`, `p with (x: 1)`,
+  `n == 2`, or the last line of a `do ... end fn` lambda without `return`. The
+  fix assigns the result when the line starts from a `var` (`xs =
+  xs.append(4)`), or writes `return`, `assert` or `=`. A call with an effect
+  does not warn, and `let _ignored = ...` drops a value on purpose.
 - Other languages' type names name the Geno type. `Integer`, `Long`,
   `Boolean`, `Double`, `Char`, `Str`, `Void`, `Dict`, `HashMap`, `HashSet`,
   `Vector`, `ArrayList` and `Maybe` carry a fix to `Int`, `Bool`, `Float`,

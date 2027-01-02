@@ -1,0 +1,618 @@
+"""Warnings that need the types of a program that checks.
+
+Each names code that the type checker accepts and that does something other
+than it seems to, without an error at run time:
+
+- **W304**: a line whose value is dropped and that does nothing else, as in
+  ``xs.append(4)``, which returns a new list and leaves ``xs`` as it was.
+
+The type checker leaves the types on the tree, with what the lints need from a
+scope: ``ExpressionStatement._unused``. So the lints read the tree once it is
+checked, next to those of ``source_lints``.
+"""
+
+from __future__ import annotations
+
+from bisect import bisect_right
+from collections.abc import Callable, Iterator
+from typing import Any
+
+from .ast_nodes import (
+    BinaryOp,
+    BooleanLiteral,
+    ConstructorCall,
+    ExampleClause,
+    Expression,
+    ExpressionStatement,
+    FieldAccess,
+    FloatLiteral,
+    FStringExpr,
+    FunctionCall,
+    FunctionDef,
+    Identifier,
+    ImplDef,
+    IndexAccess,
+    IntegerLiteral,
+    LambdaExpr,
+    ListComprehension,
+    ListLiteral,
+    MapLiteral,
+    ModuleConstant,
+    Pipeline,
+    PipelineStage,
+    Program,
+    PropagateExpr,
+    SimpleType,
+    Statement,
+    StringLiteral,
+    TestBlock,
+    TupleExpr,
+    TypeAnnotation,
+    TypeDef,
+    TypeIdentifier,
+    UnaryOp,
+    WithExpr,
+    _public_ast_field_names,
+)
+from .diagnostics import Diagnostic, ErrorCode, Fix, Severity, TextEdit, insert_fix
+from .lexer import string_literal_end
+from .tokens import SourceLocation
+from .types import (
+    BoolType,
+    FloatType,
+    FuncType,
+    IntType,
+    ListType,
+    StringType,
+    Type,
+    UnitType,
+)
+
+_LEAF_TYPES: frozenset[type] = frozenset(
+    {str, int, float, bool, bytes, type(None), SourceLocation}
+)
+
+# Effects of builtins that only read: dropping what they return drops all of it.
+_READING_EFFECTS = frozenset({"clock", "env", "regex"})
+
+# Builtins called to stop the program when there is no value to take.
+_CHECKING_BUILTINS = frozenset(
+    {"unwrap", "option_expect", "result_expect", "result_unwrap"}
+)
+
+_SCALAR_TYPES = (IntType, FloatType, BoolType, StringType)
+
+# These do nothing but make their own value, whatever their operands do.
+_PLAIN_EXPRESSIONS: frozenset[type] = frozenset(
+    {
+        BooleanLiteral,
+        ConstructorCall,
+        FieldAccess,
+        FloatLiteral,
+        Identifier,
+        IndexAccess,
+        IntegerLiteral,
+        LambdaExpr,
+        StringLiteral,
+        TypeIdentifier,
+        UnaryOp,
+        WithExpr,
+    }
+)
+
+# These only collect what their parts return, so a part may be the point.
+_COLLECTING_EXPRESSIONS: frozenset[type] = frozenset(
+    {FStringExpr, ListComprehension, ListLiteral, MapLiteral, TupleExpr}
+)
+
+_IGNORE_ON_PURPOSE = "To drop it on purpose, write let _ignored = ..."
+
+
+def place_root(place: Expression) -> str | None:
+    """The variable a chain of field reads starts from: ``a`` in ``a.b.c``."""
+    while isinstance(place, FieldAccess):
+        place = place.target
+    return place.name if isinstance(place, Identifier) else None
+
+
+def _place_text(place: Expression) -> str:
+    if isinstance(place, FieldAccess):
+        return f"{_place_text(place.target)}.{place.field_name}"
+    assert isinstance(place, Identifier)
+    return place.name
+
+
+def updated_place(
+    expression: Expression, value_type: Type
+) -> tuple[Expression | None, Type]:
+    """The variable or field that *expression* looks meant to change, and the
+    type of the value it would get.
+
+    That is where a chain of calls starts (``xs`` in ``xs.sort().take(3)``, in
+    ``append(xs, 1)`` and in ``p with (x: 1)``), or the left side of an ``==``
+    written for an ``=``. A free call says nothing about a number or a text it
+    only takes as an argument, as in ``max(a, b)`` or ``greet(name)``.
+    """
+    if isinstance(expression, BinaryOp):
+        left, right = expression.left, expression.right
+        if expression.operator != "==" or place_root(left) is None:
+            return None, value_type
+        return left, right._resolved_type or value_type
+    node = expression
+    while True:
+        if isinstance(node, FunctionCall):
+            if not node.arguments:
+                return None, value_type
+            first = node.arguments[0]
+            if node._method_call is None and (
+                first.name is not None
+                or isinstance(
+                    value_type,
+                    _SCALAR_TYPES[:3] if node._resolved_builtin_name else _SCALAR_TYPES,
+                )
+            ):
+                return None, value_type
+            node = first.value
+        elif isinstance(node, WithExpr):
+            node = node.target
+        elif isinstance(node, Pipeline):
+            node = node.initial
+        elif node is not expression and place_root(node) is not None:
+            return node, value_type
+        else:
+            return None, value_type
+
+
+def _runs_effects(
+    function_type: Any, arguments: list[Expression], builtin: Any
+) -> bool:
+    """Whether a call may do something besides returning its value."""
+    if not isinstance(function_type, FuncType) or function_type.effect_polymorphic:
+        return True
+    effects = function_type.effects
+    if effects and not (builtin and effects <= _READING_EFFECTS):
+        return True
+    # A function passed on, as in `xs.map(show)`, may be called.
+    return any(
+        isinstance(argument._resolved_type, FuncType)
+        and argument._resolved_type.effects
+        for argument in arguments
+    )
+
+
+def _call_has_effects(call: FunctionCall) -> bool:
+    return _runs_effects(
+        call.function._resolved_type,
+        [argument.value for argument in call.arguments],
+        call._resolved_builtin_name,
+    )
+
+
+def _stage_has_effects(stage: PipelineStage) -> bool:
+    if stage._call is not None:
+        return _call_has_effects(stage._call)
+    return _runs_effects(
+        stage._trait_method_type or stage.function._resolved_type,
+        stage.arguments,
+        stage.function._resolved_builtin_name,
+    )
+
+
+def _has_effects(expression: Expression) -> bool:
+    """Whether evaluating *expression* may do more than return its value."""
+    for node in _nodes([expression]):
+        ntype = type(node)
+        if ntype is FunctionCall:
+            if _call_has_effects(node):
+                return True
+        elif ntype is PipelineStage:
+            if _stage_has_effects(node):
+                return True
+        elif ntype is PropagateExpr:
+            return True
+    return False
+
+
+def _only_returns(expression: Expression) -> bool:
+    """Whether a line with *expression* alone does nothing the program sees."""
+    if isinstance(expression, FunctionCall):
+        return expression._resolved_builtin_name not in _CHECKING_BUILTINS and (
+            not _call_has_effects(expression)
+        )
+    if isinstance(expression, Pipeline):
+        stage = expression.stages[-1]
+        return (
+            stage.function._resolved_builtin_name not in _CHECKING_BUILTINS
+            and not _stage_has_effects(stage)
+        )
+    if isinstance(expression, BinaryOp):
+        # `ok and save(x)` runs its right side only sometimes, on purpose.
+        return expression.operator not in ("and", "or") or not _has_effects(
+            expression.right
+        )
+    if type(expression) in _COLLECTING_EXPRESSIONS:
+        return not _has_effects(expression)
+    return type(expression) in _PLAIN_EXPRESSIONS
+
+
+def _nodes(roots: list[Any]) -> Iterator[Any]:
+    """Every node under *roots*, without examples and type annotations."""
+    stack = list(reversed(roots))
+    while stack:
+        node = stack.pop()
+        ntype = type(node)
+        if ntype in _LEAF_TYPES:
+            continue
+        if ntype is list or ntype is tuple:
+            stack.extend(reversed(node))
+            continue
+        if ntype is ExampleClause or isinstance(node, TypeAnnotation):
+            continue
+        yield node
+        for name in reversed(_public_ast_field_names(ntype)):
+            value = getattr(node, name)
+            if type(value) not in _LEAF_TYPES:
+                stack.append(value)
+
+
+class _SourceText:
+    """Positions in the text of a module, for the edits of a fix."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self._starts = [0]
+        for line in text.split("\n"):
+            self._starts.append(self._starts[-1] + len(line) + 1)
+
+    def offset(self, location: SourceLocation) -> int:
+        line = min(max(location.line, 1), len(self._starts) - 1)
+        return self._starts[line - 1] + location.column - 1
+
+    def edit(self, start: int, end: int, text: str) -> TextEdit:
+        first = bisect_right(self._starts, start)
+        last = bisect_right(self._starts, end)
+        return TextEdit(
+            first,
+            start - self._starts[first - 1] + 1,
+            last,
+            end - self._starts[last - 1] + 1,
+            text,
+        )
+
+    def line_from(self, location: SourceLocation) -> str | None:
+        """The rest of the line, if it is short and closes what it opens."""
+        start = self.offset(location)
+        end = self.text.find("\n", start)
+        line = self.text[start : end if end != -1 else None].rstrip()
+        depth = 0
+        index = 0
+        while index < len(line):
+            char = line[index]
+            if char == '"':
+                index = string_literal_end(line, index)
+                continue
+            if char in "([{":
+                depth += 1
+            elif char in ")]}":
+                depth -= 1
+                if depth < 0:
+                    return None
+            elif line.startswith(("//", "/*"), index):
+                return None
+            index += 1
+        return line if depth == 0 and 0 < len(line) <= 60 else None
+
+    def operator_before(self, location: SourceLocation, operator: str) -> int | None:
+        """Where the *operator* is whose right operand starts at *location*."""
+        index = self.offset(location)
+        while index > 0 and self.text[index - 1] in " \t\r\n(":
+            index -= 1
+        start = index - len(operator)
+        return start if start > 0 and self.text[start:index] == operator else None
+
+
+class _Body:
+    """A list of statements or expressions that is walked on its own."""
+
+    __slots__ = ("in_test", "last_of_lambda", "nodes", "wants_unit")
+
+    def __init__(self, nodes: list[Any], *, in_test: bool = False) -> None:
+        self.nodes = nodes
+        self.in_test = in_test
+        self.last_of_lambda: Statement | None = None
+        self.wants_unit = False
+
+
+class _Linter:
+    def __init__(self, program: Program, source: str | None) -> None:
+        self._program = program
+        self._source = source
+        self._source_text: _SourceText | None = None
+        self._bodies: list[_Body] = []
+        # The last statement of each block, by id.
+        self._block_ends: set[int] = set()
+        # The body of an or-pattern arm is in the tree once per alternative.
+        self._found: dict[tuple[ErrorCode, SourceLocation], Diagnostic] = {}
+
+    def run(self) -> list[Diagnostic]:
+        for defn in self._program.definitions:
+            if isinstance(defn, FunctionDef):
+                self._function(defn)
+            elif isinstance(defn, ImplDef):
+                for method in defn.methods:
+                    self._function(method)
+            elif isinstance(defn, TestBlock):
+                self._bodies.append(_Body(defn.body, in_test=True))
+            elif isinstance(defn, ModuleConstant):
+                self._bodies.append(_Body([defn.value]))
+            elif isinstance(defn, TypeDef):
+                for variant in defn.variants:
+                    if variant.field_defaults:
+                        defaults = list(variant.field_defaults.values())
+                        self._bodies.append(_Body(defaults))
+            while self._bodies:
+                self._walk(self._bodies.pop())
+        return sorted(
+            self._found.values(),
+            key=lambda d: (
+                (d.location.line, d.location.column) if d.location else (0, 0)
+            ),
+        )
+
+    def _function(self, defn: FunctionDef) -> None:
+        contracts = [c.condition for c in defn.specs.requires]
+        contracts.extend(c.condition for c in defn.specs.ensures)
+        defaults = [p.default_value for p in defn.params if p.default_value is not None]
+        if contracts or defaults:
+            self._bodies.append(_Body([*contracts, *defaults]))
+        self._bodies.append(_Body(defn.body))
+
+    def _walk(self, body: _Body) -> None:
+        handlers = _HANDLERS
+        leaves = _LEAF_TYPES
+        stack = list(reversed(body.nodes))
+        if stack:
+            self._block_ends.add(id(body.nodes[-1]))
+        while stack:
+            node = stack.pop()
+            ntype = type(node)
+            if ntype in leaves:
+                continue
+            if ntype is list:
+                if node and isinstance(node[-1], ExpressionStatement):
+                    self._block_ends.add(id(node[-1]))
+                stack.extend(reversed(node))
+                continue
+            if ntype is tuple:
+                stack.extend(reversed(node))
+                continue
+            handler = handlers.get(ntype)
+            if handler is not None:
+                handler(self, node, body)
+                if ntype is LambdaExpr:
+                    continue  # its body is walked on its own
+            elif isinstance(node, TypeAnnotation):
+                continue
+            for name in reversed(_public_ast_field_names(ntype)):
+                value = getattr(node, name)
+                if type(value) not in leaves:
+                    stack.append(value)
+
+    def _text(self) -> _SourceText | None:
+        if self._source_text is None and self._source is not None:
+            self._source_text = _SourceText(self._source)
+        return self._source_text
+
+    def _warn(
+        self,
+        code: ErrorCode,
+        message: str,
+        location: SourceLocation,
+        fixes: tuple[Fix, ...] = (),
+    ) -> None:
+        self._found.setdefault(
+            (code, location),
+            Diagnostic(
+                code=code,
+                message=message,
+                severity=Severity.WARNING,
+                location=location,
+                fixes=fixes,
+            ),
+        )
+
+    # -- Handlers, by the type of the node -----------------------------------
+
+    def _lambda(self, node: LambdaExpr, body: _Body) -> None:
+        if node.block_body is None:
+            self._bodies.append(_Body([node.body], in_test=body.in_test))
+            return
+        inner = _Body(node.block_body, in_test=body.in_test)
+        if node.block_body:
+            inner.last_of_lambda = node.block_body[-1]
+        declared = node.return_type
+        inner.wants_unit = isinstance(node._expected_return_type, UnitType) or (
+            isinstance(declared, SimpleType) and declared.name == "Unit"
+        )
+        self._bodies.append(inner)
+
+    def _expression_statement(self, stmt: ExpressionStatement, body: _Body) -> None:
+        facts = stmt._unused
+        if facts is None:
+            return
+        expr = stmt.expression
+        value_type = expr._resolved_type
+        ends_lambda = stmt is body.last_of_lambda and not body.wants_unit
+        # As the last line of its block, a value may be a forgotten `return`.
+        returnable = facts.returnable and id(stmt) in self._block_ends
+        if type(expr) is StringLiteral and not (ends_lambda or returnable):
+            return  # a note, as a Python docstring
+        if isinstance(value_type, ListType) and isinstance(
+            value_type.element_type, UnitType
+        ):
+            return  # `xs.map(fn(x) do ... end fn)`: there is no value to lose
+        if not _only_returns(expr):
+            return
+        message, fixes = self._unused_value(stmt, ends_lambda, returnable, body.in_test)
+        self._warn(ErrorCode.WARN_UNUSED_VALUE, message, stmt.location, fixes)
+
+    def _unused_value(
+        self,
+        stmt: ExpressionStatement,
+        ends_lambda: bool,
+        returnable: bool,
+        in_test: bool,
+    ) -> tuple[str, tuple[Fix, ...]]:
+        """What to say about a dropped value: the cure its form points to."""
+        facts = stmt._unused
+        expr = stmt.expression
+        value_type = expr._resolved_type
+        assert facts is not None
+        place = None if facts.place is None else _place_text(facts.place)
+        compares = isinstance(expr, BinaryOp)
+        if (
+            isinstance(expr, BinaryOp)
+            and place is not None
+            and facts.assignable
+            and not in_test
+        ):
+            return (
+                f"'==' only compares, and the answer is not used. To change "
+                f"'{place}', write one '=', as in {place} = ...",
+                self._assign_fix(expr),
+            )
+        if isinstance(value_type, BoolType) and in_test:
+            return (
+                "This checks nothing: the answer is not used. Write assert in "
+                "front of it",
+                (insert_fix("Add 'assert'", [(stmt.location, "assert ")]),),
+            )
+        changed = written = ""
+        if place is not None and not compares:
+            changed = (
+                f"{_maker(expr)} returns a new {value_type} and leaves '{place}' "
+                "as it was; the new one is not used. "
+            )
+            written = self._written(stmt) or _sketch(expr, place)
+            if facts.assignable:
+                return (
+                    f"{changed}Write {place} = {written}",
+                    (
+                        insert_fix(
+                            f"Assign the result to '{place}'",
+                            [(stmt.location, f"{place} = ")],
+                        ),
+                    ),
+                )
+        if ends_lambda:
+            return (
+                "This lambda returns nothing: a do ... end fn body needs 'return' "
+                "to give its value back. Write return in front of it",
+                _return_fix(stmt),
+            )
+        if returnable:
+            return (
+                "This value is not used, and the function goes on without it. To "
+                "return it, write return in front of it",
+                _return_fix(stmt),
+            )
+        if changed:
+            named = f"{changed}Name it, as in let changed = {written}"
+            if facts.declared_by_let:
+                named += f", or declare '{place}' with var and assign to it"
+            return named, ()
+        if isinstance(value_type, FuncType) and isinstance(expr, Identifier):
+            fixes: tuple[Fix, ...] = ()
+            if not value_type.param_types:
+                text = f"{expr.name}()"
+                fixes = (_replace_name(expr, text),)
+            return (f"'{expr.name}' is not called here. Write {expr.name}(...)", fixes)
+        if isinstance(expr, FunctionCall):
+            return (
+                f"{_maker(expr)} only returns a value, and this line does not use "
+                f"it. Use the value or delete the line. {_IGNORE_ON_PURPOSE}",
+                (),
+            )
+        return (
+            "This line computes a value, does not use it and does nothing else. "
+            f"Use the value or delete the line. {_IGNORE_ON_PURPOSE}",
+            (),
+        )
+
+    def _written(self, stmt: Statement) -> str | None:
+        """The statement as the program has it, when it is a short whole line."""
+        text = self._text()
+        return None if text is None else text.line_from(stmt.location)
+
+    def _assign_fix(self, comparison: BinaryOp) -> tuple[Fix, ...]:
+        text = self._text()
+        if text is None:
+            return ()
+        start = text.operator_before(comparison.right.location, "==")
+        if start is None:
+            return ()
+        return (Fix("Assign with '='", (text.edit(start, start + 2, "="),)),)
+
+
+def _return_fix(stmt: Statement) -> tuple[Fix, ...]:
+    return (insert_fix("Add 'return'", [(stmt.location, "return ")]),)
+
+
+def _replace_name(name: Identifier, text: str) -> Fix:
+    line, column = name.location.line, name.location.column
+    edit = TextEdit(line, column, line, column + len(name.name), text)
+    return Fix(f"Call '{name.name}'", (edit,))
+
+
+def _call_name(expression: Expression) -> str | None:
+    """The name a call is written with: ``append``, ``Math.sqrt``."""
+    if isinstance(expression, Pipeline):
+        stage = expression.stages[-1]
+        if stage._call is not None:
+            return _call_name(stage._call)
+        callee = stage.function
+    elif isinstance(expression, FunctionCall):
+        if expression._method_call is not None:
+            return expression._method_call
+        callee = expression.function
+    else:
+        return None
+    return _place_text(callee) if place_root(callee) is not None else None
+
+
+def _maker(expression: Expression) -> str:
+    """What makes the value, as the subject of a sentence."""
+    if isinstance(expression, WithExpr):
+        return "'with'"
+    name = _call_name(expression)
+    return "This call" if name is None else f"'{name}'"
+
+
+def _sketch(expression: Expression, place: str) -> str:
+    """*expression* in short, as the right side of an assignment to *place*."""
+    if isinstance(expression, WithExpr):
+        return f"{place} with (...)"
+    if isinstance(expression, FunctionCall):
+        name = _call_name(expression)
+        first = expression.arguments[0].value
+        if name is not None and place_root(first) is not None:
+            if expression._method_call is not None:
+                return f"{place}.{name}({_dots(expression)})"
+            rest = f", {_dots(expression)}" if _dots(expression) else ""
+            return f"{name}({place}{rest})"
+    return "..."
+
+
+def _dots(call: FunctionCall) -> str:
+    return "..." if len(call.arguments) > 1 else ""
+
+
+_HANDLERS: dict[type, Callable[[_Linter, Any, _Body], None]] = {
+    ExpressionStatement: _Linter._expression_statement,
+    LambdaExpr: _Linter._lambda,
+}
+
+
+def typed_lint_warnings(program: Program, source: str | None) -> list[Diagnostic]:
+    """W304 for one module that the type checker has checked."""
+    return _Linter(program, source).run()

@@ -133,6 +133,7 @@
 !geno/typechecker.py
 !geno/typechecker_calls.py
 !geno/typed_json.py
+!geno/typed_lints.py
 !geno/types.py
 !geno/value_copy.py
 !geno/values.py

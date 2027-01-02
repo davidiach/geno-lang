@@ -73,7 +73,7 @@ func display_text(value: FieldValue, placeholder: String) -> String
             if n > 0 then
                 return to_string(n)
             end if
-        | _ -> placeholder
+        | _ -> ()
     end match
     return placeholder
 end func
@@ -91,7 +91,7 @@ func display_color(value: FieldValue) -> String
             if n > 0 then
                 return color_text()
             end if
-        | _ -> color_placeholder()
+        | _ -> ()
     end match
     return color_placeholder()
 end func

@@ -442,3 +442,37 @@ end func
 
 An example's input is the arguments, so `greet("Ann")` would pass the result
 of `greet("Ann")` to `greet` again. `geno check --fix` removes the name.
+
+## 17. A Line Whose Value Is Not Used
+
+```
+// Warning [W304]: 'append' returns a new List[Int] and leaves 'out' as it was;
+// the new one is not used. Write out = out.append(x)
+func positive(xs: List[Int]) -> List[Int]
+    example [1, -2] -> [1]
+    var out: List[Int] = []
+    for x in xs do
+        if x > 0 then
+            out.append(x)     // out stays []
+        end if
+    end for
+    return out
+end func
+```
+
+```
+// Fix: assign the result
+            out = out.append(x)
+```
+
+Lists, maps, strings and records are values: `append`, `sort`, `insert`,
+`replace` and `p with (x: 1)` make a new one. `geno check` reports W304 for a
+line that only computes a value: a call of a function without effects, an
+operator (`n == 2` for `n = 2`), or a last line of a `do ... end fn` lambda that
+lacks `return`. The fix assigns the result when the line starts from a `var`. A
+call with an effect, such as `v.vec_pop()`, does not warn. A `match` arm that
+does nothing is `| _ -> ()`. To drop a value on purpose, give it a name:
+
+```geno
+let _ignored = slow_check(3)
+```

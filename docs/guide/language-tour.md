@@ -30,6 +30,12 @@ an f-string would (`"Hello {name}"`, W301) and about Python's floor division
 `a // b`, which Geno reads as `a` and a comment (W302), and about a statement
 that follows `return`, `break` or `continue` in its block (W303).
 
+A builtin that changes a list, a map or a text returns a new one, so its result
+has to go somewhere: `xs.append(4)` alone leaves `xs` as it was. `geno check`
+warns about a line that computes a value and drops it (W304); write
+`xs = xs.append(4)`. To drop a value on purpose, name it:
+`let _ignored = f(x)`.
+
 ### Module Constants
 
 A `let` written outside any function declares a module constant, which every

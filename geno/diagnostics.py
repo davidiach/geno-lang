@@ -90,6 +90,7 @@ class ErrorCode(Enum):
     WARN_STRING_NOT_FSTRING = "W301"  # "{name}" without f interpolates nothing
     WARN_DIVISION_COMMENT = "W302"  # a // b: // starts a comment in Geno
     WARN_UNREACHABLE = "W303"  # a statement after return/break/continue
+    WARN_UNUSED_VALUE = "W304"  # a line that computes a value and drops it
 
     # Runtime errors (4xx)
     RUNTIME_DIVISION_BY_ZERO = "E400"
