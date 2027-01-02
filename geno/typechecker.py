@@ -8292,7 +8292,8 @@ class TypeChecker(ExhaustivenessMixin):
         modules = [
             module
             for module, summary in self._import_summaries.items()
-            if module not in self._imported_module_names
+            # A module imported under another name keeps its types to itself.
+            if self._imported_module_names.get(module, module) is not None
             # Only the package itself can import its private modules.
             and module == module_display_name(module)
             and (
@@ -8305,6 +8306,17 @@ class TypeChecker(ExhaustivenessMixin):
         hint = _import_hint(name, {}, modules)
         if len(modules) != 1:
             return hint, ()
+        alias = self._imported_module_names.get(modules[0])
+        if alias is not None and not any(
+            statement.items and module_display_name(statement.module_name) == modules[0]
+            for statement in self._imports
+        ):
+            module = modules[0]
+            return (
+                f" It is in {module}, which this file imports as {alias}: add "
+                f"import {module} ({name})",
+                (self._import_fix(f"{module} ({name})"),),
+            )
         return self._import_of(modules[0], name, hint)
 
     def _member_read_from(self, expr: Expression) -> str | None:
@@ -8594,7 +8606,8 @@ class TypeChecker(ExhaustivenessMixin):
         return hint, (self._import_fix(module),)
 
     def _import_fix(self, module: str) -> Fix:
-        """The fix that adds ``import module`` below the other imports."""
+        """The fix that adds ``import module``, which may be ``Module (name)``,
+        below the other imports."""
         last = max((defn._end_line or 0 for defn in self._imports), default=0)
         return insert_fix(
             f"Add 'import {module}'",

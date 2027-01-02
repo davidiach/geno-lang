@@ -55,6 +55,15 @@ _VALUE_CONTEXTS = LAMBDA_CONTEXTS | {
     TokenType.WHILE,
 }
 
+_BUILTIN_CONSTRUCTORS = frozenset(
+    {
+        ("Option", "None"),
+        ("Option", "Some"),
+        ("Result", "Err"),
+        ("Result", "Ok"),
+    }
+)
+
 # Tokens after a list after which `[0] + xs` in its place needs parentheses.
 _POSTFIX_STARTS = frozenset(
     {TokenType.DOT, TokenType.LBRACKET, TokenType.LPAREN, TokenType.QUESTION}
@@ -663,6 +672,105 @@ class ForeignSyntaxMixin(ParserBase):
                     _edit(close, after_close, "])"),
                 )
         raise self._form_error(message, loop, fixes)
+
+    def _reject_qualified_name(self) -> None:
+        """``Shapes.Circle(1.0)``, ``Shape.Circle(1.0)`` and ``Math.PI``.
+
+        At the capitalized name after the ``.``, which comes after a module, a
+        type or a value.
+        """
+        member, prefix = self._current(), self.tokens[self.pos - 2]
+        if member.type is not TokenType.TYPE_IDENTIFIER:
+            return
+        name = member.value
+        if prefix.type is not TokenType.TYPE_IDENTIFIER:
+            raise ParseError(
+                "After '.' comes a field or a method, whose name starts with a "
+                f"small letter: got '{name}'",
+                member.location,
+                ErrorCode.PARSE_EXPECTED_TOKEN,
+            )
+        if prefix.value == "Math" and name in ("E", "PI"):
+            called = self._peek(1).type is TokenType.LPAREN
+            text = name.lower() if called else f"{name.lower()}()"
+            raise self._form_error(
+                f"Geno writes Math.{name.lower()}(), not Math.{name}",
+                member.location,
+                (replace_fix(member.location, name, text),),
+            )
+        drop = _edit(prefix.location, member.location, "")
+        drop_fix = (Fix(f"Write '{name}'", (drop,)),)
+        owners = self._types_that_name(name)
+        if owners or (prefix.value, name) in _BUILTIN_CONSTRUCTORS:
+            raise self._form_error(
+                f"A constructor is written without its type: {name}, not "
+                f"{prefix.value}.{name}",
+                member.location,
+                drop_fix if owners in ([], [prefix.value]) else (),
+            )
+        module, edits = self._import_edits(prefix.value, name)
+        message = "A type or constructor is written without its module: "
+        if edits == ():
+            message += f"{name}, not {prefix.value}.{name}"
+        else:
+            message += f"import {module} ({name}), then write {name}"
+        raise self._form_error(
+            message,
+            member.location,
+            () if edits is None else (Fix(f"Write '{name}'", (*edits, drop)),),
+        )
+
+    def _types_that_name(self, name: str) -> list[str]:
+        """The types of this file whose definition has ``name`` in it."""
+        owners: list[str] = []
+        owner: str | None = None
+        for index, token in enumerate(self.tokens):
+            if token.type in _DEFINITION_STARTS:
+                following = self.tokens[index + 1]
+                is_type = token.type is TokenType.TYPE and (
+                    following.type is TokenType.TYPE_IDENTIFIER
+                )
+                owner = following.value if is_type else None
+            elif owner and token.type is TokenType.TYPE_IDENTIFIER:
+                if token.value == name and owner not in owners:
+                    owners.append(owner)
+        return owners
+
+    def _import_edits(
+        self, prefix: str, name: str
+    ) -> tuple[str, tuple[TextEdit, ...] | None]:
+        """The module that ``prefix`` names, and the edits that import ``name``
+        from it; None where the file does not say which module that is."""
+        tokens = self.tokens
+        imports = [
+            index
+            for index, token in enumerate(tokens[:-3])
+            if token.type is TokenType.IMPORT
+        ]
+        module = prefix
+        found: tuple[TextEdit, ...] | None = None
+        for index in imports:
+            path, word, alias = tokens[index + 1 : index + 4]
+            if word.value == "as" and alias.value == prefix:
+                module = str(path.value)
+                below = SourceLocation(path.location.line + 1, 1, "")
+                found = (_edit(below, below, f"import {module} ({name})\n"),)
+            elif path.value == prefix and word.type is not TokenType.LPAREN:
+                found = () if word.value != "as" else found
+        for index in imports:
+            if tokens[index + 2].type is not TokenType.LPAREN:
+                continue
+            close = index + 3
+            while tokens[close].type not in (TokenType.RPAREN, TokenType.EOF):
+                close += 1
+            same = tokens[index + 1].value == module
+            if any(item.value == name for item in tokens[index + 3 : close]):
+                return module, () if same else None
+            if same and found != ():
+                last = close - (2 if tokens[close - 1].type is TokenType.COMMA else 1)
+                end = self._token_end(tokens[last])
+                found = (_edit(end, end, f", {name}"),)
+        return module, found
 
     def _reject_generator(self, element: CallArg) -> None:
         """``sum(x * 2 for x in xs)`` (Python), at the ``for``."""

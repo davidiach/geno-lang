@@ -109,6 +109,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `", ".join(xs)` and `"-" * 30` carry the fixes `xs.join(", ")` and
   `"-".repeat(30)`, and `sum(x for x in xs)`, `pass`, `none` and a constructor
   in lowercase (`some(1)`) are fixed too.
+- `Shapes.Circle(1.0)`, `x: Shapes.Shape` and `Shape.Circle(1.0)` say that a
+  type or constructor is written without its module or type, and which
+  selective import it needs, with a fix; they were an identifier expected.
+  After `import Shapes as S`, an unknown `Circle` says that Shapes has it.
+  `Math.PI` is fixed to `Math.pi()`.
 - A `func`, `type`, `export` or `@untested` below a function that has no
   `end func` asks for that `end`, with a fix, where it was an expression
   expected.

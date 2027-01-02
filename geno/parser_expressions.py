@@ -531,6 +531,7 @@ class ExpressionParserMixin(ForeignSyntaxMixin):
                         "Write a nested tuple field with parentheses, as in (t.0).1"
                     )
                 # Field access
+                self._reject_qualified_name()
                 name = self._expect(TokenType.IDENTIFIER)
                 expr = FieldAccess(
                     location=expr.location,
