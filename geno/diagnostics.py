@@ -66,7 +66,7 @@ class ErrorCode(Enum):
     EFFECT_MISMATCH = "E312"  # Callback has incompatible effects
 
     # Generic errors (32x)
-    TYPE_GENERIC_PARAMS = "E320"  # Invalid type parameter list on a function
+    TYPE_GENERIC_PARAMS = "E320"  # Invalid type parameter list
     TYPE_GENERIC_INFERENCE = "E321"  # Generic function value's types not inferred
     TYPE_UNKNOWN_BOUND = "E322"  # Type parameter bound names no bound or trait
     TYPE_UNSATISFIED_BOUND = "E323"  # Type argument misses a parameter's bound

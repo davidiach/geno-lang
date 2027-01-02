@@ -466,6 +466,12 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 
 #### Language and type checker
 
+- A name bound twice in one pattern is an error (E309) in every pattern, as it
+  was in `let Point(x, x) = p`. In `match`, `if let`, `let (a, a) = ...`,
+  `for (a, a) in ...` and comprehensions the last part won, so `| (a, a)`
+  looked like a comparison and matched any pair. A type parameter repeated in
+  a type or a type alias is an error too (E320); `type P[T, T] = (T, T)` used
+  the last argument for both.
 - A generic alias can be used inside its own arguments: `Pair[Pair[Int]]` was
   reported as a recursive alias.
 - A type parameter named `Num` accepts any type. It was restricted to numbers.

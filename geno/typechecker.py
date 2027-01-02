@@ -145,7 +145,7 @@ from .mutation_ownership import (
     mutated_argument,
     mutated_stage_argument,
 )
-from .parser_patterns import pattern_bound_names
+from .parser_patterns import pattern_bound_names, repeated_pattern_bindings
 from .project_graph import (
     describe_module,
     explain_unknown_module,
@@ -3727,6 +3727,13 @@ class TypeChecker(ExhaustivenessMixin):
                     ErrorCode.TYPE_DUPLICATE_DEFINITION,
                 )
             seen.add(defn.name)
+            for index, name in enumerate(defn.type_params):
+                if name in defn.type_params[:index]:
+                    self._error(
+                        f"Duplicate type parameter '{name}' in type '{defn.name}'",
+                        defn.location,
+                        ErrorCode.TYPE_GENERIC_PARAMS,
+                    )
             if not isinstance(defn, TypeDef):
                 continue
             variant_names: set[str] = set()
@@ -6739,6 +6746,9 @@ class TypeChecker(ExhaustivenessMixin):
         """
         types = value_type.element_types if isinstance(value_type, TupleType) else ()
         for index, name in enumerate(stmt.names):
+            if name in stmt.names[:index]:
+                self._duplicate_binding(name, stmt._name_locations[index])
+                continue
             type_ = types[index] if index < len(types) else _ANY_TYPE
             self._bind_local(name, type_, env, stmt.location, mutable=stmt.mutable)
 
@@ -6773,9 +6783,8 @@ class TypeChecker(ExhaustivenessMixin):
                 stmt.location,
             )
 
-        # Reject duplicate binding names inside the same destructuring pattern.
-        seen_names: set[str] = set()
-        self._check_duplicate_pattern_bindings(stmt.pattern, seen_names)
+        if self._reject_duplicate_bindings(stmt.pattern, env, mutable=stmt.mutable):
+            return
 
         # Verify irrefutability (single-constructor types & irrefutable subpatterns).
         self._check_irrefutable_pattern(
@@ -6787,33 +6796,23 @@ class TypeChecker(ExhaustivenessMixin):
             stmt.pattern, declared_type, env, stmt.location, mutable=stmt.mutable
         )
 
-    def _check_duplicate_pattern_bindings(
-        self, pattern: Pattern, seen: set[str]
-    ) -> None:
-        """Reject duplicate variable names inside a destructuring pattern."""
-        if isinstance(pattern, VariablePattern):
-            if pattern.name in seen:
-                self._error(
-                    f"Duplicate binding '{pattern.name}' in destructuring pattern",
-                    pattern.location,
-                    ErrorCode.TYPE_DUPLICATE_DEFINITION,
-                )
-            seen.add(pattern.name)
-        elif isinstance(pattern, RestPattern):
-            if pattern.name is not None:
-                if pattern.name in seen:
-                    self._error(
-                        f"Duplicate binding '{pattern.name}' in destructuring pattern",
-                        pattern.location,
-                        ErrorCode.TYPE_DUPLICATE_DEFINITION,
-                    )
-                seen.add(pattern.name)
-        elif isinstance(pattern, ConstructorPattern):
-            for sub in pattern.subpatterns:
-                self._check_duplicate_pattern_bindings(sub, seen)
-        elif isinstance(pattern, (TuplePattern, ListPattern)):
-            for elem in pattern.elements:
-                self._check_duplicate_pattern_bindings(elem, seen)
+    def _reject_duplicate_bindings(
+        self, pattern: Pattern, env: TypeEnv, *, mutable: bool = False
+    ) -> bool:
+        """Report a name that *pattern* binds twice, and bind its names to Any."""
+        repeated = repeated_pattern_bindings(pattern)
+        for binding in repeated:
+            self._duplicate_binding(cast(str, binding.name), binding.location)
+        if repeated:
+            self._bind_untyped_names(pattern, env, mutable=mutable)
+        return bool(repeated)
+
+    def _duplicate_binding(self, name: str, location: SourceLocation) -> None:
+        self._error(
+            f"Duplicate binding '{name}' in a pattern; give each part its own name",
+            location,
+            ErrorCode.TYPE_DUPLICATE_DEFINITION,
+        )
 
     def _check_irrefutable_pattern(
         self, pattern: Pattern, target_type: Type, *, mutable: bool
@@ -7376,7 +7375,8 @@ class TypeChecker(ExhaustivenessMixin):
 
         for arm in stmt.arms:
             arm_env = env.child()
-            self._check_pattern(arm.pattern, scrutinee_type, arm_env, arm.location)
+            if not self._reject_duplicate_bindings(arm.pattern, arm_env):
+                self._check_pattern(arm.pattern, scrutinee_type, arm_env, arm.location)
 
             if arm.guard is not None:
                 guard_type = self._check_expression(arm.guard, arm_env)
@@ -11903,7 +11903,8 @@ class TypeChecker(ExhaustivenessMixin):
         result_type: Type | None = None
         for arm in expr.arms:
             arm_env = env.child()
-            self._check_pattern(arm.pattern, scrutinee_type, arm_env, arm.location)
+            if not self._reject_duplicate_bindings(arm.pattern, arm_env):
+                self._check_pattern(arm.pattern, scrutinee_type, arm_env, arm.location)
 
             if arm.guard is not None:
                 guard_type = self._check_expression(arm.guard, arm_env)

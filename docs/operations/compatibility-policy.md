@@ -523,6 +523,8 @@ an edit:
 | `main` with parameters in the module that a project without `entrypoint` runs; `geno check`, `test`, `compile` and `build` accepted it, and it could not be run | another name for the function |
 | a project module with both a function named like a builtin and one with `_g` added, such as `max` and `max_g`, as single files already refuse | another name for one of them |
 | a type with more than 1,000 parts or 200 levels when written out, such as a pair doubled nine times | a user-defined type for a part of it |
+| a name bound twice in one pattern, where the last part won: `(a, a)` in a match arm, `let (a, a) = ...`, `for (a, a) in ...` | a name for each part; `(a, b) when a == b` to compare them |
+| a type parameter named twice: `type P[T, T] = (T, T)` | a name for each parameter |
 
 An empty `GENO_PROCESS_EXECUTABLES` now allows no program. 0.7.0 treated it as
 unset, which the documentation did not say. Unset the variable to run without an
