@@ -421,9 +421,9 @@ class Parser(
         if written.type is TokenType.STRING and (
             written.location.line == name.location.line
         ):
-            start, end = written.location, self._token_source_end(written)
+            start, stop = written.location, self._token_source_end(written)
             fixes = ()
-            if end is not None:
+            if stop is not None:
                 fixes = (
                     Fix(
                         "Write the reason in parentheses",
@@ -435,7 +435,9 @@ class Parser(
                                 start.column,
                                 "(",
                             ),
-                            TextEdit(end.line, end.column, end.line, end.column, ")"),
+                            TextEdit(
+                                stop.line, stop.column, stop.line, stop.column, ")"
+                            ),
                         ),
                     ),
                 )

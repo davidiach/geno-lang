@@ -20,6 +20,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Collection,
     Iterable,
     Iterator,
     Literal,
@@ -1578,6 +1579,43 @@ def _suggest_project_import(
 TYPED_JSON_BUILTINS = frozenset({"json_decode", "json_encode", "json_encode_pretty"})
 
 
+def check_each_module(
+    names: Iterable[str],
+    imports: Mapping[str, Collection[str]],
+    check: Callable[[str], None],
+    *,
+    from_file: bool = False,
+) -> None:
+    """Call ``check`` on each module and raise all the type errors together.
+
+    ``names`` has dependencies first. A module that imports a broken one is
+    skipped: what it lacks from there would be reported as its own mistakes.
+    ``from_file`` is as in ``explain_unknown_module``.
+    """
+    broken: set[str] = set()
+    errors: list[TypeError] = []
+    for name in names:
+        if not broken.isdisjoint(imports.get(name, ())):
+            broken.add(name)
+            continue
+        try:
+            check(name)
+        except TypeError as error:
+            broken.add(name)
+            for one in error.errors if isinstance(error, TypeErrors) else [error]:
+                message = explain_unknown_module(
+                    one.message, one.location.filename, from_file=from_file
+                )
+                if message != one.message:
+                    code = ErrorCode.PROJECT_RESOLUTION_ERROR if from_file else None
+                    one = TypeError(message, one.location, code)
+                errors.append(one)
+    if len(errors) == 1:
+        raise errors[0]
+    if errors:
+        raise TypeErrors(errors)
+
+
 class TypeChecker(ExhaustivenessMixin):
     """
     Type checker for Geno programs.
@@ -1738,6 +1776,10 @@ class TypeChecker(ExhaustivenessMixin):
         # without declaring it: the error that says so and the value's type.
         self._unit_body: list[Statement] = []
         self._undeclared: dict[str, tuple[TypeError, Type]] = {}
+        # Names that a failed import or a rejected impl would have bound.
+        self._lost_names: set[str] = set()
+        # The ids of impl blocks whose methods have no types to check.
+        self._rejected_impls: set[int] = set()
 
         # Trait support
         self.trait_defs: dict[str, TraitDef] = {}
@@ -1967,6 +2009,17 @@ class TypeChecker(ExhaustivenessMixin):
         an undefined name: what uses it then reports nothing further."""
         return isinstance(type_, AnyType) and bool(self.errors)
 
+    def _left_open(self, type_: Type, errors_before: int) -> bool:
+        """Whether nothing has decided ``type_`` and no error says why.
+
+        ``errors_before`` counts the errors before its expression was checked.
+        """
+        if len(self.errors) > errors_before:
+            return False
+        if self._contains_any(type_):
+            return not self.errors
+        return self._has_type_vars(type_)
+
     def _usable_as(self, type_: Type, wanted: type[Type]) -> bool:
         """Whether a value may stand where a ``wanted`` is required: it is one,
         its expression never returns, or an error in it is already reported."""
@@ -2139,7 +2192,7 @@ class TypeChecker(ExhaustivenessMixin):
             return hidden_names
         return set()
 
-    def _raise_hidden_exported_type_error(
+    def _report_hidden_exported_types(
         self,
         *,
         kind: str,
@@ -2147,10 +2200,10 @@ class TypeChecker(ExhaustivenessMixin):
         hidden_names: list[str],
         location: SourceLocation,
     ) -> None:
-        """Raise a consistent diagnostic for exported private type exposure."""
+        """Report an exported definition that exposes private types."""
         hidden = ", ".join(hidden_names)
         plural = "s" if len(hidden_names) != 1 else ""
-        raise TypeError(
+        self._error(
             f"Exported {kind} '{name}' references non-exported type{plural}: {hidden}",
             location,
         )
@@ -2202,7 +2255,7 @@ class TypeChecker(ExhaustivenessMixin):
                 local_aliases=local_aliases,
             )
             if hidden_names:
-                self._raise_hidden_exported_type_error(
+                self._report_hidden_exported_types(
                     kind="type alias",
                     name=alias.name,
                     hidden_names=hidden_names,
@@ -2224,7 +2277,7 @@ class TypeChecker(ExhaustivenessMixin):
                 local_aliases=local_aliases,
             )
             if hidden_names:
-                self._raise_hidden_exported_type_error(
+                self._report_hidden_exported_types(
                     kind="type",
                     name=type_def.name,
                     hidden_names=hidden_names,
@@ -2244,7 +2297,7 @@ class TypeChecker(ExhaustivenessMixin):
                 local_aliases=local_aliases,
             )
             if hidden_names:
-                self._raise_hidden_exported_type_error(
+                self._report_hidden_exported_types(
                     kind="function",
                     name=function_def.name,
                     hidden_names=hidden_names,
@@ -2404,6 +2457,8 @@ class TypeChecker(ExhaustivenessMixin):
             if isinstance(defn, ImportStatement) and defn.items is None
         }
         self._import_summaries = {}
+        self._lost_names.clear()
+        self._rejected_impls.clear()
 
         # Resolve imports: load type defs and function sigs from modules
         import_summaries: dict[str, _ModuleImportSummary] = {}
@@ -2411,7 +2466,10 @@ class TypeChecker(ExhaustivenessMixin):
             resolved: set[str] = set()
             for defn in program.definitions:
                 if isinstance(defn, ImportStatement):
-                    self._resolve_import(defn, modules, resolved, import_summaries)
+                    try:
+                        self._resolve_import(defn, modules, resolved, import_summaries)
+                    except TypeError as error:
+                        self._note_failed_import(defn, error)
         self._import_summaries = import_summaries
         self._ambiguous_imported_names = self._find_ambiguous_imported_names(
             program, modules, import_summaries
@@ -2512,7 +2570,7 @@ class TypeChecker(ExhaustivenessMixin):
                     defn, update_signature=False, validate_effects=False
                 )
         for defn in program.definitions:
-            if isinstance(defn, ImplDef):
+            if isinstance(defn, ImplDef) and id(defn) not in self._rejected_impls:
                 for method in defn.methods:
                     self._check_function_def(
                         method,
@@ -2573,8 +2631,8 @@ class TypeChecker(ExhaustivenessMixin):
             else getattr(dep_graph.project, "example_policy", self._example_policy)
         )
 
-        for mod_name in dep_graph.sorted_modules:
-            program = dep_graph.parsed[mod_name]  # type: ignore[assignment]
+        def check_module(mod_name: str) -> None:
+            program = dep_graph.parsed[mod_name]
             resolved_file = dep_graph.file_map.get(mod_name)
             # Each module gets a fresh TypeChecker; import resolution
             # via _resolve_import applies export visibility filtering.
@@ -2589,25 +2647,25 @@ class TypeChecker(ExhaustivenessMixin):
                 mod_checker.binding_types = []
             if self.binding_types is not None or retain_module_checkers:
                 self.module_checkers[mod_name] = mod_checker
-            try:
-                mod_checker.check_program(
-                    program,
-                    # Even empty: the first module's own imports must still resolve.
-                    modules=module_summaries,
-                    is_entrypoint=mod_name == dep_graph.start_module,
-                    declared_entrypoint=dep_graph.project.entrypoint is not None,
-                    module_name=mod_name,
-                )
-            except TypeError as error:
-                message = explain_unknown_module(error.message, error.location.filename)
-                if message == error.message:
-                    raise
-                raise TypeError(message, error.location) from None
+            mod_checker.check_program(
+                program,
+                # Even empty: the first module's own imports must still resolve.
+                modules=module_summaries,
+                is_entrypoint=mod_name == dep_graph.start_module,
+                declared_entrypoint=dep_graph.project.entrypoint is not None,
+                module_name=mod_name,
+            )
             checked[mod_name] = program
             module_summaries[mod_name] = mod_checker._build_module_import_summary(
                 program, mod_name
             )
 
+        check_each_module(
+            dep_graph.sorted_modules,
+            dep_graph.edges,
+            check_module,
+            from_file=dep_graph.from_file,
+        )
         return checked
 
     def _validate_entrypoint_main(self, program: Program) -> None:
@@ -2717,6 +2775,24 @@ class TypeChecker(ExhaustivenessMixin):
                 render_def.location,
             )
             return
+
+    def _note_failed_import(self, defn: ImportStatement, error: TypeError) -> None:
+        """Report an import that fails and keep the names it would bind.
+
+        A use of one of them reports nothing further. ``*`` stands for the
+        functions, types and constructors of a module imported whole.
+        """
+        self.errors.append(error)
+        for item in defn.items or ():
+            self._lost_names.add(item.alias or item.name)
+        if defn.items is None:
+            self._lost_names.add(defn.alias or module_display_name(defn.module_name))
+            if defn.alias is None:
+                self._lost_names.add("*")
+
+    def _is_lost(self, name: str) -> bool:
+        """Whether the unknown ``name`` is only unknown because of a reported error."""
+        return name in self._lost_names or "*" in self._lost_names
 
     def _resolve_import(
         self,
@@ -3593,6 +3669,8 @@ class TypeChecker(ExhaustivenessMixin):
                 self._register_imported_constructor(local, orig, owner, loc)
                 return
 
+        # Its uses are not errors of their own.
+        self._lost_names.add(local)
         if orig in summary.private_names:
             self._error(
                 f"Symbol '{orig}' in module '{module_display_name(module_name)}' "
@@ -4200,15 +4278,15 @@ class TypeChecker(ExhaustivenessMixin):
 
     def _reject_self_of_generic_type(
         self, defn: ImplDef, trait_def: TraitDef, self_type: UserType
-    ) -> None:
-        """Stop at an impl for a generic type whose trait uses ``Self``.
+    ) -> bool:
+        """Report an impl for a generic type whose trait uses ``Self``.
 
         ``Self`` would be ``Stack``, which is no type without its arguments, so
         no way to write the method's types could be right.
         """
         type_params = ", ".join(self.type_defs[defn.target_type].type_params)
         if not type_params:
-            return
+            return False
         for sig in trait_def.methods:
             with self._allow_trait_self_type():
                 types = [self._resolve_type(param.param_type) for param in sig.params]
@@ -4217,7 +4295,7 @@ class TypeChecker(ExhaustivenessMixin):
                 # Not the method's own name: a type that does implement the
                 # trait makes that name the trait's.
                 prefix = rename_wire_name(defn.target_type, "snake_case")
-                raise TypeError(
+                self._error(
                     f"Trait '{defn.trait_name}' cannot be implemented for "
                     f"'{defn.target_type}', a generic type: method '{sig.name}' uses "
                     f"Self, and an impl cannot say which {defn.target_type}"
@@ -4226,19 +4304,27 @@ class TypeChecker(ExhaustivenessMixin):
                     f"(self: {defn.target_type}[{type_params}])",
                     defn._target_location or defn.location,
                 )
+                return True
+        return False
 
     def _check_impl_def(self, defn: ImplDef) -> None:
         """Verify and register an impl block."""
         # Verify trait exists
         if defn.trait_name not in self.trait_defs:
-            self._error(
-                f"Unknown trait: '{defn.trait_name}'",
-                defn.location,
-            )
+            self._lost_names.update(method.name for method in defn.methods)
+            if not self._is_lost(defn.trait_name):
+                hint = _suggest_name(defn.trait_name, self.trait_defs)
+                self._error(
+                    f"Unknown trait: '{defn.trait_name}'{'.' if hint else ''}{hint}",
+                    defn.location,
+                )
             return
 
         # Verify target type exists
         if defn.target_type not in self.type_defs:
+            self._lost_names.update(method.name for method in defn.methods)
+            if self._is_lost(defn.target_type):
+                return
             builtin = defn.target_type in (
                 _BUILTIN_SIMPLE_TYPES.keys() | _PARAMETERIZED_BUILTIN_ARITY.keys()
             )
@@ -4253,15 +4339,17 @@ class TypeChecker(ExhaustivenessMixin):
                 )
                 return
             missing = self._missing_import_hint(defn.target_type, constructor=False)
-            hint = (
-                f".{missing}"
-                if missing
-                else _suggest_name(defn.target_type, self.type_defs.keys())
-            )
+            location = defn._target_location or defn.location
+            fixes: tuple[Fix, ...] = ()
+            if not missing:
+                missing, fixes = _rename_fixes(
+                    defn.target_type, self.type_defs, defn._target_location
+                )
             self._error(
-                f"Unknown type: '{defn.target_type}'{hint}",
-                defn.location,
+                f"Unknown type: '{defn.target_type}'{'.' if missing else ''}{missing}",
+                location,
                 ErrorCode.TYPE_UNDEFINED_TYPE,
+                fixes,
             )
             return
 
@@ -4281,7 +4369,15 @@ class TypeChecker(ExhaustivenessMixin):
             definition_scope=self.type_defs[defn.target_type].json_constructor_scope,
         )
 
-        self._reject_self_of_generic_type(defn, trait_def, impl_self_type)
+        if self._reject_self_of_generic_type(defn, trait_def, impl_self_type):
+            # Its methods' types cannot be right: check what uses them only.
+            self._rejected_impls.add(id(defn))
+            self.impl_registry[(defn.trait_name, defn.target_type)] = {
+                method.name: FuncType((_ANY_TYPE,) * len(method.params), _ANY_TYPE)
+                for method in defn.methods
+            }
+            self._register_trait_dispatchers(trait_def)
+            return
         self._validate_impl_method_names(defn)
 
         # Build a map of implemented method names to their FunctionDef nodes;
@@ -4377,8 +4473,10 @@ class TypeChecker(ExhaustivenessMixin):
         defn._target_constructors = tuple(target_info.variants)
         defn._target_scope = target_info.json_constructor_scope
 
-        # Register trait method dispatch function in the type environment.
-        # This allows calls like `describe(c)` to resolve.
+        self._register_trait_dispatchers(trait_def)
+
+    def _register_trait_dispatchers(self, trait_def: TraitDef) -> None:
+        """Bind each method's dispatch function, which `describe(c)` calls."""
         for sig in trait_def.methods:
             with self._allow_trait_self_type():
                 sig_param_types = tuple(
@@ -4465,6 +4563,8 @@ class TypeChecker(ExhaustivenessMixin):
         for param_name, bounds in defn.type_param_bounds.items():
             for bound in bounds:
                 if bound in BUILTIN_BOUNDS or bound in self.trait_defs:
+                    continue
+                if self._is_lost(bound):
                     continue
                 hint = _suggest_name(bound, [*BUILTIN_BOUNDS, *self.trait_defs])
                 self._error(
@@ -6415,9 +6515,7 @@ class TypeChecker(ExhaustivenessMixin):
             self._bind_local(stmt.name, declared_type, env, stmt.location)
             env.let_locations[stmt.name] = stmt.location
         else:
-            if len(self.errors) == errors_before and (
-                self._contains_any(actual_type) or self._has_type_vars(actual_type)
-            ):
+            if self._left_open(actual_type, errors_before):
                 self._open_type_error(
                     actual_type,
                     f"Cannot infer a concrete type for 'let {stmt.name}' from "
@@ -6465,9 +6563,7 @@ class TypeChecker(ExhaustivenessMixin):
                 )
             constant_type = declared_type
         else:
-            if len(self.errors) == errors_before and (
-                self._contains_any(actual_type) or self._has_type_vars(actual_type)
-            ):
+            if self._left_open(actual_type, errors_before):
                 self._open_type_error(
                     actual_type,
                     f"Cannot infer a concrete type for 'let {defn.name}' from "
@@ -6509,9 +6605,7 @@ class TypeChecker(ExhaustivenessMixin):
                 )
             self._bind_local(stmt.name, declared_type, env, stmt.location, mutable=True)
         else:
-            if len(self.errors) == errors_before and (
-                self._contains_any(actual_type) or self._has_type_vars(actual_type)
-            ):
+            if self._left_open(actual_type, errors_before):
                 self._open_type_error(
                     actual_type,
                     f"Cannot infer a concrete type for 'var {stmt.name}' from "
@@ -6530,9 +6624,7 @@ class TypeChecker(ExhaustivenessMixin):
             errors_before = len(self.errors)
             actual_type = self._check_expression(stmt.value, env)
             if self._has_type_vars(actual_type) or self._contains_any(actual_type):
-                if len(self.errors) == errors_before and not isinstance(
-                    actual_type, AnyType
-                ):
+                if self._left_open(actual_type, errors_before):
                     self._open_type_error(
                         actual_type,
                         "Cannot infer the element types of this tuple "
@@ -6590,9 +6682,7 @@ class TypeChecker(ExhaustivenessMixin):
             errors_before = len(self.errors)
             actual_type = self._check_expression(stmt.value, env)
             if self._has_type_vars(actual_type) or self._contains_any(actual_type):
-                if len(self.errors) == errors_before and not isinstance(
-                    actual_type, AnyType
-                ):
+                if self._left_open(actual_type, errors_before):
                     self._open_type_error(
                         actual_type,
                         "Cannot infer the type of this record destructuring "
@@ -8146,6 +8236,8 @@ class TypeChecker(ExhaustivenessMixin):
             undeclared = self._undeclared_type(expr.name)
             if undeclared is not None:
                 return undeclared
+            if self._is_lost(expr.name):
+                return _ANY_TYPE
             removed = _removed_builtin_hint(expr.name)
             fixes: tuple[Fix, ...] = ()
             assigned = expr is not self._stage_checked and _assigns(
@@ -8461,6 +8553,8 @@ class TypeChecker(ExhaustivenessMixin):
             )
             return _ANY_TYPE
 
+        if self._is_lost(expr.name) and expr.name not in ("True", "False"):
+            return _ANY_TYPE
         if expr.name in ("True", "False"):
             lowercase = expr.name.lower()
             self._error(
@@ -9267,6 +9361,8 @@ class TypeChecker(ExhaustivenessMixin):
             name = identifier_func.name
             errors_before = len(self.errors)
             argument_types = self._argument_types(arguments, env)
+            if self._is_lost(name):
+                return _ANY_TYPE
             argument_errors = self.errors[errors_before:]
             del self.errors[errors_before:]
             hint, fixes = self._undefined_call_hint(
@@ -11285,6 +11381,8 @@ class TypeChecker(ExhaustivenessMixin):
         argument_types = self._argument_types(
             [CallArg(name=None, value=argument) for argument in expr.arguments], env
         )
+        if self._is_lost(expr.constructor):
+            return _ANY_TYPE
         argument_errors = self.errors[errors_before:]
         del self.errors[errors_before:]
         hint = ""
@@ -11722,7 +11820,11 @@ class TypeChecker(ExhaustivenessMixin):
     def _resolve_type(
         self, type_annot: TypeAnnotation, type_params: list[str] | None = None
     ) -> Type:
-        """Resolve a type annotation to an internal type."""
+        """Resolve a type annotation to an internal type.
+
+        One that is not a type is reported and has the error type, so the rest
+        of the program is checked too.
+        """
         if isinstance(type_annot, InferredType):
             # Filled in by the check that inferred it; unknown until then.
             inferred = type_annot._inferred
@@ -11735,8 +11837,26 @@ class TypeChecker(ExhaustivenessMixin):
         cached = self._resolved_type_cache.get(cache_key)
         if cached is not None:
             return cached
-        if type_params is None:
-            type_params = []
+        errors_before = len(self.errors)
+        try:
+            resolved = self._resolve_known_type(
+                type_annot, type_params or [], cache_key
+            )
+        except TypeError as error:
+            self.errors.append(error)
+            resolved = _ANY_TYPE
+        if len(self.errors) > errors_before:
+            # A later use has to report it again: a quiet check drops errors.
+            self._resolved_type_cache.pop(cache_key, None)
+        return resolved
+
+    def _resolve_known_type(
+        self,
+        type_annot: TypeAnnotation,
+        type_params: list[str],
+        cache_key: tuple[int, tuple[str, ...], tuple[str, ...]],
+    ) -> Type:
+        """Resolve a type annotation, or raise when it names no type."""
 
         if isinstance(type_annot, SimpleType):
             name = type_annot.name
@@ -11932,6 +12052,8 @@ class TypeChecker(ExhaustivenessMixin):
                 resolved = UserType(name, type_args, definition_scope)
                 self._resolved_type_cache[cache_key] = resolved
                 return resolved
+            if self._is_lost(name):
+                return _ANY_TYPE
 
             known_types = (
                 set(_BUILTIN_SIMPLE_TYPES)

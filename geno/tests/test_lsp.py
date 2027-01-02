@@ -4715,6 +4715,36 @@ class TestDocumentSyncDiagnostics:
         else:
             assert messages == []
 
+    def test_a_missing_module_does_not_hide_the_other_errors(
+        self, tmp_path, monkeypatch
+    ):
+        source = (
+            "import Missing\nfunc main() -> Unit\n"
+            '  let n: Int = "a"\n  missing(n)\nend func\n'
+        )
+        main_file = tmp_path / "Main.geno"
+        main_file.write_text(source)
+        server = create_server(diag_debounce_sec=0)
+        server.lsp._workspace = Workspace(
+            None, sync_kind=types.TextDocumentSyncKind.Full
+        )
+        published: dict[str, list[types.Diagnostic]] = {}
+        monkeypatch.setattr(
+            server,
+            "publish_diagnostics",
+            lambda u, ds: published.__setitem__(u, list(ds)),
+        )
+        server.lsp._get_handler(types.TEXT_DOCUMENT_DID_OPEN)(
+            types.DidOpenTextDocumentParams(
+                text_document=types.TextDocumentItem(
+                    uri=main_file.as_uri(), language_id="geno", version=1, text=source
+                )
+            )
+        )
+        found = published[main_file.as_uri()]
+        assert [diag.range.start.line for diag in found] == [0, 2]
+        assert "Module 'Missing' not found" in found[0].message
+
     def test_did_open_uses_unsaved_source_for_manifest_project(
         self, tmp_path, monkeypatch
     ):

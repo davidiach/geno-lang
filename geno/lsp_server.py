@@ -1849,7 +1849,7 @@ class GenoLanguageServer:
         modules it imports.
         """
         from geno.api import (
-            _PROJECT_SYNTAX_ERRORS,
+            SYNTAX_ERRORS,
             _project_parse_diagnostics,
             _remap_module_diagnostic_locations,
         )
@@ -1864,7 +1864,7 @@ class GenoLanguageServer:
             )
             if graph is not None and _is_member(file_path, project.files):
                 return _project_diagnostics(project, graph, uri)
-        except _PROJECT_SYNTAX_ERRORS as e:
+        except SYNTAX_ERRORS as e:
             # Some file of the project does not parse. This document may not
             # import it, so check it on its own below.
             syntax_errors = _diagnostics_by_file(_project_parse_diagnostics(e, {}), uri)
@@ -1877,8 +1877,9 @@ class GenoLanguageServer:
                     Mapping[Union[str, Path], str] | None,
                     source_overrides,
                 ),
+                allow_missing_imports=True,
             )
-        except _PROJECT_SYNTAX_ERRORS as e:
+        except SYNTAX_ERRORS as e:
             return {
                 **syntax_errors,
                 **_diagnostics_by_file(_project_parse_diagnostics(e, {}), uri),
@@ -1920,6 +1921,7 @@ class GenoLanguageServer:
                     name: str(resolved.path)
                     for name, resolved in context.dependency_graph.file_map.items()
                 },
+                from_file=True,
             ),
             uri,
         )

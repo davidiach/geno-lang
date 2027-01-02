@@ -130,10 +130,13 @@ class ParseError(Exception):
 
 
 class ParseErrors(Exception):
-    """Exception containing multiple parse errors."""
+    """Exception containing multiple parse errors.
 
-    def __init__(self, errors: list[ParseError]):
-        self.errors = errors
+    Those of a project hold the lexer errors of its files too.
+    """
+
+    def __init__(self, errors: Sequence[ParseError | LexerError]):
+        self.errors = list(errors)
         self.partial_program: object | None = (
             None  # Set by parse_program for LSP recovery
         )
@@ -142,6 +145,25 @@ class ParseErrors(Exception):
 
     def __str__(self) -> str:
         return "\n".join(str(e) for e in self.errors)
+
+
+SYNTAX_ERRORS = (LexerError, ParseError, ParseErrors)
+
+
+def raise_syntax_errors(
+    found: Sequence[LexerError | ParseError | ParseErrors],
+) -> None:
+    """Raise what the files of a program have wrong, if anything, as one error.
+
+    ``found`` holds what the parse of each broken file raised.
+    """
+    if len(found) == 1:
+        raise found[0]
+    errors: list[ParseError | LexerError] = []
+    for error in found:
+        errors.extend(error.errors if isinstance(error, ParseErrors) else [error])
+    if errors:
+        raise ParseErrors(errors)
 
 
 T = TypeVar("T")

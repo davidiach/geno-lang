@@ -316,6 +316,13 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   the fix; `m.set(k, v)` as a statement says to keep the result of
   `m.insert(k, v)`. An undefined variable `size` or `lower` is not renamed to a
   function.
+- An unknown type, an import that fails, a private type in an exported
+  signature and an `impl` that cannot hold no longer stop the check: the rest
+  of the file is checked too, and what depends on the mistake is not reported
+  as another one. `geno check` on a project, `geno.check_path` and the language
+  server report every module with an error, except those that import a broken
+  one, and the syntax errors of all files together. Only the first was
+  reported. An unknown trait suggests the nearest one.
 - The arguments of a call to an unknown function or constructor are checked, so
   a second error in them is reported at once.
 - `geno check --fix`, `geno.fix` and MCP's `geno_fix` apply fixes until none is

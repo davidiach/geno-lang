@@ -34,7 +34,7 @@ def check_file(filename: str, target: str | None = None):
     from ..var_shadowing import project_warnings
 
     try:
-        resolved = resolve_project_context(filename)
+        resolved = resolve_project_context(filename, allow_missing_imports=True)
         pg = resolved.project
         dg = resolved.dependency_graph
 
@@ -213,7 +213,7 @@ def _available_fixes(path: Path, editable: set[Path]) -> dict[Path, list[Fix]]:
     from ..typechecker import TypeChecker, TypeError
 
     try:
-        resolved = resolve_project_context(str(path))
+        resolved = resolve_project_context(str(path), allow_missing_imports=True)
         TypeChecker().check_project_graph(resolved.dependency_graph)
         return {}
     except (LexerError, ParseError, ParseErrors, TypeError) as error:
