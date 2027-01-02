@@ -1250,6 +1250,14 @@ lists the ones that could still run on 0.7.0 and what to write instead.
 - The version line of the REPL banner fits its box.
 - Renaming a function that is named like a builtin leaves calls of the builtin
   alone. The rename was refused, and find-references listed those calls.
+- The prompt of `geno repl` takes statements as the body of `main` does: a `let`
+  or `var` with any value (only a literal `let` worked), assignments, `for`,
+  `while` and `if` statements, and `await`. Names stay bound for later inputs.
+- An input of `geno repl` goes on in the next line while a bracket is open or
+  the line ends in an operator, `=`, `|` or `,`, and a `type` goes on over the
+  lines that start with `|`; an empty line, or the next input, ends it. Such a
+  type was defined with its first variant only. An input that the end of the
+  input cuts short is reported instead of dropped.
 
 #### Sandbox and servers
 

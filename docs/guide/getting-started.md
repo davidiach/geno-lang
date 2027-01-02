@@ -99,11 +99,25 @@ Try evaluating expressions:
 Defined.
 >>> x * 2
 => 20
+>>> var total = 0
+Defined.
+>>> for i in [1, 2, 3] do
+...     total = total + i * x
+... end for
+>>> total
+=> 60
 >>> import Math
 Imported.
 >>> Math.sqrt(16.0)
 => 4.0
 ```
+
+The prompt takes what the body of `main` takes: a `let` or `var` with any value,
+an assignment, `for`, `while`, `if` and `match` statements, and `await`. Names
+stay bound for later inputs and functions, and can be bound again with another
+type. An input goes on in the next line while a block or a bracket is open, and
+after a line that ends in an operator, `=`, `|` or `,`. A `type` goes on while
+lines start with `|`; an empty line ends it.
 
 `import` finds a standard module, or one in the current directory.
 `:load Main.geno` loads a file with everything it imports, and `:help` lists

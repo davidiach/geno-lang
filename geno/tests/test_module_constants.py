@@ -375,11 +375,12 @@ class TestTooling:
         assert "Defined." in _repl_execute(repl, "let answer = 42")
         assert "42" in _repl_execute(repl, "answer")
 
-    def test_the_repl_reports_a_module_level_var_as_a_language_error(self):
-        # VAR reaches the parser's "module-level bindings must be immutable"
-        # diagnostic instead of being read as a bare expression.
-        output = _repl_execute(REPL(), "var answer = 42")
-        assert "immutable" in output
+    def test_the_repl_takes_a_var_as_main_does(self):
+        # A module-level `var` is an error in a file, but not at the prompt.
+        repl = REPL()
+        assert "Defined." in _repl_execute(repl, "var answer = 42")
+        _repl_execute(repl, "answer = answer + 1")
+        assert "43" in _repl_execute(repl, "answer")
 
 
 class TestModulePrivacy:

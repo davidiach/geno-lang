@@ -6326,12 +6326,7 @@ class TypeChecker(ExhaustivenessMixin):
             # Both backends emit a trait dispatcher as a top-level function of
             # the method's name, which would overwrite the constant in Python
             # and fail to parse in JavaScript.
-            self._error(
-                f"Module constant '{defn.name}' conflicts with a trait "
-                f"dispatcher of the same name",
-                defn.location,
-                ErrorCode.TYPE_DUPLICATE_DEFINITION,
-            )
+            self._report_dispatcher_name(defn.name, defn.location)
             return
 
         errors_before = len(self.errors)
@@ -6361,14 +6356,28 @@ class TypeChecker(ExhaustivenessMixin):
             constant_type = actual_type
 
         self._module_constants[defn.name] = constant_type
-        self.global_env.bind(defn.name, constant_type, mutable=False)
+        self._bind_global_value(defn.name, constant_type)
+
+    def _report_dispatcher_name(self, name: str, location: SourceLocation) -> None:
+        self._error(
+            f"Module constant '{name}' conflicts with a trait "
+            f"dispatcher of the same name",
+            location,
+            ErrorCode.TYPE_DUPLICATE_DEFINITION,
+        )
+
+    def _bind_global_value(
+        self, name: str, type_: Type, *, mutable: bool = False
+    ) -> None:
+        """Bind a value in module scope: a constant, or a name from the REPL."""
+        self.global_env.bind(name, type_, mutable=mutable)
         # A function value does not inherit the hidden builtin's parameter names
         # or defaults merely because the constant has the same spelling.
-        self.func_param_names.pop(defn.name, None)
-        self.func_default_counts.pop(defn.name, None)
-        self._ambiguous_reexports.pop(defn.name, None)
-        self._generic_functions.pop(defn.name, None)
-        self._user_defined_names.add(defn.name)
+        self.func_param_names.pop(name, None)
+        self.func_default_counts.pop(name, None)
+        self._ambiguous_reexports.pop(name, None)
+        self._generic_functions.pop(name, None)
+        self._user_defined_names.add(name)
 
     def _check_var_statement(self, stmt: VarStatement, env: TypeEnv) -> None:
         """Type check a var statement."""
