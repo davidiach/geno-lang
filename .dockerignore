@@ -66,6 +66,7 @@
 !geno/format_spec.py
 !geno/formatter.py
 !geno/harness.py
+!geno/host_grant.py
 !geno/host_names.py
 !geno/init.py
 !geno/interpreter.py
@@ -85,12 +86,14 @@
 !geno/lsp_server.py
 !geno/lsp_syntax.py
 !geno/manifest.py
+!geno/manifest_edit.py
 !geno/mcp_server.py
 !geno/migrate.py
 !geno/misspellings.py
 !geno/module_resolver.py
 !geno/monitoring.py
 !geno/mutation_ownership.py
+!geno/nested_walk.py
 !geno/package_index.py
 !geno/package_manager.py
 !geno/packages.json
@@ -125,6 +128,7 @@
 !geno/std/Result.geno
 !geno/std/String.geno
 !geno/std/Url.geno
+!geno/stdin_source.py
 !geno/stdlib_scope.py
 !geno/symbol_table.py
 !geno/tail_calls.py
@@ -136,6 +140,7 @@
 !geno/typechecker.py
 !geno/typechecker_calls.py
 !geno/typed_json.py
+!geno/typed_lints.py
 !geno/types.py
 !geno/value_copy.py
 !geno/values.py

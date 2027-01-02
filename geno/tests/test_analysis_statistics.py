@@ -11,13 +11,19 @@ pytest.importorskip("yaml", reason="pyyaml required for the benchmark corpus")
 
 from analysis.analyzer import ResultsAnalyzer
 from analysis.report_generator import ReportGenerator
-from analysis.statistics import StatisticalTests
+from analysis.statistics import (
+    PairedOutcomes,
+    StatisticalTests,
+    paired_problem_outcomes,
+    problem_passes,
+)
 from benchmark.loader import load_all_problems
 from benchmark.runner import EvaluationResult
 from experiment.metrics import (
     ComparisonMetrics,
     MetricsSummary,
     compare_results,
+    compute_difficulty_breakdown,
     format_metrics_report,
 )
 from experiment.runner import ExperimentConfig, ExperimentRunner
@@ -359,3 +365,102 @@ def test_metrics_report_prints_the_difference_of_each_rate():
     )
     rows = [line.split() for line in report.split("\n") if " Rate " in line]
     assert [row[-1] for row in rows] == [diff for _, _, diff in rates.values()]
+
+
+def _trials(problems, trials):
+    """(problem id, passed) results of *trials* runs of every problem."""
+    return [
+        EvaluationResult(
+            problem_id,
+            "",
+            "",
+            parsed=True,
+            type_checked=True,
+            visible_total=1,
+            visible_passed=int(passed),
+        )
+        for problem_id, passed in problems
+        for _ in range(trials)
+    ]
+
+
+# McNemar's chi-square with continuity correction for b discordant problems of
+# one kind and none of the other is (b - 1)^2 / b with one degree of freedom:
+# 25/6 for 6 problems gives p = 0.0412, and 81/10 for 10 gives p = 0.00443.
+@pytest.mark.parametrize("trials", [1, 3, 5])
+@pytest.mark.parametrize(
+    ("geno_only", "both", "statistic", "pvalue"),
+    [(6, 0, 25 / 6, 0.04122683), (10, 20, 81 / 10, 0.00442653)],
+)
+def test_repeated_trials_add_no_evidence(trials, geno_only, both, statistic, pvalue):
+    names = [f"P{i}" for i in range(geno_only + both)]
+    geno = _trials([(name, True) for name in names], trials)
+    python = _trials([(name, i >= geno_only) for i, name in enumerate(names)], trials)
+
+    comparison = compare_results(geno, python)
+
+    assert comparison.n_problems == len(names)
+    assert comparison.n_trials == len(names) * trials
+    assert (comparison.n_a_only, comparison.n_both_pass) == (geno_only, both)
+    assert comparison.mcnemar_statistic == pytest.approx(statistic)
+    assert comparison.mcnemar_pvalue == pytest.approx(pvalue, rel=1e-6)
+    assert comparison.pass_rate_b == pytest.approx(both / len(names))
+
+    difficulty = dict.fromkeys(names, "easy")
+    (row,) = compute_difficulty_breakdown(python, difficulty)
+    assert (row.n_problems, row.n_evaluations) == (len(names), len(python))
+    assert row.pass_rate == pytest.approx(both / len(names))
+
+
+def test_a_problem_passes_when_most_of_its_trials_pass():
+    assert problem_passes([True, True, False])
+    assert not problem_passes([True, False])
+    assert not problem_passes([False, True, False])
+    table = paired_problem_outcomes(
+        [("P1", True, False), ("P1", True, True), ("P1", False, False)]
+        + [("P2", True, True), ("P2", False, True)]
+    )
+    assert table == PairedOutcomes(a_only=1, b_only=1)
+    assert table.problems == 2
+
+
+@pytest.mark.parametrize("trials", [1, 5])
+def test_analysis_and_report_use_the_problem_as_the_unit(trials):
+    def condition(language, passing, failing):
+        return (
+            "m",
+            language,
+            [
+                outcome
+                for outcome in _outcomes(none=passing, type=failing)
+                for _ in range(trials)
+            ],
+        )
+
+    analyzer = _analyze(condition("geno", 8, 2), condition("python", 2, 8))
+    for index, generation in enumerate(analyzer.generations):
+        generation["trial"] = index % trials
+    results = analyzer.run_all_analyses()
+
+    comparison = results.primary_comparison["m"]
+    assert comparison["n_problems"] == 10
+    assert comparison["n_problem_trials"] == 10 * trials
+    assert comparison["contingency"]["geno_only"] == 6
+    assert comparison["mcnemar_pvalue"] == pytest.approx(0.04122683, rel=1e-6)
+    assert results.summary_stats["m_geno"]["n_problems"] == 10
+    assert results.domain_analysis["unknown"]["m_geno"]["n"] == 10
+    assert results.error_analysis["counts"]["m_geno"]["type"] == 2 * trials
+    assert results.error_analysis["problem_counts"]["m_geno"]["type"] == 2
+    assert results.problem_results[0]["m_python"]["passed"] is True
+    assert results.problem_results[2]["m_python"] == {
+        "passed": False,
+        "pass_rate": 0,
+        "error": "type",
+    }
+
+    report = ReportGenerator(analyzer)._generate_statistical_analysis()
+    # Chi-square of [[8, 2], [2, 8]] is 7.2, p = 0.0073. The Wilson interval of
+    # 8 of 10 is 49.0% to 94.3%.
+    assert "P-value: 0.0412" in report
+    assert "Chi-square statistic: 7.2000\n  P-value: 0.0073" in report
+    assert "m_geno: 80.0% (95% CI: 49.0% - 94.3%)" in report

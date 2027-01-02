@@ -21,6 +21,8 @@ from analysis.statistics import (
     cohens_g_effect,
     format_relative_change,
     mcnemar_statistic_pvalue,
+    paired_problem_outcomes,
+    problem_passes,
     relative_change,
 )
 from benchmark.runner import ErrorCategory
@@ -170,12 +172,15 @@ class ResultsAnalyzer:
         """Compute summary statistics for each condition."""
         # Group evaluations by model and language
         by_condition: dict[tuple[str, str], JsonList] = {}
+        problems: dict[tuple[str, str], set[str]] = {}
 
         for gen, eval_res in zip(self.generations, self.evaluations):
             key = (gen.get("model", "unknown"), gen.get("language", "unknown"))
             if key not in by_condition:
                 by_condition[key] = []
+                problems[key] = set()
             by_condition[key].append(eval_res)
+            problems[key].add(str(gen.get("problem_id", "unknown")))
 
         stats: dict[str, dict[str, float | int]] = {}
         for (model, language), evals in by_condition.items():
@@ -191,6 +196,7 @@ class ResultsAnalyzer:
 
             stats[f"{model}_{language}"] = {
                 "n": n,
+                "n_problems": len(problems[(model, language)]),
                 "parse_rate": parsed / n if n > 0 else 0,
                 "typecheck_rate": type_checked / n if n > 0 else 0,
                 "all_pass_rate": all_passed / n if n > 0 else 0,
@@ -213,8 +219,8 @@ class ResultsAnalyzer:
 
         comparisons: dict[str, dict[str, Any]] = {}
         for model in models:
-            # Pair results by problem and trial. Experiments can run multiple
-            # trials per condition; each trial is a separate paired observation.
+            # Pair results by problem and trial. The pass rates are means over
+            # the paired trials; the tests count each problem once.
             by_problem_trial: dict[tuple[str, Any], dict[str, JsonDict]] = {}
             for gen, eval_res in zip(self.generations, self.evaluations):
                 if gen.get("model") != model:
@@ -229,12 +235,6 @@ class ResultsAnalyzer:
                     by_problem_trial[pair_key] = {}
                 by_problem_trial[pair_key][language] = eval_res
 
-            # Build contingency table
-            both_pass = 0
-            geno_only = 0
-            python_only = 0
-            both_fail = 0
-
             paired_results = {
                 key: results
                 for key, results in by_problem_trial.items()
@@ -242,43 +242,40 @@ class ResultsAnalyzer:
             }
             if not paired_results:
                 continue
-            for results in paired_results.values():
-                g_pass = results.get("geno", {}).get("all_passed", False)
-                p_pass = results.get("python", {}).get("all_passed", False)
+            trials = [
+                (
+                    problem_id,
+                    bool(results["geno"].get("all_passed", False)),
+                    bool(results["python"].get("all_passed", False)),
+                )
+                for (problem_id, _trial), results in paired_results.items()
+            ]
+            n = len(trials)
+            g_pass_rate = sum(g_pass for _, g_pass, _ in trials) / n
+            p_pass_rate = sum(p_pass for _, _, p_pass in trials) / n
+            table = paired_problem_outcomes(trials)
 
-                if g_pass and p_pass:
-                    both_pass += 1
-                elif g_pass and not p_pass:
-                    geno_only += 1
-                elif not g_pass and p_pass:
-                    python_only += 1
-                else:
-                    both_fail += 1
-
-            n = both_pass + geno_only + python_only + both_fail
-            g_pass_rate = (both_pass + geno_only) / n if n > 0 else 0
-            p_pass_rate = (both_pass + python_only) / n if n > 0 else 0
-
-            mcnemar_stat, _ = mcnemar_statistic_pvalue(geno_only, python_only)
+            mcnemar_stat, mcnemar_pvalue = mcnemar_statistic_pvalue(
+                table.a_only, table.b_only
+            )
 
             comparisons[model] = {
-                "n_problems": n,
+                "n_problems": table.problems,
                 "n_problem_trials": n,
-                "unique_problems": len(
-                    {problem_id for problem_id, _trial in paired_results}
-                ),
+                "unique_problems": table.problems,
                 "geno_pass_rate": g_pass_rate,
                 "python_pass_rate": p_pass_rate,
                 "difference": g_pass_rate - p_pass_rate,
                 "relative_improvement": relative_change(g_pass_rate, p_pass_rate),
                 "contingency": {
-                    "both_pass": both_pass,
-                    "geno_only": geno_only,
-                    "python_only": python_only,
-                    "both_fail": both_fail,
+                    "both_pass": table.both_pass,
+                    "geno_only": table.a_only,
+                    "python_only": table.b_only,
+                    "both_fail": table.both_fail,
                 },
                 "mcnemar_statistic": mcnemar_stat,
-                "cohens_g": cohens_g_effect(geno_only, python_only),
+                "mcnemar_pvalue": mcnemar_pvalue,
+                "cohens_g": cohens_g_effect(table.a_only, table.b_only),
             }
 
         self.analysis_results.primary_comparison = comparisons
@@ -287,14 +284,29 @@ class ResultsAnalyzer:
         """Analyze error category distributions."""
         # Group by model and language
         error_counts: dict[str, dict[str, int]] = {}
+        by_problem: dict[str, dict[str, list[str]]] = {}
 
         for gen, eval_res in zip(self.generations, self.evaluations):
             key = f"{gen.get('model')}_{gen.get('language')}"
             if key not in error_counts:
                 error_counts[key] = {cat.value: 0 for cat in ErrorCategory}
+                by_problem[key] = {}
 
             error_cat = eval_res.get("error_category", "none")
             error_counts[key][error_cat] = error_counts[key].get(error_cat, 0) + 1
+            by_problem[key].setdefault(str(gen.get("problem_id")), []).append(error_cat)
+
+        # The trials of a problem share its weight of one, for the tests.
+        problem_counts = {
+            key: {
+                category: sum(
+                    trials.count(category) / len(trials)
+                    for trials in by_problem[key].values()
+                )
+                for category in counts
+            }
+            for key, counts in error_counts.items()
+        }
 
         # Compute rates
         error_rates: dict[str, dict[str, float]] = {}
@@ -326,14 +338,16 @@ class ResultsAnalyzer:
 
         self.analysis_results.error_analysis = {
             "counts": error_counts,
+            "problem_counts": problem_counts,
             "rates": error_rates,
             "reductions": reductions,
         }
 
     def _compute_difficulty_analysis(self) -> None:
-        """Analyze results by difficulty level."""
+        """Analyze results by difficulty level; `n` counts distinct problems."""
         # Need problem difficulty mapping - extract from evaluations
         by_difficulty: dict[str, dict[str, JsonList]] = {}
+        problems: dict[tuple[str, str], set[str]] = {}
 
         for gen, eval_res in zip(self.generations, self.evaluations):
             problem_id = str(gen.get("problem_id", ""))
@@ -351,17 +365,17 @@ class ResultsAnalyzer:
                 by_difficulty[difficulty][key] = []
 
             by_difficulty[difficulty][key].append(eval_res)
+            problems.setdefault((difficulty, key), set()).add(problem_id)
 
         # Compute pass rates by difficulty
         difficulty_stats: dict[str, dict[str, dict[str, float | int]]] = {}
         for difficulty, conditions in by_difficulty.items():
             difficulty_stats[difficulty] = {}
             for key, evals in conditions.items():
-                n = len(evals)
                 passed = sum(1 for e in evals if e.get("all_passed", False))
                 difficulty_stats[difficulty][key] = {
-                    "n": n,
-                    "pass_rate": passed / n if n > 0 else 0,
+                    "n": len(problems[(difficulty, key)]),
+                    "pass_rate": passed / len(evals),
                 }
 
         self.analysis_results.difficulty_analysis = difficulty_stats
@@ -394,8 +408,9 @@ class ResultsAnalyzer:
         return self._difficulty_by_problem_id
 
     def _compute_domain_analysis(self) -> None:
-        """Analyze results by problem domain."""
+        """Analyze results by problem domain; `n` counts distinct problems."""
         by_domain: dict[str, dict[str, JsonList]] = {}
+        problems: dict[tuple[str, str], set[str]] = {}
 
         for gen, eval_res in zip(self.generations, self.evaluations):
             problem_id = str(gen.get("problem_id", ""))
@@ -413,16 +428,16 @@ class ResultsAnalyzer:
                 by_domain[domain][key] = []
 
             by_domain[domain][key].append(eval_res)
+            problems.setdefault((domain, key), set()).add(problem_id)
 
         domain_stats: dict[str, dict[str, dict[str, float | int]]] = {}
         for domain, conditions in by_domain.items():
             domain_stats[domain] = {}
             for key, evals in conditions.items():
-                n = len(evals)
                 passed = sum(1 for e in evals if e.get("all_passed", False))
                 domain_stats[domain][key] = {
-                    "n": n,
-                    "pass_rate": passed / n if n > 0 else 0,
+                    "n": len(problems[(domain, key)]),
+                    "pass_rate": passed / len(evals),
                 }
 
         self.analysis_results.domain_analysis = domain_stats
@@ -457,24 +472,35 @@ class ResultsAnalyzer:
     def _compute_problem_level_results(self) -> None:
         """Compute per-problem comparison results."""
         # Group by problem
-        by_problem: dict[str, dict[str, Any]] = {}
+        trials: dict[str, dict[str, JsonList]] = {}
 
         for gen, eval_res in zip(self.generations, self.evaluations):
             problem_id = str(gen.get("problem_id", "unknown"))
             model = str(gen.get("model", "unknown"))
             language = str(gen.get("language", "unknown"))
 
-            if problem_id not in by_problem:
-                by_problem[problem_id] = {"problem_id": problem_id}
+            trials.setdefault(problem_id, {}).setdefault(
+                f"{model}_{language}", []
+            ).append(eval_res)
 
-            key = f"{model}_{language}"
-            by_problem[problem_id][key] = {
-                "passed": eval_res.get("all_passed", False),
-                "pass_rate": eval_res.get("pass_rate", 0),
-                "error": eval_res.get("error_category", "none"),
+        self.analysis_results.problem_results = [
+            {
+                "problem_id": problem_id,
+                **{key: self._problem_result(evals) for key, evals in by_key.items()},
             }
+            for problem_id, by_key in trials.items()
+        ]
 
-        self.analysis_results.problem_results = list(by_problem.values())
+    @staticmethod
+    def _problem_result(evals: JsonList) -> JsonDict:
+        """The outcome of a problem over its trials, with the first failure."""
+        passed = problem_passes(e.get("all_passed", False) for e in evals)
+        failures = (e for e in evals if not e.get("all_passed", False))
+        return {
+            "passed": passed,
+            "pass_rate": sum(e.get("pass_rate", 0) for e in evals) / len(evals),
+            "error": "none" if passed else next(failures).get("error_category", "none"),
+        }
 
     def save_analysis(self, output_path: str | None = None) -> None:
         """Save analysis results to JSON."""
@@ -520,12 +546,16 @@ class ResultsAnalyzer:
                 "  Relative improvement: "
                 + format_relative_change(comp["relative_improvement"])
             )
-            lines.append(f"  McNemar χ²: {comp['mcnemar_statistic']:.3f}")
+            lines.append(
+                f"  McNemar χ²: {comp['mcnemar_statistic']:.3f}"
+                f" (p={comp['mcnemar_pvalue']:.4f})"
+            )
             lines.append(f"  Cohen's g: {comp['cohens_g']:.3f}")
 
             cont = comp["contingency"]
             lines.append(
-                f"  Contingency: Both pass={cont['both_pass']}, "
+                f"  Contingency ({comp['n_problems']} problems): "
+                f"Both pass={cont['both_pass']}, "
                 f"G only={cont['geno_only']}, "
                 f"P only={cont['python_only']}, "
                 f"Both fail={cont['both_fail']}"

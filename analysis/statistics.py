@@ -7,7 +7,7 @@ Implementations of statistical tests for benchmark analysis.
 
 import math
 from dataclasses import dataclass
-from typing import List, Tuple
+from typing import Iterable, List, Tuple
 
 
 def chi_square_survival(x: float, df: int) -> float:
@@ -50,6 +50,52 @@ def mcnemar_statistic_pvalue(
         difference = max(0, difference - 1)
     statistic = difference**2 / discordant
     return statistic, chi_square_survival(statistic, 1)
+
+
+def problem_passes(trials: Iterable[bool]) -> bool:
+    """One outcome for a problem: more than half of its trials pass.
+
+    Trials of one problem are not independent: a model that misreads a problem
+    misreads it every time. A test that counts each trial makes any difference
+    significant once there are enough trials, so the tests count problems.
+    """
+    outcomes = [bool(passed) for passed in trials]
+    return 2 * sum(outcomes) > len(outcomes)
+
+
+@dataclass(frozen=True)
+class PairedOutcomes:
+    """McNemar's table of two conditions, with every problem counted once."""
+
+    both_pass: int = 0
+    a_only: int = 0
+    b_only: int = 0
+    both_fail: int = 0
+
+    @property
+    def problems(self) -> int:
+        return self.both_pass + self.a_only + self.b_only + self.both_fail
+
+
+def paired_problem_outcomes(
+    trials: Iterable[tuple[str, bool, bool]],
+) -> PairedOutcomes:
+    """Tabulate (problem id, A passed, B passed) trials by problem."""
+    by_problem: dict[str, tuple[list[bool], list[bool]]] = {}
+    for problem_id, a_passed, b_passed in trials:
+        a_trials, b_trials = by_problem.setdefault(problem_id, ([], []))
+        a_trials.append(a_passed)
+        b_trials.append(b_passed)
+    outcomes = [
+        (problem_passes(a_trials), problem_passes(b_trials))
+        for a_trials, b_trials in by_problem.values()
+    ]
+    return PairedOutcomes(
+        both_pass=outcomes.count((True, True)),
+        a_only=outcomes.count((True, False)),
+        b_only=outcomes.count((False, True)),
+        both_fail=outcomes.count((False, False)),
+    )
 
 
 def cohens_g_effect(a_only: int, b_only: int) -> float:
@@ -233,7 +279,7 @@ class StatisticalTests:
             interpretation=interp,
         )
 
-    def chi_square_test(self, observed: List[List[int]]) -> TestResult:
+    def chi_square_test(self, observed: List[List[float]]) -> TestResult:
         """
         Chi-square test of independence.
 
@@ -242,7 +288,8 @@ class StatisticalTests:
         must not count towards the degrees of freedom.
 
         Args:
-            observed: 2D list of observed frequencies
+            observed: 2D list of observed frequencies; a problem that ran
+                several times adds the share of its trials to each category
 
         Returns:
             TestResult with chi-square statistic and p-value
@@ -460,7 +507,7 @@ class StatisticalTests:
     # ==========================================================================
 
     def wilson_confidence_interval(
-        self, successes: int, total: int, confidence: float = 0.95
+        self, successes: float, total: int, confidence: float = 0.95
     ) -> Tuple[float, float]:
         """
         Wilson score interval for a proportion.
@@ -615,7 +662,7 @@ def run_mcnemar(both_pass: int, a_only: int, b_only: int, both_fail: int) -> Tes
     return StatisticalTests().mcnemar_test(both_pass, a_only, b_only, both_fail)
 
 
-def run_chi_square(observed: List[List[int]]) -> TestResult:
+def run_chi_square(observed: List[List[float]]) -> TestResult:
     """Run chi-square test."""
     return StatisticalTests().chi_square_test(observed)
 

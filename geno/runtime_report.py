@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from .diagnostics import GenoStack, StackFrame
+from .stdin_source import STDIN_FILENAME, stdin_source_lines
 from .tokens import SourceLocation
 
 # A runtime stack longer than STACK_HEAD + STACK_TAIL frames keeps its first
@@ -43,6 +44,10 @@ ARGUMENT_DISPLAY_LIMIT = 64
 # The longest clause text a contract failure quotes, in code points, with the
 # same truncation rule.
 CLAUSE_TEXT_LIMIT = 200
+
+# The longest rendering of each side of a comparison that an `assert` states,
+# in code points, with the same rule.
+ASSERT_OPERAND_LIMIT = 200
 
 STACK_HEADER = "Stack trace (most recent call last):"
 
@@ -106,6 +111,19 @@ def contract_message(
         notes.append(f"{rebound} when checked")
     if notes:
         message += f" ({'; '.join(notes)})"
+    return message
+
+
+def assertion_message(text: str | None, operands: Sequence[str]) -> str:
+    """The message of a failed ``assert``.
+
+    ``Assertion failed: f(2) == 5 (left was 4, right was 5)``. *operands* are
+    the sides of a comparison, rendered and bounded; empty for another
+    condition. *text* is the condition as written, if known.
+    """
+    message = f"Assertion failed: {text}" if text else "Assertion failed"
+    if operands:
+        message += f" (left was {operands[0]}, right was {operands[1]})"
     return message
 
 
@@ -869,7 +887,8 @@ def read_snippet_line(
     inside one of the roots or the installed standard library, and the final
     component is opened without following a symlink where the platform
     allows it. Without it the location comes from this process's own
-    frontend. ``std/<Name>.geno`` names the standard library in both modes.
+    frontend. ``std/<Name>.geno`` names the standard library in both modes, and
+    ``<stdin>`` the program that this process read from standard input.
     """
     filename = getattr(location, "filename", None)
     line = getattr(location, "line", None)
@@ -879,10 +898,14 @@ def read_snippet_line(
         or isinstance(line, bool)
         or line < 1
         or not filename
-        or filename.startswith("<")
+        or (filename.startswith("<") and filename != STDIN_FILENAME)
         or "\0" in filename
     ):
         return None
+    if filename == STDIN_FILENAME:
+        lines = stdin_source_lines()
+        text = lines[line - 1] if line <= len(lines) else None
+        return text if text is None or len(text) <= SNIPPET_LINE_LIMIT else None
     stdlib = _stdlib_file(filename)
     path = str(stdlib) if stdlib is not None else filename
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
@@ -925,7 +948,7 @@ def read_snippet_line(
                 remaining -= len(raw)
             if not raw.endswith(b"\n") and remaining <= 0:
                 return None  # the line runs past the read limit
-        text = raw.decode("utf-8").rstrip("\r\n")
+        text = raw.decode("utf-8-sig" if line == 1 else "utf-8").rstrip("\r\n")
     except (OSError, UnicodeDecodeError):
         return None
     if len(text) > SNIPPET_LINE_LIMIT:

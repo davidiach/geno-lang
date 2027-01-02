@@ -1057,7 +1057,8 @@ class TestCompilerBuiltins:
             end func
             """
         )
-        assert "append(" not in source.split("def append")[0]
+        main = source.split("\ndef main(")[1].split("\n\n")[0]
+        assert "append(" not in main
         assert "_list_size_exceeded(" in source
 
     def test_typed_append_preserves_left_to_right_evaluation(self):

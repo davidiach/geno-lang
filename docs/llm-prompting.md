@@ -96,7 +96,9 @@ The declaration has no body and no examples; it must say `with ffi`, and its
 types are built from `Int`, `Float`, `String`, `Bool`, `Unit`, `List`,
 tuples, `Option`, `Map[String, V]` and `JsonValue`. A function that calls it
 infers `ffi` and needs `@untested("calls the host")` on the line above its
-`func`, since `geno test` does not grant `ffi`.
+`func`, since `geno test` cannot grant `ffi`. For `regex`, `fs`, `env` and
+`http`, keep the examples and run `geno test --cap regex` with the capabilities
+they need.
 
 ## Common LLM Mistakes
 
@@ -746,7 +748,9 @@ Read it bottom-up for the cause and top-down for the path:
 - The last line is the message: a panic's own text, a runtime error, a
   capability denial, or a contract failure naming the function, the argument
   values of the failing call and the clause as written. An `ensures` failure
-  adds `(result was ...)`.
+  adds `(result was ...)`. A failed `assert` in a `test` block quotes its
+  condition and, for a comparison, both sides:
+  `Assertion failed: f(2) == 5 (left was 4, right was 5)`.
 - Each frame is `file:line:col in function`, outermost first. The last frame
   is where the failure happened: the `panic` call, the failing index or
   division, or the failed clause. Every frame above it is positioned at the

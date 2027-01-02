@@ -50,6 +50,7 @@ from .ast_nodes import (
     VarStatement,
     WhileStatement,
     _public_ast_field_names,
+    else_if_chain,
 )
 from .diagnostics import Diagnostic, ErrorCode, Severity
 from .tokens import SourceLocation
@@ -190,10 +191,11 @@ class _Finder:
             self.expression(stmt.value, scope)
             self._declare_pattern(stmt.pattern, stmt.mutable, scope)
         elif isinstance(stmt, IfStatement):
-            self.expression(stmt.condition, scope)
-            self.block(stmt.then_body, scope.child())
-            if stmt.else_body:
-                self.block(stmt.else_body, scope.child())
+            chain = else_if_chain(stmt)
+            for link in chain:
+                self.expression(link.condition, scope)
+                self.block(link.then_body, scope.child())
+            self.block(chain[-1].else_body, scope.child())
         elif isinstance(stmt, WhileStatement):
             self.expression(stmt.condition, scope)
             self.block(stmt.body, scope.child())
@@ -320,7 +322,7 @@ def is_std_module_path(path: str | Path) -> bool:
 
 
 def project_warnings(dep_graph: Any) -> list[Diagnostic]:
-    """Return W300-W302 warnings for a project's own modules.
+    """Return the W3xx warnings for a project's own modules.
 
     Standard-library modules and installed dependencies are skipped: their
     authors, not the project, can act on the warning.

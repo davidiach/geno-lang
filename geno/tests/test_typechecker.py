@@ -3109,7 +3109,8 @@ class TestUserTypeInvariance:
         type Box[T] = Box(items: Array[T])
 
         func main() -> List[Box[Float]]
-            let xs: List[Box[Float]] = concat([Box(array_new(1, 1.0))], [Box(array_new(1, 2))])
+            let ints = Box(array_new(1, 2))
+            let xs: List[Box[Float]] = concat([Box(array_new(1, 1.0))], [ints])
             return xs
         end func
         """

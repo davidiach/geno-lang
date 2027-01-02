@@ -1230,16 +1230,16 @@ def identity(x):
     @pytest.mark.parametrize(
         "source",
         [
-            "import math\n\ndef identity(x):\n    return x\n",
-            "from math import sqrt\n\ndef identity(x):\n    return x\n",
+            "import time\n\ndef identity(x):\n    return x\n",
+            "from time import sleep\n\ndef identity(x):\n    return x\n",
         ],
     )
-    def test_python_sandbox_blocks_non_typing_imports_at_runtime(self, source):
+    def test_python_sandbox_blocks_unlisted_imports_at_runtime(self, source):
         problem = make_problem()
         result = make_python_runner().evaluate_python(problem, source)
 
         assert result.error_category == ErrorCategory.RUNTIME
-        assert "Blocked operation: __import__('math')" in result.error_message
+        assert "Blocked operation: __import__('time')" in result.error_message
 
     def test_single_list_argument_is_unwrapped_for_geno(self):
         problem = make_list_problem()
@@ -1938,7 +1938,7 @@ class TestExperimentRunner:
 
         assert "canonical_python" in results.summary_stats
 
-    def test_results_analyzer_primary_comparison_counts_each_trial(self):
+    def test_results_analyzer_primary_comparison_counts_each_problem_once(self):
         payload = {
             "config": {
                 "models": ["m"],
@@ -1994,14 +1994,14 @@ class TestExperimentRunner:
         results = ResultsAnalyzer(payload).run_all_analyses()
         comparison = results.primary_comparison["m"]
 
-        assert comparison["n_problems"] == 2
+        assert comparison["n_problems"] == 1
         assert comparison["n_problem_trials"] == 2
         assert comparison["unique_problems"] == 1
         assert comparison["geno_pass_rate"] == 0.5
         assert comparison["python_pass_rate"] == 0.0
         assert comparison["contingency"] == {
             "both_pass": 0,
-            "geno_only": 1,
+            "geno_only": 0,
             "python_only": 0,
             "both_fail": 1,
         }
@@ -2302,6 +2302,8 @@ class TestExperimentRunner:
                 "pass_rate_diff": 0.0,
                 "relative_improvement": 0.0,
                 "mcnemar_statistic": 1.23,
+                "mcnemar_pvalue": 0.27,
+                "n_problems": 1,
             },
         }
         real_open = builtins.open

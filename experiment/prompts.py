@@ -5,6 +5,7 @@ Prompt Templates
 Standardized prompt templates for benchmark evaluations.
 """
 
+from benchmark.python_sandbox import python_limits
 from benchmark.schema import (
     format_geno_example_input,
     format_geno_literal,
@@ -79,7 +80,7 @@ Key syntax rules:
   names beginning with `_` that the runtime uses are reserved
 """
 
-# A complete Geno 0.6 program showing the forms the rules describe. The
+# A complete Geno program showing the forms the rules describe. The
 # prompt test checks it type-checks, its examples pass, and it is formatted.
 GENO_REFERENCE_PROGRAM = """\
 type Shape = Circle(radius: Float) | Rect(width: Float, height: Float)
@@ -147,7 +148,7 @@ end func
 
 # Language reference for Geno prompts: the rules, then the program.
 GENOTYPE_SPEC = (
-    "\nGeno Language Quick Reference (Geno 0.6):\n\n"
+    "\nGeno Language Quick Reference (Geno 0.7):\n\n"
     + GENO_RULES
     + "\n## Reference Program\n\n```geno\n"
     + GENO_REFERENCE_PROGRAM
@@ -222,6 +223,8 @@ def {function_name}({params}) -> {return_type}:
 ```
 {return_conventions}
 
+## Environment
+{limits}
 ## Examples
 {examples}
 
@@ -250,6 +253,8 @@ def {function_name}({params}) -> {return_type}:
 ```
 {return_conventions}
 
+## Environment
+{limits}
 ## Examples
 {examples}
 
@@ -300,7 +305,9 @@ def format_geno_prompt(
         )
 
 
-def format_python_prompt(problem, few_shot_examples: list | None = None) -> str:
+def format_python_prompt(
+    problem, few_shot_examples: list | None = None, timeout_seconds: float = 5.0
+) -> str:
     """Format a Python prompt for a problem."""
     params = ", ".join(
         f"{i.name}: {format_python_type(i.type)}" for i in problem.inputs
@@ -328,6 +335,7 @@ def format_python_prompt(problem, few_shot_examples: list | None = None) -> str:
             params=params,
             return_type=return_type,
             return_conventions=return_conventions,
+            limits=python_limits(timeout_seconds),
             examples=examples,
         )
     else:
@@ -338,11 +346,12 @@ def format_python_prompt(problem, few_shot_examples: list | None = None) -> str:
             params=params,
             return_type=return_type,
             return_conventions=return_conventions,
+            limits=python_limits(timeout_seconds),
             examples=examples,
         )
 
 
-# Sample few-shot examples for Geno, written as Geno 0.6 code. The prompt
+# Sample few-shot examples for Geno, written in current Geno. The prompt
 # test checks each one type-checks, passes its examples, and is formatted.
 GENOTYPE_FEW_SHOT_SAMPLES = [
     # Example 1: Simple function

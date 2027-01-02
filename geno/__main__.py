@@ -10,6 +10,7 @@ Usage:
     geno constrain [prefix] # Inspect next-token constraints for a prefix
     geno install            # Install dependencies from geno.toml
     geno add <name> [url]   # Add a git dependency or curated package
+    geno remove <name>      # Remove a dependency
     geno update [name]      # Update dependencies
     geno lsp                # Start LSP server
     geno mcp                # Start MCP server over stdio
@@ -20,10 +21,13 @@ import argparse
 import math
 import os
 import sys
-from typing import Any, cast
+from collections.abc import Sequence
+from typing import Any, NoReturn, cast
 
 from .capabilities import (
+    ALLOW_ENV_HELP,
     CapabilityParseError,
+    isolated_cap_help,
     isolated_env_name_error,
     isolated_run_cap_help,
     normalize_capability_values,
@@ -56,6 +60,7 @@ from .execution_limits import (
     MAX_PROPERTY_TRIALS,
 )
 from .exit_status import end_by_interrupt
+from .stdin_source import STDIN_ARGUMENT
 
 # Subcommand implementations are imported lazily: eagerly importing every
 # subcommand made each CLI invocation pay for all of them. dispatch_args
@@ -68,6 +73,7 @@ _LAZY_REEXPORTS = {
     "build_app": "geno.cli.build",
     "bundle_project": "geno.cli.build",
     "check_file": "geno.cli.check",
+    "check_paths": "geno.cli.check",
     "fix_file": "geno.cli.check",
     "compile_file": "geno.cli.compile",
     "constrain_cli": "geno.cli.constrain",
@@ -78,6 +84,7 @@ _LAZY_REEXPORTS = {
     "start_mcp": "geno.cli.mcp",
     "pkg_add": "geno.cli.pkg",
     "pkg_install": "geno.cli.pkg",
+    "pkg_remove": "geno.cli.pkg",
     "pkg_search": "geno.cli.pkg",
     "pkg_update": "geno.cli.pkg",
     "start_repl": "geno.cli.repl",
@@ -176,8 +183,75 @@ def _positive_float_arg(value: str) -> float:
     return parsed
 
 
+def _add_grant_options(
+    parser: argparse.ArgumentParser, cap_help: str, allow_env_help: str
+) -> None:
+    parser.add_argument(
+        "--cap",
+        action="append",
+        dest="capabilities",
+        metavar="CAPABILITY",
+        help=cap_help,
+    )
+    parser.add_argument(
+        "--allow-env",
+        action="append",
+        dest="allow_env",
+        metavar="NAME",
+        type=_allow_env_name_arg,
+        help=allow_env_help,
+    )
+
+
+def _granted_capabilities(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> set[str] | None:
+    """The ``--cap`` grant, which may be comma-separated, or None without one."""
+    if not args.capabilities:
+        return None
+    try:
+        return normalize_capability_values(args.capabilities, allow_comma=True)
+    except CapabilityParseError as exc:
+        parser.error(str(exc))
+
+
+class _PlacedArgument(str):
+    """A command-line argument that knows its place on the command line."""
+
+    position: int
+
+    @classmethod
+    def place(cls, argv: list[str]) -> list[str]:
+        placed: list[str] = []
+        for position, text in enumerate(argv):
+            argument = cls(text)
+            argument.position = position
+            placed.append(argument)
+        return placed
+
+
 class _ArgumentParser(argparse.ArgumentParser):
-    """A parser whose ``--help`` and ``--version`` can fail as commands do."""
+    """A parser whose ``--help`` and ``--version`` can fail as commands do.
+
+    An option has to be written in full: an abbreviation would turn a typo such
+    as ``--unsaf`` into another option."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        kwargs.setdefault("allow_abbrev", False)
+        super().__init__(*args, **kwargs)
+        self.commands: dict[str, _ArgumentParser] = {}
+
+    def nearest_option(self, argument: str) -> str | None:
+        """The option *argument* most likely means, if it looks like one of them."""
+        from difflib import get_close_matches  # only for an unknown option
+
+        name = argument.partition("=")[0].lstrip("-").replace("_", "-").lower()
+        if not argument.startswith("-") or len(name) < 3:
+            return None
+        options = [o for o in self._option_string_actions if o.startswith("--")]
+        prefixed = [o for o in options if o.startswith(f"--{name}")]
+        near = prefixed or get_close_matches(f"--{name}", options, n=1, cutoff=0.8)
+        return near[0] if near else None
 
     def _print_message(self, message: str, file: Any = None) -> None:
         # argparse ignores an error in writing it, as on unbuffered stdout.
@@ -187,7 +261,7 @@ class _ArgumentParser(argparse.ArgumentParser):
             super()._print_message(message, file)
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser() -> _ArgumentParser:
     """Build the Geno command-line parser without executing a command."""
     from . import __version__
 
@@ -199,10 +273,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     subparsers = parser.add_subparsers(dest="command", help="Commands")
+    parser.commands = subparsers.choices
 
     # Run command
     run_parser = subparsers.add_parser("run", help="Run a Geno file")
-    run_parser.add_argument("file", help="Source file to run")
+    run_parser.add_argument(
+        "file", help="Source file to run, or - for a program on standard input"
+    )
+    run_parser.add_argument(
+        "--entry",
+        metavar="NAME",
+        help="Run this function of the entry module instead of main",
+    )
     run_parser.add_argument(
         "--no-check-examples", action="store_true", help="Skip example verification"
     )
@@ -238,9 +320,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_parser.add_argument(
         "--max-output-length",
-        type=_non_negative_int_arg,
+        type=_positive_int_arg,
         default=100_000,
-        help="Maximum captured output characters (default: 100000)",
+        help=(
+            "Maximum output characters (default: 100000); always limited, so give "
+            "a larger number for more"
+        ),
     )
     run_parser.add_argument(
         "--max-collection-size",
@@ -302,25 +387,13 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["python-cli", "node-cli", "browser", "python-hosted"],
         help="Target platform for availability checking",
     )
-    run_parser.add_argument(
-        "--cap",
-        action="append",
-        dest="capabilities",
-        metavar="CAPABILITY",
-        help=isolated_run_cap_help(),
-    )
-    run_parser.add_argument(
-        "--allow-env",
-        action="append",
-        dest="allow_env",
-        metavar="NAME",
-        type=_allow_env_name_arg,
-        help=(
-            "Let an isolated run granted --cap env read environment variable "
-            "NAME with env_get/env_get_or (exact name, repeatable; default: "
-            "none). cli_args() needs no allowed name. Default process-isolated "
-            "mode only."
-        ),
+    _add_grant_options(
+        run_parser,
+        isolated_run_cap_help(),
+        "Let an isolated run granted --cap env read environment variable "
+        "NAME with env_get/env_get_or (exact name, repeatable; default: "
+        "none). cli_args() needs no allowed name. Default process-isolated "
+        "mode only.",
     )
     run_parser.add_argument(
         "--json",
@@ -359,7 +432,19 @@ def build_parser() -> argparse.ArgumentParser:
     check_parser = subparsers.add_parser(
         "check", help="Check types and target compatibility"
     )
-    check_parser.add_argument("file", help="Source file or project to check")
+    check_parser.add_argument(
+        "paths",
+        nargs="*",
+        default=["."],
+        metavar="PATH",
+        help="Source files or projects to check, or - for standard input (default: .)",
+    )
+    check_parser.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        help="Output structured JSON",
+    )
     check_parser.add_argument(
         "--target",
         choices=["python-cli", "node-cli", "browser", "python-hosted"],
@@ -476,6 +561,14 @@ def build_parser() -> argparse.ArgumentParser:
             "with their outcomes compared"
         ),
     )
+    _add_grant_options(
+        test_parser,
+        isolated_cap_help(
+            "for the examples and test blocks, on every backend. Property checks "
+            "get none"
+        ),
+        ALLOW_ENV_HELP,
+    )
     test_parser.add_argument(
         "--timeout",
         type=float,
@@ -545,7 +638,12 @@ def build_parser() -> argparse.ArgumentParser:
     # Fmt command
     fmt_parser = subparsers.add_parser("fmt", help="Auto-format Geno source files")
     fmt_parser.add_argument(
-        "path", nargs="?", default=".", help="File or directory to format (default: .)"
+        "paths",
+        nargs="*",
+        default=["."],
+        metavar="PATH",
+        help="Files or directories to format (default: .), or - alone to format "
+        "standard input to standard output",
     )
     fmt_mode = fmt_parser.add_mutually_exclusive_group()
     fmt_mode.add_argument(
@@ -588,11 +686,18 @@ def build_parser() -> argparse.ArgumentParser:
     add_parser.add_argument(
         "url", nargs="?", default=None, help="Git repository URL (optional if in index)"
     )
-    add_parser.add_argument(
+    add_ref = add_parser.add_mutually_exclusive_group()
+    add_ref.add_argument(
         "--branch",
         default=None,
         help="Git branch (default: package index tag, or main for URL installs)",
     )
+    add_ref.add_argument("--tag", default=None, help="Git tag, instead of a branch")
+
+    remove_parser = subparsers.add_parser(
+        "remove", help="Remove a dependency from geno.toml and uninstall it"
+    )
+    remove_parser.add_argument("name", help="Dependency name")
 
     search_parser = subparsers.add_parser("search", help="Search the package index")
     search_parser.add_argument("query", help="Search term")
@@ -664,6 +769,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run changes with the direct interpreter instead of the default process sandbox",
     )
+    _add_grant_options(
+        watch_parser,
+        "Grant a capability, as in geno run, or with --test as in geno test",
+        ALLOW_ENV_HELP,
+    )
 
     # Dev server command
     dev_parser = subparsers.add_parser(
@@ -701,7 +811,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # REPL command (or default)
-    subparsers.add_parser("repl", help="Start interactive REPL")
+    repl_parser = subparsers.add_parser("repl", help="Start interactive REPL")
+    _add_grant_options(
+        repl_parser, isolated_cap_help("for the session"), ALLOW_ENV_HELP
+    )
 
     # Hosted runtime command (cloud execution API — NOT for local app serving)
     # To run a local app with http_listen/http_route, use:
@@ -736,8 +849,21 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _refuse_unknown_arguments(
+    parser: _ArgumentParser, command: str | None, extra: Sequence[str]
+) -> NoReturn:
+    message = f"unrecognized arguments: {' '.join(extra)}"
+    options = parser.commands.get(command or "", parser)
+    for argument in extra:
+        near = options.nearest_option(argument)
+        if near is not None:
+            message += f". Did you mean {near}?"
+            break
+    parser.error(message)
+
+
 def dispatch_args(
-    parser: argparse.ArgumentParser,
+    parser: _ArgumentParser,
     args: argparse.Namespace,
     extra: list[str],
 ) -> int | None:
@@ -755,19 +881,10 @@ def dispatch_args(
 
     # Only the 'run' command takes extra args: they are the program's own.
     if extra and args.command != "run":
-        parser.error(f"unrecognized arguments: {' '.join(extra)}")
+        _refuse_unknown_arguments(parser, args.command, extra)
 
     if args.command == "run":
-        # Support comma-separated capabilities: --cap fs,print,env
-        caps = None
-        if args.capabilities:
-            try:
-                caps = normalize_capability_values(
-                    args.capabilities,
-                    allow_comma=True,
-                )
-            except CapabilityParseError as exc:
-                parser.error(str(exc))
+        caps = _granted_capabilities(parser, args)
         run_file = _command("run_file")
         run_status = run_file(
             args.file,
@@ -791,10 +908,15 @@ def dispatch_args(
             json_output=args.json_output,
             program_args=extra,
             allow_env=args.allow_env,
+            entry=args.entry,
         )
         # `_command` resolves lazily, so the return type is not visible here.
         return cast("int | None", run_status)
     elif args.command == "compile":
+        if args.target != "js":
+            for flag, given in (("--esm", args.esm), ("--source-map", args.source_map)):
+                if given:
+                    parser.error(f"argument {flag}: requires --target js")
         compile_file = _command("compile_file")
         compile_file(
             args.file,
@@ -816,12 +938,15 @@ def dispatch_args(
             source_map=args.source_map,
         )
     elif args.command == "check":
-        if getattr(args, "fix", False):
-            fix_file = _command("fix_file")
-            fix_file(args.file, target=getattr(args, "target", None))
-        else:
-            check_file = _command("check_file")
-            check_file(args.file, target=getattr(args, "target", None))
+        if args.fix and STDIN_ARGUMENT in args.paths:
+            parser.error("argument --fix: standard input cannot be edited")
+        check_paths = _command("check_paths")
+        check_paths(
+            args.paths,
+            target=args.target,
+            fix=args.fix,
+            json_output=args.json_output,
+        )
     elif args.command == "constrain":
         constrain_cli = _command("constrain_cli")
         constrain_cli(
@@ -856,10 +981,14 @@ def dispatch_args(
             trials=args.trials,
             seed=args.seed,
             backend=args.backend,
+            capabilities=_granted_capabilities(parser, args),
+            allow_env=args.allow_env,
         )
     elif args.command == "fmt":
+        if STDIN_ARGUMENT in args.paths and len(args.paths) > 1:
+            parser.error("standard input (-) cannot be formatted with other paths")
         format_files = _command("format_files")
-        format_files(args.path, check=args.check, diff=args.diff)
+        format_files(args.paths, check=args.check, diff=args.diff)
     elif args.command == "migrate":
         migrate_files = _command("migrate_files")
         migrate_files(args.path, check=args.check, diff=args.diff)
@@ -876,7 +1005,10 @@ def dispatch_args(
         _command("pkg_install")()
     elif args.command == "add":
         pkg_add = _command("pkg_add")
-        pkg_add(args.name, args.url, branch=args.branch)
+        pkg_add(args.name, args.url, branch=args.branch, tag=args.tag)
+    elif args.command == "remove":
+        pkg_remove = _command("pkg_remove")
+        pkg_remove(args.name)
     elif args.command == "search":
         pkg_search = _command("pkg_search")
         pkg_search(args.query)
@@ -890,14 +1022,7 @@ def dispatch_args(
         start_mcp = _command("start_mcp")
         start_mcp(root=args.root, read_only=args.read_only)
     elif args.command == "serve":
-        try:
-            allowed_capabilities = (
-                normalize_capability_values(args.capabilities, allow_comma=True)
-                if args.capabilities
-                else None
-            )
-        except CapabilityParseError as exc:
-            parser.error(str(exc))
+        allowed_capabilities = _granted_capabilities(parser, args)
         serve_runtime = _command("serve_runtime")
         serve_runtime(
             host=args.host,
@@ -915,11 +1040,18 @@ def dispatch_args(
             filter_pattern=args.filter,
             verbose=args.verbose,
             unsafe=args.unsafe,
+            capabilities=_granted_capabilities(parser, args),
+            allow_env=args.allow_env,
         )
     elif args.command == "doc":
         generate_docs = _command("generate_docs")
         generate_docs(args.path, args.output, args.title)
-    elif args.command == "repl" or args.command is None:
+    elif args.command == "repl":
+        start_repl = _command("start_repl")
+        start_repl(
+            capabilities=_granted_capabilities(parser, args), allow_env=args.allow_env
+        )
+    elif args.command is None:
         _command("start_repl")()
     else:
         parser.print_help()
@@ -939,7 +1071,7 @@ def main(argv: list[str] | None = None) -> int | None:
         try:
             args, extra = parser.parse_known_args(argv)
             if args.command == "run":
-                extra = _program_args(argv, args.file, extra)
+                extra = _program_args(parser, argv)
             status = dispatch_args(parser, args, extra)
         finally:
             # Flush inside the guard, on sys.exit() too: buffered output whose
@@ -959,17 +1091,43 @@ def main(argv: list[str] | None = None) -> int | None:
     return status
 
 
-def _program_args(argv: list[str], file: str, extra: list[str]) -> list[str]:
-    """The arguments ``cli_args()`` returns: all after the first ``--``.
+def _program_args(parser: _ArgumentParser, argv: list[str]) -> list[str]:
+    """The arguments ``cli_args()`` returns in ``geno run``: all after a ``--``.
 
-    argparse drops that ``--`` but keeps a later one, which belongs to the
-    program, so *argv* is what tells them apart. Without a ``--`` they are the
-    arguments Geno does not recognize, *extra*.
+    Without a ``--`` they are the arguments after the file that Geno does not
+    recognize, and one that looks like a mistyped option gets a warning. An
+    unknown option where only Geno reads options is an error.
+
+    argparse drops the first ``--`` but keeps a later one, which belongs to the
+    program, so *argv* is what tells them apart.
     """
-    after_file = argv[argv.index(file) + 1 :]
-    if "--" in after_file:
-        return after_file[after_file.index("--") + 1 :]
-    return extra
+    args, unknown = parser.parse_known_args(_PlacedArgument.place(argv))
+    file_at = args.file.position
+    separator = argv.index("--") if "--" in argv else None
+    if separator is not None and separator < file_at:
+        return argv[file_at + 1 :]
+    end = file_at if separator is None else separator
+    lost = [
+        argument
+        for argument in unknown
+        if isinstance(argument, _PlacedArgument)
+        and argument.startswith("-")
+        and argument.position < end
+    ]
+    if lost:
+        _refuse_unknown_arguments(parser, args.command, lost)
+    if separator is not None:
+        return argv[separator + 1 :]
+    for argument in unknown:
+        near = parser.commands["run"].nearest_option(argument)
+        if near is not None:
+            print(
+                f"Warning: {argument} goes to the program, because Geno has no "
+                f"such option. Did you mean {near}? Write `--` before the "
+                "program's own arguments to hide this warning.",
+                file=sys.stderr,
+            )
+    return [str(argument) for argument in unknown]
 
 
 def _flush_stdout() -> None:

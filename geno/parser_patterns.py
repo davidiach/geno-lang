@@ -8,7 +8,9 @@ Contains PatternParserMixin with pattern parsing methods.
 from __future__ import annotations
 
 import copy
+from collections.abc import Iterator
 from dataclasses import fields, is_dataclass
+from typing import cast
 
 from .ast_nodes import (
     AwaitExpr,
@@ -37,22 +39,36 @@ from .parser_foreign import ForeignSyntaxMixin
 from .tokens import SourceLocation, TokenType, token_type_to_str
 
 
+def _pattern_bindings(pattern: Pattern) -> Iterator[VariablePattern | RestPattern]:
+    """The parts of *pattern* that bind a name, from left to right."""
+    if isinstance(pattern, VariablePattern) or (
+        isinstance(pattern, RestPattern) and pattern.name
+    ):
+        yield pattern
+    elif isinstance(pattern, ConstructorPattern):
+        for child in pattern.subpatterns:
+            yield from _pattern_bindings(child)
+    elif isinstance(pattern, (ListPattern, TuplePattern)):
+        for child in pattern.elements:
+            yield from _pattern_bindings(child)
+
+
 def pattern_bound_names(pattern: Pattern) -> set[str]:
     """The variable names *pattern* binds."""
-    if isinstance(pattern, VariablePattern):
-        return {pattern.name}
-    if isinstance(pattern, RestPattern):
-        return {pattern.name} if pattern.name else set()
-    if isinstance(pattern, ConstructorPattern):
-        children: list[Pattern] = pattern.subpatterns
-    elif isinstance(pattern, (ListPattern, TuplePattern)):
-        children = pattern.elements
-    else:
-        return set()
-    names: set[str] = set()
-    for child in children:
-        names |= pattern_bound_names(child)
-    return names
+    return {cast(str, binding.name) for binding in _pattern_bindings(pattern)}
+
+
+def repeated_pattern_bindings(
+    pattern: Pattern,
+) -> list[VariablePattern | RestPattern]:
+    """The parts of *pattern* whose name an earlier part already binds."""
+    seen: set[str | None] = set()
+    repeated = []
+    for binding in _pattern_bindings(pattern):
+        if binding.name in seen:
+            repeated.append(binding)
+        seen.add(binding.name)
+    return repeated
 
 
 def first_await(node: object) -> AwaitExpr | None:

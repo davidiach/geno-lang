@@ -64,6 +64,7 @@ from .ast_nodes import (
     VarStatement,
     WhileStatement,
     WithExpr,
+    else_if_chain,
 )
 from .builtin_registry import ALWAYS_AVAILABLE_BUILTINS
 from .stdlib_scope import binds_unqualified
@@ -1002,13 +1003,11 @@ class SymbolTableBuilder:
             self._resolve_expr(stmt.expression, scope)
 
         elif isinstance(stmt, IfStatement):
-            self._resolve_expr(stmt.condition, scope)
-            self._resolve_statements(stmt.then_body, scope.child())
-            if stmt.else_body:
-                self._resolve_statements(stmt.else_body, scope.child())
-            for elif_cond, elif_body in getattr(stmt, "elif_clauses", []):
-                self._resolve_expr(elif_cond, scope)
-                self._resolve_statements(elif_body, scope.child())
+            chain = else_if_chain(stmt)
+            for link in chain:
+                self._resolve_expr(link.condition, scope)
+                self._resolve_statements(link.then_body, scope.child())
+            self._resolve_statements(chain[-1].else_body, scope.child())
 
         elif isinstance(stmt, WhileStatement):
             self._resolve_expr(stmt.condition, scope)

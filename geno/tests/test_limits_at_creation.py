@@ -206,7 +206,7 @@ def test_nothing_over_a_limit_can_be_made(case: str) -> None:
 PYTHON_RUNNER = """
 import runpy, sys
 limits = {"_GENO_MAX_COLLECTION_SIZE": %d, "_GENO_MAX_INTEGER_BITS": %d}
-runpy.run_path(sys.argv[1], limits, "__main__")
+runpy.run_path(sys.argv.pop(1), limits, "__main__")
 """
 
 
@@ -449,7 +449,7 @@ def _count_python(code: str, program: Path) -> subprocess.CompletedProcess[str]:
     program.write_text(code, encoding="utf-8")
     runner = (
         "import runpy, sys; sizes = []\n"
-        "runpy.run_path(sys.argv[1], {'_sizes': sizes}, '__main__')\n"
+        "runpy.run_path(sys.argv.pop(1), {'_sizes': sizes}, '__main__')\n"
         "print(len(sizes))"
     )
     return subprocess.run(

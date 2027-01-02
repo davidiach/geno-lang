@@ -30,6 +30,16 @@ an f-string would (`"Hello {name}"`, W301) and about Python's floor division
 `a // b`, which Geno reads as `a` and a comment (W302), and about a statement
 that follows `return`, `break` or `continue` in its block (W303).
 
+A builtin that changes a list, a map or a text returns a new one, so its result
+has to go somewhere: `xs.append(4)` alone leaves `xs` as it was. `geno check`
+warns about a line that computes a value and drops it (W304); write
+`xs = xs.append(4)`. It also warns about a `Result` that nobody looks at, whose
+error would go unnoticed (W305), an async call that nothing awaits (W306),
+`Int / Int` whose result is then used as a Float, as `1 / 2` is `0` (W307), a
+`match` arm that never runs (W308), a regular expression in the source that the
+runtime refuses (W309), and a typed hole (W310).
+To drop a value on purpose, name it: `let _ignored = f(x)`.
+
 ### Module Constants
 
 A `let` written outside any function declares a module constant, which every
@@ -901,7 +911,10 @@ Declare git dependencies in `geno.toml`:
 git = "https://github.com/user/my-lib.git"
 ```
 
-Then run `geno install`. The module resolver automatically finds imported modules in `geno_modules/`.
+Then run `geno install`. `geno add my-lib https://github.com/user/my-lib.git`
+does both steps, with `--tag v1.0.0` or `--branch NAME` to choose what to
+install, and `geno remove my-lib` undoes them. Both change only the text of that
+dependency in `geno.toml`. The module resolver automatically finds imported modules in `geno_modules/`.
 
 The package `my-lib` is imported as `MyLib`, and so is a package named `MyLib`.
 A package whose name has an underscore or a digit is imported by the name of its
@@ -913,7 +926,20 @@ modules, then the packages its `geno.toml` declares, the standard library and
 the other installed packages. Your project's modules are never among them: a
 `Math.geno` of your own does not change what `import Math` means in a package.
 
+A package can have dependencies of its own. `geno install` and `geno add`
+install those too and record them in `geno.lock`, and `geno update` updates
+them. Your project can import only the packages that its own `geno.toml`
+declares; add one of these there to import it. One version of a package is installed:
+if your project and a package, or two packages, ask for the same package with
+another URL, branch or tag, the command stops and names both.
+
 `branch = "..."` or `tag = "..."` picks what to install; the default is the
 `main` branch. `geno install` records the commit in `geno.lock` and installs
-that commit from then on, until `geno update`. A package that `geno.toml` no
-longer declares is removed from `geno.lock` and `geno_modules/`.
+that commit from then on, until `geno update`. A package that neither
+`geno.toml` nor another package declares any more is removed from `geno.lock`
+and `geno_modules/`.
+
+`git`, `branch` and `tag` are the only keys of a dependency; any other is an
+error. A commit cannot be pinned in `geno.toml`: name a tag, and commit
+`geno.lock`. A key or section that Geno does not know elsewhere in `geno.toml`
+is ignored with a warning.

@@ -83,6 +83,7 @@ from .ast_nodes import (  # Types; Expressions; Patterns; Statements; Definition
     ListPattern,
     LiteralPattern,
     MapLiteral,
+    MatchArm,
     MatchExpr,
     MatchStatement,
     ModuleConstant,
@@ -90,6 +91,7 @@ from .ast_nodes import (  # Types; Expressions; Patterns; Statements; Definition
     Pattern,
     PatternDestructureStatement,
     Pipeline,
+    PipelineStage,
     PlaceholderExpr,
     Program,
     PropagateExpr,
@@ -113,6 +115,7 @@ from .ast_nodes import (  # Types; Expressions; Patterns; Statements; Definition
     WhileStatement,
     WildcardPattern,
     WithExpr,
+    else_if_chain,
     slice_bounds,
 )
 
@@ -147,11 +150,16 @@ from .manifest import validate_module_name
 from .parser_patterns import pattern_bound_names
 from .project_graph import module_display_name
 from .runtime_prelude import RUNTIME_PRELUDE
-from .runtime_report import TRACE_AWAIT_KEY, TRACE_CALL_KEY, TRACE_TABLE_PLACEHOLDER
+from .runtime_report import (
+    ASSERT_OPERAND_LIMIT,
+    TRACE_AWAIT_KEY,
+    TRACE_CALL_KEY,
+    TRACE_TABLE_PLACEHOLDER,
+)
 from .runtime_report import TraceRecorder as _TraceRecorder
 from .tail_calls import TailCallPlan, plan_tail_calls
 from .tokens import SourceLocation
-from .types import AsyncType, FloatType, TupleType
+from .types import AsyncType, FloatType, FuncType, TupleType
 
 
 @dataclass
@@ -317,6 +325,7 @@ _PYTHON_LOCAL_RESERVED_NAMES = (
             "_MAX_COLLECTION_SIZE",
             "_geno_run_async",
             "_GenoAsync",
+            "_geno_async_function",
             "match_constructor",
             "_BLOCKED_FIELD_NAMES",
             # Core type infrastructure
@@ -348,6 +357,7 @@ _PYTHON_LOCAL_RESERVED_NAMES = (
             # contracts and panics
             "_GenoContractViolation",
             "_geno_contract_violation",
+            "_geno_assertion_error",
             "_GENO_MISSING",
             "_geno_panic",
             "_geno_named_constructor",
@@ -385,6 +395,15 @@ def _expose_await(comprehension: str) -> str:
     one marks both.
     """
     return f"(await _awaited({comprehension}))"
+
+
+def _is_scalar_type(annotation: TypeAnnotation) -> bool:
+    """Whether a value of this written type holds no other value."""
+    return (
+        isinstance(annotation, SimpleType)
+        and not annotation.type_params
+        and annotation.name in ("Int", "Float", "Bool", "String", "Bytes", "Unit")
+    )
 
 
 def is_python_dunder_name(name: str) -> bool:
@@ -987,14 +1006,16 @@ class Compiler(BaseCompiler, ASTVisitor):
                 )
                 continue
             if isinstance(stmt, IfStatement):
-                self._collect_loop_var_refs_in_expr(
-                    stmt.condition, scope, referenced, active
-                )
+                chain = else_if_chain(stmt)
+                for link in chain:
+                    self._collect_loop_var_refs_in_expr(
+                        link.condition, scope, referenced, active
+                    )
+                    self._collect_loop_var_refs_in_statements(
+                        link.then_body, set(scope), referenced, active
+                    )
                 self._collect_loop_var_refs_in_statements(
-                    stmt.then_body, set(scope), referenced, active
-                )
-                self._collect_loop_var_refs_in_statements(
-                    stmt.else_body, set(scope), referenced, active
+                    chain[-1].else_body, set(scope), referenced, active
                 )
                 continue
             if isinstance(stmt, WhileStatement):
@@ -1153,7 +1174,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             (
                 d
                 for d in program.definitions
-                if isinstance(d, FunctionDef) and d.name == "main"
+                if isinstance(d, FunctionDef) and d.name == self.entry_name
             ),
             None,
         )
@@ -1208,7 +1229,8 @@ class Compiler(BaseCompiler, ASTVisitor):
             self.output.write(
                 _compiled_main_guard(
                     is_async=is_async_execution_form(main_defn),
-                    kind=classify_entrypoint_result(program),
+                    main_name=self._mangle_name(self.entry_name),
+                    kind=classify_entrypoint_result(program, entry=self.entry_name),
                 )
             )
         elif self.test_cases is not None:
@@ -1270,7 +1292,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             (
                 defn
                 for defn in dep_graph.parsed[entrypoint].definitions
-                if isinstance(defn, FunctionDef) and defn.name == "main"
+                if isinstance(defn, FunctionDef) and defn.name == self.entry_name
             ),
             None,
         )
@@ -1326,7 +1348,7 @@ class Compiler(BaseCompiler, ASTVisitor):
                     self._compile_type_def(defn)
                 elif isinstance(defn, FunctionDef):
                     self._compile_function_def(defn)
-                    if defn.name == "main" and mod_name == entrypoint:
+                    if defn.name == self.entry_name and mod_name == entrypoint:
                         main_defn = defn
                 elif isinstance(defn, ImplDef):
                     self._compile_impl_def(defn)
@@ -1361,7 +1383,8 @@ class Compiler(BaseCompiler, ASTVisitor):
 
         if main_defn is not None:
             self._writeln(
-                f"_geno_entry_main = get_field({module_bindings[entrypoint]}, 'main')"
+                f"_geno_entry_main = get_field({module_bindings[entrypoint]}, "
+                f"{self.entry_name!r})"
             )
 
         # Add main call
@@ -1372,7 +1395,7 @@ class Compiler(BaseCompiler, ASTVisitor):
                     is_async=is_async_execution_form(main_defn),
                     main_name="_geno_entry_main",
                     kind=classify_entrypoint_result(
-                        dep_graph.parsed[entrypoint], dep_graph.parsed
+                        dep_graph.parsed[entrypoint], dep_graph.parsed, self.entry_name
                     ),
                 )
             )
@@ -1530,6 +1553,8 @@ class Compiler(BaseCompiler, ASTVisitor):
                 # Quote annotations to support recursive/self-referential ADTs.
                 # @dataclass only reads field names from __annotations__, not types.
                 self._writeln(f"{field_name}: '{py_type}'")
+            if any(not _is_scalar_type(annot) for _name, annot in variant.fields):
+                self._compile_nested_comparison(variant)
         else:
             self._writeln("__slots__ = ()")
             self._writeln("pass")
@@ -1540,6 +1565,40 @@ class Compiler(BaseCompiler, ASTVisitor):
             # print and match by their Geno name.
             self._writeln(f"_geno_named_constructor({class_name}, {variant.name!r})")
         self._writeln()
+
+    def _compile_nested_comparison(self, variant: TypeVariant) -> None:
+        """Emit the ``==`` and ``hash`` of a constructor that holds other values.
+
+        They are what ``@dataclass`` generates, and go on without recursion
+        where a long linked value meets the host's recursion limit.
+        """
+
+        def fields_of(target: str) -> list[str]:
+            return [
+                # The sandbox refuses an attribute that starts with ``_``.
+                f"get_field({target}, {name!r})"
+                if name.startswith("_")
+                else f"{target}.{name}"
+                for name, _annot in variant.fields
+            ]
+
+        mine, theirs = fields_of("self"), fields_of("other")
+        equal = " and ".join(f"{a} == {b}" for a, b in zip(mine, theirs))
+        for line in (
+            "def __eq__(self, other):",
+            "    if type(other) is not type(self):",
+            "        return NotImplemented",
+            "    try:",
+            f"        return {equal}",
+            "    except RecursionError:",
+            "        return _geno_deep_equal(self, other)",
+            "def __hash__(self):",
+            "    try:",
+            f"        return hash(({', '.join(mine)},))",
+            "    except RecursionError:",
+            "        return _geno_deep_hash(self)",
+        ):
+            self._writeln(line)
 
     def _compile_type_annotation(self, type_annot: TypeAnnotation) -> str:
         """Compile a type annotation to Python type hint."""
@@ -2387,14 +2446,28 @@ class Compiler(BaseCompiler, ASTVisitor):
         elif isinstance(stmt, ExpressionStatement):
             self._writeln(self._compile_expr(stmt.expression))
         elif isinstance(stmt, AssertStatement):
-            # Only a `test` block has one, and only a test-harness build
-            # compiles those (proposal 0024).
-            self._writeln(f"if not ({self._compile_expr(stmt.expression)}):")
-            self._indent()
-            self._writeln('raise RuntimeError("Assertion failed")')
-            self._dedent()
+            self._compile_assert_statement(stmt)
         else:
             raise CompileError(f"Unsupported statement node: {type(stmt).__name__}")
+
+    def _compile_assert_statement(self, stmt: AssertStatement) -> None:
+        """Compile an assert; only the test harness builds `test` blocks."""
+        comparison, negated = stmt.comparison()
+        arguments = [repr(stmt.source_text), str(ASSERT_OPERAND_LIMIT)]
+        if comparison is None:
+            holds = self._compile_expr(stmt.expression)
+        else:
+            check, sides = self._hold_operands(comparison)
+            for name, side in sides:
+                self._writeln(f"{name} = {self._compile_expr(side)}")
+            names = [name for name, _side in sides]
+            arguments += names
+            with self._with_name_overrides(dict(zip(names, names))):
+                holds = self._compile_expr(check)
+        self._writeln(f"if {holds}:" if negated else f"if not ({holds}):")
+        self._indent()
+        self._writeln(f"raise _geno_assertion_error({', '.join(arguments)})")
+        self._dedent()
 
     def _compile_field_assign_statement(self, stmt: FieldAssignStatement) -> None:
         """Compile field assignment against frozen Python constructor dataclasses."""
@@ -2478,13 +2551,12 @@ class Compiler(BaseCompiler, ASTVisitor):
             return f"_geno_own_index({parent}, {index})"
         return self._compile_expr(expr)
 
-    def _compile_else_body(self, body: list[Statement]) -> None:
+    def _open_else_if(self, stmt: IfStatement) -> bool:
         """Compile an `else if` to `elif`: Python limits levels of indentation."""
-        stmt = body[0]
-        if len(body) > 1 or not isinstance(stmt, IfStatement):
-            super()._compile_else_body(body)
-            return
-        with self._block_scope(statements=body), self._traced_statement(stmt.location):
+        with (
+            self._block_scope(statements=[stmt]),
+            self._traced_statement(stmt.location),
+        ):
             outer_output = self.output
             self.output = StringIO()
             self._indent()
@@ -2503,10 +2575,10 @@ class Compiler(BaseCompiler, ASTVisitor):
                 self._writeln(self._if_open(cond))
                 self._compile_if_branches(stmt)
                 self._dedent()
-            else:
-                self._emit_source_location(stmt.location)
-                self._writeln(f"el{self._if_open(cond)}")
-                self._compile_if_branches(stmt)
+                return False
+            self._emit_source_location(stmt.location)
+            self._writeln(f"el{self._if_open(cond)}")
+            return True
 
     def _compile_while_statement(self, stmt: WhileStatement) -> None:
         self._loop_capture_names.append(self._loop_lambda_names(stmt.body))
@@ -3060,11 +3132,8 @@ class Compiler(BaseCompiler, ASTVisitor):
 
         if expr_type is Identifier:
             identifier = cast(Identifier, expr)
-            chosen = self._callee_reference(identifier)
-            if chosen is not None:
-                return chosen
-            return self._compile_variable_read(
-                identifier, self._compiled_identifier_name(identifier.name)
+            return self._function_value(
+                identifier, self._compile_identifier(identifier)
             )
 
         if expr_type is TypeIdentifier:
@@ -3117,8 +3186,9 @@ class Compiler(BaseCompiler, ASTVisitor):
 
         if expr_type is FieldAccess:
             field_access = cast(FieldAccess, expr)
-            target = self._compile_member_target(field_access.target)
-            return f"get_field({target}, {field_access.field_name!r})"
+            return self._function_value(
+                field_access, self._compile_field_access(field_access)
+            )
 
         if expr_type is Pipeline:
             return self._run_async_once(
@@ -3139,6 +3209,7 @@ class Compiler(BaseCompiler, ASTVisitor):
 
         if expr_type is TypedHole:
             typed_hole = cast(TypedHole, expr)
+            self._trace_candidate("_typed_hole", expr.location)
             escaped_name = typed_hole.name.replace("\\", "\\\\").replace('"', '\\"')
             return f'_typed_hole("{escaped_name}")'
 
@@ -3254,9 +3325,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             return "True" if expr.value else "False"
 
         if isinstance(expr, Identifier):
-            return self._compile_variable_read(
-                expr, self._compiled_identifier_name(expr.name)
-            )
+            return self._function_value(expr, self._compile_identifier(expr))
 
         if isinstance(expr, TypeIdentifier):
             if expr.name == "None":
@@ -3291,8 +3360,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             return f"_safe_index({target}, {index})"
 
         if isinstance(expr, FieldAccess):
-            target = self._compile_member_target(expr.target)
-            return f"get_field({target}, {expr.field_name!r})"
+            return self._function_value(expr, self._compile_field_access(expr))
 
         if isinstance(expr, Pipeline):
             return self._run_async_once(expr, self._compile_pipeline(expr))
@@ -3310,6 +3378,7 @@ class Compiler(BaseCompiler, ASTVisitor):
             return self._compile_match_expr(expr)
 
         if isinstance(expr, TypedHole):
+            self._trace_candidate("_typed_hole", expr.location)
             escaped_name = expr.name.replace("\\", "\\\\").replace('"', '\\"')
             return f'_typed_hole("{escaped_name}")'
 
@@ -3824,6 +3893,44 @@ class Compiler(BaseCompiler, ASTVisitor):
 
         return operand
 
+    def _compile_identifier(self, expr: Identifier) -> str:
+        chosen = self._callee_reference(expr)
+        if chosen is not None:
+            return chosen
+        return self._compile_variable_read(
+            expr, self._compiled_identifier_name(expr.name)
+        )
+
+    def _compile_field_access(self, expr: FieldAccess) -> str:
+        target = self._compile_member_target(expr.target)
+        return f"get_field({target}, {expr.field_name!r})"
+
+    def _compile_callee(self, function: Expression) -> str:
+        # What a call gives is wrapped there, so its callee needs no wrapper.
+        if isinstance(function, Identifier):
+            return self._compile_identifier(function)
+        if isinstance(function, FieldAccess):
+            return self._compile_field_access(function)
+        return self._compile_expr(function)
+
+    def _function_value(self, expr: Identifier | FieldAccess, code: str) -> str:
+        """Make a named async function that is used as a value give ``Async``
+        values that may be awaited again, as its direct calls do."""
+        function_type = getattr(expr, "_resolved_type", None)
+        if not isinstance(function_type, FuncType) or not isinstance(
+            function_type.return_type, AsyncType
+        ):
+            return code
+        if isinstance(expr, Identifier):
+            # A local or parameter holds a value that came through here.
+            named = not any(expr.name in names for names in self._name_overrides)
+        else:
+            named = (
+                isinstance(expr.target, (Identifier, TypeIdentifier))
+                and expr.target.name in self._module_param_names
+            )
+        return f"_geno_async_function({code})" if named else code
+
     def _compile_await_operand(self, expr: Expression) -> str:
         """An Async awaited where it is made can't be awaited again: no wrap."""
         if isinstance(expr, FunctionCall):
@@ -3833,7 +3940,7 @@ class Compiler(BaseCompiler, ASTVisitor):
         return self._compile_expr(expr)
 
     @staticmethod
-    def _run_async_once(expr: Expression, code: str) -> str:
+    def _run_async_once(expr: Expression | PipelineStage, code: str) -> str:
         """Wrap a call producing ``Async[T]`` so it may be awaited again (#136)."""
         if isinstance(getattr(expr, "_resolved_type", None), AsyncType):
             return f"_GenoAsync({code})"
@@ -3883,7 +3990,7 @@ class Compiler(BaseCompiler, ASTVisitor):
                         self._trace_candidate(key, expr.location)
                 return fast_path
 
-        func = self._compile_expr(expr.function)
+        func = self._compile_callee(expr.function)
         args = ", ".join(
             "_GENO_MISSING" if arg is None else self._compile_call_argument(arg.value)
             for arg in ordered_args
@@ -3914,7 +4021,7 @@ class Compiler(BaseCompiler, ASTVisitor):
         ]
         arguments.append(f"shape={codec.shape!r}")
         arguments.append(f"types={tuple(codec.types.items())!r}")
-        name = self._compile_expr(expr.function)
+        name = self._compile_callee(expr.function)
         self._trace_candidate(self._trace_callee(name), expr.location)
         return f"{name}({', '.join(arguments)})"
 
@@ -4133,7 +4240,7 @@ class Compiler(BaseCompiler, ASTVisitor):
                 )
                 current_expr = None
                 continue
-            func = self._compile_expr(stage.function)
+            func = self._compile_callee(stage.function)
             piped = self._snapshot_call_value(current_temp, current_expr)
             promotions = stage._piped_promotions
 
@@ -4157,10 +4264,13 @@ class Compiler(BaseCompiler, ASTVisitor):
                 self._trace_callee(func), stage.location or expr.location
             )
             self._trace_indirect_call(stage.function, stage.location or expr.location)
+            result = self._promote_trait_result(f"{func}({arg_str})", stage.function)
+            if stage is not expr.stages[-1]:
+                result = self._run_async_once(stage, result)
             current = self._bind_match_value(
                 current_temp,
                 current,
-                self._promote_trait_result(f"{func}({arg_str})", stage.function),
+                result,
                 _awaits_directly([stage.function, *stage.arguments]),
             )
 
@@ -4336,68 +4446,76 @@ class Compiler(BaseCompiler, ASTVisitor):
         updates_str = ", ".join(f"{name}={value}" for name, value in updates)
         return f"_dataclasses_replace({target}, {updates_str})"
 
+    _branch_chain = ("[]", "{0}.append({1})", "{0}[-1]", "and", "or", "_geno_panic")
+
     def _compile_match_expr(self, expr: MatchExpr) -> str:
         """Compile a match expression (inline)."""
-        awaits_arms = _awaits_directly(expr.arms)
-        scrutinee = (
-            self._compile_comprehension_iterable(expr.scrutinee)
-            if awaits_arms
-            else self._compile_expr(expr.scrutinee)
-        )
-        match_var = self._fresh_temp()
+        match_result = self._compile_branch_chain(expr)
+        if match_result is None:
+            awaits_arms = _awaits_directly(expr.arms)
+            scrutinee = (
+                self._compile_comprehension_iterable(expr.scrutinee)
+                if awaits_arms
+                else self._compile_expr(expr.scrutinee)
+            )
+            match_var = self._fresh_temp()
+            branches = [
+                self._compile_match_arm(arm, match_var, awaits_arms)
+                for arm in expr.arms
+            ]
 
-        # Build a conditional expression chain
-        result_parts = []
-        for arm in expr.arms:
-            cond, bindings = self._compile_pattern_condition(arm.pattern, match_var)
+            # Build nested ternary. The fallback must be a valid Python expression
+            # that raises at runtime — a trailing `# no match` comment turns the
+            # surrounding ternary into a truncated line and produces a SyntaxError
+            # (see issue #657).
+            result = '_geno_panic("Non-exhaustive match expression")'
+            for cond, body in reversed(branches):
+                result = f"({body} if {cond} else {result})"
+            match_result = self._bind_match_value(
+                match_var, scrutinee, result, awaits_arms
+            )
+        return match_result
 
-            if len(arm.body) != 1 or not isinstance(arm.body[0], ReturnStatement):
-                raise CompileError(
-                    "MatchExpr arm body must be exactly one return statement"
-                )
+    def _compile_match_arm(
+        self, arm: MatchArm, match_var: str, awaits_arms: bool
+    ) -> tuple[str, str]:
+        """The test and the value of one arm of a match expression."""
+        cond, bindings = self._compile_pattern_condition(arm.pattern, match_var)
 
-            return_stmt = arm.body[0]
-            bound_names = {
-                name: self._mangle_name(name)
-                for name in sorted(self._pattern_bound_names(arm.pattern))
-            }
+        if len(arm.body) != 1 or not isinstance(arm.body[0], ReturnStatement):
+            raise CompileError(
+                "MatchExpr arm body must be exactly one return statement"
+            )
+
+        return_stmt = arm.body[0]
+        bound_names = {
+            name: self._mangle_name(name)
+            for name in sorted(self._pattern_bound_names(arm.pattern))
+        }
+        with self._expression_scope(bound_names):
+            body_expr = self._compile_stored_value(return_stmt.value)
+        awaits_body = awaits_arms and _awaits_directly(arm.body)
+        for var_name, var_expr in reversed(bindings):
+            body_expr = self._bind_match_value(
+                var_name, var_expr, body_expr, awaits_body
+            )
+
+        if arm.guard is not None:
             with self._expression_scope(bound_names):
-                body_expr = self._compile_expr(return_stmt.value)
-            awaits_body = awaits_arms and _awaits_directly(arm.body)
-            for var_name, var_expr in reversed(bindings):
-                body_expr = self._bind_match_value(
-                    var_name, var_expr, body_expr, awaits_body
-                )
+                guard_code = self._compile_expr(arm.guard)
+            if bindings:
+                # Need bindings available for guard evaluation too
+                guard_with_bindings = guard_code
+                awaits_guard = awaits_arms and _awaits_directly([arm.guard])
+                for var_name, var_expr in reversed(bindings):
+                    guard_with_bindings = self._bind_match_value(
+                        var_name, var_expr, guard_with_bindings, awaits_guard
+                    )
+                cond = f"{cond} and {guard_with_bindings}"
+            else:
+                cond = f"{cond} and {guard_code}"
 
-            if arm.guard is not None:
-                with self._expression_scope(bound_names):
-                    guard_code = self._compile_expr(arm.guard)
-                if bindings:
-                    # Need bindings available for guard evaluation too
-                    guard_with_bindings = guard_code
-                    awaits_guard = awaits_arms and _awaits_directly([arm.guard])
-                    for var_name, var_expr in reversed(bindings):
-                        guard_with_bindings = self._bind_match_value(
-                            var_name, var_expr, guard_with_bindings, awaits_guard
-                        )
-                    cond = f"{cond} and {guard_with_bindings}"
-                else:
-                    cond = f"{cond} and {guard_code}"
-
-            result_parts.append((cond, body_expr))
-
-        # Build nested ternary. The fallback must be a valid Python expression
-        # that raises at runtime — a trailing `# no match` comment turns the
-        # surrounding ternary into a truncated line and produces a SyntaxError
-        # (see issue #657).
-        result = '_geno_panic("Non-exhaustive match expression")'
-        for cond, body in reversed(result_parts):
-            result = f"({body} if {cond} else {result})"
-
-        match_result = self._bind_match_value(match_var, scrutinee, result, awaits_arms)
-        return self._promote_expr_to_expected_float(
-            match_result, getattr(expr, "_resolved_type", None)
-        )
+        return cond, body_expr
 
     @staticmethod
     def _bind_match_value(name: str, value: str, body: str, awaits: bool) -> str:
@@ -4668,6 +4786,7 @@ def _compiled_main_guard_opening(*, is_async: bool, main_name: str = "main") -> 
     """
     call = f"asyncio.run({main_name}())" if is_async else f"{main_name}()"
     lines = ["\n\nif __name__ == '__main__':\n"]
+    lines.append("    if not _geno_check_arguments():\n        raise SystemExit(2)\n")
     if is_async:
         lines.append("    import asyncio\n")
     lines.append(_STANDALONE_DEEP_RUNNER)

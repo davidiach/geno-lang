@@ -84,6 +84,12 @@ class Expression(ASTNode):
     _expected_runtime_type: Any | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    # The type that the place of this expression expects, set before it is
+    # checked: `fn(x) -> x * 2` takes its parameter types from it, and a generic
+    # call what its arguments leave open.
+    _context_type: Any | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
     _resolved_builtin_name: str | None = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -265,15 +271,21 @@ class Identifier(Expression):
         default=None, init=False, repr=False, compare=False
     )
     # Set by the typechecker on the callee it chose for a method call or an
-    # overloaded free call: the top-level function or builtin of this name,
-    # whatever local binding the name has here (spec 7.5.1).
+    # overloaded free call, and on a function value that it chose by its type:
+    # the top-level function or builtin of this name, whatever local binding the
+    # name has here (spec 7.5.1).
     _global_callee: bool = field(default=False, init=False, repr=False, compare=False)
     # Set with ``_global_callee`` where the callee is the builtin and the
     # program has a function, constant or trait method of the same name.
     _builtin_callee: bool = field(default=False, init=False, repr=False, compare=False)
-    # Set by the typechecker on a callee that names a trait method: the trait
-    # whose implementation the call runs. Two traits of a module may declare
-    # methods of one name.
+    # The name that the program writes for a function value, where ``name`` is the
+    # builtin that the typechecker chose for it: `length` can be `map_size`.
+    _written_name: str | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    # Set by the typechecker on a callee, or a function value, that names a trait
+    # method: the trait whose implementation the call runs. Two traits of a
+    # module may declare methods of one name.
     _trait: str | None = field(default=None, init=False, repr=False, compare=False)
     # With ``_trait``: the type parameter the receiver has, if it has one.
     _trait_parameter: str | None = field(
@@ -368,6 +380,7 @@ SLICE_OPERATOR = "[:]"
 # The operator of an f-string interpolation with a format spec, `{x:.2f}`:
 # the value on the left, the spec's text as a string literal on the right.
 FORMAT_OPERATOR = "{:}"
+_COMPARISONS = frozenset({"==", "!=", "<", ">", "<=", ">=", "in"})
 
 
 def slice_bounds(expr: "BinaryOp") -> tuple["Expression | None", "Expression | None"]:
@@ -472,6 +485,8 @@ class FunctionCall(Expression):
     # produces once its context names it, and a `json_encode` call's value.
     _json_target: Any = field(default=None, init=False, repr=False, compare=False)
     _json_value: Any = field(default=None, init=False, repr=False, compare=False)
+    # The checker's record of a call of a generic function (``GenericCall``).
+    _generic_call: Any = field(default=None, init=False, repr=False, compare=False)
     # Set by the interpreter when it loads the enclosing function: this is a
     # self tail call (geno/tail_calls.py), run without a new frame.
     _self_tail_call: bool = field(default=False, init=False, repr=False, compare=False)
@@ -552,6 +567,9 @@ class PipelineStage:
     # The types of the piped value it takes and of the value it returns.
     _piped_type: Any = field(default=None, init=False, repr=False, compare=False)
     _resolved_type: Any = field(default=None, init=False, repr=False, compare=False)
+    # The checker's record of a stage that calls a generic function, as
+    # ``FunctionCall._generic_call`` is of a call.
+    _generic_call: Any = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.argument_names is not None:
@@ -580,9 +598,13 @@ class PlaceholderExpr(Expression):
 
     # Set by the typechecker in a stage's ``_call``: the type of the piped
     # value, and the expression it is written as. Only the first stage has
-    # one; a later stage takes what the stage before it returns.
+    # one; a later stage takes what the stage before it, ``_piped_stage``,
+    # returns.
     _piped_type: Any = field(default=None, init=False, repr=False, compare=False)
     _piped_value: Expression | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _piped_stage: PipelineStage | None = field(
         default=None, init=False, repr=False, compare=False
     )
 
@@ -602,20 +624,25 @@ class LambdaExpr(Expression):
     return_type: TypeAnnotation | None
     body: Expression | None = None
     block_body: list["Statement"] | None = None
-    # The parameter types the call or binding receiving this lambda expects,
-    # for parameters written without a type: fn(x) -> x * 2.
-    _expected_param_types: tuple[Any, ...] | None = field(
-        default=None, init=False, repr=False, compare=False
-    )
-    # The return type it expects, for a block body that never completes.
-    _expected_return_type: Any = field(
-        default=None, init=False, repr=False, compare=False
-    )
     # Set by the typechecker when a `?` in the body can return from the lambda.
     _propagates: bool = field(default=False, init=False, repr=False, compare=False)
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_lambda(self)
+
+
+@dataclass(frozen=True)
+class UnreachableArm:
+    """An arm of a match that no value reaches, and the arm in its way."""
+
+    location: SourceLocation
+    # Only this alternative of the arm: another one still matches.
+    alternative: bool
+    # The earlier arm that matches all this one does; None for several.
+    covered_by: "MatchArm | None"
+    # The names of ``covered_by`` that read as something else in scope: each
+    # with the constructor it spells in another case, or None for a variable.
+    misread: tuple[tuple["VariablePattern", str | None], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -640,6 +667,10 @@ class MatchExpr(Expression):
     from_if: bool = field(default=False, compare=False)
     # Written as `if let PATTERN = x then a else b end if`.
     from_if_let: bool = field(default=False, compare=False)
+    # Set by the typechecker, for the warnings of ``typed_lints``.
+    _unreachable_arms: tuple[UnreachableArm, ...] = field(
+        default=(), init=False, repr=False, compare=False
+    )
     _next_arm: NextArm | None = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -965,6 +996,20 @@ class IfStatement(Statement):
         return visitor.visit_if_statement(self)
 
 
+def else_if_chain(stmt: IfStatement) -> list[IfStatement]:
+    """*stmt* and the ``else if`` statements after it, in order.
+
+    The last one holds the final ``else`` body. Each pass walks a chain in a
+    loop, so that its length costs no call depth; an ``else`` that holds only
+    an ``if`` binds no name, so the whole chain can share one scope.
+    """
+    chain = [stmt]
+    while len(stmt.else_body) == 1 and isinstance(stmt.else_body[0], IfStatement):
+        stmt = stmt.else_body[0]
+        chain.append(stmt)
+    return chain
+
+
 @dataclass
 class WhileStatement(Statement):
     """While loop: while cond do ... end while"""
@@ -1008,6 +1053,12 @@ class MatchStatement(Statement):
     scrutinee: Expression
     arms: list[MatchArm]
     label: str | None = None
+    # Set by the parser for `if let PATTERN = x then ... end if`.
+    _from_if_let: bool = field(default=False, init=False, repr=False, compare=False)
+    # Set by the typechecker, for the warnings of ``typed_lints``.
+    _unreachable_arms: tuple[UnreachableArm, ...] = field(
+        default=(), init=False, repr=False, compare=False
+    )
     _next_arm: NextArm | None = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -1042,6 +1093,19 @@ class ContinueStatement(Statement):
         return visitor.visit_continue_statement(self)
 
 
+@dataclass(frozen=True)
+class UnusedValue:
+    """What the scope of an expression statement says about the value it drops."""
+
+    # The variable or field the value looks meant for: `xs` in `xs.append(1)`.
+    place: Expression | None
+    assignable: bool  # a `var`, or a field of one, so it can take the value
+    captured: bool  # by the lambda that the statement is in
+    declared_by_let: bool
+    returnable: bool  # the enclosing function returns this type
+    propagates: bool  # `?` may pass the error of this Result on
+
+
 @dataclass
 class ExpressionStatement(Statement):
     """Expression as statement: f(x)"""
@@ -1050,6 +1114,11 @@ class ExpressionStatement(Statement):
     # Set by the type checker when the expression has type Never, as in
     # `panic("...")`: control does not continue past the statement.
     _diverges: bool = field(default=False, init=False, repr=False, compare=False)
+    # Set by the typechecker when the expression has a value, for the warnings
+    # of ``typed_lints``.
+    _unused: UnusedValue | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_expression_statement(self)
@@ -1057,9 +1126,22 @@ class ExpressionStatement(Statement):
 
 @dataclass
 class AssertStatement(Statement):
-    """Assert statement inside test blocks: assert expr, assert a == b"""
+    """Assert statement inside test blocks: assert expr, assert a == b
+
+    ``source_text`` is as for ``RequiresClause``.
+    """
 
     expression: Expression
+    source_text: str | None = field(default=None, repr=False, compare=False)
+
+    def comparison(self) -> tuple[BinaryOp | None, bool]:
+        """The comparison this asserts, if it is one, and whether it is negated."""
+        asserted, negated = self.expression, False
+        while isinstance(asserted, UnaryOp) and asserted.operator == "not":
+            asserted, negated = asserted.operand, not negated
+        if isinstance(asserted, BinaryOp) and asserted.operator in _COMPARISONS:
+            return asserted, negated
+        return None, False
 
     def accept(self, visitor: "ASTVisitor") -> Any:
         return visitor.visit_assert_statement(self)

@@ -109,7 +109,7 @@ print(result.allowed_next.unfinished_token)  # True
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `timeout` | `float \| None` | `5.0` | Cooperative execution deadline. `None` = no limit. |
+| `timeout` | `float \| None` | `5.0` | Cooperative deadline for the whole run, parsing and checking included. `None` = no limit. |
 | `max_steps` | `int \| None` | `20_000_000` | Maximum interpreter steps. Explicit `None` disables the cooperative step limit. |
 | `max_recursion_depth` | `int` | `10_000` | Maximum Geno call depth. A deep limit runs the program on a thread with a large enough stack before Python 3.12. |
 | `max_output_length` | `int` | `100_000` | Maximum characters of print output. |
@@ -185,6 +185,11 @@ execute returns `ok=False` with `entrypoint_kind` and `value_raw` both `None`,
 so a host that reads the classification alone would report success for a program
 that never produced a result.
 
+Converting the result to `value` counts towards `timeout`. A part that the
+result holds in several places is repeated in each, so a small value can have a
+huge JSON form; a run whose result repeats its parts more than 1,000,000 times
+fails.
+
 `value` and `value_raw` stay the raw result whatever the classification says:
 `258` is `258` here even where a process would exit `2`. Acting on the derived
 status is the host's decision, and `geno.run()` never takes it.
@@ -202,9 +207,14 @@ class CheckResult:
 `ok` is true when the program type-checks. `diagnostics` can still hold
 warnings with `Severity.WARNING`: W300 for a `let` or `var` that redeclares a
 mutable variable, W301 for a plain string that interpolates nothing because it
-lacks the `f` prefix, W302 for `a // b` written as division, and W303 for a
-statement after `return`, `break` or `continue` that never runs. W301 and W302
-carry a fix. Warnings are reported only for programs that
+lacks the `f` prefix, W302 for `a // b` written as division, W303 for a
+statement after `return`, `break` or `continue` that never runs, W304 for a
+line that computes a value, does nothing else and drops it, W305 for a call
+whose `Result` is dropped, W306 for an async call that nothing awaits, W307 for
+`Int / Int` whose whole result is then used as a Float, W308 for a `match` arm
+that never runs, W309 for a regular expression in the source that the runtime
+always refuses, and W310 for a typed hole that is not filled in. Most carry a
+fix. Warnings are reported only for programs that
 pass, and `check_path()` reports them for the project's own modules, not the
 standard library or installed dependencies.
 
@@ -294,7 +304,9 @@ result = geno.run(
 The same explicit-callback rule applies to `fs_metadata`,
 `fs_symlink_metadata`, and `fs_canonicalize`; granting `fs` never installs
 ambient filesystem access in `geno.run()`, so embedders retain full control over
-path policy and reported metadata.
+path policy and reported metadata. The callback gets the path as the program wrote
+it; [the Security Policy](../../SECURITY.md#host-callback-trust-model) has a
+reader that stays inside one directory.
 
 ### What a callback returns
 

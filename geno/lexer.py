@@ -10,7 +10,9 @@ from collections.abc import Sequence
 from typing import Iterator
 
 from .diagnostics import ErrorCode, Fix, TextEdit, replace_fix
+from .execution_limits import check_front_end_deadline
 from .tokens import (
+    BYTE_ORDER_MARK,
     KEYWORDS,
     SourceLocation,
     Token,
@@ -622,7 +624,7 @@ class Lexer:
         """
         self.source = source
         self.filename = filename
-        self.pos = 0
+        self.pos = 1 if source.startswith(BYTE_ORDER_MARK) else 0
         self.line = 1
         self.column = 1
         self._source_len = len(source)
@@ -921,6 +923,7 @@ class Lexer:
                 end = ws.end()
                 newlines = source.count("\n", pos, end)
                 if newlines:
+                    check_front_end_deadline()
                     line += newlines
                     column = end - source.rfind("\n", pos, end)
                 else:

@@ -28,6 +28,7 @@ def test_pkg_add_curated_uses_index_tag(monkeypatch, capsys):
                 "tag": tag,
             }
         )
+        return [name]
 
     monkeypatch.setattr("geno.package_manager.add", fake_add)
 
@@ -56,6 +57,7 @@ def test_pkg_add_explicit_url_defaults_to_main_branch(monkeypatch, capsys):
                 "tag": tag,
             }
         )
+        return [name]
 
     monkeypatch.setattr("geno.package_manager.add", fake_add)
 
@@ -91,6 +93,7 @@ def test_pkg_add_curated_explicit_branch_overrides_tag(monkeypatch, capsys):
                 "tag": tag,
             }
         )
+        return [name]
 
     monkeypatch.setattr("geno.package_manager.add", fake_add)
 

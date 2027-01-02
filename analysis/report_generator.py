@@ -311,6 +311,7 @@ H0: There is no difference in pass rate between Geno and Python
 H1: Geno has a different pass rate than Python
 
 Test: McNemar's test for paired binary data
+Unit: the problem. It passes when more than half of its trials pass.
 """)
 
         for model, comparison in self.results.primary_comparison.items():
@@ -340,23 +341,21 @@ H0: Error distribution is independent of language
 H1: Error distribution depends on language
 
 Test: Chi-square test of independence
+Unit: the problem. Its trials share its weight of one.
 """)
 
-        if self.results.error_analysis.get("counts"):
+        problem_counts = self.results.error_analysis.get("problem_counts")
+        if problem_counts:
             # Build contingency table for chi-square test
-            for model in {
-                k.rsplit("_", 1)[0] for k in self.results.error_analysis["counts"]
-            }:
+            for model in {k.rsplit("_", 1)[0] for k in problem_counts}:
                 g_key = f"{model}_geno"
                 p_key = f"{model}_python"
 
-                if g_key not in self.results.error_analysis["counts"]:
-                    continue
-                if p_key not in self.results.error_analysis["counts"]:
+                if g_key not in problem_counts or p_key not in problem_counts:
                     continue
 
-                g_counts = self.results.error_analysis["counts"][g_key]
-                p_counts = self.results.error_analysis["counts"][p_key]
+                g_counts = problem_counts[g_key]
+                p_counts = problem_counts[p_key]
 
                 # Build observed matrix
                 categories = list(dict.fromkeys([*g_counts, *p_counts]))
@@ -381,9 +380,8 @@ Test: Chi-square test of independence
         lines.append("-" * 40)
 
         for condition, stats in self.results.summary_stats.items():
-            n = stats["n"]
-            successes = round(stats["all_pass_rate"] * n)
-            ci = self.stats.wilson_confidence_interval(successes, n)
+            n = stats["n_problems"]
+            ci = self.stats.wilson_confidence_interval(stats["all_pass_rate"] * n, n)
             lines.append(
                 f"{condition}: {stats['all_pass_rate']:.1%} (95% CI: {ci[0]:.1%} - {ci[1]:.1%})"
             )
@@ -498,6 +496,11 @@ Chi-Square Test:
 • Tests independence of categorical variables
 • Compares observed vs expected frequencies
 • Effect size: Cramér's V
+
+Repeated Trials:
+• Trials of one problem are not independent, so no test counts them as such
+• Pass rates are means over all trials
+• The tests and intervals use the number of problems as the sample size
 
 Confidence Intervals:
 • Wilson score interval for proportions

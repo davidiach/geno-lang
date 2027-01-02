@@ -29,24 +29,28 @@ from __future__ import annotations
 
 import codecs
 import dataclasses
+import io
 import math
 import os
 import sys
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from types import MappingProxyType
-from typing import IO, TYPE_CHECKING, Any
+from typing import IO, TYPE_CHECKING, Any, cast
 
 from ._serve import (
     HTTP_REQUEST_TIMEOUT_SECONDS,
     _http_request_data,
+    _open_within_deadline,
     _resolve_fs_roots,
     _resolve_scoped_lstat_path,
     _resolve_scoped_path,
     _send_http_request,
     _validate_http_target,
     file_kind_name,
+    install_http_callbacks,
 )
 from .capabilities import (
     DEFAULT_ALLOWED_CAPABILITIES,
@@ -894,19 +898,25 @@ class IsolatedFs(IsolatedHostBinding):
             path, fn_name, self._roots, allow_absolute_paths=self._allow_absolute
         )
 
-    def open_text_reader(self, path: Any, fn_name: str) -> IO[str]:
+    def open_text_reader(
+        self, path: Any, fn_name: str, opener: Callable[[str, str], Any] = open
+    ) -> IO[str]:
         """Open a file inside the roots for reading as UTF-8 text.
 
-        The caller reads it with its own bounded reader and closes it.
+        The caller reads it with its own bounded reader and closes it. *opener*
+        stands for ``open``, here as in the other methods that take one.
         """
-        return open(self._resolve(path, fn_name), encoding="utf-8")
+        reader = self.open_bytes_reader(path, fn_name, opener)
+        return io.TextIOWrapper(reader, encoding="utf-8")
 
-    def open_bytes_reader(self, path: Any, fn_name: str) -> IO[bytes]:
+    def open_bytes_reader(
+        self, path: Any, fn_name: str, opener: Callable[[str, str], Any] = open
+    ) -> IO[bytes]:
         """Open a file inside the roots for reading raw bytes.
 
         The caller reads it with its own bounded reader and closes it.
         """
-        return open(self._resolve(path, fn_name), "rb")
+        return cast("IO[bytes]", opener(self._resolve(path, fn_name), "rb"))
 
     def list_dir(self, path: Any, fn_name: str) -> list[str]:
         """The sorted entry names of a directory inside the roots."""
@@ -980,7 +990,13 @@ class IsolatedFs(IsolatedHostBinding):
             )
         self._remaining -= size
 
-    def write_text(self, path: Any, content: Any, fn_name: str) -> None:
+    def write_text(
+        self,
+        path: Any,
+        content: Any,
+        fn_name: str,
+        opener: Callable[[str, str], Any] = open,
+    ) -> None:
         """Replace a file inside the roots with *content*, within both limits.
 
         In order: the read-only policy, the path, the encoding (UTF-8 after
@@ -1007,17 +1023,23 @@ class IsolatedFs(IsolatedHostBinding):
             self._reserve(0, fn_name)
             raise
         self._reserve(len(data), fn_name)
-        with open(resolved, "wb") as handle:
+        with opener(resolved, "wb") as handle:
             handle.write(data)
 
-    def write_bytes(self, path: Any, content: Any, fn_name: str) -> None:
+    def write_bytes(
+        self,
+        path: Any,
+        content: Any,
+        fn_name: str,
+        opener: Callable[[str, str], Any] = open,
+    ) -> None:
         """Replace a file inside the roots with raw bytes, within both limits."""
         self.require_writable(fn_name)
         resolved = self._resolve(path, fn_name)
         if not isinstance(content, bytes):
             raise TypeError(f"{fn_name}: content must be Bytes")
         self._reserve(len(content), fn_name)
-        with open(resolved, "wb") as handle:
+        with opener(resolved, "wb") as handle:
             handle.write(content)
 
 
@@ -1369,7 +1391,9 @@ def _install_example_stdin_callbacks(
     )
 
 
-def _install_example_fs_callbacks(interpreter: Interpreter, fs: IsolatedFs) -> None:
+def _install_example_fs_callbacks(
+    interpreter: Interpreter, fs: IsolatedFs, opener: Callable[[str, str], Any]
+) -> None:
     """Back the example interpreter's filesystem builtins with *fs*.
 
     ``main`` uses the same binding instance, so both phases share one set of
@@ -1377,6 +1401,7 @@ def _install_example_fs_callbacks(interpreter: Interpreter, fs: IsolatedFs) -> N
     are ``Err`` with the same text in both. Everything else mirrors
     ``_serve.install_fs_callbacks`` (``--unsafe``): the interpreter's
     collection limits, its ``FileMetadata`` values and its error categories.
+    *opener* opens the files that *fs* allows.
     """
     from ._serve import (
         _checked_callback_result,
@@ -1398,7 +1423,7 @@ def _install_example_fs_callbacks(interpreter: Interpreter, fs: IsolatedFs) -> N
 
     def _fs_read_text(path: Any) -> Any:
         try:
-            with fs.open_text_reader(path, "fs_read_text") as reader:
+            with fs.open_text_reader(path, "fs_read_text", opener) as reader:
                 text = _read_limited_text_stream(interpreter, reader, "fs_read_text")
         except (OSError, RuntimeError, ValueError) as error:
             return _err(error)
@@ -1407,14 +1432,14 @@ def _install_example_fs_callbacks(interpreter: Interpreter, fs: IsolatedFs) -> N
     def _fs_write_text(path: Any, content: Any) -> Any:
         fs.require_writable("fs_write_text")
         try:
-            fs.write_text(path, content, "fs_write_text")
+            fs.write_text(path, content, "fs_write_text", opener)
         except (OSError, RuntimeError, ValueError) as error:
             return _err(error)
         return ConstructorValue("Ok", {"value": None})
 
     def _fs_read_bytes(path: Any) -> Any:
         try:
-            with fs.open_bytes_reader(path, "fs_read_bytes") as reader:
+            with fs.open_bytes_reader(path, "fs_read_bytes", opener) as reader:
                 data = _read_limited_bytes_stream(interpreter, reader, "fs_read_bytes")
         except (OSError, RuntimeError, ValueError) as error:
             return _err(error)
@@ -1423,14 +1448,14 @@ def _install_example_fs_callbacks(interpreter: Interpreter, fs: IsolatedFs) -> N
     def _fs_write_bytes(path: Any, content: Any) -> Any:
         fs.require_writable("fs_write_bytes")
         try:
-            fs.write_bytes(path, content, "fs_write_bytes")
+            fs.write_bytes(path, content, "fs_write_bytes", opener)
         except (OSError, RuntimeError, ValueError, TypeError) as error:
             return _err(error)
         return ConstructorValue("Ok", {"value": None})
 
     def _fs_each_line(path: Any, callback: Any) -> Any:
         try:
-            reader = fs.open_text_reader(path, "fs_each_line")
+            reader = fs.open_text_reader(path, "fs_each_line", opener)
         except (OSError, RuntimeError, ValueError) as error:
             return _err(error)
         with reader:
@@ -1449,7 +1474,7 @@ def _install_example_fs_callbacks(interpreter: Interpreter, fs: IsolatedFs) -> N
             )
         interpreter._check_collection_size("Bytes", chunk_size, None)
         try:
-            reader = fs.open_bytes_reader(path, "fs_each_chunk")
+            reader = fs.open_bytes_reader(path, "fs_each_chunk", opener)
         except (OSError, RuntimeError, ValueError) as error:
             return _err(error)
         with reader:
@@ -1513,9 +1538,8 @@ def _install_example_http_callbacks(
     validated client ``main`` uses through *http*, with the trusted
     private-network policy and a timeout bounded by both the run's clock and
     the interpreter's own deadline, so the example phase gets no fresh
-    allowance either.
+    allowance either. The parent's hard kill ends what outlasts both.
     """
-    from ._serve import install_http_callbacks
 
     def _timeout() -> float:
         bound = http.timeout_seconds()
@@ -1533,6 +1557,8 @@ def build_example_interpreter(
     policy: IsolatedRunPolicy,
     sandbox_config: SandboxConfig,
     host_table: Mapping[str, IsolatedHostBinding] | None = None,
+    *,
+    in_worker: bool = True,
 ) -> Interpreter:
     """Build the interpreter that checks examples before ``main`` runs.
 
@@ -1542,12 +1568,16 @@ def build_example_interpreter(
     Host access comes from the same *host_table* bindings ``main`` uses; a
     granted capability without its binding fails closed rather than reach the
     worker's own host.
+
+    Without *in_worker* the caller runs the examples itself, and no parent ends
+    a blocked host call: the interpreter's own deadline does, as in
+    ``--unsafe``.
     """
     from .interpreter import Interpreter
 
     table = host_table or {}
     interpreter = Interpreter(
-        check_examples=True,
+        check_examples=in_worker,
         sandbox_config=sandbox_config,
         capabilities=set(policy.capabilities),
     )
@@ -1570,25 +1600,37 @@ def build_example_interpreter(
         fs = table.get("fs")
         if not isinstance(fs, IsolatedFs):
             raise ValueError("the fs grant has no host binding")
-        _install_example_fs_callbacks(interpreter, fs)
+        _install_example_fs_callbacks(
+            interpreter,
+            fs,
+            open if in_worker else partial(_open_within_deadline, interpreter),
+        )
     if "http" in policy.capabilities:
         http = table.get("http")
         if not isinstance(http, IsolatedHttp):
             raise ValueError("the http grant has no host binding")
-        _install_example_http_callbacks(interpreter, http)
+        if in_worker:
+            _install_example_http_callbacks(interpreter, http)
+        else:
+            install_http_callbacks(
+                interpreter, allow_private_networks=http.allow_private
+            )
     return interpreter
 
 
 def frontend_error_tags(error: BaseException) -> dict[str, str]:
-    """Structured denial tags for a failure in the worker's frontend phase.
+    """Structured tags for a failure in the worker's frontend phase.
 
-    Only an interpreter runtime error carrying a tag trusted code set
-    qualifies (the denial stub's capability, or the env binding's variable
-    name), so a program that panics with the same text gets no tag. The
-    parent bases its rerun hint on these tags, never on error text.
+    Only an interpreter error carrying a tag trusted code set qualifies (the
+    denial stub's capability, the env binding's variable name, or the limit
+    that was reached), so a program that panics with the same text gets no
+    tag. The parent bases its hints on these tags, never on error text.
     """
-    from .values import GenoRuntimeError
+    from .sandbox import ResourceLimitExceeded
+    from .values import GenoRuntimeError, RuntimeLimitError
 
+    if isinstance(error, (RuntimeLimitError, ResourceLimitExceeded)):
+        return {"limit": error.limit} if error.limit in ("memory", "output") else {}
     if type(error) is not GenoRuntimeError:
         return {}
     capability = getattr(error, "_geno_capability_denied", None)

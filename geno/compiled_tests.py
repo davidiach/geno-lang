@@ -8,7 +8,7 @@ per case to a results file. This module decides, from those raw outcomes, what
 passed and what failed, in the terms the interpreter's runner uses.
 
 The subprocess is given the capabilities ``geno test`` grants and nothing
-else. Each case has a hard timeout: the parent watches the results file, and a
+else (``geno.host_grant``). Each case has a hard timeout: the parent watches the results file, and a
 case that runs past its allowance has its process killed and the remaining
 cases continue in a new one. If this process is killed itself, the subprocess
 ends with it (see ``_parent_death``).
@@ -36,7 +36,8 @@ from typing import TYPE_CHECKING, Any
 from .ast_nodes import FunctionDef
 from .base_compiler import TEST_REGISTRY_NAME, CompiledTestCase
 from .diagnostics import GenoStack, StackFrame, format_labeled_error
-from .harness import HARNESS_CAPABILITIES, CaseOutcome, HarnessResult, SpecViolation
+from .harness import CaseOutcome, HarnessResult, SpecViolation
+from .host_grant import HostGrant
 from .panic_outcome import CallFailure, check_panics_example, compiled_limit
 from .runtime_report import (
     EXAMPLE_ORIGIN,
@@ -79,11 +80,19 @@ def _main():
         out.write(json.dumps(record) + "\\n")
         out.flush()
 
+    host = None
+    if plan["host"] is not None:
+        sys.path.insert(0, plan["host"]["import_path"])
+        from geno.host_grant import compiled_host
+
+        del sys.path[0]
+        host = compiled_host(plan["host"])
+
     # The grant is injected as the hosts inject it, not passed as --cap, so
-    # a denial does not advise a --cap that geno test does not take.
+    # a denial has the text it has in the interpreter.
     namespace = runpy.run_path(
         sys.argv[1],
-        init_globals={{"_GENO_CAPS": plan["capabilities"]}},
+        init_globals={{"_GENO_CAPS": plan["capabilities"], "_GENO_HOST": host}},
         run_name="__geno_test__",
     )
     tests = namespace[{TEST_REGISTRY_NAME!r}]
@@ -576,9 +585,17 @@ def _stop_on_termination() -> Iterator[None]:
 
 
 def _run_cases(
-    backend: str, code: str, indices: list[int], timeout: float | None
+    backend: str,
+    code: str,
+    indices: list[int],
+    timeout: float | None,
+    grant: HostGrant | None = None,
+    host_request: dict[str, Any] | None = None,
 ) -> dict[int, dict[str, Any]]:
     """Run the registered cases *indices*; return each one's raw record.
+
+    *host_request* is the host access of a Python program (see
+    ``HostGrant.compiled_host_request``); a Node program uses its own host.
 
     A case that outlives *timeout* is recorded as ``{"outcome": "timeout"}``
     and one whose process died as ``{"outcome": "crashed", ...}``; the cases
@@ -588,6 +605,7 @@ def _run_cases(
     results: dict[int, dict[str, Any]] = {}
     if not indices:
         return results
+    grant = grant or HostGrant.default()
     with (
         _stop_on_termination(),
         tempfile.TemporaryDirectory(prefix="geno-test-") as scratch,
@@ -597,8 +615,8 @@ def _run_cases(
         results_path = root / "results.jsonl"
         stderr_path = root / "stderr.txt"
         # The grant is injected as the hosts inject theirs, never read from
-        # argv, so a denial does not advise a --cap that geno test lacks.
-        caps = sorted(HARNESS_CAPABILITIES)
+        # argv, so a denial has the text it has in the interpreter.
+        caps = sorted(grant.capabilities)
         if backend == "python":
             artifact = root / "program.py"
             launcher = root / "launcher.py"
@@ -606,11 +624,13 @@ def _run_cases(
             command = [sys.executable, str(launcher), str(artifact)]
         else:
             artifact = root / "program.js"
-            grant = root / "grant.js"
-            grant.write_text(
-                f"globalThis.__GENO_CAPS = {json.dumps(caps)};\n", encoding="utf-8"
+            grant_script = root / "grant.js"
+            grant_script.write_text(
+                f"globalThis.__GENO_CAPS = {json.dumps(caps)};\n"
+                f"globalThis.__GENO_ENV_NAMES = {json.dumps(list(grant.allow_env))};\n",
+                encoding="utf-8",
             )
-            command = ["node", "--require", str(grant), str(artifact)]
+            command = ["node", "--require", str(grant_script), str(artifact)]
         guarded = os.name == "posix"
         if guarded:
             guard = [sys.executable, "-I", "-S", str(_PARENT_DEATH_SCRIPT)]
@@ -627,6 +647,7 @@ def _run_cases(
                         "results": str(results_path),
                         "indices": remaining,
                         "capabilities": caps,
+                        "host": host_request,
                     }
                 ),
                 encoding="utf-8",
@@ -728,6 +749,18 @@ def _run_cases(
     return results
 
 
+def _reported_error(record: dict[str, Any]) -> dict[str, Any]:
+    """The error of *record*; a full host stack reads as it does in Geno."""
+    error = record.get("error") or {}
+    kind, message = error.get("type"), str(error.get("message", ""))
+    if (kind == "RecursionError" and message.startswith("maximum recursion")) or (
+        kind == "RangeError" and "call stack" in message
+    ):
+        message = "Maximum recursion depth exceeded. Check for infinite recursion."
+        return {**error, "type": "RecursionError", "message": message}
+    return error
+
+
 # Node's RangeErrors for a value too large to allocate.
 _JS_MEMORY_ERRORS = (
     "Invalid string length",
@@ -752,9 +785,7 @@ def _classify(backend: str, error: dict[str, Any]) -> CallFailure | None:
     """
     message = str(error.get("message", ""))
     kind = error.get("type")
-    if kind in ("RecursionError", "RangeError") and (
-        kind == "RecursionError" or "call stack" in message
-    ):
+    if kind == "RecursionError":
         return CallFailure("limit", message, "host recursion limit")
     if kind == "MemoryError" or (
         kind == "RangeError" and message.startswith(_JS_MEMORY_ERRORS)
@@ -769,7 +800,11 @@ def _classify(backend: str, error: dict[str, Any]) -> CallFailure | None:
     if error.get("panic"):
         return CallFailure("panic", message)
     if error.get("denied") or (
-        backend == "js" and message.startswith("Capability denied: ")
+        backend == "js"
+        and (
+            message.startswith("Capability denied: ")
+            or message.endswith(" is not allowed by the host env policy")
+        )
     ):
         return CallFailure("refused", message)
     limit = compiled_limit(message, backend)
@@ -875,7 +910,7 @@ def _judge(
 
     passed = (None, CaseOutcome(case.kind, case.function, ordinal, True))
     outcome = record.get("outcome")
-    error = record.get("error") or {}
+    error = _reported_error(record)
     trace_location, trace_stack = _trace_from_error(case, record, error)
 
     if outcome == "crashed":
@@ -976,6 +1011,7 @@ def run_compiled_project(
     target: str | None = None,
     timeout: float | None = None,
     entry_only: bool = False,
+    grant: HostGrant | None = None,
 ) -> list[FileTestResult]:
     """Test *project_path* (a project, or one file) in compiled *backend*.
 
@@ -1068,7 +1104,9 @@ def run_compiled_project(
 
     wanted = [case.index for cases in by_module.values() for case in cases]
     try:
-        records = _run_cases(backend, build.code, wanted, timeout)
+        grant = grant or HostGrant.default()
+        host_request = grant.compiled_host_request(project_path, context.project.root)
+        records = _run_cases(backend, build.code, wanted, timeout, grant, host_request)
     except _LoadFailure as exc:
         return error_result(f"Runtime Error: {exc}")
 

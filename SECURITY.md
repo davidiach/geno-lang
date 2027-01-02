@@ -5,6 +5,7 @@
 | Version | Supported          |
 | ------- | ------------------ |
 | 0.7.x   | :white_check_mark: |
+| 0.6.x   | :white_check_mark: |
 | 0.5.x   | :white_check_mark: |
 | 0.4.x   | :white_check_mark: |
 | 0.3.x   | :x:                |
@@ -317,22 +318,54 @@ Granting `ffi` means trusting every extern the program and its dependencies
 declare. Review a dependency's `extern func` declarations as you would its
 native code.
 
+## Host Access by Surface
+
+What a granted capability reaches, and where an `import` is read from, depends on
+how the program is started:
+
+| Surface | `fs`, `http`, `process`, `stdin`, `serve` | `import` |
+|---|---|---|
+| `geno.run()`, `geno.check()` | Only what the host passes in `RunConfig.host_callbacks`. Without a callback the builtin fails with E413. | `RunConfig(modules={...})` and the standard library that ships with Geno. No other file is read. |
+| `geno.run_path()`, `geno.check_path()` | As `geno.run()` | Files on disk: the program, the modules beside it or in its `geno.toml`, and `geno_modules/`. `RunConfig.modules` comes first. |
+| `geno serve` (`POST /run`) | None: it has no callbacks | The `modules` of the request and the standard library |
+| `geno run --cap ...` | Geno's own implementation, within the filesystem roots, read-only mode, write quotas and network policy described [above](#granting-capabilities-on-the-command-line). `process`, `serve` and `stdin` are refused. | Files on disk, as `geno.run_path()` |
+| `geno run --unsafe --cap ...` | Geno's own implementation with the same roots, read-only mode and network policy, without write quotas or process isolation | Files on disk, as `geno.run_path()` |
+| `geno run --json --cap ...` | None: it has no callbacks | Files on disk, as `geno.run_path()` |
+| A compiled Python program, `--cap ...` | Geno's own implementation with the same read-only mode and network policy, within the working directory, its path-like arguments or `GENO_FS_ROOTS`; without write quotas, process isolation or a timeout | Compiled in |
+| A compiled Node program, `--cap ...` | Node's own file access **without** roots or read-only mode; the network policy applies | Compiled in |
+
+Without a grant, every surface denies all of them.
+
 ## Host Callback Trust Model
 
-High-risk builtins (`fs_read_text`, `http_fetch`) are **not implemented by Geno**. Instead,
-the host application provides implementations via `RunConfig.host_callbacks`. This design
-ensures:
+In `geno.run()` and `geno.run_path()` the builtins that reach files, the network,
+other programs or standard input have no implementation of their own. The host
+application provides them through `RunConfig.host_callbacks`. For a program run
+this way:
 
-1. **No ambient authority**: Geno never touches the filesystem or network on its own.
+1. **No ambient authority**: the program reaches no file and no address that a callback
+   does not reach for it.
 2. **Host controls policy**: The host callback can enforce path whitelists, rate limits, etc.
 3. **Fail-closed**: If a capability is granted but no callback is provided, the builtin raises
    `RUNTIME_HOST_CALLBACK_MISSING` (E413) rather than silently succeeding.
 
+A callback gets the path that the program wrote, which may contain `..`, be absolute or
+name a symbolic link. Resolve it before you compare it, and compare whole path components:
+
 ```python
-def safe_read(path):
-    if not path.startswith("/allowed/"):
+import os
+
+import geno
+
+ALLOWED = os.path.realpath("/srv/geno-data")
+
+
+def safe_read(path: str) -> str:
+    real = os.path.realpath(os.path.join(ALLOWED, path))
+    if os.path.commonpath([ALLOWED, real]) != ALLOWED:
         raise ValueError("path not allowed")
-    return open(path).read()
+    with open(real, encoding="utf-8") as file:
+        return file.read()
 
 
 config = geno.RunConfig(
@@ -340,6 +373,11 @@ config = geno.RunConfig(
     host_callbacks={"fs_read_text": safe_read},
 )
 ```
+
+The program gets `Err("path not allowed")` for any other path. A test on the text alone,
+such as `path.startswith("/srv/geno-data/")`, lets `/srv/geno-data/../secret` through.
+Another process that can change links inside the directory while the callback runs is
+outside what this check covers.
 
 ### Trust Boundaries
 
@@ -352,12 +390,15 @@ config = geno.RunConfig(
 
 ## Module Security
 
-The `import` statement resolves modules from an in-memory dictionary, never from the filesystem.
+In `geno.run()` and `geno.check()` the `import` statement resolves modules from an in-memory
+dictionary and from the standard library that ships with Geno, never from other files. The
+command line, `geno.run_path()` and `geno.check_path()` read a project's modules from disk;
+see [Host Access by Surface](#host-access-by-surface).
 
 ### Design Principles
 
-1. **No filesystem access**: Module sources are provided by the host via `RunConfig(modules={...})`.
-   The Geno runtime never reads files during module resolution.
+1. **No access to your files** (`geno.run()` and `geno.check()`): Module sources are provided by
+   the host via `RunConfig(modules={...})`.
 2. **No dynamic loading**: Module names must be known at parse time (PascalCase identifiers).
 3. **Circular import detection**: The typechecker and interpreter both detect and reject circular
    imports with a clear error message.

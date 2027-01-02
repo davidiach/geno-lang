@@ -16,6 +16,7 @@ from typing import Any, Callable, Literal
 from .ast_nodes import Parameter, SpecBlock, Statement
 from .diagnostics import runtime_error_code_for_message
 from .json_encoding import safe_repr
+from .nested_walk import need_stack, unwind
 from .tokens import SourceLocation
 
 
@@ -356,9 +357,12 @@ class ConstructorValue:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, ConstructorValue):
             return False
-        return self.constructor == other.constructor and dict(self._fields) == dict(
-            other._fields
-        )
+        try:
+            return self.constructor == other.constructor and dict(self._fields) == dict(
+                other._fields
+            )
+        except RecursionError:
+            return _deep_equal(self, other)
 
     def __hash__(self) -> int:
         try:
@@ -368,6 +372,112 @@ class ConstructorValue:
             raise TypeError(
                 f"unhashable type: '{self.constructor}' contains mutable fields"
             ) from None
+        except RecursionError:
+            return _deep_hash(self)
+
+
+def _deep_equal(left: Any, right: Any) -> bool:
+    """``left == right`` for a value nested past the host's recursion limit.
+
+    ``ConstructorValue.__eq__`` comes here when its own comparison meets the
+    limit. A pair of reference collections that is met again is taken as
+    equal, which ends the walk of a cycle.
+    """
+    need_stack()
+    pairs: list[tuple[Any, Any]] = [(left, right)]
+    met: set[tuple[int, int]] = set()
+    while pairs:
+        a, b = pairs.pop()
+        if a is b and type(a) is not float:
+            continue
+        if type(a) is not type(b):
+            if a != b:
+                return False
+        elif isinstance(a, ConstructorValue):
+            if a.constructor != b.constructor or a._fields.keys() != b._fields.keys():
+                return False
+            pairs.extend((a._fields[name], b._fields[name]) for name in a._fields)
+        elif isinstance(a, (list, tuple)):
+            if len(a) != len(b):
+                return False
+            pairs.extend(zip(a, b))
+        elif isinstance(a, dict):
+            if len(a) != len(b):
+                return False
+            for key, item in a.items():
+                if key not in b:
+                    return False
+                pairs.append((item, b[key]))
+        elif isinstance(a, (ArrayValue, VecValue, MutableMapValue)):
+            if (id(a), id(b)) not in met:
+                met.add((id(a), id(b)))
+                if isinstance(a, MutableMapValue):
+                    pairs.append((a._data, b._data))
+                else:
+                    pairs.append((a._elements, b._elements))
+        elif a != b:
+            return False
+    return True
+
+
+class _Hashed:
+    """Stands in a tuple for a part whose hash is already known."""
+
+    __slots__ = ("code",)
+
+    def __init__(self, code: int) -> None:
+        self.code = code
+
+    def __hash__(self) -> int:
+        return self.code
+
+
+def _deep_hash(value: ConstructorValue) -> int:
+    """``hash(value)`` for a value nested past the host's recursion limit.
+
+    Equal to what ``ConstructorValue.__hash__`` gives, which comes here when
+    it meets the limit.
+    """
+    need_stack()
+    # Each part after the value that holds it, the last part first. Backwards
+    # that is every part before its holder, so the last hashes found are
+    # those of the parts of the next value.
+    order: list[Any] = []
+    pending: list[Any] = [value]
+    while pending:
+        item = pending.pop()
+        order.append(item)
+        pending.extend(
+            part for part in _hashed_parts(item) if isinstance(part, _HASHED_KINDS)
+        )
+    found: list[_Hashed] = []
+    while order:
+        item = order.pop()
+        parts = _hashed_parts(item)
+        for index in range(len(parts) - 1, -1, -1):
+            if isinstance(parts[index], _HASHED_KINDS):
+                parts[index] = found.pop()
+        try:
+            if isinstance(item, tuple):
+                code = hash(tuple(parts))
+            else:
+                names = sorted(item._fields)
+                code = hash((item.constructor, tuple(zip(names, parts))))
+        except TypeError:
+            raise TypeError(
+                f"unhashable type: '{value.constructor}' contains mutable fields"
+            ) from None
+        found.append(_Hashed(code))
+    return found[0].code
+
+
+_HASHED_KINDS = (tuple, ConstructorValue)
+
+
+def _hashed_parts(value: Any) -> list[Any]:
+    if isinstance(value, tuple):
+        return list(value)
+    return [value._fields[name] for name in sorted(value._fields)]
 
 
 @dataclass
@@ -690,7 +800,7 @@ def is_int_digit_limit_error(error: BaseException) -> bool:
     return isinstance(error, ValueError) and "integer string conversion" in str(error)
 
 
-def value_to_json(value: Any) -> Any:
+def value_to_json(value: Any, seen: set[int] | None = None) -> Any:
     """
     Convert a Geno runtime value to a JSON-serializable Python object.
 
@@ -702,8 +812,11 @@ def value_to_json(value: Any) -> Any:
         Map[K,V]                 -> dict (keys converted to strings)
         ConstructorValue         -> {"_constructor": name, "fields": {...}}
         Closure / BuiltinFunction -> {"_function": name}
+
+    *seen* holds the ids of the containers that the conversion is inside. A
+    caller can pass a set of its own whose ``add`` stops the conversion.
     """
-    return _value_to_json(value, seen=set())
+    return unwind(_value_to_json(value, seen=set() if seen is None else seen))
 
 
 def _json_key_text(value: Any) -> str:
@@ -712,6 +825,7 @@ def _json_key_text(value: Any) -> str:
 
 
 def _value_to_json(value: Any, seen: set[int]) -> Any:
+    """``value_to_json`` as a walk for ``unwind``."""
     if value is None:
         return None
     if isinstance(value, bool):
@@ -728,68 +842,62 @@ def _value_to_json(value: Any, seen: set[int]) -> Any:
     if isinstance(value, bytes):
         return {"_bytes": value.hex()}
 
-    if isinstance(
-        value,
-        (
-            ArrayValue,
-            MutableMapValue,
-            VecValue,
-            SetValue,
-            list,
-            tuple,
-            dict,
-            ConstructorValue,
-        ),
-    ):
+    entries: Any = None
+    items: Any = None
+    if isinstance(value, (ArrayValue, VecValue)):
+        items = value._elements
+    elif isinstance(value, SetValue):
+        items = value._data
+    elif isinstance(value, (list, tuple)):
+        items = value
+    elif isinstance(value, MutableMapValue):
+        entries = value._data
+    elif isinstance(value, dict):
+        entries = value
+    elif isinstance(value, ConstructorValue):
+        entries = value.fields
+    if items is not None or entries is not None:
         value_id = id(value)
         if value_id in seen:
             return "[Circular]"
         seen.add(value_id)
-        try:
-            if isinstance(value, ArrayValue):
-                return {
-                    "_array": [_value_to_json(item, seen) for item in value._elements]
-                }
-            if isinstance(value, MutableMapValue):
-                return {
-                    "_mutable_map": {
-                        _json_key_text(k): _value_to_json(v, seen)
-                        for k, v in value._data.items()
-                    }
-                }
-            if isinstance(value, VecValue):
-                return {
-                    "_vec": [_value_to_json(item, seen) for item in value._elements]
-                }
-            if isinstance(value, SetValue):
-                return {
-                    "_set": sorted(
-                        [_value_to_json(item, seen) for item in value._data],
-                        key=_json_key_text,
-                    )
-                }
-            if isinstance(value, list):
-                return [_value_to_json(item, seen) for item in value]
-            if isinstance(value, tuple):
-                return {"_tuple": [_value_to_json(item, seen) for item in value]}
-            if isinstance(value, dict):
-                return {
-                    _json_key_text(k): _value_to_json(v, seen) for k, v in value.items()
-                }
-            if isinstance(value, ConstructorValue):
-                return {
-                    "_constructor": value.constructor,
-                    "fields": {
-                        k: _value_to_json(v, seen) for k, v in value.fields.items()
-                    },
-                }
-        finally:
-            seen.remove(value_id)
+        converted: Any
+        if entries is not None:
+            converted = {}
+            for key, item in entries.items():
+                text = _json_key_text(key)
+                converted[text] = (
+                    item
+                    if type(item) in (int, str, bool)
+                    else (yield _value_to_json(item, seen))
+                )
+        else:
+            converted = []
+            for item in items:
+                converted.append(
+                    item
+                    if type(item) in (int, str, bool)
+                    else (yield _value_to_json(item, seen))
+                )
+        seen.remove(value_id)
+        if isinstance(value, ArrayValue):
+            return {"_array": converted}
+        if isinstance(value, MutableMapValue):
+            return {"_mutable_map": converted}
+        if isinstance(value, VecValue):
+            return {"_vec": converted}
+        if isinstance(value, SetValue):
+            return {"_set": sorted(converted, key=_json_key_text)}
+        if isinstance(value, tuple):
+            return {"_tuple": converted}
+        if isinstance(value, ConstructorValue):
+            return {"_constructor": value.constructor, "fields": converted}
+        return converted
     if isinstance(value, Closure):
         return {"_function": value.name or "anonymous"}
     if isinstance(value, (BuiltinFunction, TraitMethod)):
         return {"_function": value.name}
     if isinstance(value, PromotedFunction):
-        return _value_to_json(value.function, seen)
+        return (yield _value_to_json(value.function, seen))
     # Fallback: string representation
     return str(value)

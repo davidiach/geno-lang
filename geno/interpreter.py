@@ -13,7 +13,8 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Collection, Generator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
+from copy import copy
 from dataclasses import dataclass, field, replace
 from functools import partial
 from types import MappingProxyType, MethodType
@@ -102,18 +103,22 @@ from .capabilities import capability_denied_message
 from .constructor_args import constructor_argument_order
 from .copy_elision import CopyElisionPlan
 from .diagnostics import ErrorCode
+from .entrypoint import find_entrypoint_main
 from .execution_limits import DEFAULT_MAX_RECURSION_DEPTH, call_with_recursion_room
 from .extern import python_binding
 from .float_promotion import float_shape
 from .format_spec import INT_TOO_LARGE_FOR_FLOAT, format_value, runtime_kind
 from .harness import example_call_args, example_numbers_match
+from .nested_walk import unwind
 from .panic_outcome import evaluate_panics_call
 from .project_graph import module_display_name
 from .runtime_report import (
     ARGUMENT_DISPLAY_LIMIT,
+    ASSERT_OPERAND_LIMIT,
     EXAMPLE_ORIGIN,
     TEST_ORIGIN,
     CapturedStack,
+    assertion_message,
     contract_message,
 )
 from .sandbox import (
@@ -1811,21 +1816,41 @@ class Interpreter:
         output reads ``get_output()`` afterwards (the REPL, ``--json``) or
         sets ``output_sink`` to get it as it is printed (``--unsafe``).
         """
-        output = self.format_display_value(value) + "\n"
+        line_end = "\n"
+        used = self._output_length + len(line_end)
+        output = self._display_within_limit(value, used) + line_end
         _builtins.require_utf8_text("print", output)
-
-        # Check output limit
         self._output_length += len(output)
-        if self._output_length > self.sandbox_config.max_output_length:
-            raise RuntimeLimitError(
-                f"Output limit exceeded ({self.sandbox_config.max_output_length} characters)",
-                limit="output",
-            )
 
         self.output_buffer.append(output)
         if self.output_sink is not None:
             self.output_sink(output)
         return None
+
+    def _display_within_limit(self, value: Any, used: int) -> str:
+        """``format_display_value(value)``, if the output limit allows it.
+
+        *used* code points of the limit are taken already. Raises the limit's
+        error without rendering what is over it.
+        """
+        limit = self.sandbox_config.max_output_length - used
+        text: str | None
+        if isinstance(value, str):
+            text = value
+        elif isinstance(value, (int, float)):
+            text = self._format_value(value)
+        else:
+            text = _builtins.format_value_within(value, limit, self._check_timeout)
+        if text is None or len(text) > limit:
+            raise RuntimeLimitError(
+                f"Output limit exceeded ({self.sandbox_config.max_output_length} characters)",
+                limit="output",
+            )
+        return text
+
+    def format_result(self, value: Any) -> str:
+        """The display of *main*'s result, which may be as long as the output."""
+        return self._display_within_limit(value, 0)
 
     def _format_value(self, value: Any) -> str:
         """Format a value for a diagnostic, quoting strings at every depth."""
@@ -1859,6 +1884,7 @@ class Interpreter:
         modules: dict[str, "Program"] | None = None,
         execute_main: bool = True,
         dependencies: Collection[str] = (),
+        entry: str = "main",
     ) -> Any:
         """
         Execute a Geno program.
@@ -1870,6 +1896,7 @@ class Interpreter:
             dependencies: The names in *modules* that belong to installed
                 packages. Their examples are not verified, nor are those of
                 the standard library.
+            entry: The function of *program* to invoke instead of `main`.
 
         Returns:
             The result of the main function, or None
@@ -1882,7 +1909,7 @@ class Interpreter:
         self._example_subjects = []
         try:
             return self.run_with_recursion_room(
-                lambda: self._run_program(program, modules, execute_main)
+                lambda: self._run_program(program, modules, execute_main, entry)
             )
         except MemoryError:
             raise self._memory_limit_error() from None
@@ -1912,6 +1939,7 @@ class Interpreter:
         program: Program,
         modules: dict[str, "Program"] | None,
         execute_main: bool,
+        entry: str,
     ) -> Any:
         plan = CopyElisionPlan.analyze([program, *(modules or {}).values()])
         # A later program can call the functions of an earlier one (the REPL).
@@ -1922,14 +1950,7 @@ class Interpreter:
         # Charge initialization, examples and main to one deadline.
         with self._execution_deadline(self.sandbox_config.timeout):
             # Resolve imports first
-            entrypoint_main = next(
-                (
-                    defn
-                    for defn in program.definitions
-                    if isinstance(defn, FunctionDef) and defn.name == "main"
-                ),
-                None,
-            )
+            entrypoint_main = find_entrypoint_main(program, entry)
 
             self._note_builtins()
             if modules is not None:
@@ -2007,7 +2028,7 @@ class Interpreter:
 
             # Look for a main function
             if execute_main and entrypoint_main is not None:
-                main_func = self.global_env.lookup("main")
+                main_func = self.global_env.lookup(entry)
                 result = self._call_function(
                     main_func, [], location=entrypoint_main.location, trusted=True
                 )
@@ -2288,6 +2309,10 @@ class Interpreter:
             finally:
                 self._deadline = previous_deadline
 
+    def run_deadline(self) -> AbstractContextManager[None]:
+        """One time limit for ``run`` and for what the caller does with its result."""
+        return self._execution_deadline(self.sandbox_config.timeout)
+
     @contextmanager
     def _extern_event_loop(self) -> Generator["_ExternEventLoop", None, None]:
         """The event loop of the outermost block, which closes it.
@@ -2502,25 +2527,33 @@ class Interpreter:
         self,
         a: Any,
         b: Any,
-        _visited: set | None = None,
+        _visited: set[tuple[int, int]] | None = None,
         *,
         approximate_floats: bool = False,
     ) -> bool:
         """Check if two values are equal.
 
-        Each recursive element comparison counts as a step so that large
-        structure comparisons respect the step budget and cooperative timeout.
-        A *_visited* set of ``(id(a), id(b))`` pairs prevents infinite
-        recursion on circular structures.
+        Each element comparison counts as a step so that large structure
+        comparisons respect the step budget and cooperative timeout.
+        A *_visited* set of ``(id(a), id(b))`` pairs ends the walk of
+        circular structures.
         Set *approximate_floats* for example verification, where users expect
         decimal arithmetic examples to tolerate binary floating-point noise.
         """
+        equal = self._leaves_equal(a, b, approximate_floats)
+        if equal is None:
+            visited = set() if _visited is None else _visited
+            return bool(
+                unwind(self._compare_containers(a, b, visited, approximate_floats))
+            )
+        return equal
+
+    def _leaves_equal(self, a: Any, b: Any, approximate_floats: bool) -> bool | None:
+        """Compare *a* and *b*; ``None`` when they are containers of one kind."""
         self._step()
-        # Normalise Unit representations: None and () are both Unit
-        if a is None:
-            a = ()
-        if b is None:
-            b = ()
+        # None and () are both Unit
+        if a is None or b is None:
+            return (a is None or a == ()) and (b is None or b == ())
         if type(a) in (int, float) and type(b) in (int, float):
             if approximate_floats:
                 return example_numbers_match(a, b)
@@ -2529,141 +2562,96 @@ class Interpreter:
             return bool(a == b)
         if type(a) != type(b):
             return False
-        if approximate_floats and isinstance(a, float):
-            return example_numbers_match(a, b)
+        if isinstance(a, _builtins._CONTAINERS):
+            return None
+        return bool(a == b)
 
-        # Guard against circular references
-        if isinstance(
-            a,
-            (
-                list,
-                dict,
-                ConstructorValue,
-                ArrayValue,
-                MutableMapValue,
-                SetValue,
-                VecValue,
-            ),
-        ):
+    def _compare_containers(
+        self,
+        a: Any,
+        b: Any,
+        visited: set[tuple[int, int]],
+        approximate_floats: bool,
+    ) -> Any:
+        """``_values_equal`` for two containers of one kind, as a walk for
+        ``unwind``."""
+        if not isinstance(a, tuple):
+            # Guard against circular references
             pair = (id(a), id(b))
-            if _visited is None:
-                _visited = set()
-            if pair in _visited:
+            if pair in visited:
                 return True  # assume equal for cycles
-            _visited.add(pair)
+            visited.add(pair)
 
-        if isinstance(a, ArrayValue):
+        pairs: Any
+        if isinstance(a, (list, tuple, ArrayValue, VecValue)):
             if len(a) != len(b):
                 return False
-            return all(
-                self._values_equal(
-                    a[i], b[i], _visited, approximate_floats=approximate_floats
-                )
-                for i in range(len(a))
-            )
-        if isinstance(a, VecValue):
-            if len(a) != len(b):
+            if isinstance(a, (ArrayValue, VecValue)):
+                pairs = zip(a._elements, b._elements)
+            else:
+                pairs = zip(a, b)
+        elif isinstance(a, (dict, MutableMapValue)):
+            left, right = (a, b) if isinstance(a, dict) else (a._data, b._data)
+            if left.keys() != right.keys() or _builtins.holds_nan(list(left)):
                 return False
-            return all(
-                self._values_equal(
-                    x, y, _visited, approximate_floats=approximate_floats
-                )
-                for x, y in zip(a._elements, b._elements)
-            )
-        if isinstance(a, list):
-            if len(a) != len(b):
-                return False
-            return all(
-                self._values_equal(
-                    x, y, _visited, approximate_floats=approximate_floats
-                )
-                for x, y in zip(a, b)
-            )
-        if isinstance(a, tuple):
-            if len(a) != len(b):
-                return False
-            return all(
-                self._values_equal(
-                    x, y, _visited, approximate_floats=approximate_floats
-                )
-                for x, y in zip(a, b)
-            )
-        if isinstance(a, dict):
-            if a.keys() != b.keys() or _builtins.holds_nan(list(a)):
-                return False
-            return all(
-                self._values_equal(
-                    a[k], b[k], _visited, approximate_floats=approximate_floats
-                )
-                for k in a
-            )
-        if isinstance(a, MutableMapValue):
-            if a._data.keys() != b._data.keys() or _builtins.holds_nan(list(a._data)):
-                return False
-            return all(
-                self._values_equal(
-                    a._data[k],
-                    b._data[k],
-                    _visited,
-                    approximate_floats=approximate_floats,
-                )
-                for k in a._data
-            )
-        if isinstance(a, SetValue):
-            if len(a) != len(b):
-                return False
-            if not approximate_floats:
-                return bool(a == b) and not _builtins.holds_nan(a)
-            left_items = list(a._data)
-            right_items = list(b._data)
-            edges: list[list[int]] = []
-            for item in left_items:
-                candidates = []
-                for index, candidate in enumerate(right_items):
-                    candidate_visited = set(_visited) if _visited is not None else None
-                    if self._values_equal(
-                        item,
-                        candidate,
-                        candidate_visited,
-                        approximate_floats=True,
-                    ):
-                        candidates.append(index)
-                edges.append(candidates)
-
-            matched_left_by_right: list[int | None] = [None] * len(right_items)
-
-            def find_match(left_index: int, seen: set[int]) -> bool:
-                self._step()
-                for right_index in edges[left_index]:
-                    if right_index in seen:
-                        continue
-                    seen.add(right_index)
-                    matched_left = matched_left_by_right[right_index]
-                    if matched_left is None or find_match(matched_left, seen):
-                        matched_left_by_right[right_index] = left_index
-                        return True
-                return False
-
-            for left_index in range(len(left_items)):
-                if not find_match(left_index, set()):
-                    return False
-            return True
-        if isinstance(a, ConstructorValue):
-            # Compare the fields themselves: _visited must never hold the id of
+            pairs = ((left[key], right[key]) for key in left)
+        elif isinstance(a, SetValue):
+            return self._sets_equal(a, b, visited, approximate_floats)
+        else:
+            # Compare the fields themselves: visited must never hold the id of
             # a temporary, which the next temporary may reuse.
             fields, other_fields = a.fields, b.fields
             if a.constructor != b.constructor or fields.keys() != other_fields.keys():
                 return False
-            return all(
-                self._values_equal(
-                    fields[name],
-                    other_fields[name],
-                    _visited,
-                    approximate_floats=approximate_floats,
+            pairs = ((fields[name], other_fields[name]) for name in fields)
+        for x, y in pairs:
+            equal = self._leaves_equal(x, y, approximate_floats)
+            if equal is None:
+                equal = yield self._compare_containers(
+                    x, y, visited, approximate_floats
                 )
-                for name in fields
-            )
-        return bool(a == b)
+            if not equal:
+                return False
+        return True
+
+    def _sets_equal(
+        self,
+        a: SetValue,
+        b: SetValue,
+        visited: set[tuple[int, int]],
+        approximate_floats: bool,
+    ) -> bool:
+        if len(a) != len(b):
+            return False
+        if not approximate_floats:
+            return bool(a == b) and not _builtins.holds_nan(a)
+        left_items = list(a._data)
+        right_items = list(b._data)
+        edges: list[list[int]] = []
+        for item in left_items:
+            candidates = []
+            for index, candidate in enumerate(right_items):
+                if self._values_equal(
+                    item, candidate, set(visited), approximate_floats=True
+                ):
+                    candidates.append(index)
+            edges.append(candidates)
+
+        matched_left_by_right: list[int | None] = [None] * len(right_items)
+
+        def find_match(left_index: int, seen: set[int]) -> bool:
+            self._step()
+            for right_index in edges[left_index]:
+                if right_index in seen:
+                    continue
+                seen.add(right_index)
+                matched_left = matched_left_by_right[right_index]
+                if matched_left is None or find_match(matched_left, seen):
+                    matched_left_by_right[right_index] = left_index
+                    return True
+            return False
+
+        return all(find_match(index, set()) for index in range(len(left_items)))
 
     # =========================================================================
     # Step Budget
@@ -2788,7 +2776,9 @@ class Interpreter:
         return result
 
     def _eval_typed_hole(self, expr: TypedHole, env: Environment) -> Any:
-        raise RuntimeError(f"Encountered unfilled hole: ?{expr.name}", expr.location)
+        raise RuntimeError(
+            f"Typed hole '?{expr.name}' has not been filled", expr.location
+        )
 
     def _eval_identifier(self, expr: Identifier, env: Environment) -> Any:
         """Evaluate an identifier."""
@@ -3744,6 +3734,7 @@ class Interpreter:
     ) -> ResourceLimitExceeded:
         """The limit error for memory that ran out at *location*."""
         error = ResourceLimitExceeded("Memory limit exceeded")
+        error.limit = "memory"
         error.location = location
         return error
 
@@ -4557,9 +4548,24 @@ class Interpreter:
         raise ReturnException(value)
 
     def _exec_assert(self, stmt: AssertStatement, env: Environment) -> None:
-        result = self.eval_expr(stmt.expression, env)
-        if not result:
-            raise RuntimeError("Assertion failed", stmt.location)
+        comparison, negated = stmt.comparison()
+        operands: list[Any] = []
+        if comparison is None:
+            if self.eval_expr(stmt.expression, env):
+                return
+        else:
+            check = copy(comparison)
+            for side in ("left", "right"):
+                operand = getattr(comparison, side)
+                operands.append(self.eval_expr(operand, env))
+                setattr(check, side, _EvaluatedExpr(operand.location, operands[-1]))
+            if bool(self.eval_expr(check, env)) != negated:
+                return
+        shown = [
+            _builtins.format_value_bounded(operand, ASSERT_OPERAND_LIMIT)
+            for operand in operands
+        ]
+        raise RuntimeError(assertion_message(stmt.source_text, shown), stmt.location)
 
     def _bound_value(self, value: Any, owns: bool = False) -> Any:
         """The value a binding or a slot takes, when it must not share *value*."""
@@ -4807,19 +4813,20 @@ class Interpreter:
 
     def _exec_if(self, stmt: IfStatement, env: Environment) -> None:
         """Execute an if statement."""
-        condition = self.eval_expr(stmt.condition, env)
-        if condition:
-            block_env = env.child()
-            for s in stmt.then_body:
-                self.exec_stmt(s, block_env)
-                while block_env.rest is not None:
-                    block_env = block_env.rest
+        while not self.eval_expr(stmt.condition, env):
+            body = stmt.else_body
+            if len(body) != 1 or not isinstance(body[0], IfStatement):
+                break
+            # An `else if`, in this loop: a long chain needs no call depth.
+            stmt = body[0]
+            self._step(stmt.location)
         else:
-            block_env = env.child()
-            for s in stmt.else_body:
-                self.exec_stmt(s, block_env)
-                while block_env.rest is not None:
-                    block_env = block_env.rest
+            body = stmt.then_body
+        block_env = env.child()
+        for s in body:
+            self.exec_stmt(s, block_env)
+            while block_env.rest is not None:
+                block_env = block_env.rest
 
     def _exec_while(self, stmt: WhileStatement, env: Environment) -> None:
         """Execute a while loop."""
@@ -5069,6 +5076,16 @@ _BINOP_FUNCS: dict[str, Any] = {
 }
 
 
+@dataclass
+class _EvaluatedExpr(Expression):
+    """An expression that was evaluated already."""
+
+    value: Any
+
+    def accept(self, visitor: Any) -> Any:  # pragma: no cover - never visited
+        raise NotImplementedError
+
+
 # =============================================================================
 # Dispatch Tables
 # =============================================================================
@@ -5102,6 +5119,7 @@ _EXPR_DISPATCH: dict[type, Any] = {
     PropagateExpr: Interpreter._eval_propagate,
     ListComprehension: Interpreter._eval_list_comprehension,
     AwaitExpr: Interpreter._eval_await,
+    _EvaluatedExpr: lambda _interpreter, expr, _env: expr.value,
 }
 
 _STMT_DISPATCH: dict[type, Any] = {

@@ -8,13 +8,15 @@ broader typechecker while preserving TypeChecker as the caller-facing API.
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
-from typing import cast
+from collections.abc import Callable, Iterator, Sequence
+from functools import partial
+from typing import Any, cast
 
 from .ast_nodes import (
     ConstructorPattern,
     ListPattern,
     LiteralPattern,
+    MatchArm,
     MatchExpr,
     MatchStatement,
     Pattern,
@@ -24,6 +26,7 @@ from .ast_nodes import (
     WildcardPattern,
 )
 from .diagnostics import ErrorCode, Fix, TextEdit
+from .execution_limits import check_front_end_deadline
 from .tokens import SourceLocation
 from .types import (
     AnyType,
@@ -50,6 +53,14 @@ _MAX_ELEMENT_CASE_SPLITS = 20_000
 
 # More missing cases than this get one catch-all arm from the fix.
 _MAX_ADDED_ARMS = 20
+
+# Steps spent on finding out whether one arm of a match can be reached. An arm
+# that needs more is taken to be reachable.
+_MAX_REACHABILITY_STEPS = 20_000
+
+
+class _TooManySteps(Exception):
+    """An arm needs more than ``_MAX_REACHABILITY_STEPS``."""
 
 
 class ExhaustivenessMixin:
@@ -201,6 +212,232 @@ class ExhaustivenessMixin:
             f"{name}({', '.join('_' * fields[name])})" if fields.get(name) else name
             for name in names
         ]
+
+    def _find_unreachable_arms(
+        self, scrutinee_type: Type, arms: list[MatchArm]
+    ) -> Iterator[tuple[int, int | None]]:
+        """The index of each arm that the arms before it leave nothing for, with
+        that of the one arm that matches all it does (None: it takes several).
+
+        A last ``| _ ->`` beside arms that name every case is not one: it is a
+        default that is written to be safe.
+        """
+        # The unguarded arms so far, by what their pattern starts with.
+        by_head: dict[object, list[int]] = {}
+        catchall: int | None = None
+        for index, arm in enumerate(arms):
+            pattern = arm.pattern
+            if catchall is not None:
+                yield index, catchall
+                continue
+            if self._is_catchall_pattern(pattern):
+                if arm.guard is None:
+                    catchall = index
+                continue
+            head: object = type(pattern)
+            if isinstance(pattern, LiteralPattern):
+                head = (isinstance(pattern.value, bool), pattern.value)
+            elif isinstance(pattern, ConstructorPattern):
+                head = pattern._resolved_constructor or pattern.constructor
+            earlier = by_head.get(head, [])
+            if not earlier or self._arm_is_useful(
+                scrutinee_type, [arms[other].pattern for other in earlier], pattern
+            ):
+                if arm.guard is None:
+                    by_head.setdefault(head, []).append(index)
+                continue
+            yield (
+                index,
+                next(
+                    (
+                        other
+                        for other in earlier
+                        if not self._arm_is_useful(
+                            scrutinee_type, [arms[other].pattern], pattern
+                        )
+                    ),
+                    None,
+                ),
+            )
+
+    def _arm_is_useful(
+        self, type_: Type, earlier: list[Pattern], pattern: Pattern
+    ) -> bool:
+        try:
+            return self._vector_is_useful(
+                [type_],
+                [[other] for other in earlier],
+                [pattern],
+                [_MAX_REACHABILITY_STEPS],
+            )
+        except _TooManySteps:
+            return True
+
+    def _vector_is_useful(
+        self,
+        types: list[Type],
+        rows: list[list[Pattern]],
+        vector: list[Pattern],
+        steps: list[int],
+    ) -> bool:
+        """Whether *vector* matches a value that none of the *rows* matches."""
+        steps[0] -= 1 + len(rows)
+        if steps[0] < 0:
+            raise _TooManySteps
+        if not rows:
+            return True
+        if not types or any(all(map(self._is_catchall_pattern, row)) for row in rows):
+            return False
+        first, others = vector[0], vector[1:]
+        first_type, other_types = types[0], types[1:]
+        wildcard = WildcardPattern(location=first.location)
+
+        def narrowed(
+            field_types: Sequence[Type],
+            parts: Callable[[Pattern], list[Pattern] | None],
+            own: list[Pattern],
+        ) -> bool:
+            """The same question for the values of one case, a field a column."""
+            size = len(field_types)
+            inner = []
+            for row in rows:
+                if self._is_catchall_pattern(row[0]):
+                    inner.append([wildcard] * size + row[1:])
+                    continue
+                fields = parts(row[0])
+                if fields is not None:
+                    inner.append(fields + row[1:])
+            return self._vector_is_useful(
+                [*field_types, *other_types], inner, own + others, steps
+            )
+
+        if isinstance(first, TuplePattern):
+            if not isinstance(first_type, TupleType):
+                return True
+            return narrowed(
+                first_type.element_types,
+                lambda p: p.elements if isinstance(p, TuplePattern) else None,
+                first.elements,
+            )
+        if isinstance(first, ListPattern):
+            return self._list_is_useful(types, rows, vector, narrowed)
+        if isinstance(first, LiteralPattern):
+            value = first.value
+            return narrowed(
+                (),
+                lambda p: (
+                    []
+                    if isinstance(p, LiteralPattern)
+                    and isinstance(p.value, bool) is isinstance(value, bool)
+                    and p.value == value
+                    else None
+                ),
+                [],
+            )
+
+        def fields_of(name: str, size: int) -> Callable[[Pattern], Any]:
+            def fields(pattern: Pattern) -> list[Pattern] | None:
+                if (
+                    not isinstance(pattern, ConstructorPattern)
+                    or (pattern._resolved_constructor or pattern.constructor) != name
+                ):
+                    return None
+                written = pattern.subpatterns[:size]
+                return written + [wildcard] * (size - len(written))
+
+            return fields
+
+        cases = self._constructor_cases_for_type(first_type)
+        if isinstance(first, ConstructorPattern):
+            name = first._resolved_constructor or first.constructor
+            field_types = dict(cases or ()).get(name)
+            if field_types is None:
+                return True
+            fields = fields_of(name, len(field_types))
+            return narrowed(field_types, fields, cast(list[Pattern], fields(first)))
+        # A catch-all matches some value unless each case is covered.
+        if isinstance(first_type, BoolType) and any(
+            isinstance(row[0], LiteralPattern) for row in rows
+        ):
+            return any(
+                self._vector_is_useful(
+                    types,
+                    rows,
+                    [LiteralPattern(location=first.location, value=value), *others],
+                    steps,
+                )
+                for value in (True, False)
+            )
+        if isinstance(first_type, TupleType):
+            return narrowed(
+                first_type.element_types,
+                lambda p: p.elements if isinstance(p, TuplePattern) else None,
+                [wildcard] * len(first_type.element_types),
+            )
+        if isinstance(first_type, ListType) and any(
+            isinstance(row[0], ListPattern) for row in rows
+        ):
+            any_list = ListPattern(
+                location=first.location, elements=[RestPattern(location=first.location)]
+            )
+            return self._list_is_useful(types, rows, [any_list, *others], narrowed)
+        if cases and any(isinstance(row[0], ConstructorPattern) for row in rows):
+            return any(
+                narrowed(
+                    field_types,
+                    fields_of(name, len(field_types)),
+                    [wildcard] * len(field_types),
+                )
+                for name, field_types in cases
+            )
+        # No pattern lists every Int or String, so only a catch-all covers it.
+        return self._vector_is_useful(
+            other_types,
+            [row[1:] for row in rows if self._is_catchall_pattern(row[0])],
+            others,
+            steps,
+        )
+
+    def _list_is_useful(
+        self,
+        types: list[Type],
+        rows: list[list[Pattern]],
+        vector: list[Pattern],
+        narrowed: Callable[..., bool],
+    ) -> bool:
+        """``_vector_is_useful`` for a list pattern: some length has a value.
+
+        Past the longest pattern all lengths match alike, as for
+        ``_find_missing_list_vectors``.
+        """
+        pattern = cast(ListPattern, vector[0])
+        if not isinstance(types[0], ListType):
+            return True
+        element_type = types[0].element_type
+        lists = [pattern, *(row[0] for row in rows if isinstance(row[0], ListPattern))]
+        parts = [self._split_list_pattern(cast(ListPattern, item)) for item in lists]
+        longest = max(len(head) for head, _, _ in parts) + max(
+            len(tail) for _, tail, _ in parts
+        )
+        longest = max(longest, *(len(head) + len(tail) for head, tail, _ in parts)) + 1
+
+        def elements(item: Pattern, length: int) -> list[Pattern] | None:
+            if not isinstance(item, ListPattern):
+                return None
+            head, tail, has_rest = self._split_list_pattern(item)
+            gap = length - len(head) - len(tail)
+            if gap < 0 or (gap and not has_rest):
+                return None
+            wildcard = WildcardPattern(location=item.location)
+            return [*head, *[wildcard] * gap, *tail]
+
+        for length in range(longest + 1):
+            own = elements(pattern, length)
+            if own is not None and narrowed(
+                [element_type] * length, partial(elements, length=length), own
+            ):
+                return True
+        return False
 
     def _supports_exhaustiveness(self, t: Type) -> bool:
         """Return whether this type has a finite set of statically-known cases."""
@@ -406,6 +643,7 @@ class ExhaustivenessMixin:
         limit: int = 3,
     ) -> list[list[str]]:
         """Return example missing pattern vectors for the given pattern matrix."""
+        check_front_end_deadline()
         if not types:
             return [] if rows else [[]]
         if self._element_case_splits is not None:

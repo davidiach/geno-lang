@@ -25,6 +25,7 @@ from .project_graph import (
     ProjectGraphError,
     ResolvedFile,
     dependency_private_graph_name,
+    explain_missing_package,
     std_private_graph_name,
 )
 from .source_files import read_source
@@ -36,13 +37,20 @@ _logger = logging.getLogger(__name__)
 class ModuleResolutionError(Exception):
     """Raised when a module cannot be found on the filesystem."""
 
-    def __init__(self, module_name: str, search_path: Path, location=None):
+    def __init__(
+        self,
+        module_name: str,
+        search_path: Path,
+        location=None,
+        explanation: str | None = None,
+    ):
         self.module_name = module_name
         self.search_path = search_path
         self.location = location
         super().__init__(
             f"Module '{module_name}' not found. "
             f"Searched for '{module_name}.geno' in {search_path}"
+            + (f". {explanation}" if explanation else "")
         )
 
 
@@ -214,9 +222,14 @@ def _resolve_imports(
     application_dir = base_dir
     public_files: dict[str, ResolvedFile] = {}
     package_files: dict[str, dict[str, ResolvedFile]] = {}
+    indirect_entries = project.indirect_entries if project is not None else {}
+    # What packages import by name: the public files, then the indirect entries.
+    entry_files: dict[str, list[ResolvedFile]] = {}
     for resolved in project.files if project is not None else []:
         if resolved.graph_name is None:
             public_files[resolved.module_name] = resolved
+        if resolved.graph_name in {None, *indirect_entries.values()}:
+            entry_files.setdefault(resolved.module_name, []).append(resolved)
         if resolved.package_name is not None:
             names = package_files.setdefault(resolved.package_name, {})
             names[resolved.module_name] = resolved
@@ -257,8 +270,11 @@ def _resolve_imports(
             else:
                 declared_file = package_files.get(importing_package, {}).get(name)
                 if declared_file is None and project is not None:
-                    declared_file = _public_file_for_package(
-                        public_files.get(name), importing_package, project, owner_root
+                    declared_file = _entry_file_for_package(
+                        entry_files.get(name, []),
+                        importing_package,
+                        project,
+                        owner_root,
                     )
             file_path = (
                 declared_file.path if declared_file else base_dir / f"{name}.geno"
@@ -281,6 +297,13 @@ def _resolve_imports(
                 # Fallback 2: look in geno_modules/<name>/ for the dependency
                 if found is None:
                     found = _find_in_geno_modules(name, base_dir)
+                    if (
+                        found is not None
+                        and importing_package is None
+                        and _dependency_package_for_path(found, owner_root)
+                        in indirect_entries
+                    ):
+                        found = None  # As in a project, only packages import it.
                 # Fallback 3: case-insensitive match in base_dir. Lets adopters
                 # with lowercase filesystem conventions (e.g., cli.geno) satisfy
                 # a PascalCase import without shipping redirect stubs.
@@ -294,7 +317,12 @@ def _resolve_imports(
                 if found is None and allow_missing:
                     continue
                 if found is None:
-                    raise ModuleResolutionError(name, base_dir, defn.location)
+                    raise ModuleResolutionError(
+                        name,
+                        base_dir,
+                        defn.location,
+                        explanation=explain_missing_package(name, base_dir),
+                    )
                 file_path = found
 
             # Resolve the file path and verify it stays within the base directory,
@@ -396,27 +424,30 @@ def _resolve_imports(
 _STD_DIR = Path(__file__).parent / "std"
 
 
-def _public_file_for_package(
-    declared_file: ResolvedFile | None,
+def _entry_file_for_package(
+    files: list[ResolvedFile],
     importing_package: str,
     project: ProjectGraph,
     owner_root: Path | None,
 ) -> ResolvedFile | None:
-    """The project's *declared_file*, if a file of *importing_package* can import it.
+    """The one of *files*, which share a name, that *importing_package* imports.
 
     Another package's entry module comes before the standard library when the
     package's manifest declares that package, and after it otherwise. An
     application's module never satisfies a package's import."""
-    if declared_file is None:
-        return None
-    if declared_file.package_name is None:
-        # The project can be the package itself, opened on its own.
-        owner = _dependency_package_for_path(declared_file.path, owner_root)
-        return declared_file if owner == importing_package else None
     declared = project.package_dependencies.get(importing_package, [])
-    if declared_file.package_name in declared:
-        return declared_file
-    return declared_file if _find_in_std(declared_file.module_name) is None else None
+    for file in files:
+        if file.package_name in declared:
+            return file
+    for file in files:
+        if file.package_name is None:
+            # The project can be the package itself, opened on its own.
+            owner = _dependency_package_for_path(file.path, owner_root)
+            if owner == importing_package:
+                return file
+        elif _find_in_std(file.module_name) is None:
+            return file
+    return None
 
 
 def _is_module_file(path: Path) -> bool:
@@ -596,7 +627,7 @@ def _find_in_geno_modules(name: str, base_dir: Path) -> Path | None:
             try:
                 from .manifest import parse_manifest
 
-                m = parse_manifest(dep_manifest, allow_symlink=True)
+                m = parse_manifest(dep_manifest, allow_symlink=True, is_package=True)
                 if m.entrypoint:
                     entrypoint = cast(str, m.entrypoint)
                     candidate = dep_dir / f"{entrypoint}.geno"

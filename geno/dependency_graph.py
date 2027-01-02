@@ -40,6 +40,7 @@ from .project_graph import (
     std_private_graph_name,
 )
 from .source_files import read_source
+from .stdin_source import source_label
 from .stdlib_scope import STDLIB_DIR
 
 logger = logging.getLogger(__name__)
@@ -679,6 +680,13 @@ def _dependency_package_module_maps(
     entries = [
         entry for files in own.values() for entry in files if entry.graph_name is None
     ]
+    indirect = [
+        entry
+        for package, files in own.items()
+        for entry in files
+        if entry.graph_name is not None
+        and entry.graph_name == project.indirect_entries.get(package)
+    ]
     taken = set(application).union(entry.module_name for entry in entries)
     # The import walk of one file saw every module of the project.
     taken.update(
@@ -699,11 +707,13 @@ def _dependency_package_module_maps(
             name: dependency_private_graph_name(package, name) for name in application
         }
         modules.update(project.import_aliases)
-        modules.update((entry.module_name, entry.graph_key) for entry in entries)
+        modules.update(
+            (entry.module_name, entry.graph_key) for entry in [*indirect, *entries]
+        )
         modules.update(std_modules)
         modules.update(
             (entry.module_name, entry.graph_key)
-            for entry in entries
+            for entry in [*indirect, *entries]
             if entry.package_name in declared
         )
         for resolved_file in files:
@@ -831,7 +841,7 @@ def _resolve_std_imports(
 
 def _parse_module_source(source: str, path: Path) -> Tuple[Program, List[str]]:
     """Parse Geno source text and extract its direct imports."""
-    tokens = Lexer(source, str(path)).tokenize()
+    tokens = Lexer(source, source_label(path)).tokenize()
     program = Parser(tokens, source).parse_program()
     return program, _extract_imports(program)
 
