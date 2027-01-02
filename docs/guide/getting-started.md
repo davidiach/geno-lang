@@ -74,8 +74,10 @@ and none is `Main`, it warns. A later release will stop and ask instead, or
 start the only module that can start, even if another one imports it
 ([proposal 0032](../proposals/0032-choosing-the-entry-module.md)). Set
 `entrypoint` in `geno.toml` to decide.
-Selecting another function such as `cli_main` is tracked in
-[#80](https://github.com/davidiach/geno-lang/issues/80).
+To run another function of the entry module, name it: `geno run --entry seed .`
+runs `seed` instead of `main`, with the same rules for its result and its
+failure. It must take no parameters. Only `geno run` has this option: a compiled
+program or a build runs `main`.
 A returned `String` is displayed and exits 0. A returned `Int` sets the exit
 status modulo 256.
 

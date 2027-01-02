@@ -445,7 +445,13 @@ def _prepare_process_run(
         "max_collection_size",
         "max_integer_bits",
     }
-    optional_keys = {"render_result", "program_args", "env_snapshot", "source"}
+    optional_keys = {
+        "render_result",
+        "program_args",
+        "env_snapshot",
+        "source",
+        "entry",
+    }
     if set(request) - optional_keys != expected_keys:
         raise ValueError("invalid process-run request fields")
 
@@ -456,6 +462,7 @@ def _prepare_process_run(
     program_args = request.get("program_args", [])
     env_snapshot = request.get("env_snapshot")
     source = request.get("source")
+    entry = request.get("entry")
     if not isinstance(filename, str) or not filename or "\x00" in filename:
         raise ValueError("invalid process-run filename")
     if target is not None and not isinstance(target, str):
@@ -472,6 +479,8 @@ def _prepare_process_run(
         if not isinstance(source, str):
             raise ValueError("invalid process-run source")
         remember_stdin_source(source)
+    if entry is not None and not isinstance(entry, str):
+        raise ValueError("invalid process-run entry function")
     # The snapshot holds only the caller's allowed, present variables, and
     # crosses only with an `env` grant; the trusted policy decides both.
     if env_snapshot is not None:
@@ -485,14 +494,18 @@ def _prepare_process_run(
         ):
             raise ValueError("invalid process-run environment snapshot")
 
-    from ..ast_nodes import FunctionDef
     from ..compiler import (
         Compiler,
         _compiled_main_result_capture,
         _strip_runtime_prelude_imports,
         _trusted_runtime_prelude_line_count,
     )
-    from ..entrypoint import classify_entrypoint_result, is_async_execution_form
+    from ..entrypoint import (
+        classify_entrypoint_result,
+        find_entrypoint_main,
+        is_async_execution_form,
+        require_entrypoint,
+    )
     from ..sandbox import SandboxConfig
 
     resolved_run = _resolve_run_program(filename, target, source)
@@ -500,6 +513,10 @@ def _prepare_process_run(
     program = resolved_run.program
     parsed_modules = resolved_run.parsed_modules
     _typecheck_run_graph(dependency_graph, resolved_run.check_targets)
+    if entry is None:
+        entry = "main"
+    else:
+        require_entrypoint(program, entry)
 
     # The fs roots are computed here, in trusted setup, exactly as --unsafe
     # computes them, but from the parent's GENO_FS_ROOTS in the policy. The
@@ -556,28 +573,24 @@ def _prepare_process_run(
     # The parent prints the worker's mapped stack with the frontend's paths,
     # exactly as `--unsafe` prints them (proposal 0018).
     compiler.trace_absolute_paths = True
+    compiler.entry_name = entry
     if parsed_modules:
         python_code = compiler.compile_project(dependency_graph)
     else:
         python_code = compiler.compile(program)
     python_code = _strip_runtime_prelude_imports(python_code)
     trusted_prelude_line_count = _trusted_runtime_prelude_line_count(python_code)
-    main_defn = next(
-        (
-            definition
-            for definition in program.definitions
-            if isinstance(definition, FunctionDef) and definition.name == "main"
-        ),
-        None,
-    )
+    main_defn = find_entrypoint_main(program, entry)
     python_code += _compiled_main_result_capture(
         bool(main_defn is not None and is_async_execution_form(main_defn)),
-        main_name="_geno_entry_main" if parsed_modules else "main",
+        main_name=(
+            "_geno_entry_main" if parsed_modules else compiler._mangle_name(entry)
+        ),
         allow_missing_main=True,
     )
     if render_result:
         python_code += _process_run_result_envelope(
-            classify_entrypoint_result(program, parsed_modules)
+            classify_entrypoint_result(program, parsed_modules, entry)
         )
         python_code += f"__result__['notice'] = {resolved_run.start_notice!r}\n"
     return {
@@ -604,6 +617,7 @@ def _default_lane_capability_hint(
     allow_env: Collection[str] = (),
     env_name: str | None = None,
     os_name: str | None = None,
+    entry: str | None = None,
 ) -> str | None:
     """Explain how to grant a capability the default process lane denied.
 
@@ -620,11 +634,13 @@ def _default_lane_capability_hint(
     (``ProcessSandbox.last_env_policy_denied``): ``env`` was granted but the
     variable is not in the ``--allow-env`` allowlist, so the hint names that
     option instead of ``--cap env``. ``allow_env`` holds the names the run
-    already allowed, repeated so that the hinted command is complete. A hint
-    never includes a variable's value.
+    already allowed and ``entry`` its ``--entry``, repeated so that the hinted
+    command is complete. A hint never includes a variable's value.
     """
     granted = frozenset(DEFAULT_ALLOWED_CAPABILITIES if grant is None else grant)
     target = shlex.quote(filename)
+    if entry is not None:
+        target = f"--entry {shlex.quote(entry)} {target}"
     if program_args:
         target += " -- " + " ".join(shlex.quote(arg) for arg in program_args)
     env_flags = "".join(
@@ -729,6 +745,7 @@ def _format_process_frontend_error(
         DependencyGraphError,
         NameCollisionError,
     )
+    from ..entrypoint import EntrypointError
     from ..js_compiler import JSCompileError
     from ..lexer import LexerError
     from ..parser import ParseError, ParseErrors
@@ -747,7 +764,7 @@ def _format_process_frontend_error(
         return f"Error: File not found: {filename}"
     if isinstance(error, OSError) and error.filename is not None:
         return format_unreadable_source(error)
-    if isinstance(error, ProjectResolutionError):
+    if isinstance(error, (ProjectResolutionError, EntrypointError)):
         return f"Error: {error}"
     if isinstance(error, ProjectGraphError):
         return f"Project Error: {error}"
@@ -863,6 +880,7 @@ def run_file(
     program_args: list[str] | None = None,
     allow_env: Collection[str] | None = None,
     max_total_write_bytes: int | None = None,
+    entry: str | None = None,
 ) -> int | None:
     """Run a Geno source file, or the program on standard input for ``-``.
 
@@ -876,6 +894,9 @@ def run_file(
     ``max_file_size_bytes`` and ``max_total_write_bytes`` are the isolated
     lane's per-file and total write limits; ``None`` means the lane default:
     0 without an ``fs`` grant, 64 MiB with one. Only that lane accepts them.
+
+    ``entry`` names the function of the entry module to run instead of
+    ``main``; what follows about ``main`` is then true of that function.
 
     Returns the process exit status a declared ``Int`` ``main`` asks for, or
     ``None`` when there is nothing to say and the process should exit 0. A
@@ -1025,7 +1046,7 @@ def run_file(
         try:
             with warnings.catch_warnings(record=True) as notices:
                 warnings.simplefilter("always")
-                result = api_run_path(entry_path, cfg, _source=source)
+                result = api_run_path(entry_path, cfg, _source=source, _entry=entry)
         finally:
             _restore_cli_args_env()
         for notice in notices:
@@ -1121,6 +1142,8 @@ def run_file(
                 request["env_snapshot"] = env_snapshot
             if source is not None:
                 request["source"] = source
+            if entry is not None:
+                request["entry"] = entry
             process_config = ProcessSandboxConfig(
                 timeout=timeout,
                 max_memory_bytes=max_memory_bytes,
@@ -1180,6 +1203,7 @@ def run_file(
                     grant=run_policy.capabilities,
                     allow_env=allowed_env,
                     env_name=process_sandbox.last_env_policy_denied,
+                    entry=entry,
                 )
                 if hint:
                     print(hint, file=sys.stderr)
@@ -1265,12 +1289,15 @@ def run_file(
 
         # Type check all modules (not just the entrypoint)
         _typecheck_run_graph(dg, resolved_run.check_targets)
+        from ..entrypoint import classify_entrypoint_result, require_entrypoint
+
+        if entry is not None:
+            require_entrypoint(program, entry)
 
         if run_mode == "unsafe":
             print_start_notice(resolved_run.start_notice)
             # Direct interpreter (no process isolation)
             from ..api import _apply_capabilities
-            from ..entrypoint import classify_entrypoint_result
             from ..interpreter import Interpreter
 
             sandbox_kwargs: dict[str, Any] = {
@@ -1332,10 +1359,11 @@ def run_file(
                     program,
                     modules=parsed_modules,
                     dependencies=resolved_run.dependency_graph.dependencies,
+                    entry=entry or "main",
                 )
             finally:
                 _restore_cli_args_env()
-            kind = classify_entrypoint_result(program, parsed_modules)
+            kind = classify_entrypoint_result(program, parsed_modules, entry or "main")
             status = _main_result_exit_status(result, kind)
             if kind.is_result:
                 main_error = _main_err_value(result)

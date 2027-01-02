@@ -118,6 +118,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   current directory. `-` is a program on standard input in `geno check -`,
   `geno run -` and `geno fmt -` (which writes to standard output); its imports
   are resolved from the current directory.
+- `geno run --entry NAME` runs another function of the entry module instead of
+  `main`, for example a `seed` beside the program it prepares data for. The
+  function takes no parameters, and its result, exit status and failures are
+  handled as those of `main`, also with `--unsafe` and `--json`. A name that
+  cannot run lists the functions that can
+  ([#80](https://github.com/davidiach/geno-lang/issues/80)).
 
 ### Changed
 

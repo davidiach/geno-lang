@@ -279,6 +279,11 @@ def build_parser() -> _ArgumentParser:
         "file", help="Source file to run, or - for a program on standard input"
     )
     run_parser.add_argument(
+        "--entry",
+        metavar="NAME",
+        help="Run this function of the entry module instead of main",
+    )
+    run_parser.add_argument(
         "--no-check-examples", action="store_true", help="Skip example verification"
     )
     run_parser.add_argument(
@@ -891,6 +896,7 @@ def dispatch_args(
             json_output=args.json_output,
             program_args=extra,
             allow_env=args.allow_env,
+            entry=args.entry,
         )
         # `_command` resolves lazily, so the return type is not visible here.
         return cast("int | None", run_status)

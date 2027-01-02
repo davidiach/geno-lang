@@ -513,8 +513,9 @@ now end with a usage error (exit status 2):
 An option that Geno does not have after the file, in a command without `--`,
 still goes to the program. When it looks like one of Geno's own, `geno run` also
 prints a warning. With `geno run -- app.geno`, all that follows the file belongs
-to the program, a second `--` included. These are defect fixes, so they have no
-proposal of their own.
+to the program, a second `--` included. `--entry` is now one of Geno's own
+options, so a program that reads its own `--entry` needs the `--` before it. The
+other changes are defect fixes, so they have no proposal of their own.
 
 ### After 0.7.0: an unclear entry module is deprecated
 

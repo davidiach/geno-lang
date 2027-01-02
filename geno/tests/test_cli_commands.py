@@ -555,3 +555,173 @@ class TestStandardInput:
         (tmp_path / "A.geno").write_text(GOOD)
         assert geno("check", "--fix", "-", stdin=b"").status == 2
         assert geno("fmt", "-", "A.geno", stdin=b"").status == 2
+
+
+ENTRIES = """@untested("prints")
+func seed() -> Int
+    print("seeding")
+    return 258
+end func
+
+@untested("async")
+async func later() -> String
+    return await soon()
+end func
+
+@untested("async")
+async func soon() -> String
+    return "later"
+end func
+
+func refuse() -> Result[Int, String]
+    example () -> Err("no")
+    return Err("no")
+end func
+
+func add(a: Int, b: Int = 1) -> Int
+    example (1, 2) -> 3
+    return a + b
+end func
+
+@untested("generic")
+func none[T]() -> List[T]
+    return []
+end func
+
+@untested("fails")
+func crash() -> Unit
+    panic("boom")
+end func
+
+@untested("reads the environment")
+func class() -> Int
+    return length(cli_args())
+end func
+
+func main() -> Unit
+    print("main ran")
+end func
+"""
+ENTRY_NAMES = (
+    "--entry runs a function of the entry module that takes no parameters: "
+    "seed, later, soon, refuse, crash, class, main"
+)
+
+
+class TestRunEntry:
+    """`geno run --entry NAME` runs that function as it runs `main`."""
+
+    @pytest.fixture
+    def app(self, tmp_path):
+        (tmp_path / "app.geno").write_text(ENTRIES)
+        return "app.geno"
+
+    @pytest.mark.parametrize("lane", [(), ("--unsafe",)])
+    @pytest.mark.parametrize(
+        ("entry", "status", "out", "err"),
+        [
+            ("seed", 2, "seeding\n", ""),
+            ("later", 0, "=> later\n", ""),
+            ("refuse", 1, "", "Error: no\n"),
+            ("main", 0, "main ran\n", ""),
+        ],
+    )
+    def test_the_result_is_handled_as_that_of_main(
+        self, geno, app, lane, entry, status, out, err
+    ):
+        result = geno("run", *lane, "--entry", entry, app)
+        assert (result.status or 0, result.out, result.err) == (status, out, err)
+
+    def test_json(self, geno, app, tmp_path):
+        result = geno("run", "--json", "--cap", "print", "--entry", "seed", app)
+        report = json.loads(result.out)
+        assert (result.status, report["ok"]) == (2, True)
+        assert (report["value"], report["output"]) == (258, "seeding\n")
+        result = geno("run", "--json", "--entry", "refuse", app)
+        assert (result.status, json.loads(result.out)["ok"]) == (1, True)
+        result = geno("run", "--json", "--entry", "sed", app)
+        report = json.loads(result.out)
+        assert (result.status, report["ok"]) == (1, False)
+        assert [found["message"] for found in report["diagnostics"]] == [
+            f"{tmp_path / app} has no function 'sed'. {ENTRY_NAMES}"
+        ]
+
+    @pytest.mark.parametrize("lane", [(), ("--unsafe",)])
+    @pytest.mark.parametrize(
+        ("entry", "problem"),
+        [
+            ("sed", "{path} has no function 'sed'"),
+            ("", "{path} has no function ''"),
+            ("add", "'add' takes parameters"),
+            ("none", "'none' has type parameters"),
+        ],
+    )
+    def test_a_name_that_cannot_run_lists_the_others(
+        self, geno, app, tmp_path, lane, entry, problem
+    ):
+        result = geno("run", *lane, "--entry", entry, app)
+        assert (result.status, result.out) == (1, "")
+        problem = problem.format(path=tmp_path / app)
+        assert result.err == f"Error: {problem}. {ENTRY_NAMES}\n"
+
+    def test_a_module_without_such_a_function(self, geno, tmp_path):
+        (tmp_path / "app.geno").write_text("type T = T()\n")
+        result = geno("run", "--entry", "main", "app.geno")
+        assert result.status == 1
+        assert result.err.endswith("that takes no parameters: there is none\n")
+
+    def test_arguments_and_the_grant_hint(self, geno, app):
+        result = geno("run", app, "--entry", "class", "--", "a", "b")
+        assert result.status == 1
+        assert (
+            "  geno run --cap clock,env,print,random --entry class app.geno -- a b\n"
+            in result.err
+        )
+        result = geno("run", app, "--entry=class", "--cap", "env", "--", "a", "b")
+        assert (result.status, result.out, result.err) == (2, "", "")
+
+    @pytest.mark.parametrize("lane", [(), ("--unsafe",)])
+    def test_a_failure_names_the_function(self, lane):
+        # No `main`, so only the option makes this a program that runs.
+        source = ENTRIES[: ENTRIES.index("func main")]
+        failed = subprocess.run(
+            [sys.executable, "-m", "geno", "run", *lane, "--entry", "crash", "-"],
+            input=source,
+            capture_output=True,
+            text=True,
+        )
+        assert failed.returncode == 1
+        assert failed.stderr == (
+            "Stack trace (most recent call last):\n"
+            "  <stdin>:34:5 in crash\n"
+            '      panic("boom")\n'
+            "      ^\n"
+            "Runtime Error: boom\n"
+        )
+
+    @pytest.mark.parametrize("lane", [(), ("--unsafe",)])
+    def test_a_project_runs_its_entry_modules_own_function(self, geno, tmp_path, lane):
+        (tmp_path / "geno.toml").write_text('entrypoint = "App"\n')
+        (tmp_path / "Base.geno").write_text(
+            'export func seed() -> String\n    example () -> "base"\n'
+            '    return "base"\nend func\n'
+            'export func only() -> String\n    example () -> "only"\n'
+            '    return "only"\nend func\n'
+        )
+        (tmp_path / "App.geno").write_text(
+            "export import Base\n\n"
+            'func seed() -> String\n    example () -> "own"\n'
+            '    return "own"\nend func\n\n'
+            'func main() -> Unit\n    print("main ran")\nend func\n'
+        )
+        result = geno("run", *lane, ".", "--entry", "seed")
+        assert (result.out, result.err) == ("=> own\n", "")
+        result = geno("run", *lane, ".", "--entry", "only")
+        assert result.status == 1
+        assert "App.geno has no function 'only'. --entry runs" in result.err
+
+    def test_other_commands_do_not_have_it(self, geno, app):
+        for command in ("compile", "build"):
+            result = geno(command, "--entry", "seed", app)
+            assert result.status == 2
+            assert "--entry" in result.err

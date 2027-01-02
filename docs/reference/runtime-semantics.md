@@ -226,7 +226,9 @@ status. A synchronous `main` declared `Async[Int]` that returns without awaiting
 keeps that declared type: it is displayed and exits 0 rather than being awaited on
 the program's behalf.
 
-Only `main` declared in the selected entry program is invoked. Embedding APIs
+Only `main` declared in the selected entry program is invoked. `geno run --entry
+NAME` (after 0.7.0) invokes that function of the entry program instead, and what
+this section says about `main` is then true of it. Embedding APIs
 such as `geno.api.run()` return the value in `RunResult` and never terminate the
 host process. Importing generated Python or Node ESM defines and exports the
 program without invoking `main` or exiting the importer. For a program of
