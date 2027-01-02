@@ -901,7 +901,10 @@ Declare git dependencies in `geno.toml`:
 git = "https://github.com/user/my-lib.git"
 ```
 
-Then run `geno install`. The module resolver automatically finds imported modules in `geno_modules/`.
+Then run `geno install`. `geno add my-lib https://github.com/user/my-lib.git`
+does both steps, with `--tag v1.0.0` or `--branch NAME` to choose what to
+install, and `geno remove my-lib` undoes them. Both change only the text of that
+dependency in `geno.toml`. The module resolver automatically finds imported modules in `geno_modules/`.
 
 The package `my-lib` is imported as `MyLib`, and so is a package named `MyLib`.
 A package whose name has an underscore or a digit is imported by the name of its

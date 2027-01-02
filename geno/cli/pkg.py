@@ -1,4 +1,4 @@
-"""``geno install/add/search/update`` — package management."""
+"""``geno install/add/remove/search/update`` — package management."""
 
 from __future__ import annotations
 
@@ -37,12 +37,15 @@ def pkg_install():
         _exit_with_package_error("Error installing packages", e)
 
 
-def pkg_add(name: str, url: str | None = None, branch: str | None = None):
+def pkg_add(
+    name: str,
+    url: str | None = None,
+    branch: str | None = None,
+    tag: str | None = None,
+):
     """Add a dependency and install it."""
     from ..manifest import can_map_to_pascal, kebab_to_pascal
     from ..package_manager import add
-
-    tag = None
 
     # Resolve URL from package index if not provided
     if url is None:
@@ -57,7 +60,7 @@ def pkg_add(name: str, url: str | None = None, branch: str | None = None):
             )
             sys.exit(1)
         url = pkg["git"]
-        if branch is None:
+        if branch is None and tag is None:
             tag = pkg["tag"]
         print(f"Resolved '{name}' from package index")
 
@@ -83,6 +86,26 @@ def pkg_add(name: str, url: str | None = None, branch: str | None = None):
             print(f"  Also installed: {', '.join(others)}")
     except _PACKAGE_COMMAND_ERRORS as e:
         _exit_with_package_error("Error", e)
+
+
+def pkg_remove(name: str):
+    """Remove a dependency from geno.toml, and what only it needed."""
+    from ..package_manager import remove
+
+    try:
+        removed = remove(name)
+    except _PACKAGE_COMMAND_ERRORS as e:
+        _exit_with_package_error("Error", e)
+    if name not in removed:
+        print(
+            f"Removed {name} from geno.toml. It stays installed, because another "
+            "package needs it."
+        )
+        return
+    print(f"Removed {name}")
+    others = [other for other in removed if other != name]
+    if others:
+        print(f"  Also removed, no longer needed: {', '.join(others)}")
 
 
 def pkg_search(query: str):

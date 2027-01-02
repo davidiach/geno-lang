@@ -15,7 +15,7 @@ from hypothesis import strategies as st
 from geno.lockfile import parse_lockfile
 from geno.manifest import Dependency, parse_manifest, parse_manifest_text, tomllib
 from geno.manifest_edit import remove_dependency, set_dependency
-from geno.package_manager import add, install, update
+from geno.package_manager import add, install, remove, update
 
 MAIN = 'func main() -> Unit\n    print("hi")\nend func\n'
 
@@ -653,3 +653,131 @@ class TestDependenciesOfADependency:
         )
         add("base-lib", "https://example.test/base-lib", project_root=root)
         assert _geno(root, "run", target).stdout == "2\n"
+
+
+class TestRemove:
+    def test_remove_undoes_add(self, packages):
+        """The manifest, the lock and the checkouts, with what it pulled in."""
+        packages.publish("base-lib", _library("BaseLib"))
+        packages.publish("kept-lib", _library("KeptLib"))
+        packages.publish(
+            "mid-lib", _library("MidLib", _needs("base-lib"), imports="BaseLib")
+        )
+        before = '# The app\nentrypoint = "Main"  # the entry\n' + _needs("kept-lib")
+        _project(packages.root, before)
+        install(packages.root)
+        locked = packages.locked()
+        add("mid-lib", "https://example.test/mid-lib", project_root=packages.root)
+
+        result = _geno(packages.root, "remove", "mid-lib")
+        assert (result.returncode, result.stderr) == (0, "")
+        assert result.stdout == (
+            "Removed mid-lib\n  Also removed, no longer needed: base-lib\n"
+        )
+        assert packages.manifest() == before
+        assert packages.locked() == locked
+        assert packages.installed() == ["kept-lib"]
+
+    def test_a_package_that_another_one_needs_stays_installed(self, packages):
+        packages.publish("base-lib", _library("BaseLib"))
+        packages.publish(
+            "mid-lib", _library("MidLib", _needs("base-lib"), imports="BaseLib")
+        )
+        root = _project(
+            packages.root,
+            'entrypoint = "Main"\n' + _needs("base-lib", "mid-lib"),
+            USE_MID,
+        )
+        install(root)
+        result = _geno(root, "remove", "base-lib")
+        assert (result.returncode, result.stdout, result.stderr) == (
+            0,
+            "Removed base-lib from geno.toml. It stays installed, because another "
+            "package needs it.\n",
+            "",
+        )
+        assert packages.manifest() == 'entrypoint = "Main"\n' + _needs("mid-lib")
+        assert packages.installed() == ["base-lib", "mid-lib"]
+        assert _geno(root, "run", ".").stdout == "2\n"
+
+    def test_remove_of_a_package_that_was_never_installed(self, packages):
+        _project(packages.root, 'entrypoint = "Main"\n' + _needs("gone"))
+        assert remove("gone", packages.root) == ["gone"]
+        assert packages.manifest() == 'entrypoint = "Main"\n'
+        assert packages.locked() == {}
+
+    def test_remove_keeps_a_checkout_with_changes(self, packages, caplog):
+        packages.publish("lib", _library("Lib"))
+        _project(packages.root, _needs("lib"))
+        install(packages.root)
+        (packages.root / "geno_modules" / "lib" / "Lib.geno").write_text("// mine\n")
+        assert remove("lib", packages.root) == ["lib"]
+        assert packages.installed() == ["lib"]
+        assert "Keeping the directory" in caplog.text
+
+    def test_unknown_name(self, packages):
+        text = packages.manifest()
+        result = _geno(packages.root, "remove", "lib")
+        assert (result.returncode, result.stderr) == (
+            1,
+            "Error: geno.toml does not declare the dependency 'lib'\n",
+        )
+        assert packages.manifest() == text
+        assert not (packages.root / "geno.lock").exists()
+
+    def test_an_edit_made_meanwhile_is_kept(self, packages, monkeypatch):
+        """And the checkout too: the command does nothing."""
+        packages.publish("lib", _library("Lib"))
+        _project(packages.root, _needs("lib"))
+        install(packages.root)
+        path = packages.root / "geno.toml"
+
+        def edit_then_remove(text, name):
+            path.write_text("# an edit\n" + text)
+            return remove_dependency(text, name)
+
+        monkeypatch.setattr("geno.package_manager.remove_dependency", edit_then_remove)
+        with pytest.raises(RuntimeError, match="nothing was changed"):
+            remove("lib", packages.root)
+        assert packages.manifest() == "# an edit\n" + _needs("lib")
+        assert packages.installed() == ["lib"]
+        assert sorted(packages.locked()) == ["lib"]
+
+
+class TestAddTag:
+    def test_add_with_a_tag(self, packages):
+        tagged = packages.publish("lib", _library("Lib"), tag="v1")
+        packages.publish("lib", {"Later.geno": "// later\n"})
+        result = _geno(
+            packages.root, "add", "lib", "https://example.test/lib", "--tag", "v1"
+        )
+        assert (result.returncode, result.stderr) == (0, "")
+        assert "(https://example.test/lib, tag: v1)" in result.stdout
+        assert packages.locked() == {"lib": tagged}
+        assert packages.manifest().endswith(
+            '\n[dependencies.lib]\ngit = "https://example.test/lib"\ntag = "v1"\n'
+        )
+
+    def test_a_tag_and_a_branch_are_a_usage_error(self, packages):
+        result = _geno(
+            packages.root, "add", "lib", "u", "--tag", "v1", "--branch", "dev"
+        )
+        assert result.returncode == 2
+        assert "not allowed with argument" in result.stderr
+
+    def test_a_tag_is_used_instead_of_that_of_the_index(self, monkeypatch, capsys):
+        from geno.cli.pkg import pkg_add
+
+        monkeypatch.setattr(
+            "geno.package_index.resolve",
+            lambda name: {"name": name, "git": "https://example.test/lib", "tag": "v1"},
+        )
+        added = []
+        monkeypatch.setattr(
+            "geno.package_manager.add",
+            lambda *args, **ref: added.append((args, ref)) or [],
+        )
+        pkg_add("lib", tag="v2")
+        assert added == [
+            (("lib", "https://example.test/lib"), {"branch": "main", "tag": "v2"})
+        ]

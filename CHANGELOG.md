@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `geno_doc` tools alongside `geno://targets` and `geno://stdlib` resources
   over stdio JSON-RPC 2.0, with workspace root confinement, opt-in file writes,
   and sandboxed test limits ([MCP reference](docs/reference/mcp.md)).
+- `geno remove NAME` takes a dependency out of `geno.toml`, `geno.lock` and
+  `geno_modules/`, with the packages that only it needed.
+  `geno add NAME URL --tag TAG` pins a tag, which only an edit of `geno.toml`
+  could do.
 - More habits from other languages get a diagnostic that names Geno's form,
   most with a fix that `geno check --fix` applies: a trailing `;`, `'text'`
   (double quotes), a backtick template (an f-string), `const` (`let`),

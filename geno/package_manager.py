@@ -46,7 +46,7 @@ from .manifest import (
     read_manifest_bytes,
     validate_dependency_name,
 )
-from .manifest_edit import set_dependency
+from .manifest_edit import remove_dependency, set_dependency
 from .project_graph import _parse_dependency_manifest
 from .workspace_boundary import project_ancestors
 
@@ -571,8 +571,8 @@ def _manifest_is_unchanged(change: _ManifestChange) -> bool:
 
 def _manifest_changed_error(change: _ManifestChange) -> RuntimeError:
     return RuntimeError(
-        f"{change.path.name} changed while the dependency was being fetched, so "
-        "it was left as it is and nothing was installed. Run the command again."
+        f"{change.path.name} changed while the command ran, so it was left as it "
+        "is and nothing was changed. Run the command again."
     )
 
 
@@ -1169,14 +1169,15 @@ def _publish_transaction(
 
 
 def _remove_unneeded_dependencies(
-    needed: Collection[str], lockfile: Lockfile, modules_dir: Path
+    needed: Collection[str], lockfile: Lockfile, modules_dir: Path, *, asked: bool
 ) -> None:
     """Drop what ``lockfile`` has and neither geno.toml nor a package needs.
 
     A package directory without a lock entry was not installed by Geno, and one
     whose contents changed holds someone's work, so both are left alone. A
     checkout goes before the caller saves the lockfile: if that is interrupted,
-    the entry is still there for the next install.
+    the entry is still there for the next install. What is removed is not
+    mentioned if it was ``asked`` for.
     """
 
     def is_as_installed(directory: Path, locked: LockedDependency) -> bool:
@@ -1206,11 +1207,12 @@ def _remove_unneeded_dependencies(
                 dep_dir,
             )
             continue
-        _LOGGER.warning(
-            "Dependency '%s' is no longer declared in geno.toml or needed by a "
-            "package. Removing it.",
-            name,
-        )
+        if not asked:
+            _LOGGER.warning(
+                "Dependency '%s' is no longer declared in geno.toml or needed by a "
+                "package. Removing it.",
+                name,
+            )
         if installed:
             _remove_checkout(dep_dir)
 
@@ -1287,13 +1289,15 @@ def _sync_packages(
     *,
     updating: Callable[[str], bool] = lambda _name: False,
     required: str | None = None,
+    removing: bool = False,
 ) -> list[tuple[str, bool]]:
     """Install what geno.toml declares and what those packages need in turn.
 
     A package that is at the commit in geno.lock stays as it is, unless
     ``updating`` says to fetch its ref again. With a ``manifest_change``,
     geno.toml is replaced in the same transaction as the checkouts and the
-    lockfile. ``required`` names a package that must be among them.
+    lockfile. ``required`` names a package that must be among them, and
+    ``removing`` says that the change is there to remove one.
 
     Returns each package that was fetched, and whether its commit is new.
     """
@@ -1347,7 +1351,9 @@ def _sync_packages(
                 )
         if required is not None and required not in needed:
             raise KeyError(f"Dependency '{required}' not found in geno.toml")
-        _remove_unneeded_dependencies(needed, lockfile, modules_dir)
+        if manifest_change is not None and not _manifest_is_unchanged(manifest_change):
+            raise _manifest_changed_error(manifest_change)
+        _remove_unneeded_dependencies(needed, lockfile, modules_dir, asked=removing)
     except BaseException:
         if transaction_root is not None:
             _cleanup_transaction(transaction_root)
@@ -1432,6 +1438,28 @@ def _add_locked(
     # killed process leaves it declaring a dependency that was rolled back
     # (M-16, #251).
     return _install_locked(root, _ManifestChange(text, manifest_path, original))
+
+
+def remove(name: str, project_root: Path | None = None) -> list[str]:
+    """Remove a dependency from geno.toml, with what only it needed.
+
+    Returns list of dependency names that are no longer in geno.lock. ``name``
+    is not among them while another package needs it.
+    """
+    root = (project_root or find_project_root()).resolve()
+    with _package_transaction_locks(root):
+        return _remove_locked(name, root)
+
+
+def _remove_locked(name: str, root: Path) -> list[str]:
+    manifest_path = root / "geno.toml"
+    original = read_manifest_bytes(manifest_path)
+    if name not in parse_manifest(manifest_path).dependencies:
+        raise ValueError(f"geno.toml does not declare the dependency '{name}'")
+    text = remove_dependency(original.decode("utf-8"), name)
+    before = {name, *parse_lockfile(root / "geno.lock").dependencies}
+    _sync_packages(root, _ManifestChange(text, manifest_path, original), removing=True)
+    return sorted(before - set(parse_lockfile(root / "geno.lock").dependencies))
 
 
 def update(name: str | None = None, project_root: Path | None = None) -> list[str]:
