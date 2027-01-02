@@ -110,7 +110,8 @@ class SecurityViolation(SandboxError):
 class ResourceLimitExceeded(SandboxError):
     """Raised when resource limits are exceeded."""
 
-    pass
+    # "memory" when the memory ran out.
+    limit: str | None = None
 
 
 class TimeoutError(ResourceLimitExceeded):
@@ -1343,6 +1344,8 @@ class ProcessSandbox:
         # Capability named by the worker's authenticated denial tag on the
         # most recent run, if that run failed on a capability check.
         self.last_capability_denied: str | None = None
+        # "memory" or "output", when the last run ended at that limit.
+        self.last_limit: str | None = None
         # Variable named by the worker's environment-policy tag on the most
         # recent run, if an isolated `env` grant refused an unlisted name.
         self.last_env_policy_denied: str | None = None
@@ -2409,6 +2412,7 @@ class ProcessSandbox:
         *pass_fds* reach :meth:`_run_worker` unchanged (see there).
         """
         self.last_capability_denied = None
+        self.last_limit = None
         self.last_env_policy_denied = None
         self.last_failure_location = None
         self.last_failure_stack = None
@@ -2479,6 +2483,7 @@ class ProcessSandbox:
                     # in `main` or in an example (proposal 0013).
                     self.last_env_policy_denied = denied_env
                 if not success:
+                    self.last_limit = self._limit_in_envelope(parsed)
                     self._keep_failure_trace(parsed.get("trace"))
                 worker_traceback = parsed.get("traceback")
                 if not success and isinstance(worker_traceback, str):
@@ -2543,7 +2548,28 @@ class ProcessSandbox:
             return (
                 f"resource_limit: CPU time limit exceeded ({math.ceil(limit)} seconds)"
             )
+        # A C stack that may not grow any further ends the worker like this.
+        if (
+            self.config.max_memory_bytes is not None
+            and returncode == -signal.__dict__["SIGSEGV"]
+        ):
+            self.last_limit = "memory"
+            return (
+                "resource_limit: memory limit probably exceeded "
+                f"(the sandbox worker was killed by signal {-returncode})"
+            )
         return None
+
+    @staticmethod
+    def _limit_in_envelope(envelope: dict[str, Any]) -> str | None:
+        """The limit that ended the run, from the worker's tags, not its text."""
+        error_type = envelope.get("error_type")
+        if error_type == "resource_limit":
+            return "memory"
+        if error_type == "result_too_large":
+            return "output"
+        limit = envelope.get("limit")
+        return limit if limit in ("memory", "output") else None
 
     def _keep_failure_trace(self, trace: Any) -> None:
         """Validate and keep the worker's mapped Geno stack (proposal 0018).
@@ -2920,6 +2946,8 @@ def main():
     config = json.loads(os.environ["GENO_SANDBOX_CONFIG"])
     _bind_lifetime_to_parent(config["parent_pid"], config["worker_wall_limit"])
     max_result_error = int(config.get("max_output_length", 100000))
+    # Room for the message of an error, however small the output limit is.
+    max_error_text = max(max_result_error, 120)
 
     # Load only parent-selected, trusted worker support before freezing the
     # Darwin VM baseline. Native/stdlib import mappings are not attacker
@@ -2969,7 +2997,7 @@ def main():
             "startup_error: failed to load trusted worker support: "
             + type(exc).__name__
             + ": "
-            + _truncate_worker_text(_detail, max_result_error),
+            + _truncate_worker_text(_detail, max_error_text),
             "startup_error",
         )
         return
@@ -2987,7 +3015,7 @@ def main():
         except ValueError as exc:
             _emit_worker_error(
                 "startup_error: invalid isolated run policy: "
-                + _truncate_worker_text(str(exc), max_result_error),
+                + _truncate_worker_text(str(exc), max_error_text),
                 "startup_error",
             )
             sys.exit(1)
@@ -3242,7 +3270,7 @@ def main():
                 "python_benchmark_error: "
                 + type(exc).__name__
                 + ": "
-                + _truncate_worker_text(_detail, max_result_error),
+                + _truncate_worker_text(_detail, max_error_text),
                 "python_benchmark_error",
             )
             return
@@ -3307,7 +3335,7 @@ def main():
                 # final message line survives (proposal 0018); other text is
                 # cut at its tail below, as before.
                 _formatted = _format_process_frontend_error(
-                    _filename, exc, limit=max_result_error
+                    _filename, exc, limit=max_error_text
                 )
             except BaseException:
                 _formatted = (
@@ -3322,7 +3350,7 @@ def main():
                 _frontend_tags = {}
             _emit_worker_error(
                 "\x1eGENO_FRONTEND\x1e"
-                + _truncate_worker_text(_formatted, max_result_error),
+                + _truncate_worker_text(_formatted, max_error_text),
                 "geno_frontend",
                 _frontend_tags,
             )
@@ -3861,7 +3889,9 @@ def main():
         output = sep.join(str(a) for a in args) + end
         total_output_len[0] += len(output)
         if total_output_len[0] > max_output:
-            raise RuntimeError(f"Output limit exceeded ({max_output} characters)")
+            error = RuntimeError(f"Output limit exceeded ({max_output} characters)")
+            error._geno_limit = "output"
+            raise error
         output_buffer.append(output)
         sys.stdout.write(output)
         # A timeout kills the worker; flushed output survives it (#130).
@@ -4024,7 +4054,7 @@ def main():
         # the two are distinguishable instead of collapsing to a bare message.
         if not isinstance(e, RuntimeError):
             detail = type(e).__name__ + ": " + detail
-        error_msg = _truncate_worker_text(detail, max_result_error)
+        error_msg = _truncate_worker_text(detail, max_error_text)
         payload = {"result": None, "success": False, "error": error_msg}
         # Only the trusted runtime's _require_cap tags a denial; the parent
         # relies on this field, never on the (program-controllable) message.
@@ -4032,6 +4062,8 @@ def main():
         if type(e) is RuntimeError and isinstance(denied_cap, str):
             payload["error_type"] = "capability_denied"
             payload["capability"] = denied_cap
+        if type(e) is RuntimeError and getattr(e, "_geno_limit", None) == "output":
+            payload["limit"] = "output"
         # Likewise only the isolated run's trusted env binding tags a name
         # outside the --allow-env allowlist.
         denied_env = getattr(e, "_geno_env_policy_denied", None)
@@ -4064,7 +4096,7 @@ def main():
         if config.get("debug"):
             import traceback as _traceback
             payload["traceback"] = _truncate_worker_text(
-                _traceback.format_exc(), max_result_error
+                _traceback.format_exc(), max_error_text
             )
         sys.stderr.write(json.dumps(payload) + '\n')
         sys.exit(1)

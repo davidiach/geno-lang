@@ -527,7 +527,10 @@ class TestBodyFrames:
         lines = result.stderr.splitlines()
         assert lines[0] == runtime_report.STACK_HEADER
         assert lines[1].endswith("flood.geno:4:9 in main")
-        assert lines[-1] == "Runtime Error: Output limit exceeded (100 characters)"
+        assert lines[-2:] == [
+            "Runtime Error: Output limit exceeded (100 characters)",
+            "Hint: the limit is 100 characters; raise it with --max-output-length N.",
+        ]
         assert "<string>" not in result.stderr
         assert " in safe_print" not in result.stderr
         assert " in print_" not in result.stderr

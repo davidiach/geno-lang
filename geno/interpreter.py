@@ -3690,6 +3690,7 @@ class Interpreter:
     ) -> ResourceLimitExceeded:
         """The limit error for memory that ran out at *location*."""
         error = ResourceLimitExceeded("Memory limit exceeded")
+        error.limit = "memory"
         error.location = location
         return error
 

@@ -1580,15 +1580,18 @@ def build_example_interpreter(
 
 
 def frontend_error_tags(error: BaseException) -> dict[str, str]:
-    """Structured denial tags for a failure in the worker's frontend phase.
+    """Structured tags for a failure in the worker's frontend phase.
 
-    Only an interpreter runtime error carrying a tag trusted code set
-    qualifies (the denial stub's capability, or the env binding's variable
-    name), so a program that panics with the same text gets no tag. The
-    parent bases its rerun hint on these tags, never on error text.
+    Only an interpreter error carrying a tag trusted code set qualifies (the
+    denial stub's capability, the env binding's variable name, or the limit
+    that was reached), so a program that panics with the same text gets no
+    tag. The parent bases its hints on these tags, never on error text.
     """
-    from .values import GenoRuntimeError
+    from .sandbox import ResourceLimitExceeded
+    from .values import GenoRuntimeError, RuntimeLimitError
 
+    if isinstance(error, (RuntimeLimitError, ResourceLimitExceeded)):
+        return {"limit": error.limit} if error.limit in ("memory", "output") else {}
     if type(error) is not GenoRuntimeError:
         return {}
     capability = getattr(error, "_geno_capability_denied", None)

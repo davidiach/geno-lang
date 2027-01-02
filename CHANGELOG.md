@@ -1228,6 +1228,14 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   and converted to JSON within the same timeout. Under `--unsafe` its text may
   have `--max-output-length` characters, as in the default lane; see the
   [compatibility policy](docs/operations/compatibility-policy.md).
+- A `geno run` that reaches a limit names the flag that raises it: "Hint: the
+  limit is 100000 characters; raise it with --max-output-length N.", and
+  `--max-memory-bytes N` when the memory ran out. Running out of memory could
+  also show as "Sandbox worker was killed by signal 11"; with a memory limit
+  that is now reported as a probable memory limit.
+- `geno run --max-output-length 0` is a usage error; the default lane answered
+  "Execution failed". A limit of a few characters no longer cuts the text of an
+  error to those.
 - `geno serve` no longer spends an execution slot on a request that is still
   being sent. With `GENO_MAX_CONCURRENT_REQUESTS=3`, three clients that sent
   the first byte of a body and stopped had every other request answered with

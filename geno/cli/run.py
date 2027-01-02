@@ -701,6 +701,27 @@ def _default_lane_capability_hint(
     )
 
 
+def _limit_hint(
+    limit: str | None, max_output_length: int, max_memory_bytes: int | None = None
+) -> str | None:
+    """Name the flag that raises the *limit* a run ended at.
+
+    *limit* comes from the runtime's own tag, never from the error text, which
+    a program can choose.
+    """
+    if limit == "output":
+        return (
+            f"Hint: the limit is {max_output_length} characters; raise it with "
+            "--max-output-length N."
+        )
+    if limit == "memory" and max_memory_bytes is not None:
+        return (
+            f"Hint: the limit is {max_memory_bytes} bytes; raise it with "
+            "--max-memory-bytes N (0 removes it)."
+        )
+    return None
+
+
 def _snippet_roots(filename: str) -> list[str]:
     """Where the default lane's parent may read a snippet from: the program.
 
@@ -1193,6 +1214,8 @@ def run_file(
                     grant=run_policy.capabilities,
                     allow_env=allowed_env,
                     env_name=process_sandbox.last_env_policy_denied,
+                ) or _limit_hint(
+                    process_sandbox.last_limit, max_output_length, max_memory_bytes
                 )
                 if hint:
                     print(hint, file=sys.stderr)
@@ -1432,6 +1455,9 @@ def run_file(
         # The report prints e.message, never str(e), which already carries a
         # location and the "Runtime Error:" label.
         _print_runtime_error(e, host_traceback=host_traceback_requested())
+        hint = _limit_hint(getattr(e, "limit", None), max_output_length)
+        if hint:
+            print(hint, file=sys.stderr)
         sys.exit(1)
     except RuntimeError as e:
         _print_runtime_error(e, host_traceback=host_traceback_requested())

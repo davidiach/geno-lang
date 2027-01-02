@@ -44,8 +44,9 @@ Capability gating behaves differently depending on how you run your program.
 
 In the default compiled mode, `geno run` compiles your program to Python and
 executes it inside a process sandbox: a worker process with a hard wall-clock
-kill at `--timeout` and memory, CPU, file-size and process limits. Without
-`--cap`, `print`, `clock`, `random` and the always-available builtins (pure
+kill at `--timeout` and memory, CPU, file-size and process limits. Output is
+limited to 100,000 characters (`--max-output-length`) and memory to 256 MiB, or
+512 MiB on macOS (`--max-memory-bytes`). Without `--cap`, `print`, `clock`, `random` and the always-available builtins (pure
 computation) work, and **all other gated builtins are denied**.
 
 ```bash

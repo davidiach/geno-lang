@@ -496,6 +496,12 @@ the parts that matter, or raise the limit. For the same reason `geno.run()` and
 `geno run --json` refuse a result that repeats its parts more than 1,000,000
 times. This is a defect fix, so it has no proposal of its own.
 
+### After 0.7.0: `geno run --max-output-length 0` is a usage error
+
+0.7.0 accepted 0 and ran a program that printed nothing; any output ended the
+run, in the default lane with only "Execution failed". The option now takes a
+positive integer. Leave it out for a program without output.
+
 ### After 0.7.0: an unclear entry module is deprecated
 
 A later release will start the only module of a project that can start, or
