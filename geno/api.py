@@ -46,7 +46,12 @@ from .execution_limits import (
 )
 from .lexer import LexerError
 from .manifest import module_example_policy
-from .parser_base import ParseError, ParseErrors
+from .parser_base import (
+    SYNTAX_ERRORS,
+    ParseError,
+    ParseErrors,
+    raise_syntax_errors,
+)
 from .project_graph import (
     ProjectGraphError,
     explain_unknown_module,
@@ -501,9 +506,6 @@ def _limit_diagnostic(exc: BaseException, code: ErrorCode, message: str) -> Diag
     )
 
 
-_PROJECT_SYNTAX_ERRORS = (ParseErrors, ParseError, LexerError)
-
-
 def _in_memory_modules(
     path: str, modules: Mapping[str, str] | None
 ) -> dict[str | Path, str]:
@@ -520,7 +522,7 @@ def _in_memory_modules(
 
 
 def _project_parse_diagnostics(
-    exc: Exception, in_memory: Mapping[str | Path, str]
+    exc: Exception, in_memory: Collection[str | Path] = ()
 ) -> list[Diagnostic]:
     """Render a syntax error raised while resolving a project.
 
@@ -548,6 +550,20 @@ def _project_parse_diagnostics(
             )
             diagnostic = replace(diagnostic, location=location)
         diagnostics.append(diagnostic)
+    return diagnostics
+
+
+def _source_parse_diagnostics(
+    exc: Exception, modules: Mapping[str, str] | None
+) -> list[Diagnostic]:
+    """Render a source's syntax error with those of the caller's modules."""
+    diagnostics = _project_parse_diagnostics(exc)
+    try:
+        _parse_modules(dict(modules or {}))
+    except SYNTAX_ERRORS as error:
+        diagnostics.extend(_project_parse_diagnostics(error))
+    except (ValueError, RecursionError):
+        pass  # Reported once the source parses.
     return diagnostics
 
 
@@ -675,11 +691,15 @@ def _parse_modules(modules: dict[str, str]) -> dict[str, Program]:
     from .parser import Parser
 
     parsed: dict[str, Program] = {}
+    broken: list[LexerError | ParseError | ParseErrors] = []
     for name, source in modules.items():
-        lexer = Lexer(source, _module_filename(name, source))
-        tokens = lexer.tokenize()
-        parser = Parser(tokens, source)
-        parsed[name] = parser.parse_program()
+        filename = _module_filename(name, source)
+        try:
+            tokens = Lexer(source, filename).tokenize()
+            parsed[name] = Parser(tokens, source).parse_program()
+        except SYNTAX_ERRORS as error:
+            broken.append(error)
+    raise_syntax_errors(broken)
     return parsed
 
 
@@ -703,11 +723,10 @@ def _check_modules(
     ``entrypoint`` names the module that is the program, if it is one of them.
     """
     from .dependency_graph import _extract_imports, _topological_sort
-    from .typechecker import TypeChecker
+    from .typechecker import TypeChecker, check_each_module
 
-    order = _topological_sort(
-        {name: _extract_imports(module) for name, module in parsed_modules.items()}
-    )
+    imports = {name: _extract_imports(ast) for name, ast in parsed_modules.items()}
+    order = _topological_sort(imports)
     if len(order) != len(parsed_modules):
         for mod_name, mod_ast in parsed_modules.items():
             other_mods = {k: v for k, v in parsed_modules.items() if k != mod_name}
@@ -716,7 +735,8 @@ def _check_modules(
             ).check_program(mod_ast, modules=other_mods or None, is_entrypoint=False)
         return parsed_modules
     summaries: dict[str, Any] = {}
-    for mod_name in order:
+
+    def check_module(mod_name: str) -> None:
         mod_ast = parsed_modules[mod_name]
         mod_checker = TypeChecker(
             target_profile=target_profile,
@@ -735,6 +755,8 @@ def _check_modules(
         summaries[mod_name] = mod_checker._build_module_import_summary(
             mod_ast, mod_name
         )
+
+    check_each_module(order, imports, check_module)
     return summaries
 
 
@@ -800,6 +822,8 @@ def _remap_module_diagnostic_locations(
     diagnostics: list[Diagnostic],
     module_paths: dict[str, str],
     overlay_modules: Mapping[str, str] | None = None,
+    *,
+    from_file: bool = False,
 ) -> list[Diagnostic]:
     """Replace synthetic ``<module:Name>`` locations with real file paths.
 
@@ -807,7 +831,8 @@ def _remap_module_diagnostic_locations(
     their source is in-memory only and may not match any on-disk file.
     ``overlay_modules`` maps each overlay's effective module key back to the
     user-facing overlay name, so overlays resolved onto internal graph keys
-    surface under the name the caller supplied.
+    surface under the name the caller supplied. ``from_file`` is as in
+    ``explain_unknown_module``.
     """
     preserved = {
         module_source_label(key): name for key, name in (overlay_modules or {}).items()
@@ -838,9 +863,17 @@ def _remap_module_diagnostic_locations(
     for diagnostic in diagnostics:
         location = remap(diagnostic.location)
         if location is not None:
-            message = explain_unknown_module(diagnostic.message, location.filename)
+            message = explain_unknown_module(
+                diagnostic.message, location.filename, from_file=from_file
+            )
             if message != diagnostic.message:
-                diagnostic = replace(diagnostic, message=message)
+                diagnostic = replace(
+                    diagnostic,
+                    message=message,
+                    code=ErrorCode.PROJECT_RESOLUTION_ERROR
+                    if from_file
+                    else diagnostic.code,
+                )
         stack = diagnostic.stack
         if stack is not None:
             from .runtime_report import display_location, display_stack
@@ -977,15 +1010,9 @@ def run(
             cfg,
             RunResult(ok=False, diagnostics=diagnostics, timing=timing),
         )
-    except (ParseErrors, ParseError, LexerError) as e:
+    except SYNTAX_ERRORS as e:
         _finalize_timing(timing, "parse_ms", t_parse, t0)
-        if isinstance(e, ParseErrors):
-            for err in e.errors:
-                diagnostics.append(
-                    _make_diagnostic(err, ErrorCode.PARSE_UNEXPECTED_TOKEN)
-                )
-        else:
-            diagnostics.append(_make_diagnostic(e, ErrorCode.PARSE_UNEXPECTED_TOKEN))
+        diagnostics.extend(_project_parse_diagnostics(e))
         return _emit_monitoring_hook(
             cfg,
             RunResult(ok=False, diagnostics=diagnostics, timing=timing),
@@ -1232,7 +1259,7 @@ def run_path(path: str, config: RunConfig | None = None) -> RunResult:
             for name, resolved_file in resolved.dependency_graph.file_map.items()
         }
         module_paths.update(merged_inputs.module_paths)
-    except _PROJECT_SYNTAX_ERRORS as exc:
+    except SYNTAX_ERRORS as exc:
         timing.total_ms = (time.perf_counter() - t0) * 1000
         return _emit_monitoring_hook(
             cfg,
@@ -1389,7 +1416,7 @@ def check(
             tokens = lexer.tokenize()
         except LexerError as e:
             _finalize_timing(timing, "lex_ms", t_lex, t0)
-            diagnostics.append(_make_diagnostic(e, ErrorCode.LEX_UNEXPECTED_CHAR))
+            diagnostics.extend(_source_parse_diagnostics(e, modules))
             return CheckResult(ok=False, diagnostics=diagnostics, timing=timing)
         timing.lex_ms = (time.perf_counter() - t_lex) * 1000
 
@@ -1398,19 +1425,14 @@ def check(
         try:
             parser = Parser(tokens, source)
             program = parser.parse_program()
-        except ParseErrors as e:
+        except (ParseErrors, ParseError) as e:
             _finalize_timing(timing, "parse_ms", t_parse, t0)
-            for err in e.errors:
-                diagnostics.append(
-                    _make_diagnostic(err, ErrorCode.PARSE_UNEXPECTED_TOKEN)
-                )
+            diagnostics.extend(_source_parse_diagnostics(e, modules))
             return CheckResult(ok=False, diagnostics=diagnostics, timing=timing)
-        except (ParseError, RecursionError) as e:
+        except RecursionError as e:
             _finalize_timing(timing, "parse_ms", t_parse, t0)
             diagnostics.append(
-                _make_diagnostic(e, ErrorCode.PARSE_UNEXPECTED_TOKEN)
-                if isinstance(e, ParseError)
-                else _make_config_diagnostic(_front_end_error_text(e, filename))
+                _make_config_diagnostic(_front_end_error_text(e, filename))
             )
             return CheckResult(ok=False, diagnostics=diagnostics, timing=timing)
 
@@ -1434,15 +1456,9 @@ def check(
         _finalize_timing(timing, "parse_ms", t_parse, t0)
         diagnostics.append(_make_config_diagnostic(_front_end_error_text(e, filename)))
         return CheckResult(ok=False, diagnostics=diagnostics, timing=timing)
-    except (ParseErrors, ParseError, LexerError) as e:
+    except SYNTAX_ERRORS as e:
         _finalize_timing(timing, "parse_ms", t_parse, t0)
-        if isinstance(e, ParseErrors):
-            for err in e.errors:
-                diagnostics.append(
-                    _make_diagnostic(err, ErrorCode.PARSE_UNEXPECTED_TOKEN)
-                )
-        else:
-            diagnostics.append(_make_diagnostic(e, ErrorCode.PARSE_UNEXPECTED_TOKEN))
+        diagnostics.extend(_project_parse_diagnostics(e))
         return CheckResult(ok=False, diagnostics=diagnostics, timing=timing)
     timing.parse_ms = (time.perf_counter() - t_parse) * 1000
 
@@ -1541,7 +1557,7 @@ def fix(
     modules: dict[str, str] | None = None,
     target: str | None = None,
     *,
-    max_rounds: int = 10,
+    max_rounds: int | None = None,
     _check: Callable[[str], CheckResult] | None = None,
 ) -> FixResult:
     """
@@ -1551,11 +1567,11 @@ def fix(
     one that overlaps a fix already taken, and checks again: a fixed parse
     error can reveal a type error with a fix of its own. Errors in
     ``modules`` are reported in the result but not fixed: their edits are
-    positions in another text. Stops after ``max_rounds`` rounds or when a
-    round changes nothing. ``_check`` replaces ``check`` for a source that
-    belongs to a project on disk.
+    positions in another text. Stops when a round changes nothing, or after
+    ``max_rounds`` rounds if given. ``_check`` replaces ``check`` for a source
+    that belongs to a project on disk.
     """
-    from .diagnostics import apply_fixes
+    from .diagnostics import applicable_fix, apply_fixes, fix_round_limit
 
     def check_source(text: str) -> CheckResult:
         if _check is not None:
@@ -1563,19 +1579,21 @@ def fix(
         return check(text, filename, modules, target)
 
     applied = 0
+    seen = {hash(source)}
     result = check_source(source)
-    for _round in range(max_rounds):
+    for _round in range(fix_round_limit(source) if max_rounds is None else max_rounds):
         fixes = [
-            diagnostic.fixes[0]
+            fix
             for diagnostic in result.diagnostics
-            if diagnostic.fixes
-            and diagnostic.severity is Severity.ERROR
+            if diagnostic.severity is Severity.ERROR
             and diagnostic.location is not None
             and diagnostic.location.filename == filename
+            and (fix := applicable_fix(diagnostic.fixes)) is not None
         ]
         fixed, count = apply_fixes(source, fixes)
-        if count == 0 or fixed == source:
+        if count == 0 or hash(fixed) in seen:
             break
+        seen.add(hash(fixed))
         source, applied = fixed, applied + count
         result = check_source(source)
     return FixResult(source=source, applied=applied, check=result)
@@ -1599,7 +1617,10 @@ def check_path(
     try:
         in_memory = _in_memory_modules(path, modules)
         resolved = resolve_project_context(
-            path, source_override=_source, source_overrides=in_memory
+            path,
+            source_override=_source,
+            source_overrides=in_memory,
+            allow_missing_imports=True,
         )
         merged_inputs = resolved.merged_module_inputs(modules)
         effective_modules = merged_inputs.module_sources
@@ -1624,7 +1645,7 @@ def check_path(
             if not (name in file_map and file_map[name].is_dependency)
             and not is_std_module_path(module_paths.get(name, ""))
         }
-    except _PROJECT_SYNTAX_ERRORS as exc:
+    except SYNTAX_ERRORS as exc:
         timing.total_ms = (time.perf_counter() - t0) * 1000
         return CheckResult(
             ok=False,
@@ -1697,6 +1718,7 @@ def check_path(
         result.diagnostics,
         module_paths,
         overlay_names,
+        from_file=resolved.dependency_graph.from_file,
     )
     return result
 

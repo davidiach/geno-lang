@@ -106,7 +106,7 @@ def fix_code_actions(uri: str, diagnostic: Any) -> list[Any]:
                 title=fix["title"],
                 kind=types.CodeActionKind.QuickFix,
                 diagnostics=[diagnostic],
-                is_preferred=index == 0,
+                is_preferred=index == 0 and not fix.get("placeholder"),
                 edit=types.WorkspaceEdit(changes={uri: edits}),
             )
         )

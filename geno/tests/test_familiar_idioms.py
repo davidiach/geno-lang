@@ -399,7 +399,6 @@ ACCEPTED_IDIOMS = [
 FIXED_IDIOMS = [
     "xs.skip(1)",
     "xs.distinct()",
-    "xs.dedup()",
     "xs.position(fn(x) -> x > 1)",
     "xs.rev()",
     "xs.len()",

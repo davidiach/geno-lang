@@ -368,6 +368,11 @@ def test_a_long_else_if_chain_passes_every_tool(tmp_path: Path) -> None:
     table = SymbolTableBuilder().build(program)
     parameter = next(defn for defn in table.definitions if defn.name == "a")
     assert len(table.refs_for_def(parameter)) == 1500
+    unreturned = check(source.replace("return ", ""))
+    assert [d.message for d in unreturned.diagnostics] == [
+        "Function 'name' ends with a value it does not return: "
+        "Geno returns with 'return', here before the 'if'"
+    ]
 
 
 # ---------------------------------------------------------------------------

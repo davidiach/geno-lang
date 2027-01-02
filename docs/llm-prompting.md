@@ -95,7 +95,8 @@ end func
 The declaration has no body and no examples; it must say `with ffi`, and its
 types are built from `Int`, `Float`, `String`, `Bool`, `Unit`, `List`,
 tuples, `Option`, `Map[String, V]` and `JsonValue`. A function that calls it
-infers `ffi` and needs `@untested`, since `geno test` does not grant `ffi`.
+infers `ffi` and needs `@untested("calls the host")` on the line above its
+`func`, since `geno test` does not grant `ffi`.
 
 ## Common LLM Mistakes
 
@@ -177,6 +178,16 @@ func double(n: Int) -> Int
   example (3) -> 6
   example (0) -> 0
   return n * 2
+end func
+```
+
+A function that an example cannot run, because it reads a file, the network or
+the clock, says so above its `func`. The reason is required:
+
+```
+@untested("reads a file")
+func load(path: String) -> Result[String, String] with fs
+  return fs_read_text(path)
 end func
 ```
 
