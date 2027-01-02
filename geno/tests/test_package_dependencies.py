@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -20,10 +21,14 @@ from geno.package_manager import add, install, remove, update
 MAIN = 'func main() -> Unit\n    print("hi")\nend func\n'
 
 
-def _geno(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+def _geno(
+    root: Path, *args: str, program: str | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Run a command in *root*, with *program* on its standard input."""
     return subprocess.run(
         [sys.executable, "-m", "geno", *args],
         cwd=root,
+        input=program,
         capture_output=True,
         text=True,
         timeout=120,
@@ -169,7 +174,18 @@ class TestUnknownKeys:
 
     @pytest.mark.parametrize(
         "command",
-        [("check", "."), ("run", "."), ("run", "--unsafe", "Main.geno"), ("test",)],
+        [
+            ("check", "."),
+            ("check", "Main.geno", "-", "."),
+            ("check", "--json", ".", "Main.geno"),
+            ("run", "."),
+            ("run", "--unsafe", "Main.geno"),
+            ("run", "-"),
+            ("run", "--unsafe", "-"),
+            ("run", "--json", "--cap", "print", "--entry", "main", "."),
+            ("test",),
+            ("test", "--cap", "print", "--json"),
+        ],
     )
     def test_other_unknown_keys_are_a_warning_said_once(self, tmp_path, command):
         root = _project(
@@ -177,8 +193,10 @@ class TestUnknownKeys:
             'entry = "Main"\nowner = "me"\n[check]\nexamples = "off"\n'
             '[checks]\nexample = "off"\n',
         )
-        result = _geno(root, *command)
+        result = _geno(root, *command, program=MAIN)
         assert result.returncode == 0
+        if "--json" in command:
+            json.loads(result.stdout)
         assert result.stderr.splitlines() == [
             "Warning: geno.toml: unknown key 'entry' is ignored. "
             "Did you mean 'entrypoint'?",
@@ -498,6 +516,47 @@ class TestDependenciesOfADependency:
                 [*command, "--cap", "print"], cwd=root, capture_output=True, text=True
             )
             assert output.stdout == "Circle(r: 2) 7\n", output.stderr
+
+    def test_every_way_to_name_the_program_finds_them(self, packages):
+        self.publish_mid(packages)
+        root = _project(
+            packages.root,
+            'entrypoint = "Main"\n' + _needs("mid-lib"),
+            USE_MID + 'func two() -> String\n    example () -> "2"\n'
+            "    return to_string(midlib_value())\nend func\n",
+        )
+        install(root)
+        program = (root / "Main.geno").read_text()
+
+        def geno(*arguments: str, status: int = 0) -> subprocess.CompletedProcess[str]:
+            result = _geno(root, *arguments, program=program)
+            assert result.returncode == status, (arguments, result.stderr)
+            return result
+
+        geno("check", "-", "Main.geno", ".")
+        for lane in ([], ["--unsafe"]):
+            assert geno("run", "-", *lane).stdout == "2\n"
+            assert geno("run", ".", "--entry", "two", *lane).stdout == "=> 2\n"
+        for backend in ("interpreter", "python"):
+            result = geno("test", "--cap", "print", "--backend", backend, "--json")
+            assert json.loads(result.stdout)["passed"] == 3  # Each has one.
+        repl = _geno(
+            root, "repl", "--cap", "print", program="import MidLib\nmidlib_value()\n"
+        )
+        assert "=> 2\n" in repl.stdout
+
+        shutil.rmtree(root / "geno_modules" / "base-lib")
+        missing = (
+            "Package 'mid-lib' needs the package 'base-lib' "
+            "(https://example.test/base-lib), which is not installed. "
+            "Run 'geno install'"
+        )
+        assert missing in geno("run", "-", status=1).stderr
+        assert missing in geno("run", ".", "--entry", "two", status=1).stderr
+        for command in (["check", "-", ".", "--json"], ["test", "--json"]):
+            assert missing in geno(*command, status=1).stdout
+        # Standard input, the file and the project report the same error once.
+        assert geno("check", "-", "Main.geno", ".", status=1).stderr.count(missing) == 1
 
     def test_packages_that_need_each_other_end(self, packages):
         packages.publish("one", _library("One", _needs("two"), imports="Two"))

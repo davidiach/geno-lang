@@ -30,6 +30,16 @@ an f-string would (`"Hello {name}"`, W301) and about Python's floor division
 `a // b`, which Geno reads as `a` and a comment (W302), and about a statement
 that follows `return`, `break` or `continue` in its block (W303).
 
+A builtin that changes a list, a map or a text returns a new one, so its result
+has to go somewhere: `xs.append(4)` alone leaves `xs` as it was. `geno check`
+warns about a line that computes a value and drops it (W304); write
+`xs = xs.append(4)`. It also warns about a `Result` that nobody looks at, whose
+error would go unnoticed (W305), an async call that nothing awaits (W306),
+`Int / Int` whose result is then used as a Float, as `1 / 2` is `0` (W307), a
+`match` arm that never runs (W308), a regular expression in the source that the
+runtime refuses (W309), and a typed hole (W310).
+To drop a value on purpose, name it: `let _ignored = f(x)`.
+
 ### Module Constants
 
 A `let` written outside any function declares a module constant, which every

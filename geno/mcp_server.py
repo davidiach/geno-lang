@@ -55,7 +55,7 @@ from .parser import ParseError, ParseErrors
 from .project_graph import ProjectGraphError
 from .project_resolution import ProjectResolutionError
 from .property_check import PropertyConfig
-from .source_files import rewrite_source
+from .source_files import SOURCE_ENCODING, rewrite_source
 from .test_runner import (
     REAL_BACKENDS,
     BackendComparison,
@@ -1081,7 +1081,7 @@ class GenoMcpServer:
             raise _ToolInputError(f"Path must be a file for geno_fix: {raw_path}")
 
         try:
-            original = resolved.read_text(encoding="utf-8")
+            original = resolved.read_text(encoding=SOURCE_ENCODING)
         except (OSError, UnicodeDecodeError) as exc:
             raise _ToolInputError(f"Cannot read {raw_path}: {exc}") from exc
 
@@ -1291,7 +1291,7 @@ class GenoMcpServer:
         for filepath in sorted(files):
             label = self._display_path(filepath)
             try:
-                original = filepath.read_text(encoding="utf-8")
+                original = filepath.read_text(encoding=SOURCE_ENCODING)
             except (OSError, UnicodeDecodeError) as exc:
                 raise _ToolInputError(f"Cannot read {label}: {exc}") from exc
             try:

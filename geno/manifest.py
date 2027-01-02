@@ -123,10 +123,12 @@ def _read_bounded_regular_text(
     label: str,
     allow_symlink: bool = False,
 ) -> str:
-    """Read a small UTF-8 config from a regular file without unsafe following."""
+    """Read a small UTF-8 config from a regular file without unsafe following.
+
+    A byte order mark at its start is no part of the text."""
     return _read_bounded_regular_bytes(
         path, label=label, allow_symlink=allow_symlink
-    ).decode("utf-8")
+    ).decode("utf-8-sig")
 
 
 def _read_bounded_regular_bytes(

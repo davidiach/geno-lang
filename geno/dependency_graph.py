@@ -40,6 +40,7 @@ from .project_graph import (
     std_private_graph_name,
 )
 from .source_files import read_source
+from .stdin_source import source_label
 from .stdlib_scope import STDLIB_DIR
 
 logger = logging.getLogger(__name__)
@@ -840,7 +841,7 @@ def _resolve_std_imports(
 
 def _parse_module_source(source: str, path: Path) -> Tuple[Program, List[str]]:
     """Parse Geno source text and extract its direct imports."""
-    tokens = Lexer(source, str(path)).tokenize()
+    tokens = Lexer(source, source_label(path)).tokenize()
     program = Parser(tokens, source).parse_program()
     return program, _extract_imports(program)
 

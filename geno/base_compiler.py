@@ -213,6 +213,8 @@ class BaseCompiler(ABC):
         self.output = StringIO()
         self.indent_level = 0
         self.temp_counter = 0
+        # The function of the entry module that the output calls.
+        self.entry_name = "main"
 
         # Definition state — shared across backends
         self.type_defs: dict[str, TypeDef] = {}
@@ -871,7 +873,11 @@ class BaseCompiler(ABC):
         }
         if is_entry:
             for name in names.own:
-                if name in _HOST_ENTRY_NAMES or name not in members:
+                if (
+                    name in _HOST_ENTRY_NAMES
+                    or name == self.entry_name
+                    or name not in members
+                ):
                     members[name] = self._mangle_name(name)
         return members
 

@@ -10,10 +10,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn, TextIO
 
 from ..execution_limits import deep_nesting_message
+from ..stdin_source import STDIN_FILENAME, stdin_source_lines
 from ..version_support import is_supported_python, unsupported_python_message
 
 if TYPE_CHECKING:
     from ..diagnostics import Diagnostic
+    from ..project_graph import SkippedFiles
 
 
 def _format_source_snippet(location) -> str:
@@ -21,8 +23,11 @@ def _format_source_snippet(location) -> str:
     if location is None or not hasattr(location, "filename"):
         return ""
     try:
-        with open(location.filename) as f:
-            lines = f.readlines()
+        if location.filename == STDIN_FILENAME:
+            lines = stdin_source_lines()
+        else:
+            with open(location.filename, encoding="utf-8-sig") as f:
+                lines = f.readlines()
         if location.line < 1 or location.line > len(lines):
             return ""
         source_line = lines[location.line - 1].rstrip("\n")
@@ -119,6 +124,17 @@ def warn_about_manifest(path: str) -> None:
             parse_manifest(manifest)
     except (OSError, RuntimeError, ValueError):
         pass
+
+
+def print_skipped_files(skipped: SkippedFiles, action: str) -> None:
+    """Warn that files of the project were not *action*, and name them."""
+    if not skipped.paths or sys.stderr is None:
+        return
+    here = Path.cwd().resolve()
+    print(f"Warning: {skipped.notice(action)}", file=sys.stderr)
+    for path in skipped.paths:
+        shown = path.relative_to(here) if path.is_relative_to(here) else path
+        print(f"  {shown}", file=sys.stderr)
 
 
 def report_deep_nesting_error(filename: str) -> None:
@@ -328,7 +344,20 @@ def _emit_unsupported_python_error(
     if json_output:
         import json as json_mod
 
-        if command == "run":
+        if command == "check":
+            from ..diagnostics import ErrorCode
+
+            diagnostic = {
+                "code": ErrorCode.RUNTIME_UNKNOWN.value,
+                "message": message,
+                "severity": "error",
+            }
+            print(
+                json_mod.dumps(
+                    {"ok": False, "diagnostics": [diagnostic], "paths": []}, indent=2
+                )
+            )
+        elif command == "run":
             from ..diagnostics import ErrorCode
 
             print(
