@@ -10,7 +10,7 @@ import geno
 from geno.__main__ import main as geno_main
 from geno.diagnostics import Diagnostic, ErrorCode, Severity, apply_fix
 
-_NEW_CODES = frozenset({"W304"})
+_NEW_CODES = frozenset({"W304", "W305", "W306"})
 
 
 def _warnings(source: str) -> list[Diagnostic]:
@@ -209,6 +209,107 @@ def test_a_lost_value_warns_once_in_an_or_pattern_arm() -> None:
         "end func\n"
     )
     _one(source, ErrorCode.WARN_UNUSED_VALUE)
+
+
+# --- W305: a Result nobody looks at -------------------------------------------
+
+_SAVE = (
+    "func save(x: Int) -> Result[Int, String] with io\n"
+    "    example 1 -> Ok(1)\n"
+    "    print(x)\n"
+    "    return Ok(x)\n"
+    "end func\n\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("line", "fixed"),
+    [
+        ("save(1)", "save(1)?"),
+        ("save(\n        1\n    )", "save(\n        1\n    )?"),
+        ("save(1).map(fn(n) -> n + 1)", "save(1).map(fn(n) -> n + 1)?"),
+        ('save("(".length())', 'save("(".length())?'),
+        ("save(1)\n        .map(fn(n) -> 2)", "save(1)\n        .map(fn(n) -> 2)?"),
+    ],
+)
+def test_a_dropped_result_offers_the_question_mark(line: str, fixed: str) -> None:
+    source = (
+        _SAVE + "func both() -> Result[String, String] with io\n"
+        '    example () -> Ok("done")\n'
+        f'    {line}\n    return Ok("done")\nend func\n'
+    )
+    warning = _one(source, ErrorCode.WARN_UNUSED_RESULT)
+    assert "an error in it goes unnoticed. Write ? after the call" in warning.message
+    assert f"    {fixed}\n    return" in _fixed(source, ErrorCode.WARN_UNUSED_RESULT)
+
+
+def test_a_dropped_result_where_no_error_can_go_is_explained() -> None:
+    source = _SAVE + _main("save(1)")
+    warning = _one(source, ErrorCode.WARN_UNUSED_RESULT)
+    assert "Handle it with match, or stop on an error with .unwrap()" in warning.message
+    assert warning.fixes == ()
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "save(1).unwrap()",
+        "let _ignored = save(1)",
+        'match save(1) with | Ok(_) -> () | Err(e) -> print("no") end match',
+        'if save(1).is_err() then\n        print("no")\n    end if',
+    ],
+)
+def test_a_result_that_is_handled_does_not_warn(line: str) -> None:
+    assert _warnings(_SAVE + _main(line)) == []
+
+
+def test_an_option_of_a_call_with_an_effect_does_not_warn() -> None:
+    source = _main("let v = vec_from_list([1, 2])\nv.vec_pop()\nprint(v.length())")
+    assert _warnings(source) == []
+
+
+# --- W306: an async call that nothing awaits -----------------------------------
+
+_LOAD = '@untested("async")\nasync func load(x: Int) -> Int\n    return x\nend func\n\n'
+
+
+@pytest.mark.parametrize(
+    ("line", "fixed"),
+    [("load(3)", "await load(3)"), ("let n = load(3)", "let n = await load(3)")],
+)
+def test_an_async_call_that_is_dropped_offers_await(line: str, fixed: str) -> None:
+    source = _LOAD + "async " + _main(f'{line}\nprint("done")')
+    warning = _one(source, ErrorCode.WARN_NOT_AWAITED)
+    assert "it may never run" in warning.message
+    assert f"    {fixed}\n" in _fixed(source, ErrorCode.WARN_NOT_AWAITED)
+
+
+def test_an_async_call_in_a_plain_function_says_who_can_await() -> None:
+    source = (
+        _LOAD + "func start() -> Unit\n    example () -> ()\n    load(1)\nend func\n"
+    )
+    warning = _one(source, ErrorCode.WARN_NOT_AWAITED)
+    assert "Only an async function and main can await" in warning.message
+    assert warning.fixes == ()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "let n = load(3)\nprint(await n)",
+        "let _n = load(3)",
+        "let calls = [1].map(load)\nfor call in calls do\n    print(await call)\nend for",
+        "print(await load(1))",
+    ],
+)
+def test_an_async_call_that_is_read_does_not_warn(body: str) -> None:
+    assert _warnings(_LOAD + "async " + _main(body)) == []
+
+
+@pytest.mark.parametrize("line", ["range(3).map(load)", "let calls = [1].map(load)"])
+def test_a_list_of_async_calls_that_is_dropped_warns(line: str) -> None:
+    warning = _one(_LOAD + _main(line), ErrorCode.WARN_NOT_AWAITED)
+    assert warning.fixes == ()
 
 
 # --- Every surface -----------------------------------------------------------

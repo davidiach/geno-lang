@@ -476,3 +476,35 @@ does nothing is `| _ -> ()`. To drop a value on purpose, give it a name:
 ```geno
 let _ignored = slow_check(3)
 ```
+
+## 18. A `Result` or an Async Call That Is Dropped
+
+```
+// Warning [W305]: The Result of 'fs_write_text' is not used, so an error in it
+// goes unnoticed
+func main() -> Unit with fs, io
+    fs_write_text("/no/such/folder/out.txt", "text")
+    print("saved")            // printed, though nothing was written
+end func
+```
+
+```
+// Fix: look at the Result
+    match fs_write_text("/no/such/folder/out.txt", "text") with
+        | Ok(_) -> print("saved")
+        | Err(message) -> print(f"cannot save: {message}")
+    end match
+```
+
+In a function that returns a `Result`, `?` after the call passes the error on
+(`fs_write_text(path, text)?`), and `geno check` offers that as the fix.
+`.unwrap()` stops the program on an error.
+
+An async call does nothing until something awaits it, so `load(3)` alone may
+never run its body. `geno check` reports W306 for one that is dropped, or bound
+to a name that nothing reads; write `await load(3)`. To leave a `Result` or an
+async call alone on purpose, bind it to a name that starts with `_`:
+
+```geno
+let _ignored = fs_write_text("cache.txt", text)
+```

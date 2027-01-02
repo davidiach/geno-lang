@@ -91,6 +91,8 @@ class ErrorCode(Enum):
     WARN_DIVISION_COMMENT = "W302"  # a // b: // starts a comment in Geno
     WARN_UNREACHABLE = "W303"  # a statement after return/break/continue
     WARN_UNUSED_VALUE = "W304"  # a line that computes a value and drops it
+    WARN_UNUSED_RESULT = "W305"  # a Result nobody looks at, with its error
+    WARN_NOT_AWAITED = "W306"  # an async call that nothing awaits
 
     # Runtime errors (4xx)
     RUNTIME_DIVISION_BY_ZERO = "E400"

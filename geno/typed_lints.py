@@ -4,7 +4,9 @@ Each names code that the type checker accepts and that does something other
 than it seems to, without an error at run time:
 
 - **W304**: a line whose value is dropped and that does nothing else, as in
-  ``xs.append(4)``, which returns a new list and leaves ``xs`` as it was.
+  ``xs.append(4)``, which returns a new list and leaves ``xs`` as it was;
+- **W305**: a call whose ``Result`` is dropped, with the error it may hold;
+- **W306**: an async call that nothing awaits, so that it may never run.
 
 The type checker leaves the types on the tree, with what the lints need from a
 scope: ``ExpressionStatement._unused``. So the lints read the tree once it is
@@ -18,6 +20,7 @@ from collections.abc import Callable, Iterator
 from typing import Any
 
 from .ast_nodes import (
+    AwaitExpr,
     BinaryOp,
     BooleanLiteral,
     ConstructorCall,
@@ -34,6 +37,7 @@ from .ast_nodes import (
     IndexAccess,
     IntegerLiteral,
     LambdaExpr,
+    LetStatement,
     ListComprehension,
     ListLiteral,
     MapLiteral,
@@ -51,6 +55,7 @@ from .ast_nodes import (
     TypeDef,
     TypeIdentifier,
     UnaryOp,
+    VarStatement,
     WithExpr,
     _public_ast_field_names,
 )
@@ -58,12 +63,16 @@ from .diagnostics import Diagnostic, ErrorCode, Fix, Severity, TextEdit, insert_
 from .lexer import string_literal_end
 from .tokens import SourceLocation
 from .types import (
+    AsyncType,
     BoolType,
     FloatType,
     FuncType,
     IntType,
     ListType,
+    OptionType,
+    ResultType,
     StringType,
+    TupleType,
     Type,
     UnitType,
 )
@@ -302,6 +311,59 @@ class _SourceText:
             index += 1
         return line if depth == 0 and 0 < len(line) <= 60 else None
 
+    def close_of(self, start: int) -> int | None:
+        """Just past the bracket that closes the one at *start*."""
+        text = self.text
+        depth = 0
+        index = start
+        while index < len(text):
+            char = text[index]
+            if char == '"':
+                index = self._string_end(index)
+                continue
+            if text.startswith(("//", "/*"), index):
+                return None  # a comment may hold a bracket
+            if char in "([{":
+                depth += 1
+            elif char in ")]}":
+                depth -= 1
+                if depth == 0:
+                    return index + 1
+            index += 1
+        return None
+
+    def _string_end(self, start: int) -> int:
+        if not self.text.startswith('"""', start):
+            return string_literal_end(self.text, start)
+        end = self.text.find('"""', start + 3)
+        return len(self.text) if end == -1 else end + 3
+
+    def call_end(self, location: SourceLocation) -> int | None:
+        """Just past the call that starts at *location*, as ``a.b(c).d(e)``."""
+        text = self.text
+        index = self.offset(location)
+        end = None
+        while index < len(text):
+            char = text[index]
+            if char in "([":
+                close = self.close_of(index)
+                if close is None:
+                    return None
+                end = index = close
+            elif char == '"':
+                index = self._string_end(index)
+            elif char.isalnum() or char in "_.":
+                index += 1
+            else:
+                # A chain may go on, on the next line.
+                after = index
+                while after < len(text) and text[after] in " \t\r\n":
+                    after += 1
+                if after == index or after == len(text) or text[after] != ".":
+                    break
+                index = after
+        return end if end == index and text[end - 1] == ")" else None
+
     def operator_before(self, location: SourceLocation, operator: str) -> int | None:
         """Where the *operator* is whose right operand starts at *location*."""
         index = self.offset(location)
@@ -314,10 +376,13 @@ class _SourceText:
 class _Body:
     """A list of statements or expressions that is walked on its own."""
 
-    __slots__ = ("in_test", "last_of_lambda", "nodes", "wants_unit")
+    __slots__ = ("awaits", "in_test", "last_of_lambda", "nodes", "wants_unit")
 
-    def __init__(self, nodes: list[Any], *, in_test: bool = False) -> None:
+    def __init__(
+        self, nodes: list[Any], *, in_test: bool = False, awaits: bool = False
+    ) -> None:
         self.nodes = nodes
+        self.awaits = awaits  # `await` is allowed here
         self.in_test = in_test
         self.last_of_lambda: Statement | None = None
         self.wants_unit = False
@@ -332,6 +397,8 @@ class _Linter:
         # The last statement of each block, by id.
         self._block_ends: set[int] = set()
         # The body of an or-pattern arm is in the tree once per alternative.
+        # Names bound to an async call, which is lost if nothing reads the name.
+        self._async_bindings: list[tuple[LetStatement | VarStatement, _Body]] = []
         self._found: dict[tuple[ErrorCode, SourceLocation], Diagnostic] = {}
 
     def run(self) -> list[Diagnostic]:
@@ -352,6 +419,8 @@ class _Linter:
                         self._bodies.append(_Body(defaults))
             while self._bodies:
                 self._walk(self._bodies.pop())
+            if self._async_bindings:
+                self._unread_async_bindings(defn)
         return sorted(
             self._found.values(),
             key=lambda d: (
@@ -365,7 +434,8 @@ class _Linter:
         defaults = [p.default_value for p in defn.params if p.default_value is not None]
         if contracts or defaults:
             self._bodies.append(_Body([*contracts, *defaults]))
-        self._bodies.append(_Body(defn.body))
+        awaits = defn.is_async or defn.name == "main"
+        self._bodies.append(_Body(defn.body, awaits=awaits))
 
     def _walk(self, body: _Body) -> None:
         handlers = _HANDLERS
@@ -451,10 +521,99 @@ class _Linter:
             value_type.element_type, UnitType
         ):
             return  # `xs.map(fn(x) do ... end fn)`: there is no value to lose
+        if _holds_async(value_type):
+            self._not_awaited(stmt, body.awaits, ends_lambda)
+            return
+        if isinstance(value_type, ResultType) and isinstance(
+            expr, (FunctionCall, Pipeline, AwaitExpr)
+        ):
+            self._unused_result(stmt, ends_lambda, returnable)
+            return
         if not _only_returns(expr):
             return
         message, fixes = self._unused_value(stmt, ends_lambda, returnable, body.in_test)
         self._warn(ErrorCode.WARN_UNUSED_VALUE, message, stmt.location, fixes)
+
+    def _not_awaited(
+        self, stmt: ExpressionStatement, awaits: bool, ends_lambda: bool
+    ) -> None:
+        expr = stmt.expression
+        message = "Nothing awaits this async call, so it may never run. "
+        fixes: tuple[Fix, ...] = ()
+        if ends_lambda:
+            message += "To give it back from the lambda, write return in front of it"
+            fixes = _return_fix(stmt)
+        elif awaits and isinstance(expr._resolved_type, AsyncType):
+            message += "Write await in front of it"
+            if isinstance(expr, FunctionCall):
+                fixes = (insert_fix("Add 'await'", [(stmt.location, "await ")]),)
+        elif awaits:
+            message += "Name the value and await each call in it"
+        else:
+            message += (
+                "Only an async function and main can await: make this function "
+                "async and write await in front of the call"
+            )
+        self._warn(ErrorCode.WARN_NOT_AWAITED, message, stmt.location, fixes)
+
+    def _async_binding(self, stmt: LetStatement | VarStatement, body: _Body) -> None:
+        if not stmt.name.startswith("_") and _holds_async(stmt.value._resolved_type):
+            self._async_bindings.append((stmt, body))
+
+    def _unread_async_bindings(self, defn: Any) -> None:
+        bindings, self._async_bindings = self._async_bindings, []
+        read = {node.name for node in _nodes([defn]) if type(node) is Identifier}
+        for stmt, body in bindings:
+            if stmt.name in read:
+                continue
+            message = (
+                f"Nothing reads '{stmt.name}', so nothing awaits its async call and "
+                "it may never run. "
+            )
+            fixes: tuple[Fix, ...] = ()
+            value = stmt.value
+            if body.awaits and isinstance(value._resolved_type, AsyncType):
+                message += "Write await in front of the call"
+                if isinstance(value, FunctionCall) and stmt.type_annotation is None:
+                    fixes = (insert_fix("Add 'await'", [(value.location, "await ")]),)
+            else:
+                message += "Await it, or return it to a caller that does"
+            message += f". To drop it on purpose, name it _{stmt.name}"
+            self._warn(ErrorCode.WARN_NOT_AWAITED, message, stmt.location, fixes)
+
+    def _unused_result(
+        self, stmt: ExpressionStatement, ends_lambda: bool, returnable: bool
+    ) -> None:
+        facts = stmt._unused
+        assert facts is not None
+        expr = stmt.expression
+        name = _call_name(expr.expr if isinstance(expr, AwaitExpr) else expr)
+        message = (
+            f"The Result of {'this call' if name is None else repr(name)} is not "
+            "used, so an error in it goes unnoticed. "
+        )
+        fixes: tuple[Fix, ...] = ()
+        if ends_lambda:
+            message += "To give it back from the lambda, write return in front of it"
+            fixes = _return_fix(stmt)
+        elif facts.propagates:
+            message += "Write ? after the call to pass the error on, or use match"
+            fixes = self._propagate_fix(stmt)
+            if returnable:
+                fixes += _return_fix(stmt)
+        else:
+            message += "Handle it with match, or stop on an error with .unwrap()"
+        message += f". {_IGNORE_ON_PURPOSE}"
+        self._warn(ErrorCode.WARN_UNUSED_RESULT, message, stmt.location, fixes)
+
+    def _propagate_fix(self, stmt: ExpressionStatement) -> tuple[Fix, ...]:
+        text = self._text()
+        if text is None or not isinstance(stmt.expression, FunctionCall):
+            return ()
+        end = text.call_end(stmt.location)
+        if end is None:
+            return ()
+        return (Fix("Pass the error on with '?'", (text.edit(end, end, "?"),)),)
 
     def _unused_value(
         self,
@@ -554,6 +713,15 @@ class _Linter:
         return (Fix("Assign with '='", (text.edit(start, start + 2, "="),)),)
 
 
+def _holds_async(type_: Any) -> bool:
+    """Whether a value of *type_* is an async call, or a collection of them."""
+    while isinstance(type_, (ListType, OptionType)):
+        type_ = type_.element_type if isinstance(type_, ListType) else type_.value_type
+    if isinstance(type_, TupleType):
+        return any(map(_holds_async, type_.element_types))
+    return isinstance(type_, AsyncType)
+
+
 def _return_fix(stmt: Statement) -> tuple[Fix, ...]:
     return (insert_fix("Add 'return'", [(stmt.location, "return ")]),)
 
@@ -610,9 +778,11 @@ def _dots(call: FunctionCall) -> str:
 _HANDLERS: dict[type, Callable[[_Linter, Any, _Body], None]] = {
     ExpressionStatement: _Linter._expression_statement,
     LambdaExpr: _Linter._lambda,
+    LetStatement: _Linter._async_binding,
+    VarStatement: _Linter._async_binding,
 }
 
 
 def typed_lint_warnings(program: Program, source: str | None) -> list[Diagnostic]:
-    """W304 for one module that the type checker has checked."""
+    """W304 to W306 for one module that the type checker has checked."""
     return _Linter(program, source).run()

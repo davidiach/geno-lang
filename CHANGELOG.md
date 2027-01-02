@@ -65,6 +65,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fix assigns the result when the line starts from a `var` (`xs =
   xs.append(4)`), or writes `return`, `assert` or `=`. A call with an effect
   does not warn, and `let _ignored = ...` drops a value on purpose.
+- W305 warns about a call whose `Result` nobody looks at, so that an error
+  such as a failed `fs_write_text` goes unnoticed. In a function that returns a
+  `Result` with the same error type the fix writes `?`. W306 warns about an
+  async call that nothing awaits, also when it is bound to a name that nothing
+  reads, and its fix writes `await`. `let _ignored = ...` leaves either alone.
 - Other languages' type names name the Geno type. `Integer`, `Long`,
   `Boolean`, `Double`, `Char`, `Str`, `Void`, `Dict`, `HashMap`, `HashSet`,
   `Vector`, `ArrayList` and `Maybe` carry a fix to `Int`, `Bool`, `Float`,
