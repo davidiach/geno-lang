@@ -323,6 +323,9 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   server report every module with an error, except those that import a broken
   one, and the syntax errors of all files together. Only the first was
   reported. An unknown trait suggests the nearest one.
+- A variable whose value has an error, such as the result of an unknown method,
+  adds no errors where it is used. Each later binding was told "Cannot infer a
+  concrete type ... as in let y: Int = ...", which is no way to correct it.
 - The arguments of a call to an unknown function or constructor are checked, so
   a second error in them is reported at once.
 - `geno check --fix`, `geno.fix` and MCP's `geno_fix` apply fixes until none is

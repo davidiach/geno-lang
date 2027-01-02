@@ -157,6 +157,72 @@ end func
         assert errors[0][1] == "Unknown trait: 'Shwn'. Did you mean 'Shown'?"
 
 
+class TestValuesWithAnError:
+    """A value whose expression has an error is silent wherever it is used."""
+
+    def test_uses_of_an_unknown_method_add_no_error(self):
+        source = """\
+func main() -> Unit
+    let xs = [3, 1]
+    let top = xs.max_by(fn(x) -> x)
+    let n = top.length() + 1
+    let more = [top]
+    let named = {"a": top}
+    let found = named.get("a")
+    let pair = (top, 1)
+    let (a, b) = top
+    let first: Int = top[0]
+    let same = if top == 1 then top else 1 end if
+    let each = more.map(fn(x) -> x + 1)
+    let sum = each.fold(0, fn(p, q) -> p + q)
+    let f = fn(x: Int) -> top
+    let called = f(1)
+    var last = top
+    last = last.next()
+    for x in top do
+        print(x.name)
+    end for
+    match top.first() with
+        | Some(x) -> print(x + n)
+        | None -> print(f"{top}{sum}{called}{same}")
+    end match
+    let wrong: Int = "a"
+end func
+"""
+        errors = _errors(source)
+        assert [line for line, _ in errors] == [3, 25], errors
+        assert "no method 'max_by'" in errors[0][1]
+
+    def test_a_value_from_an_erroring_lambda_is_silent(self):
+        source = """\
+func pick[T](xs: List[T], other: T) -> T
+    example [1], 2 -> 2
+    return other
+end func
+func main() -> Unit
+    let ys = [1].map(fn(x) -> x.half())
+    let zs = ys.map(fn(y) -> y + 1)
+    let one = pick(ys, 1)
+    let p = undefined_name
+    let q = p.x + one
+    let wrong: Int = "a"
+    print(zs)
+    print(q)
+end func
+"""
+        assert _lines(source) == [6, 9, 11]
+
+    def test_a_value_that_nothing_decides_is_still_reported(self):
+        source = """\
+func main() -> Unit
+    let wrong: Int = "a"
+    let xs = []
+    let o = None
+end func
+"""
+        assert _lines(source) == [2, 3, 4]
+
+
 class TestProject:
     def test_every_independent_broken_module_is_reported(self, tmp_path):
         _project(
