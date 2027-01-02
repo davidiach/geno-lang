@@ -736,6 +736,12 @@ lists the ones that could still run on 0.7.0 and what to write instead.
   `BigInt` and back when the operands and the result are safe integers, and an
   `Int` literal is no longer walked like a collection: `fib(32)` takes 0.1
   seconds instead of 1.1. An overflow is still an error.
+- Compiled JavaScript, ES modules and browser builds carry only the runtime
+  functions that the program uses. Nearly the whole runtime was kept, so a
+  `main` that returns 1 compiled to 268 KB; it is now 31 KB, and 9 KB
+  compressed. A page whose program reads no keys no longer stops the browser
+  from handling them. Code appended to a compiled file by hand can use a
+  runtime function only if the program uses it too.
 - `json_stringify` writes a key that occurs twice in a `JsonObject` once in
   compiled JavaScript, with the last value, as the other backends do.
 - JSON text escapes U+007F as `\u007f` in compiled JavaScript, as the other

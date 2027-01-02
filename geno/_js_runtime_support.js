@@ -2201,8 +2201,7 @@ class _GenoTailCall {
 // plain Errors recognized by their fixed messages, so a panic whose own text
 // reads like one ("List size exceeds limit") carries the mark to stay a
 // panic. Only the panicking builtins and compiler-emitted panics set it, as
-// in compiled Python. (Section names are scanned for tree shaking, so this
-// comment names no builtin.)
+// in compiled Python.
 function _genoPanicError(message) {
     return Object.defineProperty(new Error(message), "_genoPanic", { value: true });
 }
@@ -2257,10 +2256,6 @@ function unwrap_or(opt, def) {
 // The longest rendering of one value in a contract failure, in code points
 // (geno/runtime_report.py ARGUMENT_DISPLAY_LIMIT; a test pins the copies).
 const _GENO_ARGUMENT_DISPLAY_LIMIT = 64;
-
-// Prelude tree-shaking treats every line-leading declaration as a name this
-// section defines, so the locals below have names no other section uses;
-// otherwise every program would pull the section in.
 
 class _GenoDisplayLimitReached {}
 
@@ -2395,9 +2390,7 @@ function _genoRestack(error) {
 // data: anything malformed throws, and the report is then the message line
 // alone. These copies of geno/runtime_report.py's constants and text layout
 // keep compiled output standalone; geno/tests/test_runtime_report_parity.py
-// pins that they agree. Locals have names no other section uses, because the
-// prelude tree-shaker reads every line-leading declaration as a name the
-// section defines.
+// pins that they agree.
 
 const _GENO_STACK_HEAD = 10;
 const _GENO_STACK_TAIL = 10;
@@ -2913,10 +2906,6 @@ function random_float() {
     _requireCap("random", "random_float");
     return _GENO_MATH.random();
 }
-
-// =============================================================================
-// Predicates
-// =============================================================================
 
 // =============================================================================
 // Array Helpers
