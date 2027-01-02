@@ -156,6 +156,29 @@ end func
         assert [line for line, _ in errors] == [6, 12, 21], errors
         assert errors[0][1] == "Unknown trait: 'Shwn'. Did you mean 'Shown'?"
 
+    @pytest.mark.parametrize("header", ["Shwn for Point", "Shown for Pint"])
+    def test_a_bound_waits_for_an_impl_with_an_error(self, header):
+        source = f"""\
+type Point = Point(x: Int)
+trait Shown
+    func shown(self) -> String
+end trait
+impl {header}
+    func shown(self) -> String
+        example Point(1) -> "1"
+        return "1"
+    end func
+end impl
+func show[T: Shown](value: T) -> String
+    example Point(1) -> "1"
+    return value.shown()
+end func
+func main() -> Unit
+    print(show(Point(1)))
+end func
+"""
+        assert _lines(source) == [5]
+
 
 class TestValuesWithAnError:
     """A value whose expression has an error is silent wherever it is used."""

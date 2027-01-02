@@ -1831,6 +1831,8 @@ class TypeChecker(ExhaustivenessMixin):
         self._lost_names: set[str] = set()
         # The ids of impl blocks whose methods have no types to check.
         self._rejected_impls: set[int] = set()
+        # The traits and types an impl with an unknown name was written for.
+        self._lost_impls: set[str] = set()
 
         # Trait support
         self.trait_defs: dict[str, TraitDef] = {}
@@ -2513,6 +2515,7 @@ class TypeChecker(ExhaustivenessMixin):
         self._import_summaries = {}
         self._lost_names.clear()
         self._rejected_impls.clear()
+        self._lost_impls.clear()
         self._awaits.clear()
 
         # Resolve imports: load type defs and function sigs from modules
@@ -4367,6 +4370,7 @@ class TypeChecker(ExhaustivenessMixin):
         # Verify trait exists
         if defn.trait_name not in self.trait_defs:
             self._lost_names.update(method.name for method in defn.methods)
+            self._lost_impls.add(defn.target_type)
             if not self._is_lost(defn.trait_name):
                 hint = _suggest_name(defn.trait_name, self.trait_defs)
                 self._error(
@@ -4378,6 +4382,7 @@ class TypeChecker(ExhaustivenessMixin):
         # Verify target type exists
         if defn.target_type not in self.type_defs:
             self._lost_names.update(method.name for method in defn.methods)
+            self._lost_impls.add(defn.trait_name)
             if self._is_lost(defn.target_type):
                 return
             builtin = defn.target_type in (
@@ -8020,6 +8025,11 @@ class TypeChecker(ExhaustivenessMixin):
                 is_trait = bound not in BUILTIN_BOUNDS
                 if is_trait and target.module is None and bound not in self.trait_defs:
                     continue  # reported as E322 where the function is defined
+                if is_trait and (
+                    bound in self._lost_impls
+                    or (isinstance(arg, UserType) and arg.name in self._lost_impls)
+                ):
+                    continue  # The impl that says so has an error of its own.
                 if self._satisfies_bound(arg, bound, target.module):
                     continue
                 if is_trait and target.module is not None:
